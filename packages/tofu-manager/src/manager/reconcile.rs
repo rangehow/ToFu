@@ -10,13 +10,98 @@ use crate::procfs::hostname;
 use crate::server_binary;
 use crate::timing::now;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
+struct DriftWarningState {
+    warned_checkout_by_root: HashMap<PathBuf, Option<String>>,
+    warned_identity: Option<&'static str>,
+}
+
+fn drift_warning_state() -> &'static Mutex<DriftWarningState> {
+    static STATE: OnceLock<Mutex<DriftWarningState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DriftWarningState::default()))
+}
+
+fn evaluate_drift_warnings(
+    state: &mut DriftWarningState,
+    source_root: &Path,
+    installed_fp: &str,
+    checkout_fp: Option<&str>,
+    identity_condition: &'static str,
+    image_clause: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let root_key = source_root.to_path_buf();
+    let stale_checkout = checkout_fp.filter(|checkout| *checkout != installed_fp);
+    let slot = state
+        .warned_checkout_by_root
+        .entry(root_key)
+        .or_insert(None);
+    match stale_checkout {
+        Some(checkout) => {
+            if slot.as_deref() != Some(checkout) {
+                *slot = Some(checkout.to_owned());
+                warnings.push(format!(
+                    "tofu-manager source drift detected for {}: installed={} checkout={checkout}; rebuild/publish and POST /reload to update the supervisor",
+                    source_root.display(),
+                    installed_fp
+                ));
+            }
+        }
+        None => {
+            *slot = None;
+        }
+    }
+    if identity_condition != crate::self_image::IDENTITY_RUNNING {
+        if state.warned_identity != Some(identity_condition) {
+            state.warned_identity = Some(identity_condition);
+            warnings.push(format!(
+                "tofu-manager binary identity drift detected: identity={identity_condition} image={image_clause}; reload onto the published data/releases/manager-current image"
+            ));
+        }
+    } else {
+        state.warned_identity = None;
+    }
+    warnings
+}
+
 impl LifecycleManager {
+    fn check_manager_drift(&self) {
+        let installed_fp = crate::fingerprint::installed_source_fingerprint();
+        let checkout_fp =
+            crate::fingerprint::refresh_checkout_source_fingerprint(&self.source_root);
+        let identity = crate::self_image::SelfIdentity::live();
+        let condition = identity.condition();
+        let warnings = {
+            let mut state = drift_warning_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let clause = if condition == crate::self_image::IDENTITY_RUNNING {
+                String::new()
+            } else {
+                identity.image.clause()
+            };
+            evaluate_drift_warnings(
+                &mut state,
+                &self.source_root,
+                installed_fp,
+                checkout_fp.as_deref(),
+                condition,
+                &clause,
+            )
+        };
+        for warning in warnings {
+            mlog!(Warning, "{warning}");
+        }
+    }
+
     pub fn reconcile(&self) {
+        self.check_manager_drift();
         let mut guard = self.lock();
         let s = &mut *guard;
         self.maintain_process_logs(s, false);

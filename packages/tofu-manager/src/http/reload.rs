@@ -218,7 +218,20 @@ impl Server {
                 json!({"ok": false, "message": "Could not read the installed lifecycle manager executable."}),
             );
         };
-        if expected == self.source_fingerprint && candidate_sha256 == self.binary_sha256 {
+        let candidate_is_published =
+            crate::self_image::classify_path(&candidate_path.to_string_lossy())
+                == crate::self_image::PATH_CLASS_PUBLISHED;
+        let running_is_published =
+            crate::self_image::classify_path(&self.executable.to_string_lossy())
+                == crate::self_image::PATH_CLASS_PUBLISHED;
+        let must_adopt_published = candidate_is_published
+            && (!running_is_published
+                || crate::self_image::SelfIdentity::live().condition()
+                    != crate::self_image::IDENTITY_RUNNING);
+        if expected == self.source_fingerprint
+            && candidate_sha256 == self.binary_sha256
+            && !must_adopt_published
+        {
             return (
                 200,
                 json!({"ok": true, "reloading": false, "sourceFingerprint": expected,

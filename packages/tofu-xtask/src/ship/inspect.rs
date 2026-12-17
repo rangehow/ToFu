@@ -367,6 +367,15 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        snap.manager_published = mgr_health
+            .pointer("/image/published")
+            .or_else(|| mgr_health.pointer("/executable/published"))
+            .and_then(Value::as_bool);
+        snap.manager_identity = mgr_health
+            .get("identity")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     }
 
     if let Some(sup_status) = project_status(root, supervisor_url) {

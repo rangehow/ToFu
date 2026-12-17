@@ -98,7 +98,10 @@ For automated agent live verification and zero-friction local shipping, use
      isolated data directory, runs `scripts/smoke_server.sh` + declarative HTTP
      probes + custom verify commands, executes a real `SIGTERM` restart continuity
      check on the same data directory (verifying a new `bootId`), and cleans up via
-     RAII drop guards. Startup requires a valid `storage.ready` port, a loopback
+     RAII drop guards. Each server must exit successfully after SIGTERM and emit
+     its completed shutdown event without timed-out stages. The verifier reports
+     shutdown failures by boot and reaps an unresponsive child before returning
+     failure. Startup requires a valid `storage.ready` port, a loopback
      listener, a healthy response from the spawned server PID and a successful
      readiness probe. The verifier distinguishes a startup deadline, a closed
      stdout pipe, an invalid announcement and a child exit. On startup failure

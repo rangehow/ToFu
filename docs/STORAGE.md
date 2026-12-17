@@ -135,6 +135,12 @@ lease. Read transactions see a committed snapshot; a writer CAS refuses a stale
 revision with a typed conflict. The sidecar never opens a second writable
 connection to the same root.
 
+On first boot the SQL client forwards `credential.create_if_owner_empty` for
+the configured owner’s personal administrator key. The sidecar makes the
+create-if-empty decision in one transaction. The client requires the personal
+tenant, the administrator scope, and the bootstrap origin, and rejects account
+bindings and requests for another owner.
+
 ### PostgreSQL
 
 PostgreSQL uses the same semantic operations over a pooled connection. Schema

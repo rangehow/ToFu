@@ -13,8 +13,8 @@
 
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::routes::{
-    civil_from_unix_secs, query_param, sha256_hex, v4_conditional_read_response, v4_forbidden,
-    NativeRoutes, RouteStorageError,
+    civil_from_unix_secs, query_param, read_json_file_bounded, sha256_hex,
+    v4_conditional_read_response, v4_forbidden, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
@@ -373,7 +373,7 @@ fn clamp_counter(val: Option<&Value>) -> i64 {
 fn load_usage_state_from_path(
     path: &std::path::Path,
 ) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = read_json_file_bounded(path) else {
         return BTreeMap::new();
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
@@ -978,5 +978,80 @@ mod tests {
         .unwrap();
         let fail_body = response_json(fail_resp).await;
         assert!(fail_body["data"]["background"].is_null());
+    }
+
+    #[test]
+    fn load_usage_state_rejects_symlink_and_oversized_and_preserves_normal() {
+        let today_str = format_utc_day(utc_today_day_num());
+        let valid_json =
+            format!(r#"{{"days":{{"{today_str}":{{"key-owner":{{"requests":3,"tokens":90}}}}}}}}"#);
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Missing file preserves empty map.
+        assert!(load_usage_state_from_path(&tmp.path().join("absent.json")).is_empty());
+
+        // Normal file loads cleanly.
+        let normal = tmp.path().join("usage.json");
+        std::fs::write(&normal, &valid_json).unwrap();
+        let loaded = load_usage_state_from_path(&normal);
+        assert_eq!(loaded[&today_str]["key-owner"].requests, 3);
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON returns empty map.
+        let oversized = tmp.path().join("oversized.json");
+        let prefix = format!(
+            r#"{{"days":{{"{today_str}":{{"key-owner":{{"requests":3,"tokens":90}}}}}},"pad":""#
+        );
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(
+            load_usage_state_from_path(&oversized).is_empty(),
+            "oversized usage.json must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("usage-link.json");
+            std::os::unix::fs::symlink(&normal, &link).unwrap();
+            assert!(
+                load_usage_state_from_path(&link).is_empty(),
+                "symlinked usage.json must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_usage_state_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("usage.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(load_usage_state_from_path(&fifo_bg).is_empty());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(is_empty) => {
+                let _ = handle.join();
+                assert!(is_empty, "FIFO usage.json must be rejected");
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("load_usage_state_from_path blocked on FIFO");
+            }
+        }
     }
 }

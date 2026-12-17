@@ -1,4 +1,5 @@
 use crate::auth::AuthContext;
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::{
     is_strict_int, require_owner_id, v4_bad_request, v4_conditional_read_response,
     v4_problem_with_code, v4_unauthorized, NativeRoutes,
@@ -96,7 +97,10 @@ pub(super) async fn handle_owner_delegation_history(
         let mut by_id: HashMap<String, Map<String, Value>> = HashMap::new();
         let mut unnamed: Vec<Map<String, Value>> = Vec::new();
         let history_path = data_dir.join("lifecycle_approvals.delegated-history.jsonl");
-        match std::fs::read_to_string(&history_path) {
+        match read_regular_nofollow_to_string_bounded(
+            &history_path,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
             Ok(text) => {
                 for (idx, raw_line) in text.lines().enumerate() {
                     let line = raw_line.trim();
@@ -123,7 +127,7 @@ pub(super) async fn handle_owner_delegation_history(
                     }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(BoundedReadError::NotFound) => {}
             Err(_) => {
                 return Err("The approval store could not be read; nothing ran".to_owned());
             }
@@ -235,4 +239,168 @@ pub(super) fn require_idempotency_key_256(headers: &HeaderMap) -> Result<String,
         return Err("Idempotency-Key is required");
     }
     Ok(key.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt as _;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct NoopHistoryStore;
+
+    impl ApiStoragePort for NoopHistoryStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn owner_principal(owner_id: i64) -> AuthContext {
+        AuthContext {
+            key_id: "k".to_owned(),
+            name: "Owner".to_owned(),
+            scopes: BTreeSet::from(["admin".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: format!("u{owner_id}"),
+            tenant_id: None,
+        }
+    }
+
+    async fn fetch_history(dir: &std::path::Path) -> (StatusCode, Value) {
+        let routes = NativeRoutes::with_store(Arc::new(NoopHistoryStore)).with_data_dir(dir);
+        let principal = owner_principal(7);
+        let resp = handle_owner_delegation_history(
+            &routes,
+            &Method::GET,
+            "/api/v4/router/owner-delegation/history",
+            None,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-hist",
+        )
+        .await
+        .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn delegation_history_rejects_symlink_and_oversized_and_preserves_normal() {
+        const FILE: &str = "lifecycle_approvals.delegated-history.jsonl";
+
+        // Missing file preserves empty actions list.
+        let tmp_missing = tempfile::tempdir().unwrap();
+        let (status, body) = fetch_history(tmp_missing.path()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["actions"], json!([]));
+
+        // Normal JSONL file loads owner record.
+        let tmp_ok = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp_ok.path().join(FILE),
+            "{\"id\":\"a1\",\"owner\":7,\"status\":\"completed\",\"requestedAt\":10}\n",
+        )
+        .unwrap();
+        let (status, body) = fetch_history(tmp_ok.path()).await;
+        assert_eq!(status, StatusCode::OK);
+        let actions = body["data"]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["id"], "a1");
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSONL fails closed.
+        let tmp_big = tempfile::tempdir().unwrap();
+        let prefix = r#"{"id":"a1","owner":7,"status":"completed","requestedAt":10,"pad":""#;
+        let suffix = "\"}\n";
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(tmp_big.path().join(FILE), format!("{prefix}{pad}{suffix}")).unwrap();
+        let (status, _) = fetch_history(tmp_big.path()).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oversized delegation history must fail closed"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp_link = tempfile::tempdir().unwrap();
+            let target = tmp_link.path().join("outside-history.jsonl");
+            std::fs::write(
+                &target,
+                "{\"id\":\"a1\",\"owner\":7,\"status\":\"completed\",\"requestedAt\":10}\n",
+            )
+            .unwrap();
+            let link = tmp_link.path().join(FILE);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let (status, _) = fetch_history(tmp_link.path()).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "symlinked delegation history must fail closed"
+            );
+
+            // Dangling symlink must fail closed rather than look like NotFound.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(tmp_link.path().join("missing.jsonl"), &link).unwrap();
+            let (status, _) = fetch_history(tmp_link.path()).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "dangling symlink delegation history must fail closed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegation_history_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp
+            .path()
+            .join("lifecycle_approvals.delegated-history.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        match tokio::time::timeout(Duration::from_secs(2), fetch_history(tmp.path())).await {
+            Ok((code, _)) => {
+                assert_eq!(
+                    code,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "FIFO delegation history must fail closed"
+                );
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                panic!("delegation history reader blocked on FIFO");
+            }
+        }
+    }
 }

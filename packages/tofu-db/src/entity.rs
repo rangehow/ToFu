@@ -7968,10 +7968,7 @@ impl EntityDatabase {
     pub fn checkpoint(&mut self) -> io::Result<u64> {
         self.writer_engine()?.require_embedded_checkpoint()?;
         if self.overlay_drain.driver_alive() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "online overlay drain owns checkpoint preparation",
-            ));
+            return Err(crate::engine::checkpoint_busy());
         }
         self.merge_overlay_fully()?;
         self.writer_engine_mut()?.checkpoint_indexed()

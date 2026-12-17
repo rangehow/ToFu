@@ -17,7 +17,8 @@ pub(super) const RUNTIME_KIND_RUST_NATIVE: &str = "rust-native";
 /// Recognize scripts/build_desktop_bundle.sh output. Status and direct
 /// downloads must still run validate_manifest_artifact against the bytes.
 pub(super) fn builder_attestation(path: &Path, bundle: &str) -> Option<Value> {
-    let entry: Value = serde_json::from_reader(File::open(path).ok()?).ok()?;
+    let raw = super::desktop_release::read_bounded_dist_json(path).ok()?;
+    let entry: Value = serde_json::from_slice(&raw).ok()?;
     let version = entry["version"].as_str()?;
     parse_semver(version)?;
     let os = entry["os"].as_str()?;
@@ -844,5 +845,33 @@ mod tests {
         assert_eq!(rows[0]["filename"], newer);
         assert_eq!(rows[0]["arch"], "arm64");
         assert_eq!(rows[0]["version"], "0.20.0");
+    }
+
+    #[test]
+    fn builder_attestation_rejects_symlink_and_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Tofu-0.20.0-windows-x86_64.zip";
+        let sidecar = dir.path().join(format!("{name}.attestation.json"));
+        let entry = json!({
+            "filename": name, "os": "windows", "arch": "x86_64", "version": "0.20.0",
+            "kind": "full", "source": "built", "runtime_kind": "rust-native", "format": "zip",
+            "size": 12, "sha256": sha256_of(b"PK\x03\x04zip-x64!"), "server_commit": "abcdef123456",
+            "build_fingerprint": "rust-native:0.20.0:abcdef123456:123456abcdef"
+        })
+        .to_string();
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("other-attestation.json");
+            fs::write(&target, &entry).unwrap();
+            std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+            assert!(builder_attestation(&sidecar, name).is_none());
+            fs::remove_file(&sidecar).unwrap();
+        }
+
+        let mut oversized = " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES);
+        oversized.push_str(&entry);
+        fs::write(&sidecar, oversized).unwrap();
+        assert!(builder_attestation(&sidecar, name).is_none());
     }
 }

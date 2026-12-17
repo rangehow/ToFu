@@ -115,12 +115,7 @@ impl Outbound {
                 .iter()
                 .filter_map(|(key, value)| Some((key.as_str().into(), value.to_str().ok()?.into())))
                 .collect();
-            let bytes = tokio::select! {
-                biased;
-                _ = self.stop.cancelled() => return Err(GitHubRequestError::Ambiguous),
-                result = response.bytes() => result,
-            }
-            .map_err(|_| GitHubRequestError::Ambiguous)?;
+            let bytes = read_response_body(response, &self.stop).await?;
             let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             Ok(GitHubResponse {
                 status,
@@ -400,4 +395,168 @@ fn unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+async fn read_response_body(
+    mut response: reqwest::Response,
+    stop: &CancellationToken,
+) -> Result<Vec<u8>, GitHubRequestError> {
+    // Reuse `tofu-mcp`'s 16 MiB retained-document ceiling (matching
+    // `MAX_AUXILIARY_RESPONSE_BYTES` and fitting a full `per_page=100`
+    // GitHub comment page) so unbounded upstream bodies fail closed.
+    let max_bytes = crate::result::MCP_MAX_RETAINED_DOCUMENT_BYTES;
+    if response
+        .content_length()
+        .is_some_and(|len| len > u64::try_from(max_bytes).unwrap_or(u64::MAX))
+    {
+        return Err(GitHubRequestError::Ambiguous);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(GitHubRequestError::Ambiguous),
+            result = response.chunk() => result.map_err(|_| GitHubRequestError::Ambiguous)?,
+        };
+        let Some(chunk) = next else {
+            return Ok(bytes);
+        };
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(GitHubRequestError::Ambiguous);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_request_head(stream: &mut tokio::net::TcpStream) {
+        let mut buf = [0u8; 1024];
+        let mut total = Vec::new();
+        while !total.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            total.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    async fn spawn_fixed_body_server(body_len: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            read_request_head(&mut stream).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b' '; 64 * 1024];
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if stream.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                remaining -= n;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    async fn spawn_chunked_body_server(body_len: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            read_request_head(&mut stream).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b' '; 64 * 1024];
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                let frame_head = format!("{n:x}\r\n");
+                if stream.write_all(frame_head.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk[..n]).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+                remaining -= n;
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn read_response_body_rejects_oversized_response_with_ambiguous() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let stop = CancellationToken::new();
+        let over_limit = crate::result::MCP_MAX_RETAINED_DOCUMENT_BYTES + 1;
+
+        let fixed_url = spawn_fixed_body_server(over_limit).await;
+        let fixed_resp = client.get(&fixed_url).send().await.unwrap();
+        assert!(matches!(
+            read_response_body(fixed_resp, &stop).await,
+            Err(GitHubRequestError::Ambiguous)
+        ));
+
+        let chunked_url = spawn_chunked_body_server(over_limit).await;
+        let chunked_resp = client.get(&chunked_url).send().await.unwrap();
+        assert!(matches!(
+            read_response_body(chunked_resp, &stop).await,
+            Err(GitHubRequestError::Ambiguous)
+        ));
+
+        let ok_url = spawn_fixed_body_server(2).await;
+        let ok_resp = client.get(&ok_url).send().await.unwrap();
+        assert_eq!(read_response_body(ok_resp, &stop).await.unwrap(), b"  ");
+
+        let exact_limit = crate::result::MCP_MAX_RETAINED_DOCUMENT_BYTES;
+        let exact_url = spawn_chunked_body_server(exact_limit).await;
+        let exact_resp = client.get(&exact_url).send().await.unwrap();
+        assert_eq!(
+            read_response_body(exact_resp, &stop).await.unwrap().len(),
+            exact_limit
+        );
+
+        // Cancellation while waiting for chunks returns Ambiguous.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            read_request_head(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let _ = hold_rx.await;
+        });
+        let slow_resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            read_response_body(slow_resp, &cancel).await,
+            Err(GitHubRequestError::Ambiguous)
+        ));
+        let _ = hold_tx.send(());
+    }
 }

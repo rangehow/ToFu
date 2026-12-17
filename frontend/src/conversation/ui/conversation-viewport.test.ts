@@ -563,11 +563,11 @@ it('pins to maxTop from positive ResizeObserver entries without re-reading clien
   expect(postWriteScrollTopReads).toBe(0);
   expect(scrollTop).toBe(900);
 
-  // Already within 0.5px of maxTop skips scrollTo cleanly.
+  // Already within 0.5px of maxTop on a changed height skips scrollTo cleanly.
   scrollCalls.length = 0;
   wroteScrollTo = false;
-  scrollTop = 899.6;
-  FakeResizeObserver.deliver([{ contentRect: { height: 500 } }]);
+  scrollTop = 909.6;
+  FakeResizeObserver.deliver([{ contentRect: { height: 490 } }]);
   expect(scrollCalls).toEqual([]);
   expect(clientHeightReads).toBe(0);
 
@@ -575,7 +575,7 @@ it('pins to maxTop from positive ResizeObserver entries without re-reading clien
   scrollHeight = 300;
   scrollCalls.length = 0;
   wroteScrollTo = false;
-  FakeResizeObserver.deliver([{ contentRect: { height: 500 } }]);
+  FakeResizeObserver.deliver([{ contentRect: { height: 480 } }]);
   expect(scrollCalls).toEqual([{ top: 0, behavior: 'instant' }]);
   expect(postWriteScrollTopReads).toBe(0);
   expect(clientHeightReads).toBe(0);
@@ -643,4 +643,117 @@ it('skips eager scrollTop/clientHeight reads at construction while hidden under 
   expect(clientHeightReads).toBe(1);
   expect(scrollTopReads).toBe(1);
   expect(dockedPort.cachedClientHeight?.()).toBe(480);
+});
+
+it('capture() returns cached lastScrollTop without reading viewport.scrollTop while following', () => {
+  const viewport = document.createElement('div');
+  const root = document.createElement('div');
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollTop = 600;
+  let scrollTopReads = 0;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => 200 },
+    scrollHeight: { configurable: true, get: () => 1000 },
+    scrollTop: {
+      configurable: true,
+      get: () => { scrollTopReads += 1; return scrollTop; },
+      set: (value: number) => { scrollTop = value; },
+    },
+  });
+  const port = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => { port.dispose?.(); viewport.remove(); });
+
+  scrollTopReads = 0;
+  expect(port.capture(root)).toEqual({ following: true, scrollTop: 600 });
+  expect(scrollTopReads).toBe(0);
+
+  port.suspendFollow?.();
+  scrollTop = 250;
+  scrollTopReads = 0;
+  const suspended = port.capture(root);
+  expect(suspended.following).toBe(false);
+  expect(suspended.scrollTop).toBe(250);
+  expect(scrollTopReads).toBe(1);
+});
+
+it('paneResize skips layout reads and scrollTo when rawHeight is unchanged, and pins on actual changes including 0 to positive', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const viewport = document.createElement('div');
+  document.body.append(viewport);
+  let scrollHeight = 1400;
+  let scrollTop = 200;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  let scrollTopReads = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return 500; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => { scrollTopReads += 1; return scrollTop; },
+      set: (value: number) => { scrollTop = value; },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') scrollTop = options.top;
+  }) as unknown as typeof viewport.scrollTo;
+  const port = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  scrollTopReads = 0;
+  // Initial RO delivery matching constructor clientHeight (500) skips writeBottom.
+  FakeResizeObserver.deliver([{ contentRect: { height: 500 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollCalls).toEqual([]);
+  expect(port.cachedClientHeight?.()).toBe(500);
+
+  // Actual height change (500 -> 450) pins synchronously.
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(1);
+  expect(scrollCalls).toEqual([{ top: 950, behavior: 'instant' }]);
+
+  // Repeated unchanged height (450 -> 450) does not read scrollHeight/scrollTop or scrollTo.
+  scrollTop = 100;
+  scrollHeightReads = 0;
+  scrollTopReads = 0;
+  scrollCalls.length = 0;
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollCalls).toEqual([]);
+
+  // Hiding (450 -> 0) clears cached height, and showing (0 -> 450) pins synchronously.
+  FakeResizeObserver.deliver([{ contentRect: { height: 0 } }]);
+  expect(port.cachedClientHeight?.()).toBeNull();
+  expect(scrollHeightReads).toBe(0);
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(scrollHeightReads).toBe(1);
+  expect(scrollCalls).toEqual([{ top: 950, behavior: 'instant' }]);
+});
+
+it('paneResize still pins when a reflow-and-shrink scroll precedes the matching ResizeObserver entry', () => {
+  const f = fixture();
+  f.port.followLatest?.(f.root);
+  expect(f.viewport.scrollTop).toBe(800);
+  f.reflowAndShrink(900, 180);
+  expect(f.port.following).toBe(true);
+  FakeResizeObserver.deliver([{ contentRect: { height: 180 } }]);
+  expect(f.viewport.scrollTop).toBe(720);
+  expect(f.port.following).toBe(true);
 });

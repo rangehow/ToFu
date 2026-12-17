@@ -4,11 +4,12 @@
 //! storage-engine preparation (including the engine certification gate's
 //! decision) run in `tofu ctl prepare-frontend` children; deadlines are
 //! composed by the native restart budget. The engine decision
-//! reaches the manager as a `TOFU_ENGINE_DECISION <json>` line on stderr.
+//! reaches the manager as a `TOFU_ENGINE_DECISION <json>` line on stdout
+//! for success or stderr for refusal.
 
 use crate::child::{self, Spec};
 use crate::envpolicy::{read_dotenv, Env};
-use crate::json::Object;
+use crate::json::{Object, ObjectExt};
 use crate::restart_preparation;
 use crate::timing::now;
 use serde_json::Value;
@@ -68,6 +69,42 @@ pub struct Preflight {
     pub ready: bool,
     pub error: String,
     pub engine_decision: Object,
+    previous_engine_sha256: Option<String>,
+}
+
+impl Preflight {
+    pub(crate) fn verify_storage_plan(&self, plan: &Value) -> Result<(), String> {
+        if plan["backend"] == "sqlite" {
+            return Ok(());
+        }
+        // Older CLIs reported a digest on deployment only. A "current" or
+        // "kept" decision from those CLIs can only approve unchanged bytes.
+        let decision = self.engine_decision.str_of("decision");
+        if !self.ready
+            || !matches!(
+                decision,
+                "current" | "kept" | "deployed-certified" | "deployed-uncertified"
+            )
+        {
+            return Err("Storage preflight did not approve an engine".into());
+        }
+        let expected = match self.engine_decision.get("deployedBinarySha256") {
+            Some(digest) => digest.as_str(),
+            None if matches!(decision, "current" | "kept") => {
+                self.previous_engine_sha256.as_deref()
+            }
+            None => None,
+        }
+        .filter(|sha| crate::certification::is_sha256(sha))
+        .ok_or("Storage preflight did not establish an engine SHA-256")?;
+        if plan["binarySha256"] != expected {
+            return Err(format!(
+                "Storage engine changed during preflight (expected {expected}, prepared {})",
+                plan["binarySha256"]
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `run_frontend_preflight`. A successful native preparation may have
@@ -107,6 +144,7 @@ pub fn run_frontend_preflight_with_cancel(
             ready: false,
             error: "tofu CLI is missing; build it with `cargo build --release -p tofu-cli`".into(),
             engine_decision: Object::new(),
+            previous_engine_sha256: None,
         };
     };
     let mut child_environment = environment.clone();
@@ -143,6 +181,15 @@ pub fn run_frontend_preflight_with_cancel(
         argv.push("--uncertified-engine-override".into());
         argv.push(crate::json::python_compact_sorted(engine_override));
     }
+    let previous_engine_sha256 = if parts != Parts::Frontend
+        && crate::resource_policy::deployment_storage_backend(project, environment).as_deref()
+            == Ok("tofudb")
+    {
+        let binary = crate::native_engine::managed_engine_destination(project, environment);
+        crate::fingerprint::cached_binary_sha256(project, &binary).ok()
+    } else {
+        None
+    };
     let result = child::run(Spec {
         argv,
         cwd: project,
@@ -172,10 +219,13 @@ pub fn run_frontend_preflight_with_cancel(
                 ready: false,
                 error,
                 engine_decision: decision,
+                previous_engine_sha256,
             };
         }
     };
-    let decision = parse_engine_decision(&output.stderr).unwrap_or_default();
+    let decision = parse_engine_decision(&output.stdout)
+        .or_else(|| parse_engine_decision(&output.stderr))
+        .unwrap_or_default();
     restart_preparation::log_phases(&output.stderr);
     let project_after = read_dotenv(&project.join(".env")).unwrap_or_default();
     for key in ["TOFUDB_BIN", "TOFUDB_EXPECTED_SHA256"] {
@@ -195,12 +245,31 @@ pub fn run_frontend_preflight_with_cancel(
         ready: true,
         error: String::new(),
         engine_decision: decision,
+        previous_engine_sha256,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_preflight_requires_an_affirmative_decision_even_with_the_right_digest() {
+        let sha = "a".repeat(64);
+        let plan = serde_json::json!({"binarySha256": sha});
+        for decision in ["refused", "unknown", ""] {
+            let preflight = super::Preflight {
+                ready: true,
+                error: String::new(),
+                engine_decision: serde_json::from_value(serde_json::json!({
+                    "decision": decision, "deployedBinarySha256": sha,
+                }))
+                .unwrap(),
+                previous_engine_sha256: None,
+            };
+            assert!(preflight.verify_storage_plan(&plan).is_err());
+        }
+    }
 
     #[test]
     fn the_last_decision_line_wins_and_noise_is_ignored() {

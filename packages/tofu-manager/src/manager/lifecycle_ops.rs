@@ -212,6 +212,7 @@ impl LifecycleManager {
         }
         let lease = self.wait_for_stopped_sidecar_release(s);
         if self.storage_lease_blocks_worker(&lease) {
+            Self::remember_blocked_replacement(s, source, &lease, prepared, explicit);
             let maintenance = self.defer_for_storage_lease(s, &lease, "");
             return merge(
                 obj(
@@ -759,6 +760,7 @@ impl LifecycleManager {
             composition.execution_enabled,
             !retention_reason.is_empty(),
             Some(&runtime),
+            Some(&engine),
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -851,6 +853,15 @@ impl LifecycleManager {
         }
         if let Err(error) = runtime.verify() {
             return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
+        }
+        if let Some(plan) = prepared
+            .storage_plan
+            .as_ref()
+            .filter(|_| retention_reason.is_empty())
+        {
+            if let Err(error) = crate::resident::verify_storage_binary(plan) {
+                return self.refuse_restart(&mut s, "storage engine", &error, Object::new());
+            }
         }
         if runtime.server.binary != server.binary || runtime.server.sha256 != server.sha256 {
             if let Err(error) = server.verify() {
@@ -979,6 +990,15 @@ impl LifecycleManager {
             Some(prepared),
         );
         let mut outcome = s.state.obj_of("lastRestart").str_of("outcome").to_owned();
+        if outcome == "spawned" {
+            let serving = self.storage.record().obj_of("plan");
+            if serving.contains_key("deploymentBinary") {
+                crate::runtime_binaries::retire_storage_slots(
+                    &self.project,
+                    serving.str_of("binarySha256"),
+                );
+            }
+        }
         if outcome == "started" {
             outcome = if result.truthy("alreadyRunning") {
                 "spawned"

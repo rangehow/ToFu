@@ -50,6 +50,11 @@ const BUILD_RECEIPT_SCHEMA: &str = "tofu.build-receipt/v1";
 const SERVER_BIN: &str = "tofu-server";
 const ENGINE_BIN: &str = "tofu-engine";
 const SQL_AUTHORITY_BIN: &str = "tofu-sql-authority";
+const STORAGE_BIN: &str = if cfg!(windows) {
+    "tofu-db.exe"
+} else {
+    "tofu-db"
+};
 
 /// Repository paths outside workspace crate directories that can affect
 /// compiled runtime binaries (`include_str!`, manifests, lockfile, toolchain).
@@ -838,7 +843,8 @@ fn stage_one_binary(
     expected_sha: &str,
 ) -> Result<PreparedBinary, String> {
     let dest = slot_dir.join(name);
-    if server_binary::is_executable_file(&dest)
+    if fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_file())
+        && server_binary::is_executable_file(&dest)
         && sha256_file(&dest).ok().as_deref() == Some(expected_sha)
     {
         return Ok(PreparedBinary {
@@ -889,6 +895,58 @@ fn stage_one_binary(
         binary: dest,
         sha256: expected_sha.to_owned(),
     })
+}
+
+/// Storage has its own admission and lifetime. Runtime prewarm must never
+/// prune a storage generation between the disposable probe and replacement.
+pub(crate) fn storage_slots(project: &Path) -> PathBuf {
+    server_binary::build_root(project).join("storage-generations")
+}
+
+pub(crate) fn stage_storage_binary(
+    project: &Path,
+    source: &Path,
+    sha256: &str,
+) -> Result<PathBuf, String> {
+    if !crate::certification::is_sha256(sha256) {
+        return Err("Invalid storage engine SHA-256".into());
+    }
+    let slot = storage_slots(project).join(sha256);
+    fs::create_dir_all(&slot).map_err(|error| {
+        format!(
+            "Cannot create storage generation {}: {error}",
+            slot.display()
+        )
+    })?;
+    if crate::win32::canonical_path(&slot) != slot {
+        return Err(format!(
+            "Storage generation must not be a symlink: {}",
+            slot.display()
+        ));
+    }
+    Ok(stage_one_binary(&slot, STORAGE_BIN, source, sha256)?.binary)
+}
+
+/// Only the restart owner, holding both preparation and lifecycle locks,
+/// can retire unused copies after a successful swap. Known-good is separate.
+pub(crate) fn retire_storage_slots(project: &Path, serving: &str) {
+    let root = storage_slots(project);
+    if !crate::certification::is_sha256(serving) || crate::win32::canonical_path(&root) != root {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name != serving
+            && name.to_str().is_some_and(crate::certification::is_sha256)
+            && entry.file_type().is_ok_and(|ty| ty.is_dir())
+        {
+            let _ = fs::remove_file(entry.path().join(STORAGE_BIN));
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
 }
 
 fn prune_old_generation_slots(generations_root: &Path, keep: &[&str]) {

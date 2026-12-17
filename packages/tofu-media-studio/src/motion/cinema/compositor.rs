@@ -38,7 +38,8 @@ use super::image_ops::{
 use super::score::{compute_audio_qa, load_audio_file, mix_narration_with_bgm, srt_to_vtt};
 use super::typography::{
     build_credit_watermark_html, build_curved_title_html, build_lower_third_html,
-    build_subtitle_cue_html, rasterize_html_batch_default, HtmlBatchRasterizer, RgbaLayer,
+    build_subtitle_cue_html, rasterize_html_batch_default, HtmlBatchRasterizer, PreparedLayer,
+    RgbaLayer,
 };
 use super::vfx::apply_vfx;
 
@@ -436,10 +437,10 @@ impl FrameRate {
 
 struct PreRenderedOverlays {
     engine: &'static str,
-    title_layer: Option<RgbaLayer>,
-    credit_layer: Option<RgbaLayer>,
-    lower_thirds: Vec<(LowerThirdSpec, RgbaLayer)>,
-    subtitle_cues: Vec<(Range<usize>, RgbaLayer)>,
+    title_layer: Option<PreparedLayer>,
+    credit_layer: Option<PreparedLayer>,
+    lower_thirds: Vec<(LowerThirdSpec, PreparedLayer)>,
+    subtitle_cues: Vec<(Range<usize>, PreparedLayer)>,
 }
 
 impl PreRenderedOverlays {
@@ -585,21 +586,22 @@ fn prebuild_typography_overlays(
         };
     };
 
-    let title_layer = title_idx
-        .and_then(|i| pngs.get(i))
-        .and_then(|b| RgbaLayer::from_png_bytes(b).ok());
-    let credit_layer = credit_idx
-        .and_then(|i| pngs.get(i))
-        .and_then(|b| RgbaLayer::from_png_bytes(b).ok());
+    let prepare = |i: usize| {
+        RgbaLayer::from_png_bytes(pngs.get(i)?)
+            .ok()
+            .map(|layer| layer.prepare(cutlist.width, cutlist.height))
+    };
+    let title_layer = title_idx.and_then(prepare);
+    let credit_layer = credit_idx.and_then(prepare);
     let mut lower_thirds = Vec::new();
     for (i, spec) in lt_indices {
-        if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
+        if let Some(layer) = prepare(i) {
             lower_thirds.push((spec, layer));
         }
     }
     let mut subtitle_cues = Vec::new();
     for (i, frames) in sub_indices {
-        if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
+        if let Some(layer) = prepare(i) {
             subtitle_cues.push((frames, layer));
         }
     }
@@ -1741,6 +1743,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_and_rescaled_overlays_keep_the_full_raster() {
+        let mut layer = RgbaLayer {
+            width: 64,
+            height: 64,
+            data: vec![255; 64 * 64 * 4],
+        };
+        assert!(matches!(
+            layer.clone().prepare(64, 64),
+            PreparedLayer::Full(_)
+        ));
+        layer.data[4..].fill(0);
+        let scaled = layer.prepare(128, 128);
+        let mut frame = RgbF32::zeros(128, 128);
+        scaled.composite_onto(&mut frame, 1.0);
+        assert_eq!(frame.get(1, 1), [1.0; 3]);
+        assert_eq!(frame.get(2, 1), [0.0; 3]);
+    }
+
+    #[test]
+    fn prepared_typography_keeps_only_the_painted_span_of_each_row() {
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1, "width": 64, "height": 64,
+            "shots": [{"id": "a", "modality": "still", "source_path": "a.png", "frames": 24}],
+            "lower_thirds": [{"title": "Test", "start_frame": 0, "end_frame": 24}]
+        }))
+        .unwrap();
+        let mut image = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 0]));
+        image.put_pixel(37, 48, image::Rgba([0, 255, 0, 1]));
+        image.put_pixel(38, 48, image::Rgba([255, 0, 0, 255]));
+        image.put_pixel(63, 63, image::Rgba([0, 0, 255, 128]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let overlays = prebuild_typography_overlays(
+            &cutlist,
+            FrameRate::from_fps(cutlist.fps),
+            &BTreeMap::new(),
+            None,
+            Some(&|_| Ok(vec![png.get_ref().clone()])),
+        );
+        let layer = &overlays.lower_thirds[0].1;
+        let mut frame = RgbF32::zeros(64, 64);
+        layer.composite_onto(&mut frame, 0.5);
+        let mut expected = RgbF32::zeros(64, 64);
+        expected.set(37, 48, [0.0, 0.5 / 255.0, 0.0]);
+        expected.set(38, 48, [0.5, 0.0, 0.0]);
+        expected.set(63, 63, [0.0, 0.0, 64.0 / 255.0]);
+        assert_eq!(frame.data, expected.data);
+        let PreparedLayer::Rows { spans, rgba } = layer else {
+            panic!("sparse overlay should use painted rows");
+        };
+        assert_eq!(spans.len(), 2);
+        assert_eq!(rgba.len(), 3 * 4);
+    }
+
+    #[test]
     fn webvtt_and_ffmpeg_distinguish_ntsc_from_its_six_decimal_approximation() {
         let ntsc = FrameRate::from_fps(30_000.0 / 1001.0);
         let decimal = FrameRate::from_fps(29.970030);
@@ -1789,6 +1846,7 @@ mod tests {
                 height: 2,
                 data,
             }
+            .prepare(2, 2)
         };
         let mut overlays = PreRenderedOverlays::empty();
         overlays.subtitle_cues = vec![

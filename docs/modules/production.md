@@ -255,6 +255,12 @@ WebVTT boundary to the first global frame at or after that millisecond using
 integer arithmetic. The start frame is included and the end frame is excluded,
 so adjacent cues switch on the same frame even at fractional rates.
 
+Cinema prepares vector overlays once per render. To avoid retaining and
+scanning a full canvas per cue, it packs each painted row from the first
+through the last nonzero alpha pixel, preserving faint edges and transparent
+gaps. It keeps the full raster when scaling is needed or when the packed
+pixels and row index would take as much space.
+
 Speech recommendations and narrated slide cuts use cumulative positions in
 the stitched 48 kHz WAV. Each shot runs to the first frame at or after its
 trailing pause, with at least one frame per shot. The 24 and 30 fps totals

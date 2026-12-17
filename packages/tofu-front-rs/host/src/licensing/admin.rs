@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::licensing::crypto::SigningKeypair;
+use crate::licensing::crypto::{normalize_tenant, SigningKeypair};
 use crate::licensing::model::{
     CommercialTier, LicensePayload, LicenseSubject, LICENSE_PAYLOAD_SCHEMA,
 };
@@ -28,6 +28,10 @@ const ISSUED_REGISTRY_SCHEMA: &str = "tofu.license-issued-registry/v1";
 
 /// Bound JSON amounts to the exact integer range of the browser and CSV exporter.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Matches `licenseSubject.tenant_id.maxLength` in
+/// `contracts/commercial_entitlements_v1.schema.json` and `licensing/model.rs`.
+const LICENSE_SUBJECT_TENANT_ID_MAX_LEN: usize = 128;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -90,6 +94,8 @@ pub struct IssuedLicenseRecord {
     pub key_id: String,
     pub tier: CommercialTier,
     pub owner_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,6 +155,8 @@ pub struct AdminMintRequest {
     pub tier: CommercialTier,
     #[serde(default)]
     pub owner_prefix: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     pub display_name: Option<String>,
     pub billing_email: Option<String>,
     pub seats: Option<u32>,
@@ -402,6 +410,20 @@ impl LicenseStore {
         }) {
             return Err(AdminError::InvalidInput("invalid order_ref".into()));
         }
+        if req
+            .tenant_id
+            .as_deref()
+            .is_some_and(|raw| raw.chars().any(char::is_control))
+        {
+            return Err(AdminError::InvalidInput("invalid tenant_id".into()));
+        }
+        let tenant_id = normalize_tenant(req.tenant_id.as_deref()).map(str::to_owned);
+        if tenant_id
+            .as_deref()
+            .is_some_and(|s| s.chars().count() > LICENSE_SUBJECT_TENANT_ID_MAX_LEN)
+        {
+            return Err(AdminError::InvalidInput("invalid tenant_id".into()));
+        }
         if let Some(payment) = &req.payment {
             if count != 1
                 || order_ref.is_none()
@@ -451,7 +473,7 @@ impl LicenseStore {
                 issuer: "tofu.studio".to_owned(),
                 subject: LicenseSubject {
                     owner_user_id: owner_user_id.clone(),
-                    tenant_id: None,
+                    tenant_id: tenant_id.clone(),
                     display_name: display_name.clone(),
                     billing_email: billing_email.clone(),
                 },
@@ -473,6 +495,7 @@ impl LicenseStore {
                 key_id: kp.key_id(),
                 tier: req.tier,
                 owner_user_id,
+                tenant_id: tenant_id.clone(),
                 display_name: display_name.clone(),
                 billing_email: billing_email.clone(),
                 seats,
@@ -610,6 +633,7 @@ mod tests {
                     payment_source: Default::default(),
                     tier: CommercialTier::Pro,
                     owner_prefix: "buyer".to_owned(),
+                    tenant_id: None,
                     display_name: None,
                     billing_email: None,
                     seats: None,
@@ -639,6 +663,7 @@ mod tests {
                     payment_source: Default::default(),
                     tier: CommercialTier::Pro,
                     owner_prefix: "earlybird".to_owned(),
+                    tenant_id: None,
                     display_name: Some("Alice".to_owned()),
                     billing_email: Some("alice@uni.edu".to_owned()),
                     seats: Some(1),
@@ -711,5 +736,140 @@ mod tests {
         assert_eq!(still_ok.report.tier, CommercialTier::Pro);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_mint_binds_and_validates_optional_tenant_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = 1_710_000_000;
+        let issuer = LicenseStore::new(dir.path(), vec![]);
+        let key = issuer.init_issuer_key(false, now).expect("init issuer");
+        let store = LicenseStore::new(dir.path(), vec![key.public_key_b64]);
+
+        let tenant_req: AdminMintRequest = serde_json::from_value(serde_json::json!({
+            "tier": "pro",
+            "owner_prefix": "1",
+            "tenant_id": " tenant-a ",
+            "days": 30,
+            "count": 1
+        }))
+        .expect("AdminMintRequest must accept optional tenant_id");
+        let minted = issuer
+            .admin_mint(tenant_req, now + 1)
+            .expect("mint tenant-bound token");
+        assert_eq!(minted.minted.len(), 1);
+        assert_eq!(minted.minted[0].tenant_id.as_deref(), Some("tenant-a"));
+        let record_json = serde_json::to_value(&minted.minted[0]).expect("serialize record");
+        assert_eq!(record_json["tenant_id"], "tenant-a");
+
+        let token = &minted.minted[0].token;
+        let active = store
+            .activate("1", Some("tenant-a"), token, now + 2)
+            .expect("matching tenant activates");
+        assert_eq!(active.report.tier, CommercialTier::Pro);
+        assert_eq!(active.report.subject.tenant_id.as_deref(), Some("tenant-a"));
+
+        assert!(matches!(
+            store.activate("1", Some("tenant-b"), token, now + 2),
+            Err(StoreError::Rejected {
+                status: LicenseStatus::Malformed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.activate("1", None, token, now + 2),
+            Err(StoreError::Rejected {
+                status: LicenseStatus::Malformed,
+                ..
+            })
+        ));
+
+        // Omitted and whitespace-only tenant_id normalize to personal scope (omitted on the wire).
+        for payload in [
+            serde_json::json!({"tier": "pro", "owner_prefix": "1", "days": 30}),
+            serde_json::json!({"tier": "pro", "owner_prefix": "1", "tenant_id": "   ", "days": 30}),
+        ] {
+            let req: AdminMintRequest = serde_json::from_value(payload).expect("personal req");
+            let res = issuer.admin_mint(req, now + 3).expect("mint personal");
+            let json = serde_json::to_value(&res.minted[0]).expect("serialize personal record");
+            assert!(json.get("tenant_id").is_none());
+            assert!(store
+                .activate("1", None, &res.minted[0].token, now + 4)
+                .is_ok());
+            assert!(matches!(
+                store.activate("1", Some("tenant-a"), &res.minted[0].token, now + 4),
+                Err(StoreError::Rejected {
+                    status: LicenseStatus::Malformed,
+                    ..
+                })
+            ));
+        }
+
+        // Control characters and values exceeding licenseSubject.tenant_id.maxLength (128) fail closed.
+        let too_long = "a".repeat(129);
+        for bad in [
+            "tenant\x00a",
+            "tenant\na",
+            "tenant\ra",
+            "tenant\ta",
+            "tenant-a\n",
+            too_long.as_str(),
+        ] {
+            let req: AdminMintRequest = serde_json::from_value(serde_json::json!({
+                "tier": "pro",
+                "owner_prefix": "1",
+                "tenant_id": bad,
+            }))
+            .expect("deserialize bad tenant_id");
+            assert!(
+                matches!(
+                    issuer.admin_mint(req, now + 5),
+                    Err(AdminError::InvalidInput(_))
+                ),
+                "expected InvalidInput for tenant_id={bad:?}"
+            );
+        }
+
+        // Exact 128-char boundary succeeds.
+        let max_len = "a".repeat(128);
+        let boundary_req = AdminMintRequest {
+            payment: None,
+            payment_source: Default::default(),
+            tier: CommercialTier::Pro,
+            owner_prefix: "1".to_owned(),
+            tenant_id: Some(max_len.clone()),
+            display_name: None,
+            billing_email: None,
+            seats: None,
+            max_devices: None,
+            days: Some(30),
+            grace_days: None,
+            order_ref: None,
+            note: None,
+            count: Some(1),
+        };
+        let boundary = issuer
+            .admin_mint(boundary_req, now + 6)
+            .expect("128-char tenant_id succeeds");
+        assert_eq!(
+            boundary.minted[0].tenant_id.as_deref(),
+            Some(max_len.as_str())
+        );
+
+        // Overview preserves tenant_id and deserializes legacy issued records lacking tenant_id.
+        let mut legacy_json = serde_json::to_value(&boundary.minted[0]).expect("serialize");
+        legacy_json
+            .as_object_mut()
+            .expect("object")
+            .remove("tenant_id");
+        let legacy_record: IssuedLicenseRecord =
+            serde_json::from_value(legacy_json).expect("legacy record deserializes");
+        assert_eq!(legacy_record.tenant_id, None);
+        let overview = issuer.admin_overview(now + 7).expect("overview");
+        assert!(overview
+            .issued
+            .iter()
+            .any(|item| item.license_id == minted.minted[0].license_id
+                && item.tenant_id.as_deref() == Some("tenant-a")));
     }
 }

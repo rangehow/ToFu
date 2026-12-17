@@ -20,6 +20,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::agents::{bm25_rank, memory_tokenize};
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::memory::{
     find_lesson_by_id, load_all_lesson_records, resolve_project_path, secret_findings,
     secret_refusal_message, utc_iso_micros_now, value_as_py_str, write_text_file_atomic,
@@ -789,31 +790,49 @@ fn inherit_context_doc(root: &Map<String, Value>) -> Map<String, Value> {
     doc
 }
 
+fn empty_context_doc() -> Map<String, Value> {
+    let mut empty = Map::new();
+    empty.insert("version".to_owned(), json!(CONTEXT_VERSION));
+    empty.insert("items".to_owned(), Value::Array(Vec::new()));
+    empty.insert("inactive_items".to_owned(), Value::Array(Vec::new()));
+    empty
+}
+
 /// Load a user's My Context document from disk, performing one-time legacy
 /// markdown migration or open-mode owner inheritance natively in Rust.
 fn load_context_doc(data_dir: &Path, owner_id: i64) -> Map<String, Value> {
     let scope = owner_id.to_string();
     let cpath = context_path(data_dir, &scope);
-    if let Ok(raw) = std::fs::read_to_string(&cpath) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(doc) = valid_doc(&parsed) {
-                return doc;
+    match read_regular_nofollow_to_string_bounded(&cpath, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(raw) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(doc) = valid_doc(&parsed) {
+                    return doc;
+                }
             }
         }
+        Err(BoundedReadError::NotFound) => {}
+        Err(_) => return empty_context_doc(),
     }
     // Migrate a legacy markdown mirror into the structured document once.
     let ppath = profile_path(data_dir, &scope);
-    if let Ok(legacy) = std::fs::read_to_string(&ppath) {
-        if !legacy.trim().is_empty() {
-            if let Some(doc) = migrate_legacy_context(data_dir, &scope, &legacy, &cpath) {
-                return doc;
+    match read_regular_nofollow_to_string_bounded(&ppath, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(legacy) => {
+            if !legacy.trim().is_empty() {
+                if let Some(doc) = migrate_legacy_context(data_dir, &scope, &legacy, &cpath) {
+                    return doc;
+                }
             }
         }
+        Err(BoundedReadError::NotFound) => {}
+        Err(_) => return empty_context_doc(),
     }
     // Open-mode inheritance: owner 1 starts from the server root context.
     if owner_id == 1 {
         let root_ctx = context_path(data_dir, "");
-        if let Ok(raw) = std::fs::read_to_string(&root_ctx) {
+        if let Ok(raw) =
+            read_regular_nofollow_to_string_bounded(&root_ctx, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                 if let Some(root_doc) = valid_doc(&parsed) {
                     let inherited = inherit_context_doc(&root_doc);
@@ -825,11 +844,7 @@ fn load_context_doc(data_dir: &Path, owner_id: i64) -> Map<String, Value> {
             }
         }
     }
-    let mut empty = Map::new();
-    empty.insert("version".to_owned(), json!(CONTEXT_VERSION));
-    empty.insert("items".to_owned(), Value::Array(Vec::new()));
-    empty.insert("inactive_items".to_owned(), Value::Array(Vec::new()));
-    empty
+    empty_context_doc()
 }
 
 fn write_json_pretty_atomic(path: &Path, val: &Value) -> std::io::Result<()> {
@@ -856,12 +871,16 @@ fn append_context_change(
     after: Option<&Value>,
 ) -> String {
     let path = context_changes_path(data_dir, scope);
-    let mut changes: Vec<Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
     let change_id = short_id("chg_", 16);
+    let mut changes: Vec<Value> =
+        match read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+            Ok(t) => serde_json::from_str::<Value>(&t)
+                .ok()
+                .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+            Err(BoundedReadError::NotFound) => Vec::new(),
+            Err(_) => return change_id,
+        };
     let item_id = after
         .or(before)
         .and_then(|v| v.get("id"))
@@ -1488,11 +1507,12 @@ async fn handle_undo_context_change(
         let doc = load_context_doc(&data_dir, owner_id);
         let scope = owner_id.to_string();
         let chg_path = context_changes_path(&data_dir, &scope);
-        let mut changes: Vec<Value> = std::fs::read_to_string(&chg_path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        let mut changes: Vec<Value> =
+            read_regular_nofollow_to_string_bounded(&chg_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
         let Some(pos) = changes
             .iter()
             .position(|c| c.get("id").and_then(Value::as_str) == Some(target_change_id.as_str()))
@@ -1604,7 +1624,9 @@ async fn handle_undo_context_change(
 
 fn load_pending_public(data_dir: &Path, scope: &str) -> Vec<Value> {
     let ppath = pending_path(data_dir, scope);
-    let Ok(text) = std::fs::read_to_string(&ppath) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&ppath, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return Vec::new();
     };
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
@@ -2777,5 +2799,184 @@ mod tests {
             parsed,
             vec![json!({"header": "Preferences", "text": "Keep answers concise"})]
         );
+    }
+
+    #[tokio::test]
+    async fn user_context_reads_reject_symlinks_and_oversized_files() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use std::sync::Arc;
+
+        struct DummyCtxStore;
+        impl ApiStoragePort for DummyCtxStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+        }
+
+        let sample_ctx = r#"{"version":1,"items":[{"id":"ctx_secret","type":"response_preference","text":"secret","source":"manual","status":"active"}],"inactive_items":[]}"#;
+        assert!(valid_doc(&serde_json::from_str::<Value>(sample_ctx).unwrap()).is_some());
+        let sample_md = "## Preferences\n- Secret legacy pref\n";
+        let sample_changes = r#"{"version":1,"changes":[{"id":"chg_secret","operation":"create","item_id":"ctx_secret","before":null,"after":{"id":"ctx_secret"},"created_at":"2026-01-01T00:00:00Z","undone_at":""}]}"#;
+        let sample_pending = r#"[{"id":"pend_1","text":"secret"}]"#;
+        let pad_over = |payload: &str| {
+            let pad = (crate::MAX_NATIVE_JSON_BODY_BYTES + 1).saturating_sub(payload.len());
+            format!("{}{payload}", " ".repeat(pad))
+        };
+        let make_sparse = |path: &Path| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            let f = std::fs::File::create(path).unwrap();
+            f.set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+                .unwrap();
+        };
+        let item_count = |doc: &Map<String, Value>| {
+            doc.get("items")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        };
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_ctx = outside.path().join("ctx.json");
+        let outside_md = outside.path().join("profile.md");
+        let outside_chg = outside.path().join("changes.json");
+        let outside_pend = outside.path().join("pending.json");
+        std::fs::write(&outside_ctx, sample_ctx).unwrap();
+        std::fs::write(&outside_md, sample_md).unwrap();
+        std::fs::write(&outside_chg, sample_changes).unwrap();
+        std::fs::write(&outside_pend, sample_pending).unwrap();
+
+        #[cfg(unix)]
+        {
+            // 1. Symlinked context file is ignored (and does not migrate legacy profile).
+            let d1 = tempfile::tempdir().unwrap();
+            let cpath = context_path(d1.path(), "1");
+            std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_ctx, &cpath).unwrap();
+            assert_eq!(item_count(&load_context_doc(d1.path(), 1)), 0);
+
+            // 2. Symlinked legacy profile is not migrated.
+            let d2 = tempfile::tempdir().unwrap();
+            let ppath = profile_path(d2.path(), "2");
+            std::fs::create_dir_all(ppath.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_md, &ppath).unwrap();
+            assert_eq!(item_count(&load_context_doc(d2.path(), 2)), 0);
+            assert!(!context_path(d2.path(), "2").exists());
+
+            // 3. Symlinked root context is not inherited by owner 1.
+            let d3 = tempfile::tempdir().unwrap();
+            let rpath = context_path(d3.path(), "");
+            std::fs::create_dir_all(rpath.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_ctx, &rpath).unwrap();
+            assert_eq!(item_count(&load_context_doc(d3.path(), 1)), 0);
+            assert!(!context_path(d3.path(), "1").exists());
+
+            // 4. Symlinked changes log is neither read on append nor undo.
+            let d4 = tempfile::tempdir().unwrap();
+            let chg_path = context_changes_path(d4.path(), "1");
+            std::fs::create_dir_all(chg_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_chg, &chg_path).unwrap();
+            let routes = NativeRoutes::with_store(Arc::new(DummyCtxStore)).with_data_dir(d4.path());
+            let principal = crate::auth::local_admin_context();
+            let resp = handle_undo_context_change(
+                &routes,
+                &Method::POST,
+                "/api/v4/context/changes/chg_secret/undo",
+                "chg_secret",
+                Some(&principal),
+                "uc-undo-link",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let _ = append_context_change(d4.path(), "1", "create", None, Some(&json!({"id":"x"})));
+            assert!(
+                std::fs::symlink_metadata(&chg_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "append_context_change must not replace or read symlinked changes log"
+            );
+
+            // 5. Symlinked pending profile returns empty.
+            let d5 = tempfile::tempdir().unwrap();
+            let pend_path = pending_path(d5.path(), "1");
+            std::fs::create_dir_all(pend_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_pend, &pend_path).unwrap();
+            assert!(load_pending_public(d5.path(), "1").is_empty());
+        }
+
+        // Oversized valid files and sparse files are rejected across all 6 read sites.
+        let big_ctx_dir = tempfile::tempdir().unwrap();
+        let cpath = context_path(big_ctx_dir.path(), "1");
+        std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+        std::fs::write(&cpath, pad_over(sample_ctx)).unwrap();
+        assert_eq!(item_count(&load_context_doc(big_ctx_dir.path(), 1)), 0);
+        make_sparse(&cpath);
+        assert_eq!(item_count(&load_context_doc(big_ctx_dir.path(), 1)), 0);
+
+        let big_md_dir = tempfile::tempdir().unwrap();
+        let ppath = profile_path(big_md_dir.path(), "2");
+        std::fs::create_dir_all(ppath.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ppath,
+            format!(
+                "{sample_md}{}\n",
+                " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1)
+            ),
+        )
+        .unwrap();
+        assert_eq!(item_count(&load_context_doc(big_md_dir.path(), 2)), 0);
+
+        let big_root_dir = tempfile::tempdir().unwrap();
+        let rpath = context_path(big_root_dir.path(), "");
+        std::fs::create_dir_all(rpath.parent().unwrap()).unwrap();
+        std::fs::write(&rpath, pad_over(sample_ctx)).unwrap();
+        assert_eq!(item_count(&load_context_doc(big_root_dir.path(), 1)), 0);
+
+        let big_chg_dir = tempfile::tempdir().unwrap();
+        let chg_path = context_changes_path(big_chg_dir.path(), "1");
+        std::fs::create_dir_all(chg_path.parent().unwrap()).unwrap();
+        std::fs::write(&chg_path, pad_over(sample_changes)).unwrap();
+        let routes =
+            NativeRoutes::with_store(Arc::new(DummyCtxStore)).with_data_dir(big_chg_dir.path());
+        let principal = crate::auth::local_admin_context();
+        let resp = handle_undo_context_change(
+            &routes,
+            &Method::POST,
+            "/api/v4/context/changes/chg_secret/undo",
+            "chg_secret",
+            Some(&principal),
+            "uc-undo-big",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let big_pend_dir = tempfile::tempdir().unwrap();
+        let pend_path = pending_path(big_pend_dir.path(), "1");
+        std::fs::create_dir_all(pend_path.parent().unwrap()).unwrap();
+        std::fs::write(&pend_path, pad_over(sample_pending)).unwrap();
+        assert!(load_pending_public(big_pend_dir.path(), "1").is_empty());
+        make_sparse(&pend_path);
+        assert!(load_pending_public(big_pend_dir.path(), "1").is_empty());
+
+        // Valid regular context & pending files still load normally.
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_ctx = context_path(ok_dir.path(), "3");
+        std::fs::create_dir_all(ok_ctx.parent().unwrap()).unwrap();
+        std::fs::write(&ok_ctx, sample_ctx).unwrap();
+        assert_eq!(item_count(&load_context_doc(ok_dir.path(), 3)), 1);
+        let ok_pend = pending_path(ok_dir.path(), "3");
+        std::fs::write(&ok_pend, sample_pending).unwrap();
+        assert_eq!(load_pending_public(ok_dir.path(), "3").len(), 1);
     }
 }

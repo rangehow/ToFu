@@ -14,8 +14,9 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
-use tofu_channels_router::channels::{model, platforms, render, runtime};
+use tofu_channels_router::channels::{attachments, model, platforms, render, runtime};
 
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use crate::routes::{guess_mime_type, NativeRoutes, RouteStore};
 
 use super::egress::{http_request as egress_http_request, EgressError};
@@ -607,8 +608,30 @@ pub async fn send_outbox_attachment(
             detail: "微信 file sends are supported only in private chats".to_owned(),
         };
     }
-    let bytes = match tokio::fs::read(file_path).await {
-        Ok(b) => b,
+    let Some(max_bytes) = usize::try_from(attachments::size_below_bytes())
+        .ok()
+        .and_then(|limit| limit.checked_sub(1))
+    else {
+        return SendOutcome::Failed {
+            code: "attachment_unavailable".to_owned(),
+            detail: format!("Cannot read attachment '{file_name}': invalid attachment size limit"),
+        };
+    };
+    let path_buf = file_path.to_path_buf();
+    let read_res = crate::spawn_blocking(move || {
+        let bytes = read_regular_nofollow_bounded(&path_buf, max_bytes)?;
+        let sha256 = crate::routes::sha256_hex(&bytes);
+        Ok::<_, BoundedReadError>((bytes, sha256))
+    })
+    .await;
+    let (bytes, actual_sha256) = match read_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            return SendOutcome::Failed {
+                code: "attachment_unavailable".to_owned(),
+                detail: format!("Cannot read attachment '{file_name}': {err}"),
+            };
+        }
         Err(err) => {
             return SendOutcome::Failed {
                 code: "attachment_unavailable".to_owned(),
@@ -616,14 +639,11 @@ pub async fn send_outbox_attachment(
             };
         }
     };
-    if !expected_sha256.is_empty() {
-        let actual = crate::routes::sha256_hex(&bytes);
-        if !actual.eq_ignore_ascii_case(expected_sha256) {
-            return SendOutcome::Failed {
-                code: "attachment_changed".to_owned(),
-                detail: format!("Attachment '{file_name}' changed on disk after queuing"),
-            };
-        }
+    if !expected_sha256.is_empty() && !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return SendOutcome::Failed {
+            code: "attachment_changed".to_owned(),
+            detail: format!("Attachment '{file_name}' changed on disk after queuing"),
+        };
     }
     let Some(context) = resolve_context_token(routes, owner, account, thread_key, peer).await
     else {
@@ -651,7 +671,10 @@ pub async fn send_outbox_attachment(
         "media_type": media_type,
         "to_user_id": peer,
         "rawsize": bytes.len(),
-        "rawfilemd5": crate::routes::sha256_hex(&bytes)[..32].to_owned(),
+        "rawfilemd5": actual_sha256
+            .get(..32)
+            .unwrap_or(actual_sha256.as_str())
+            .to_owned(),
         "filesize": bytes.len(),
         "no_need_thumb": true,
         "base_info": {
@@ -952,6 +975,162 @@ mod tests {
         assert_eq!(
             format!("wechat:uid:{encoded}"),
             "wechat:uid:n44wg4jygayfivzvliyhmmtlgbuxgmkbinsgom2jgazesqdjnuxhozldnbqxi"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_outbox_attachment_rejects_symlinks_and_oversized_sparse_files() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+
+        struct DummyStore;
+        impl ApiStoragePort for DummyStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore)).with_data_dir(tmp.path());
+        let account = Map::new();
+
+        let real = outside.path().join("note.txt");
+        std::fs::write(&real, b"hello").unwrap();
+        let real_sha = crate::routes::sha256_hex(b"hello");
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let outcome = send_outbox_attachment(
+                &routes,
+                1,
+                &account,
+                "wechat:uid:abc",
+                "uid",
+                "peer",
+                &link,
+                &real_sha,
+                "link.txt",
+                false,
+                "cid-1",
+                None,
+            )
+            .await;
+            match outcome {
+                SendOutcome::Failed { code, detail } => {
+                    assert_eq!(code, "attachment_unavailable", "detail={detail}");
+                    assert!(detail.contains("symlink"), "detail={detail}");
+                }
+                other => panic!("expected attachment_unavailable for symlink, got {other:?}"),
+            }
+        }
+
+        let limit =
+            u64::try_from(tofu_channels_router::channels::attachments::size_below_bytes()).unwrap();
+        let sparse = tmp.path().join("sparse.bin");
+        std::fs::File::create(&sparse)
+            .unwrap()
+            .set_len(limit)
+            .unwrap();
+        let outcome = send_outbox_attachment(
+            &routes,
+            1,
+            &account,
+            "wechat:uid:abc",
+            "uid",
+            "peer",
+            &sparse,
+            "0000",
+            "sparse.bin",
+            false,
+            "cid-2",
+            None,
+        )
+        .await;
+        match outcome {
+            SendOutcome::Failed { code, detail } => {
+                assert_eq!(code, "attachment_unavailable", "detail={detail}");
+                assert!(detail.contains("exceeds"), "detail={detail}");
+            }
+            other => panic!("expected attachment_unavailable for oversized file, got {other:?}"),
+        }
+
+        // Valid small regular file still passes read + SHA-256 check (reaches missing context token).
+        let ok_file = tmp.path().join("ok.txt");
+        std::fs::write(&ok_file, b"hello").unwrap();
+        let outcome = send_outbox_attachment(
+            &routes,
+            1,
+            &account,
+            "wechat:uid:abc",
+            "uid",
+            "peer",
+            &ok_file,
+            &real_sha,
+            "ok.txt",
+            false,
+            "cid-3",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, SendOutcome::Failed { ref code, .. } if code == "unsupported_target"),
+            "expected valid file to pass read+sha256 check, got {outcome:?}"
+        );
+
+        // Missing file -> attachment_unavailable; wrong SHA-256 -> attachment_changed.
+        let missing = tmp.path().join("missing.txt");
+        let outcome = send_outbox_attachment(
+            &routes,
+            1,
+            &account,
+            "wechat:uid:abc",
+            "uid",
+            "peer",
+            &missing,
+            "",
+            "missing.txt",
+            false,
+            "cid-4",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                SendOutcome::Failed { ref code, ref detail }
+                    if code == "attachment_unavailable" && detail.contains("not found")
+            ),
+            "expected attachment_unavailable for missing file, got {outcome:?}"
+        );
+
+        let outcome = send_outbox_attachment(
+            &routes,
+            1,
+            &account,
+            "wechat:uid:abc",
+            "uid",
+            "peer",
+            &ok_file,
+            "deadbeef",
+            "ok.txt",
+            false,
+            "cid-5",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, SendOutcome::Failed { ref code, .. } if code == "attachment_changed"),
+            "expected attachment_changed for digest mismatch, got {outcome:?}"
         );
     }
 }

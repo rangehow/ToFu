@@ -538,6 +538,13 @@ fn plan_sources(
             continue;
         }
 
+        if path == "tests/fixtures/archived_turn_segments.json" {
+            plan.rust_packages
+                .extend(["tofu-tasks", "tofu-db", "tofu-sql-authority"].map(str::to_owned));
+            reasons.insert(format!("{path} -> task and storage archive reconstruction"));
+            continue;
+        }
+
         // 6. Targeted Node test files.
         if (path.starts_with("tests/") || path.starts_with("frontend/unit/"))
             && (path.ends_with(".test.cjs") || path.ends_with(".test.mjs"))
@@ -1471,6 +1478,20 @@ mod tests {
         assert_eq!(
             parse_cli_args(&["--files".into()]).unwrap_err(),
             "test-behavior: --files requires comma-separated paths"
+        );
+    }
+
+    #[test]
+    fn changing_archived_round_fixtures_selects_all_three_assemblers() {
+        let files = ["tests/fixtures/archived_turn_segments.json".to_owned()];
+        let plan = plan_behavior(&sample_graph(), &files, false, true);
+        assert_eq!(
+            plan.rust_packages,
+            BTreeSet::from([
+                "tofu-tasks".into(),
+                "tofu-db".into(),
+                "tofu-sql-authority".into()
+            ])
         );
     }
 

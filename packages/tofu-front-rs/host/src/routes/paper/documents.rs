@@ -1,6 +1,7 @@
 //! Paper document validation, Overleaf management, research open, and reading-state handlers.
 
 use super::*;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 // ── Wave 5 Podcast Status, Report Export & Paper Builds / Documents ──
 
@@ -544,7 +545,7 @@ pub(super) fn read_paper_source_bytes(
         ));
     };
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         use rustix::fs::{open, openat, Mode, OFlags};
 
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -562,7 +563,7 @@ pub(super) fn read_paper_source_bytes(
         std::fs::File::from(fd)
     };
     #[cfg(not(unix))]
-    let mut file = {
+    let file = {
         let mut cur = canon_root;
         for seg in parents {
             cur.push(seg);
@@ -601,27 +602,23 @@ pub(super) fn read_paper_source_bytes(
             "Paper inputs must be regular files",
         ));
     }
+    let lim = byte_limit.unwrap_or(MAX_FRAME_BODY_BYTES);
+    let lim_u64 = u64::try_from(lim).unwrap_or(u64::MAX);
+    if meta.len() > lim_u64 {
+        return Err(PaperBuildErr::new(
+            "source_limit",
+            "Paper input exceeds the file byte limit",
+        ));
+    }
     let mut data = Vec::new();
-    if let Some(lim) = byte_limit {
-        let lim_u64 = u64::try_from(lim).unwrap_or(u64::MAX);
-        if meta.len() > lim_u64 {
-            return Err(PaperBuildErr::new(
-                "source_limit",
-                "Paper input exceeds the file byte limit",
-            ));
-        }
-        file.take(lim_u64.saturating_add(1))
-            .read_to_end(&mut data)
-            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
-        if data.len() > lim {
-            return Err(PaperBuildErr::new(
-                "source_limit",
-                "Paper input exceeds the file byte limit",
-            ));
-        }
-    } else {
-        file.read_to_end(&mut data)
-            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
+    file.take(lim_u64.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
+    if data.len() > lim {
+        return Err(PaperBuildErr::new(
+            "source_limit",
+            "Paper input exceeds the file byte limit",
+        ));
     }
     Ok(data)
 }
@@ -741,7 +738,11 @@ pub(super) fn scan_local_paper_documents(
                         if ft.is_dir() {
                             pending.push(child_path);
                         } else if is_tex_file_path(&child_path) {
-                            let bytes = read_paper_source_bytes(&root, &child_path, None)?;
+                            let bytes = read_paper_source_bytes(
+                                &root,
+                                &child_path,
+                                Some(MAX_FRAME_BODY_BYTES),
+                            )?;
                             if tex_contains_documentclass(&bytes) {
                                 let rel = path_to_posix_rel(&root, &child_path)?;
                                 documents.push(json!({
@@ -755,7 +756,8 @@ pub(super) fn scan_local_paper_documents(
                         }
                     }
                 } else if is_tex_file_path(&current) {
-                    let bytes = read_paper_source_bytes(&root, &current, None)?;
+                    let bytes =
+                        read_paper_source_bytes(&root, &current, Some(MAX_FRAME_BODY_BYTES))?;
                     if tex_contains_documentclass(&bytes) {
                         let rel = path_to_posix_rel(&root, &current)?;
                         documents.push(json!({
@@ -1485,6 +1487,72 @@ mod tests {
             let err = read_paper_source_bytes(&root, &dir_link.join("nested.tex"), Some(1024))
                 .unwrap_err();
             assert_eq!(err.code, "source_path");
+        }
+    }
+
+    #[test]
+    fn read_paper_source_bytes_defaults_none_to_max_frame_and_rejects_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let small = root.join("main.tex");
+        std::fs::write(&small, b"\\documentclass{article}\n").unwrap();
+        assert_eq!(
+            read_paper_source_bytes(&root, &small, None).unwrap(),
+            b"\\documentclass{article}\n"
+        );
+
+        let missing_err = read_paper_source_bytes(&root, &root.join("missing.tex"), None)
+            .expect_err("missing paper source must fail");
+        assert_eq!(missing_err.code, "source_path");
+
+        let oversized = root.join("huge.tex");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len((MAX_FRAME_BODY_BYTES + 1) as u64).unwrap();
+        let over_err = match read_paper_source_bytes(&root, &oversized, None) {
+            Err(err) => err,
+            Ok(bytes) => panic!(
+                "None byte_limit must reject files larger than MAX_FRAME_BODY_BYTES, read {} bytes",
+                bytes.len()
+            ),
+        };
+        assert_eq!(over_err.code, "source_limit");
+
+        let mut settings = Map::new();
+        settings.insert(
+            "projectPath".to_owned(),
+            Value::String(root.to_string_lossy().into_owned()),
+        );
+        let (_, dir_diags) = scan_local_paper_documents(&settings, None, "").unwrap();
+        assert!(
+            dir_diags.iter().any(|d| d["code"] == "source_limit"),
+            "expected source_limit diagnostic in dir scan: {dir_diags:?}"
+        );
+        let (_, file_diags) = scan_local_paper_documents(&settings, None, "huge.tex").unwrap();
+        assert!(
+            file_diags.iter().any(|d| d["code"] == "source_limit"),
+            "expected source_limit diagnostic in single-file scan: {file_diags:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo = root.join("pipe.tex");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let root_clone = root.clone();
+            let fifo_clone = fifo.clone();
+            let code = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_paper_source_bytes FIFO",
+                move || {
+                    read_paper_source_bytes(&root_clone, &fifo_clone, None)
+                        .expect_err("FIFO must be rejected")
+                        .code
+                },
+            );
+            assert_eq!(code, "source_path");
         }
     }
 }

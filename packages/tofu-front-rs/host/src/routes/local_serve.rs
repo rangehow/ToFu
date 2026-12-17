@@ -7,6 +7,7 @@
 //!   live process and model endpoint evidence).
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use crate::routes::{
     http_client, is_personal_deployment, query_param, v4_conditional_read_response, v4_forbidden,
     v4_internal_error, v4_not_found, NativeRoutes,
@@ -840,12 +841,24 @@ fn deployment_log_tail(root: &Path, id: &str) -> Option<String> {
 }
 
 fn deployment_rows(ledger_path: &Path, data_root: &Path, owner_id: i64) -> io::Result<Vec<Value>> {
-    let file = match File::open(ledger_path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let raw = match read_regular_nofollow_bounded(ledger_path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(raw) => raw,
+        Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
+        Err(error @ (BoundedReadError::Symlink | BoundedReadError::NotRegularFile)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                error.to_string(),
+            ));
+        }
+        Err(error @ BoundedReadError::TooLarge { .. }) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error.to_string(),
+            ));
+        }
+        Err(BoundedReadError::Io(error)) => return Err(error),
     };
-    let mut ledger: Value = serde_json::from_reader(file)?;
+    let mut ledger: Value = serde_json::from_slice(&raw)?;
     let rows = ledger
         .get_mut("instances")
         .and_then(Value::as_array_mut)
@@ -1144,5 +1157,81 @@ mod tests {
         }
         let _ = handle.join();
         assert_eq!(outcome.unwrap(), 0);
+    }
+
+    #[test]
+    fn deployment_rows_preserves_owner_filter_and_not_found_and_rejects_oversized_symlink_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let missing = tmp.path().join("missing.json");
+        assert!(deployment_rows(&missing, &data, 1).unwrap().is_empty());
+
+        let ledger = tmp.path().join("local_serve.json");
+        std::fs::write(
+            &ledger,
+            serde_json::to_vec(&json!({
+                "instances": [
+                    { "id": "ls_mine", "owner_user_id": 1, "status": "stopped" },
+                    { "id": "ls_other", "owner_user_id": 2, "status": "stopped" },
+                    { "id": "ls_unowned", "status": "stopped" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rows = deployment_rows(&ledger, &data, 1).unwrap();
+        let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(ids, vec!["ls_mine", "ls_unowned"]);
+        assert_eq!(rows[1]["owner_user_id"], json!(1));
+
+        let oversized_json = tmp.path().join("oversized.json");
+        let prefix = r#"{"instances":["#;
+        let suffix = "]}";
+        let pad = " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized_json, format!("{prefix}{pad}{suffix}")).unwrap();
+        let over_err = deployment_rows(&oversized_json, &data, 1)
+            .expect_err("oversized valid JSON ledger must be rejected");
+        assert_eq!(over_err.kind(), io::ErrorKind::InvalidData);
+
+        let sparse = tmp.path().join("sparse.json");
+        let sparse_file = File::create(&sparse).unwrap();
+        sparse_file
+            .set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+            .unwrap();
+        let sparse_err = deployment_rows(&sparse, &data, 1)
+            .expect_err("oversized sparse ledger must be rejected");
+        assert_eq!(sparse_err.kind(), io::ErrorKind::InvalidData);
+        assert!(sparse_err.to_string().contains("maximum size"));
+
+        let dir = tmp.path().join("dir.json");
+        std::fs::create_dir(&dir).unwrap();
+        let dir_err = deployment_rows(&dir, &data, 1).expect_err("directory must be rejected");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.json");
+            std::os::unix::fs::symlink(&ledger, &link).unwrap();
+            let link_err = deployment_rows(&link, &data, 1).expect_err("symlink must be rejected");
+            assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+
+            let fifo = tmp.path().join("pipe.json");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_clone = fifo.clone();
+            let data_clone = data.clone();
+            let kind = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "deployment_rows FIFO",
+                move || {
+                    deployment_rows(&fifo_clone, &data_clone, 1)
+                        .expect_err("FIFO must be rejected")
+                        .kind()
+                },
+            );
+            assert_eq!(kind, io::ErrorKind::InvalidInput);
+        }
     }
 }

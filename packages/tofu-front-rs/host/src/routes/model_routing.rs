@@ -210,14 +210,32 @@ pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 fn read_to_string_with_stamp(path: &Path) -> (Option<FileStamp>, Option<String>) {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    use std::io::Read as _;
+
+    let Ok(file) = crate::routes::database_panel::open_regular_nofollow(path) else {
         return (None, None);
     };
-    let stamp = file.metadata().ok().map(|meta| file_stamp_from_meta(&meta));
-    let mut text = String::new();
-    if std::io::Read::read_to_string(&mut file, &mut text).is_err() {
+    let Ok(meta) = file.metadata() else {
+        return (None, None);
+    };
+    let stamp = Some(file_stamp_from_meta(&meta));
+    let limit = crate::MAX_NATIVE_JSON_BODY_BYTES;
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if meta.len() > limit_u64 {
         return (stamp, None);
     }
+    let mut buf = Vec::new();
+    if file
+        .take(limit_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > limit
+    {
+        return (stamp, None);
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        return (stamp, None);
+    };
     (stamp, Some(text))
 }
 
@@ -2235,5 +2253,59 @@ mod tests {
         .await;
         assert_eq!(resp_null.unwrap().status(), StatusCode::OK);
         assert_eq!(raw_null, Some(Value::Null));
+    }
+
+    #[test]
+    fn model_routing_cache_read_to_string_with_stamp_rejects_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = tmp.path().join("defaults.json");
+        std::fs::write(&valid, r#"{"ok":true}"#).unwrap();
+        let (stamp, text) = read_to_string_with_stamp(&valid);
+        assert!(stamp.is_some());
+        assert_eq!(text.as_deref(), Some(r#"{"ok":true}"#));
+
+        assert_eq!(
+            read_to_string_with_stamp(&tmp.path().join("missing.json")),
+            (None, None)
+        );
+
+        let bad_utf8 = tmp.path().join("bad.json");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        let (bad_stamp, bad_text) = read_to_string_with_stamp(&bad_utf8);
+        assert!(bad_stamp.is_some());
+        assert!(bad_text.is_none());
+
+        let oversized = tmp.path().join("oversized.json");
+        let f = std::fs::File::create(&oversized).unwrap();
+        f.set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+            .unwrap();
+        let (over_stamp, over_text) = read_to_string_with_stamp(&oversized);
+        assert!(over_stamp.is_some());
+        assert!(
+            over_text.is_none(),
+            "oversized file must not be read into memory"
+        );
+
+        let dir = tmp.path().join("subdir");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(read_to_string_with_stamp(&dir), (None, None));
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.json");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert_eq!(read_to_string_with_stamp(&link), (None, None));
+
+            let fifo = tmp.path().join("pipe.json");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_clone = fifo.clone();
+            let res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_to_string_with_stamp FIFO",
+                move || read_to_string_with_stamp(&fifo_clone),
+            );
+            assert_eq!(res, (None, None));
+        }
     }
 }

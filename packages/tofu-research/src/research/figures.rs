@@ -534,10 +534,18 @@ pub fn figure_preamble_packages(palette: PalettePreset) -> String {
 /// `\documentclass[border=5pt]{standalone}` file so it compiles independently into a
 /// tight cropped vector PDF (and PNG preview).
 pub fn wrap_standalone_tex(tikz_body: &str, palette: PalettePreset) -> String {
+    wrap_standalone_tex_at_width(tikz_body, palette, 15.8)
+}
+
+pub fn wrap_standalone_tex_at_width(
+    tikz_body: &str,
+    palette: PalettePreset,
+    width_cm: f64,
+) -> String {
     let trimmed = tikz_body.trim();
     let needs_minipage = trimmed.contains("\\linewidth") || trimmed.contains("\\begin{minipage}");
     let body = if needs_minipage {
-        format!("\\begin{{minipage}}{{15.8cm}}\n{trimmed}\n\\end{{minipage}}")
+        format!("\\begin{{minipage}}{{{width_cm}cm}}\n{trimmed}\n\\end{{minipage}}")
     } else {
         trimmed.to_string()
     };
@@ -3265,6 +3273,95 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
         o_fit_parts.join(" ")
     ));
     out
+}
+
+/// An opening contrast flows down the column. TeX measures both paths before
+/// placing the outcomes, so longer labels wrap instead of shrinking the type.
+pub fn render_opening_contrast(spec: &ParadigmContrastSpec) -> Result<String, String> {
+    let path = |steps: &[DiagramBlock]| -> Result<Vec<String>, String> {
+        if steps.len() < 2 || steps.iter().any(|s| s.title.trim().is_empty()) {
+            return Err("Each path needs a named input and operation".into());
+        }
+        Ok(steps
+            .iter()
+            .map(|step| {
+                let title = tex_escape_math_aware(step.title.trim());
+                match step
+                    .subtitle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(sub) => format!(r"{title} ({})", tex_escape_math_aware(sub)),
+                    None => title,
+                }
+            })
+            .collect())
+    };
+    let prior = path(&spec.prior_steps)?;
+    let ours = path(&spec.ours_steps)?;
+    if prior == ours
+        || [
+            &spec.prior_title,
+            &spec.ours_title,
+            &spec.failure_callout,
+            &spec.invariant_callout,
+        ]
+        .iter()
+        .any(|s| s.trim().is_empty())
+    {
+        return Err("Show different operations, named paths and both consequences".into());
+    }
+    let shared = prior[0] == ours[0];
+    let mut tex = String::from(
+        r"\begingroup
+\edef\tofuPathWidth{\the\dimexpr.5\linewidth-14pt\relax}
+\edef\tofuPathOffset{\the\dimexpr.25\linewidth\relax}
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\sffamily\footnotesize, align=center, inner sep=5pt, text=tofuInk, anchor=north}, branch/.style={text width=\tofuPathWidth}, edgeLine/.style={->,line width=.7pt,rounded corners=2pt}]
+",
+    );
+    if shared {
+        tex.push_str(&format!(r"\node[text width=\dimexpr\linewidth-12pt\relax,fill=tofuTintGray] (input) at (0,0) {{{}}};
+\coordinate (fork) at ([yshift=-5pt]input.south);
+\coordinate (start) at ([yshift=-12pt]input.south);
+\draw[tofuSlate] (input.south) -- (fork);
+",prior[0]));
+    } else {
+        tex.push_str("\\coordinate (start) at (0,0);\n");
+    }
+    for (id, sign, color, title, steps) in [
+        ("left", "-", "tofuAccent", &spec.prior_title, &prior),
+        ("right", "", "tofuPrimary", &spec.ours_title, &ours),
+    ] {
+        let title = tex_escape_math_aware(title);
+        let content = steps[usize::from(shared)..].join(r"\\[1pt]$\downarrow$\\[1pt]");
+        tex.push_str(&format!(r"\node[branch] ({id}) at ([xshift={sign}\tofuPathOffset]start) {{\textbf{{\color{{{color}}}{title}}}\\[3pt]{content}}};
+"));
+        if shared {
+            tex.push_str(&format!(
+                "\\draw[edgeLine,{color}] (fork) -| ({id}.north);\n"
+            ));
+        }
+    }
+    tex.push_str("\\coordinate (base) at ([yshift=-10pt]current bounding box.south);\n");
+    for (id, color, tint, callout) in [
+        ("left", "tofuAccent", "tofuTintCoral", &spec.failure_callout),
+        (
+            "right",
+            "tofuPrimary",
+            "tofuTintBlue",
+            &spec.invariant_callout,
+        ),
+    ] {
+        tex.push_str(&format!(
+            r"\node[branch,fill={tint}] ({id}out) at ({id}.south |- base) {{{}}};
+\draw[edgeLine,{color}] ({id}.south) -- ({id}out.north);
+",
+            tex_escape_math_aware(callout)
+        ));
+    }
+    tex.push_str("\\end{tikzpicture}\n\\endgroup");
+    Ok(tex)
 }
 
 /// Render a guaranteed-collision-free multi-stage horizontal architecture diagram

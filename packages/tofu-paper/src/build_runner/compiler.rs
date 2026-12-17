@@ -272,17 +272,19 @@ fn is_non_regular_open_error(err: &std::io::Error) -> bool {
     false
 }
 
+fn map_artifact_open_error(err: std::io::Error) -> Fault {
+    if is_non_regular_open_error(&err) {
+        Fault::build(
+            "output_path",
+            "Paper artifact must be a nonempty regular file",
+        )
+    } else {
+        err.into()
+    }
+}
+
 pub(crate) fn open_artifact_nofollow(path: &Path) -> Outcome<fs::File> {
-    let file = super::open_regular_nofollow(path).map_err(|err| {
-        if is_non_regular_open_error(&err) {
-            Fault::build(
-                "output_path",
-                "Paper artifact must be a nonempty regular file",
-            )
-        } else {
-            err.into()
-        }
-    })?;
+    let file = super::open_regular_nofollow(path).map_err(map_artifact_open_error)?;
     let info = file.metadata()?;
     if !info.is_file() || info.len() == 0 {
         return Err(Fault::build(
@@ -309,8 +311,7 @@ pub(crate) fn artifact_metadata_from_bytes(path: &Path, bytes: &[u8]) -> Value {
     )
 }
 
-pub(crate) fn artifact_metadata(path: &Path) -> Outcome<Value> {
-    let mut file = open_artifact_nofollow(path)?;
+fn hash_and_rewind_artifact(path: &Path, mut file: fs::File) -> Outcome<Option<(fs::File, Value)>> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut size_bytes = 0u64;
@@ -323,16 +324,26 @@ pub(crate) fn artifact_metadata(path: &Path) -> Outcome<Value> {
         size_bytes += count as u64;
     }
     if size_bytes == 0 {
-        return Err(Fault::build(
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let meta = artifact_metadata_json(path, &hex::encode(digest.finalize()), size_bytes);
+    Ok(Some((file, meta)))
+}
+
+pub(crate) fn open_artifact_with_metadata(path: &Path) -> Outcome<(fs::File, Value)> {
+    let file = open_artifact_nofollow(path)?;
+    hash_and_rewind_artifact(path, file)?.ok_or_else(|| {
+        Fault::build(
             "output_path",
             "Paper artifact must be a nonempty regular file",
-        ));
-    }
-    Ok(artifact_metadata_json(
-        path,
-        &hex::encode(digest.finalize()),
-        size_bytes,
-    ))
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn artifact_metadata(path: &Path) -> Outcome<Value> {
+    open_artifact_with_metadata(path).map(|(_, meta)| meta)
 }
 
 /// The envelope check of `pdf_validation.validate_pdf`.
@@ -446,18 +457,15 @@ pub fn compile_snapshot(
     let mut artifacts = Vec::new();
     for name in names {
         let path = directory.join(name);
-        if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-            artifacts.push(artifact_metadata(&path)?);
+        if let Some(meta) = optional_artifact_metadata(&path)? {
+            artifacts.push(meta);
         }
     }
     receipt.insert("artifacts".into(), Value::Array(artifacts));
     receipt.insert("completed_at".into(), json!(now_ms()));
     let receipt_value = Value::Object(receipt);
     validate(&receipt_value, "PaperBuildReceiptV1")?;
-    fs::write(
-        directory.join("receipt.json"),
-        super::pyjson::dumps(&receipt_value),
-    )?;
+    write_receipt_file(directory, &receipt_value)?;
     let Value::Object(receipt) = receipt_value else {
         unreachable!("receipt is an object")
     };
@@ -606,12 +614,42 @@ fn compile(
         }
     }
     let sources = Value::Array(snapshot.files.iter().map(|row| row.to_json()).collect());
-    fs::write(
-        directory.join("sources.json"),
-        super::pyjson::dumps(&sources),
-    )?;
+    write_sources_file(directory, &sources)?;
     check_cancelled(cancel)?;
     Ok(())
+}
+
+fn optional_artifact_metadata(path: &Path) -> Outcome<Option<Value>> {
+    let file = match super::open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_artifact_open_error(err)),
+    };
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(Fault::build(
+            "output_path",
+            "Paper artifact must be a nonempty regular file",
+        ));
+    }
+    if info.len() == 0 {
+        return Ok(None);
+    }
+    Ok(hash_and_rewind_artifact(path, file)?.map(|(_, meta)| meta))
+}
+
+fn write_receipt_file(directory: &Path, receipt: &Value) -> std::io::Result<()> {
+    super::write_atomic_nofollow(
+        &directory.join("receipt.json"),
+        super::pyjson::dumps(receipt).as_bytes(),
+    )
+}
+
+fn write_sources_file(directory: &Path, sources: &Value) -> std::io::Result<()> {
+    super::write_atomic_nofollow(
+        &directory.join("sources.json"),
+        super::pyjson::dumps(sources).as_bytes(),
+    )
 }
 
 #[cfg(test)]
@@ -853,5 +891,149 @@ mod tests {
             artifact_metadata(&fifo).expect_err("fifo artifact").code(),
             Some("output_path")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_sources_and_optional_artifact_refuse_symlinks_and_leave_no_temp_files() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let victim = root.join("victim.json");
+        fs::write(&victim, b"keep-me").expect("write victim");
+
+        for name in ["receipt.json", "sources.json"] {
+            let sub = root.join(format!("link-{name}"));
+            fs::create_dir(&sub).expect("mkdir sub");
+            let link = sub.join(name);
+            std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+            let payload = json!({"k": name});
+            let res = if name == "receipt.json" {
+                write_receipt_file(&sub, &payload)
+            } else {
+                write_sources_file(&sub, &payload)
+            };
+            assert!(res.is_err(), "symlink {name} must be refused");
+            assert_eq!(fs::read(&victim).expect("read victim"), b"keep-me");
+            assert!(fs::symlink_metadata(&link)
+                .expect("lstat link")
+                .file_type()
+                .is_symlink());
+            let entries: Vec<_> = fs::read_dir(&sub)
+                .expect("read_dir")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            assert_eq!(entries, vec![name], "no temp/partial file for {name}");
+
+            let ok_sub = root.join(format!("ok-{name}"));
+            fs::create_dir(&ok_sub).expect("mkdir ok_sub");
+            if name == "receipt.json" {
+                write_receipt_file(&ok_sub, &payload).expect("write receipt");
+            } else {
+                write_sources_file(&ok_sub, &payload).expect("write sources");
+            }
+            assert_eq!(
+                fs::read_to_string(ok_sub.join(name)).expect("read written"),
+                super::super::pyjson::dumps(&payload)
+            );
+            let ok_entries: Vec<_> = fs::read_dir(&ok_sub)
+                .expect("read_dir")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            assert_eq!(ok_entries, vec![name], "no leftover temp file for {name}");
+        }
+
+        // optional_artifact_metadata skips missing/empty, rejects symlinks and FIFOs.
+        assert_eq!(
+            optional_artifact_metadata(&root.join("missing.log")).expect("missing"),
+            None
+        );
+        let empty = root.join("empty.log");
+        fs::write(&empty, b"").expect("write empty");
+        assert_eq!(optional_artifact_metadata(&empty).expect("empty"), None);
+
+        let regular = root.join("build.log");
+        fs::write(&regular, b"ok").expect("write regular");
+        assert!(optional_artifact_metadata(&regular)
+            .expect("regular")
+            .is_some());
+
+        let sym_real = root.join("sym-real.log");
+        std::os::unix::fs::symlink(&regular, &sym_real).expect("symlink real");
+        assert_eq!(
+            optional_artifact_metadata(&sym_real)
+                .expect_err("symlink to regular")
+                .code(),
+            Some("output_path")
+        );
+
+        let sym_dangling = root.join("sym-dangling.log");
+        std::os::unix::fs::symlink(root.join("nope.log"), &sym_dangling).expect("dangling");
+        assert_eq!(
+            optional_artifact_metadata(&sym_dangling)
+                .expect_err("dangling symlink")
+                .code(),
+            Some("output_path")
+        );
+
+        let sym_empty = root.join("sym-empty.log");
+        std::os::unix::fs::symlink(&empty, &sym_empty).expect("symlink empty");
+        assert_eq!(
+            optional_artifact_metadata(&sym_empty)
+                .expect_err("symlink to empty")
+                .code(),
+            Some("output_path")
+        );
+
+        let dir_entry = root.join("dir.log");
+        fs::create_dir(&dir_entry).expect("mkdir dir.log");
+        assert_eq!(
+            optional_artifact_metadata(&dir_entry)
+                .expect_err("directory artifact")
+                .code(),
+            Some("output_path")
+        );
+
+        let fifo = root.join("opt-pipe.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(optional_artifact_metadata(&fifo_clone));
+        });
+        let fifo_err = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res.expect_err("fifo"),
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("optional_artifact_metadata blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert_eq!(fifo_err.code(), Some("output_path"));
+
+        // open_artifact_with_metadata hashes full >1 MiB payload without clamping,
+        // rewinds to offset 0, and stays bound to the opened inode after path replacement.
+        let large_len = 1024 * 1024 + 137;
+        let large: Vec<u8> = (0..large_len).map(|i| (i % 251) as u8).collect();
+        let pdf = root.join("document.pdf");
+        fs::write(&pdf, &large).expect("write large pdf");
+        let (mut file, meta) = open_artifact_with_metadata(&pdf).expect("open with metadata");
+        assert_eq!(meta, artifact_metadata_from_bytes(&pdf, &large));
+        fs::remove_file(&pdf).expect("unlink pdf");
+        std::os::unix::fs::symlink(&victim, &pdf).expect("replace with symlink");
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back).expect("read rewound fd");
+        assert_eq!(read_back, large);
     }
 }

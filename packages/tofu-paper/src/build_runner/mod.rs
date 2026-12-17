@@ -18,7 +18,7 @@ pub mod toolchain;
 #[cfg(test)]
 mod tests;
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::{Arc, OnceLock};
@@ -157,6 +157,48 @@ fn open_regular_nofollow_with_meta(
 /// on FIFOs/devices.
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+}
+
+fn reject_non_regular_write_target(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write through symbolic link",
+        )),
+        Ok(meta) if meta.file_type().is_dir() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite directory",
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite non-regular file",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically write `bytes` to `path` through an owner-only sibling temporary
+/// file without following symlinks or overwriting directories/non-regular files.
+pub(crate) fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path must name a file",
+        ));
+    }
+    reject_non_regular_write_target(path)?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.as_file_mut().write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    reject_non_regular_write_target(path)?;
+    staged.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Open an existing regular file via [`open_regular_nofollow`] and read at most
@@ -460,7 +502,7 @@ pub fn build_project_explicit(
 #[cfg(test)]
 mod nofollow_tests {
     use super::*;
-    use std::io::{ErrorKind, Write as _};
+    use std::io::ErrorKind;
 
     #[test]
     fn read_regular_nofollow_bounded_enforces_exact_and_sparse_limits() {
@@ -682,5 +724,101 @@ mod nofollow_tests {
         };
         let _ = handle.join();
         assert!(fifo_aux.is_err(), "FIFO .aux must be refused");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_nofollow_refuses_symlinks_dirs_fifos_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Reject paths without a file name and missing parents.
+        assert_eq!(
+            write_atomic_nofollow(Path::new(""), b"x")
+                .expect_err("empty path")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            write_atomic_nofollow(Path::new("/"), b"x")
+                .expect_err("root path")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let missing_parent = root.join("no-such-dir").join("receipt.json");
+        assert_eq!(
+            write_atomic_nofollow(&missing_parent, b"{}")
+                .expect_err("missing parent")
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!missing_parent.exists());
+
+        // Write and atomically replace a regular file; mode stays 0o600 with no temp residue.
+        let ok_dir = root.join("ok");
+        std::fs::create_dir(&ok_dir).expect("mkdir ok");
+        let target = ok_dir.join("receipt.json");
+        write_atomic_nofollow(&target, b"first").expect("initial write");
+        assert_eq!(std::fs::read(&target).expect("read first"), b"first");
+        let mode = std::fs::symlink_metadata(&target)
+            .expect("lstat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        write_atomic_nofollow(&target, b"second").expect("replace write");
+        assert_eq!(std::fs::read(&target).expect("read second"), b"second");
+        let ok_entries: Vec<_> = std::fs::read_dir(&ok_dir)
+            .expect("read_dir ok")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(ok_entries, vec!["receipt.json"]);
+
+        // Refuse symlink, dangling symlink, directory, and FIFO without touching targets or leaving temp files.
+        let victim = root.join("victim.json");
+        std::fs::write(&victim, b"untouched").expect("write victim");
+        let missing_victim = root.join("never.json");
+
+        let ref_dir = root.join("refuse");
+        std::fs::create_dir(&ref_dir).expect("mkdir refuse");
+        let link = ref_dir.join("receipt.json");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let dangling = ref_dir.join("sources.json");
+        std::os::unix::fs::symlink(&missing_victim, &dangling).expect("dangling");
+        let subdir = ref_dir.join("fonts.conf");
+        std::fs::create_dir(&subdir).expect("mkdir subdir");
+        let fifo = ref_dir.join("pipe.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        for bad in [&link, &dangling, &subdir, &fifo] {
+            let err = write_atomic_nofollow(bad, b"overwrite").expect_err("must refuse");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "bad path {bad:?}");
+        }
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+        assert!(!missing_victim.exists());
+        assert!(std::fs::symlink_metadata(&link)
+            .expect("lstat link")
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&dangling)
+            .expect("lstat dangling")
+            .file_type()
+            .is_symlink());
+        assert!(subdir.is_dir());
+        let mut ref_entries: Vec<String> = std::fs::read_dir(&ref_dir)
+            .expect("read_dir refuse")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        ref_entries.sort();
+        assert_eq!(
+            ref_entries,
+            vec!["fonts.conf", "pipe.json", "receipt.json", "sources.json"]
+        );
     }
 }

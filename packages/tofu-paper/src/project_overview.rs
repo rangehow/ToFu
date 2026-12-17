@@ -2069,19 +2069,28 @@ fn inspect_build_cache_marker(dir: &Path) -> BuildCacheMarker {
         }
     }
     let tag_path = dir.join(CACHEDIR_TAG_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&tag_path) {
-        let stamp = PaperFileStamp::from_metadata(&meta);
-        if meta.file_type().is_file() && meta.len() >= CACHEDIR_TAG_SIGNATURE.len() as u64 {
-            if let Ok(mut file) = fs::File::open(&tag_path) {
+    match crate::build_runner::open_regular_nofollow(&tag_path) {
+        Ok(mut file) => {
+            let Ok(meta) = file.metadata() else {
+                return BuildCacheMarker::None;
+            };
+            let stamp = PaperFileStamp::from_metadata(&meta);
+            if meta.len() >= CACHEDIR_TAG_SIGNATURE.len() as u64 {
                 let mut header = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
                 if file.read_exact(&mut header).is_ok() && &header == CACHEDIR_TAG_SIGNATURE {
                     return BuildCacheMarker::Prune(tag_path, stamp);
                 }
             }
+            BuildCacheMarker::InvalidTag(tag_path, stamp)
         }
-        return BuildCacheMarker::InvalidTag(tag_path, stamp);
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BuildCacheMarker::None,
+        Err(_) => match fs::symlink_metadata(&tag_path) {
+            Ok(meta) => {
+                BuildCacheMarker::InvalidTag(tag_path, PaperFileStamp::from_metadata(&meta))
+            }
+            Err(_) => BuildCacheMarker::None,
+        },
     }
-    BuildCacheMarker::None
 }
 
 fn is_skipped_untracked_dir_name(name: &str) -> bool {
@@ -7883,5 +7892,113 @@ Body text that must never be swallowed into the title.
         };
         let _ = handle.join();
         assert_eq!(res, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_build_cache_marker_returns_invalid_tag_on_symlink_and_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        let empty_dir = root.join("empty");
+        fs::create_dir(&empty_dir).expect("mkdir empty");
+        assert!(matches!(
+            inspect_build_cache_marker(&empty_dir),
+            BuildCacheMarker::None
+        ));
+
+        let valid_dir = root.join("valid");
+        fs::create_dir(&valid_dir).expect("mkdir valid");
+        let valid_tag = valid_dir.join(CACHEDIR_TAG_FILENAME);
+        fs::write(&valid_tag, CACHEDIR_TAG_SIGNATURE).expect("write valid tag");
+        let valid_stamp = PaperFileStamp::from_metadata(&fs::symlink_metadata(&valid_tag).unwrap());
+        assert!(matches!(
+            inspect_build_cache_marker(&valid_dir),
+            BuildCacheMarker::Prune(ref p, s) if p == &valid_tag && s == valid_stamp
+        ));
+
+        let short_dir = root.join("short");
+        fs::create_dir(&short_dir).expect("mkdir short");
+        fs::write(short_dir.join(CACHEDIR_TAG_FILENAME), b"Signature: short").expect("write short");
+        assert!(matches!(
+            inspect_build_cache_marker(&short_dir),
+            BuildCacheMarker::InvalidTag(_, _)
+        ));
+
+        let wrong_dir = root.join("wrong");
+        fs::create_dir(&wrong_dir).expect("mkdir wrong");
+        fs::write(
+            wrong_dir.join(CACHEDIR_TAG_FILENAME),
+            b"Signature: 00000000000000000000000000000000\n",
+        )
+        .expect("write wrong");
+        assert!(matches!(
+            inspect_build_cache_marker(&wrong_dir),
+            BuildCacheMarker::InvalidTag(_, _)
+        ));
+
+        let sym_dir = root.join("sym");
+        fs::create_dir(&sym_dir).expect("mkdir sym");
+        let sym_tag = sym_dir.join(CACHEDIR_TAG_FILENAME);
+        std::os::unix::fs::symlink(&valid_tag, &sym_tag).expect("symlink tag");
+        let sym_stamp = PaperFileStamp::from_metadata(&fs::symlink_metadata(&sym_tag).unwrap());
+        assert!(matches!(
+            inspect_build_cache_marker(&sym_dir),
+            BuildCacheMarker::InvalidTag(ref p, s) if p == &sym_tag && s == sym_stamp
+        ));
+
+        let dangling_dir = root.join("dangling");
+        fs::create_dir(&dangling_dir).expect("mkdir dangling");
+        std::os::unix::fs::symlink(
+            root.join("missing.tag"),
+            dangling_dir.join(CACHEDIR_TAG_FILENAME),
+        )
+        .expect("dangling tag");
+        assert!(matches!(
+            inspect_build_cache_marker(&dangling_dir),
+            BuildCacheMarker::InvalidTag(_, _)
+        ));
+
+        let sub_dir_tag = root.join("dir_tag");
+        fs::create_dir_all(sub_dir_tag.join(CACHEDIR_TAG_FILENAME)).expect("mkdir dir_tag");
+        assert!(matches!(
+            inspect_build_cache_marker(&sub_dir_tag),
+            BuildCacheMarker::InvalidTag(_, _)
+        ));
+
+        let fifo_dir = root.join("fifo");
+        fs::create_dir(&fifo_dir).expect("mkdir fifo");
+        let fifo = fifo_dir.join(CACHEDIR_TAG_FILENAME);
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_stamp = PaperFileStamp::from_metadata(&fs::symlink_metadata(&fifo).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let fifo_dir_clone = fifo_dir.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(inspect_build_cache_marker(&fifo_dir_clone));
+        });
+        let marker = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("inspect_build_cache_marker blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert!(matches!(
+            marker,
+            BuildCacheMarker::InvalidTag(ref p, s) if p == &fifo && s == fifo_stamp
+        ));
     }
 }

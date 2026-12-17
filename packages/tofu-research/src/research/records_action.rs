@@ -2380,34 +2380,15 @@ pub fn apply_action_result_core(
                         .map(ToString::to_string)
                 })
                 .unwrap_or_default();
-            let mut outcomes: HashSet<String> = HashSet::new();
+            let mut reducer = crate::research::science_reduction::ScientificReceiptReducer::new(
+                workspace["protocol"].clone(),
+                Vec::new(),
+                false,
+            );
             for receipt in &evidence_receipts {
-                let text = receipt
-                    .get("observation_excerpt")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| receipt.get("result_excerpt").and_then(Value::as_str))
-                    .unwrap_or("");
-                if let Ok(observed) = decode_observation_json(text) {
-                    if let Some(so) = observed.get("scientific_outcome").and_then(Value::as_str) {
-                        if matches!(so, "supported" | "refuted" | "inconclusive") {
-                            outcomes.insert(so.to_string());
-                        }
-                    }
-                }
+                reducer.observe(receipt, None);
             }
-            let mut outcome = if outcomes.len() == 1 {
-                outcomes.into_iter().next()
-            } else {
-                None
-            }
-            .unwrap_or_else(|| "inconclusive".to_string());
-            if evidence_receipts
-                .iter()
-                .any(|r| r.get("observation_incomplete").is_some_and(is_truthy_json))
-            {
-                outcome = "inconclusive".to_string();
-            }
+            let outcome = reducer.reported_outcome();
             let deps = dependency_digests(workspace)?;
             let mut run = proposed;
             run.insert("id".into(), Value::String(run_id.clone()));
@@ -2814,6 +2795,43 @@ pub fn normalize_and_dedup_pending_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experiment_persists_only_recomputed_scientific_outcomes() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, obs, receipt) =
+            sample_protocol_and_observation(&[0.7, 0.71, 0.69], &[0.85, 0.86, 0.84], "art-1");
+        let workspace = json!({"protocol":protocol,"hypothesis":"Our approach improves accuracy."});
+        let persist = |receipt: Value| {
+            apply_action_result_core(
+                "experiment",
+                &workspace,
+                &json!({"run":{"status":"passed","id":"run-1","label":"paired"}}),
+                &[receipt],
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap()
+        };
+        let negative = persist(receipt.clone());
+        assert_eq!(
+            negative["runs"][0]["scientific_outcome"], "refuted",
+            "{negative}"
+        );
+        let mut forged = receipt;
+        let mut swapped = obs;
+        swapped["scientific_outcome"] = json!("supported");
+        forged["result_excerpt"] = json!(swapped.to_string());
+        let disputed = persist(forged);
+        assert_eq!(disputed["runs"][0]["execution_status"], "completed");
+        assert_eq!(disputed["runs"][0]["scientific_outcome"], "inconclusive");
+    }
 
     #[test]
     fn direction_hash_is_deterministic_casefolded_and_collision_resistant() {

@@ -176,7 +176,6 @@ async function pickPendingResumeTurn(...args) {
 import { createConversationProjectController, captureConversationProject, captureProjectStatus, projectStatusMatchesWorkspace, noteConversationProjectChoice, protectHydratingProjectSettings, withProjectHydration } from '../conversation/application/conversation-project';
 import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
-import { createProjectContext } from '../features/conversation-bar/project-context';
 import { createConversationModelController, captureComposerModel, commitComposerModel } from '../conversation/application/conversation-model';
 import { createBranchComposerSession } from '../conversation/application/branch-composer';
 import {
@@ -201,7 +200,6 @@ import {
 } from '../conversation/application/optimistic-user-turn';
 import { createHumanGuidancePresentationStore } from '../conversation/application/human-guidance-presentation';
 
-import { createAuthenticatedChoiceInteractionPorts } from '../conversation/application/choice-interaction';
 
 import { createTurnCommandId } from '../core/turn-command';
 import {
@@ -7535,6 +7533,97 @@ function _enrichConvProjectContext(conv, eligible) {
 let _projectBarFolders = [];
 
 let _projectContextView = null;
+let _projectContextHost = null;
+let _projectContextModule = null;
+let _projectContextPromise = null;
+let _projectContextTrigger = null;
+let _projectContextLatest = { roots: [], status: '' };
+let _projectContextSeq = 0;
+
+function _onProjectBarTriggerClick() {
+  if (!_projectContextView && !projectState?.active) {
+    runtimeScope.openProjectModal?.();
+  }
+}
+
+function _detachProjectBarTrigger() {
+  if (_projectContextTrigger) {
+    _projectContextTrigger.removeEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = null;
+  }
+}
+
+function _syncProjectBarTrigger(bar) {
+  const trigger = (!_projectContextView && bar)
+    ? bar.querySelector('#projectBarFolders') : null;
+  if (trigger === _projectContextTrigger) return;
+  _detachProjectBarTrigger();
+  if (trigger) {
+    trigger.addEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = trigger;
+  }
+}
+
+function _applyProjectContextView(bar) {
+  if (!bar) {
+    if (_projectContextView) {
+      _projectContextView.destroy();
+      _projectContextView = null;
+      _projectContextHost = null;
+    }
+    _detachProjectBarTrigger();
+    return;
+  }
+  if (_projectContextView && _projectContextHost !== bar) {
+    _projectContextView.destroy();
+    _projectContextView = null;
+    _projectContextHost = null;
+  }
+  if (_projectContextView) {
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  if (!projectState?.active) {
+    bar.dataset.active = 'false';
+    const auto = bar.querySelector('#autoApplyToggle');
+    if (auto instanceof HTMLElement) auto.hidden = true;
+    _syncProjectBarTrigger(bar);
+    return;
+  }
+  if (_projectContextModule) {
+    _detachProjectBarTrigger();
+    _projectContextHost = bar;
+    _projectContextView = _projectContextModule.createProjectContext({
+      bar, t,
+      manage: () => runtimeScope.openProjectModal(),
+      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
+      clear: () => { void clearProject(); },
+      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
+    });
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  _syncProjectBarTrigger(bar);
+  if (!_projectContextPromise) {
+    const loadSeq = _projectContextSeq;
+    _projectContextPromise = loadLazyFeature(
+      'projectContext', () => import('../features/conversation-bar/project-context'),
+    ).then((mod) => {
+      _projectContextModule = mod;
+      _projectContextPromise = null;
+      const currentBar = document.getElementById('projectBar');
+      if (loadSeq !== _projectContextSeq && !projectState?.active) {
+        _syncProjectBarTrigger(currentBar);
+        return mod;
+      }
+      _applyProjectContextView(currentBar);
+      return mod;
+    }).catch((error) => {
+      _projectContextPromise = null;
+      console.warn('[projectContext] lazy load failed:', error);
+    });
+  }
+}
 
 async function clearProject() {
   // Detach this conversation locally; do not clear another worker's registry.
@@ -7631,16 +7720,6 @@ function _updateProjectUI() {
   const toggle = document.getElementById("projectToggle");
   badge?.classList.toggle('visible', !!projectState.active);
   toggle?.classList.toggle('active', !!projectState.active);
-  if (bar && !_projectContextView) {
-    _projectContextView = createProjectContext({
-      bar, t,
-      manage: () => runtimeScope.openProjectModal(),
-
-      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
-      clear: () => { void clearProject(); },
-      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
-    });
-  }
 
   // ── Render folder badges ──
   // BUG FIX: Build badge list directly from projectState instead of
@@ -7664,11 +7743,13 @@ function _updateProjectUI() {
   }
   _projectBarFolders = _barFolders;
   const dc = projectState.active && projectState.crossDC;
-  _projectContextView?.update({
+  _projectContextSeq += 1;
+  _projectContextLatest = {
     roots: _barFolders,
     status: dc && dc.latencyClass !== 'local'
       ? t('conversationBar.remoteStatus', { cluster: dc.cluster || '', latency: dc.latencyMs || '?' }) : '',
-  });
+  };
+  _applyProjectContextView(bar);
   _updateAutoApplyUI();
 }
 
@@ -9769,14 +9850,42 @@ function _conversationReadState(conversationOrId) {
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
 function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
-  return createAuthenticatedChoiceInteractionPorts({
-    conversationId, turnId,
-    commandId: createTurnCommandId,
-    text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
-    replyInChat,
-    displayTranslation: (request) => _guidanceDisplayTranslation(request),
-    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
-  });
+  const commandId = createTurnCommandId;
+  const text = (key, fallback) => {
+    const value = typeof t === 'function' ? t(key) : '';
+    return value && value !== key ? value : fallback;
+  };
+  const deferDisplayTranslation = Boolean(options.deferDisplayTranslation);
+  let portsPromise = null;
+  const ensurePorts = () => {
+    if (!portsPromise) {
+      portsPromise = loadLazyFeature(
+        'choiceInteraction', () => import('../conversation/application/choice-interaction'),
+      ).then(({ createAuthenticatedChoiceInteractionPorts }) => createAuthenticatedChoiceInteractionPorts({
+        conversationId, turnId, commandId, text, replyInChat,
+        displayTranslation: (request) => _guidanceDisplayTranslation(request),
+        deferDisplayTranslation,
+      })).catch((error) => {
+        portsPromise = null;
+        throw error;
+      });
+    }
+    return portsPromise;
+  };
+  return {
+    commandId,
+    text,
+    async load(interactionId, signal) {
+      return (await ensurePorts()).load(interactionId, signal);
+    },
+    async display(interactionId, signal) {
+      const ports = await ensurePorts();
+      return ports.display ? ports.display(interactionId, signal) : null;
+    },
+    async submit(interactionId, response, submitCommandId, signal) {
+      return (await ensurePorts()).submit(interactionId, response, submitCommandId, signal);
+    },
+  };
 }
 runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {

@@ -83,8 +83,8 @@ checks report `local_audit_only` separately from a failed lookup.
 
 Source checks, frozen builds, paged audits and citation insertion share the
 LaTeX key scanner in `packages/tofu-paper/src/bib_citations.rs`.
-It reads comma-separated keys
-from starred and capitalized natbib commands such as `\citep*` and `\Citet*`,
+It reads comma-separated keys from natbib commands such as
+`\citenum`, `\citep*` and `\Citet*`,
 including optional notes split across lines. It checks literal citations
 inside those notes independently and reports each command's opening line.
 The scanner skips escaped commands, comments and standalone macro parameters

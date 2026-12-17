@@ -84,7 +84,7 @@ fn re_cite_command() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(concat!(
             // Consume TeX line breaks as pairs so the second slash cannot start a command.
-            r"\\\\|\\(?:citeyear(?:par)?|[Cc]ite(?:p|t|alt|alp|author)?(?:\s*\*)?",
+            r"\\\\|\\(?:citeyear(?:par)?|[Cc]ite(?:p|t|alt|alp|author|num)?(?:\s*\*)?",
             r"|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)",
         ))
         .expect("static regex")
@@ -3718,6 +3718,14 @@ mod deep_pass2_tests {
         let plan = plan_insert_cite(tex, "main.tex", "Example text", "smith", "before").unwrap();
         assert_eq!(plan["already_cited"], true);
         assert_eq!(plan["replace"], "");
+    }
+
+    #[test]
+    fn citation_insertion_preserves_numeric_natbib_references() {
+        let tex = r"Example text~\citenum{smith}";
+        let plan = plan_insert_cite(tex, "main.tex", "Example text", "smith", "after").unwrap();
+        assert_eq!(plan["already_cited"], true);
+        assert_eq!(citation_keys(tex).collect::<Vec<_>>(), [("smith", 1)]);
     }
 
     #[test]

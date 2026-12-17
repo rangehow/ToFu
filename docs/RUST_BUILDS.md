@@ -90,7 +90,12 @@ For automated agent live verification and zero-friction local shipping, use
        `tofu-bytes-util`, `tofu-compaction`, `tofu-harness-index`, `tofu-runtime`)
        trigger targeted incremental `tofu-db` rebuilds, byte-binding verification,
        and a mandatory restart (`!plan.build.tofu_db` guards `already_serving`) so
-       `tofu-manager` activates the new `target/release/tofu-db`.
+       `tofu-manager` prepares the storage engine. The receipt preserves the
+       verified build artifact. Preparation can replace it before startup.
+       The live verdict reads the manager's storage digest for the ready native
+       service only when the restart record matches the current server PID and
+       binary digest. Missing evidence leaves the live digest empty. Hashing
+       the build path alone cannot identify a running service.
      - **Active-at-HEAD literal verification** (`scripts/release_build_verify.cjs`):
        `deriveRoleLiterals` confirms that every literal derived from ancestor
        commits still appears in active compiled source at the target `revision`

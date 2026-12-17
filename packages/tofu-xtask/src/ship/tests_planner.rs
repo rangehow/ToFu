@@ -81,6 +81,7 @@ pub(super) fn healthy_live() -> LiveSnapshot {
         has_slot_manager: true,
         has_tofu_db: true,
         tofu_db_sha: Some("6".repeat(64)),
+        running_tofu_db_sha: Some("6".repeat(64)),
     }
 }
 

@@ -156,7 +156,10 @@ pub(crate) struct LiveSnapshot {
     pub has_slot_sql_authority: bool,
     pub has_slot_manager: bool,
     pub has_tofu_db: bool,
+    /// Candidate file on disk, used by ship-plan.
     pub tofu_db_sha: Option<String>,
+    /// Manager selection for the current server, used by live verdicts.
+    pub running_tofu_db_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

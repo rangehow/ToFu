@@ -887,7 +887,9 @@ stability, verifies the candidate identity and embedded library, probes startup
 on a disposable authority, re-checks the candidate hash, and publishes through
 the same engine deployment path used by rollback. The deployment is audited as
 `storage_engine.uncertified_deployed` and reports one `TOFU_ENGINE_DECISION`
-line. Configured external engines remain under their owner's publication path.
+line. The publisher verifies the staged bytes against the approved digest
+before replacing the deployed executable, its pins and the build receipt.
+Configured external engines remain under their owner's publication path.
 When preparation uses a separate committed source snapshot, preflight uses
 that snapshot's storage contract. An older engine can be kept
 only if its digest is bound to that contract by its deployment receipt or a

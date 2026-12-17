@@ -29,6 +29,16 @@ The public task wire is generated from `contracts/api_v1.yaml`. Event and
 Turn vocabulary is generated from `contracts/events_v1.json` and
 `contracts/conversation_sync_v3.yaml`; do not hand-write a second vocabulary.
 
+## Source navigation
+
+The engine's `tools/repo_map.rs` indexes documentation for every symbol in a
+changed source file. Splitting the entire file per symbol made that work grow
+with the product of file size and symbol count. Indexing borrows one line
+table per file and drops it after the pass, avoiding a persistent cache.
+`tools/ast_parser.rs` shares comment extraction with hover and ranks enclosing
+symbols by span, callable status and source order. Byte ranges exclude their
+end, while line ranges include it.
+
 ## Execution flow
 
 1. The front host authenticates the owner and forwards start/steer/abort to

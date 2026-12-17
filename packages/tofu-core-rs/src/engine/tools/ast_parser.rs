@@ -195,133 +195,76 @@ impl ParsedFile {
         None
     }
 
-    /// Return the innermost `SymbolNode` enclosing `byte_offset`, preferring
-    /// callable (`Function`/`Method`/`Macro`) scopes over container scopes.
-    pub fn enclosing_symbol(&self, byte_offset: usize) -> Option<&SymbolNode> {
-        let mut best: Option<&SymbolNode> = None;
-        for sym in &self.symbols {
-            if byte_offset >= sym.start_byte && byte_offset < sym.end_byte {
-                best = match best {
-                    None => Some(sym),
-                    Some(prev) => {
-                        let sym_span = sym.end_byte - sym.start_byte;
-                        let prev_span = prev.end_byte - prev.start_byte;
-                        if sym_span < prev_span
-                            || (sym_span == prev_span
-                                && sym.kind.is_callable()
-                                && !prev.kind.is_callable())
-                        {
-                            Some(sym)
-                        } else {
-                            Some(prev)
-                        }
-                    }
-                };
-            }
-        }
-        best
+    /// Prefer callable scopes on equal spans, then keep declaration order.
+    fn innermost(&self, span: impl Fn(&SymbolNode) -> Option<usize>) -> Option<&SymbolNode> {
+        self.symbols
+            .iter()
+            .filter_map(|sym| Some((span(sym)?, sym)))
+            .min_by_key(|(len, sym)| (*len, !sym.kind.is_callable()))
+            .map(|(_, sym)| sym)
     }
 
-    /// Return the innermost `SymbolNode` covering 1-based `line`.
+    pub fn enclosing_symbol(&self, byte_offset: usize) -> Option<&SymbolNode> {
+        self.innermost(|sym| {
+            (sym.start_byte..sym.end_byte)
+                .contains(&byte_offset)
+                .then(|| sym.end_byte - sym.start_byte)
+        })
+    }
+
     pub fn symbol_at_line(&self, line: usize) -> Option<&SymbolNode> {
-        let mut best: Option<&SymbolNode> = None;
-        for sym in &self.symbols {
-            if line >= sym.start_line && line <= sym.end_line {
-                best = match best {
-                    None => Some(sym),
-                    Some(prev) => {
-                        let sym_span = sym.end_line - sym.start_line;
-                        let prev_span = prev.end_line - prev.start_line;
-                        if sym_span < prev_span
-                            || (sym_span == prev_span
-                                && sym.kind.is_callable()
-                                && !prev.kind.is_callable())
-                        {
-                            Some(sym)
-                        } else {
-                            Some(prev)
-                        }
-                    }
-                };
-            }
-        }
-        best
+        self.innermost(|sym| {
+            (sym.start_line..=sym.end_line)
+                .contains(&line)
+                .then(|| sym.end_line - sym.start_line)
+        })
     }
 }
 
-/// Extract contiguous doc-comment lines immediately preceding `start_line` (1-based),
-/// plus Python triple-quoted docstrings right after a `def`/`class` header.
+/// Extract adjacent documentation for a single 1-based symbol location.
 pub fn extract_doc_comment(source: &str, start_line: usize, lang: Language) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() || start_line == 0 {
-        return None;
-    }
-    let mut collected = Vec::new();
-    if start_line > 1 {
-        let mut idx = start_line
-            .saturating_sub(2)
-            .min(lines.len().saturating_sub(1));
-        let mut in_block = false;
-        loop {
-            let trimmed = lines[idx].trim();
-            let keep = match lang {
-                Language::Python => trimmed.starts_with('#') || trimmed.starts_with('@'),
-                Language::Rust => {
-                    if trimmed.starts_with("///")
-                        || trimmed.starts_with("//")
-                        || trimmed.starts_with("#[")
-                    {
-                        true
-                    } else if trimmed.ends_with("*/") {
-                        in_block = true;
-                        true
-                    } else if in_block {
-                        if trimmed.starts_with("/*") {
-                            in_block = false;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => {
-                    if trimmed.starts_with("//") || trimmed.starts_with('@') {
-                        true
-                    } else if trimmed.ends_with("*/") {
-                        in_block = true;
-                        true
-                    } else if in_block {
-                        if trimmed.starts_with("/*") {
-                            in_block = false;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
+    doc_comment_from_lines(&source.lines().collect::<Vec<_>>(), start_line, lang)
+}
+
+/// Reuse a file's borrowed lines across all symbols in one indexing pass.
+pub(super) fn doc_comment_from_lines(
+    lines: &[&str],
+    start_line: usize,
+    lang: Language,
+) -> Option<String> {
+    let end = start_line.checked_sub(1)?;
+    let mut start = end;
+    let preceding = lines.get(..end)?;
+    while let Some(line) = preceding[..start].last() {
+        let line = line.trim();
+        let adjacent = match lang {
+            Language::Python => line.starts_with('#') || line.starts_with('@'),
+            Language::Rust => line.starts_with("//") || line.starts_with("#["),
+            _ => line.starts_with("//") || line.starts_with('@'),
+        };
+        if adjacent {
+            start -= 1;
+        } else if lang != Language::Python && line.ends_with("*/") {
+            // Include only a complete standalone block, including a one-line block.
+            let Some(open) = preceding[..start].iter().rposition(|s| s.contains("/*")) else {
+                break;
             };
-            if !keep {
+            if !preceding[open].trim_start().starts_with("/*") {
                 break;
             }
-            collected.push(trimmed.to_owned());
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
-        }
-        collected.reverse();
-    }
-
-    if lang == Language::Python {
-        if let Some(doc) = extract_python_docstring(&lines, start_line) {
-            collected.push(doc);
+            start = open;
+        } else {
+            break;
         }
     }
-
-    if collected.is_empty() {
-        return None;
-    }
-    Some(collected.join("\n"))
+    let docstring = if lang == Language::Python {
+        extract_python_docstring(lines, start_line)
+    } else {
+        None
+    };
+    let mut parts: Vec<_> = preceding[start..].iter().map(|s| s.trim()).collect();
+    parts.extend(docstring.as_deref());
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 fn extract_python_docstring(lines: &[&str], start_line: usize) -> Option<String> {
@@ -5268,6 +5211,32 @@ fn try_parse_clike_function(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_documentation_stops_before_the_previous_definition() {
+        for lang in [Language::Rust, Language::TypeScript] {
+            let source = "fn unrelated() {}\r\n/** summary */\r\nfn target() {}";
+            assert_eq!(
+                extract_doc_comment(source, 3, lang).as_deref(),
+                Some("/** summary */")
+            );
+        }
+        let source = "fn other() {}\n/* block\n  detail */\n#[test]\nfn target() {}";
+        assert_eq!(
+            extract_doc_comment(source, 5, Language::Rust).as_deref(),
+            Some("/* block\ndetail */\n#[test]")
+        );
+    }
+
+    #[test]
+    fn scope_selection_preserves_byte_and_line_boundaries_and_source_order() {
+        let parsed = parse_file("impl T { fn first() {} fn second() {} }", Language::Rust);
+        let first = parsed.symbols.iter().find(|s| s.name == "first").unwrap();
+        assert_eq!(parsed.enclosing_symbol(first.start_byte), Some(first));
+        assert_ne!(parsed.enclosing_symbol(first.end_byte), Some(first));
+        assert_eq!(parsed.symbol_at_line(1), Some(first));
+        assert_eq!(parsed.symbol_at_line(2), None);
+    }
 
     #[test]
     fn rust_ast_parses_impl_trait_multiline_generics_nested_methods_and_ignores_strings_comments() {

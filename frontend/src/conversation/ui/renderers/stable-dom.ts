@@ -60,6 +60,18 @@ function cachedTableNodeOuterHtml(node: Element): string {
   return html;
 }
 
+function isStreamingTable(el: Element): boolean {
+  return el.tagName === 'TABLE' || (el.tagName === 'DIV' && el.classList.contains('md-table-wrapper'));
+}
+
+/** The row patcher owns one body with an optional leading head. Other table
+ * sections require the complete parsed replacement, even on the suffix path. */
+function hasSimpleTableSections(table: Element): boolean {
+  const first = table.firstElementChild;
+  const body = first?.tagName === 'THEAD' ? first.nextElementSibling : first;
+  return !body || (body.tagName === 'TBODY' && !body.nextElementSibling);
+}
+
 function unwrapStreamingTable(el: Element): {
   table: Element;
   wrapper: HTMLElement | null;
@@ -68,13 +80,13 @@ function unwrapStreamingTable(el: Element): {
   if (el.tagName === 'DIV' && el.classList.contains('md-table-wrapper')) {
     const header = directClassChild<HTMLElement>(el as HTMLElement, 'table-header');
     const table = directTagChild(el, 'TABLE');
-    if (!table || el.children.length !== (header ? 2 : 1)) return null;
+    if (!table || !hasSimpleTableSections(table) || el.children.length !== (header ? 2 : 1)) return null;
     for (let child = el.firstChild; child; child = child.nextSibling) {
       if (child.nodeType === 3 && child.textContent?.trim()) return null;
     }
     return { table, wrapper: el as HTMLElement, header };
   }
-  if (el.tagName === 'TABLE') {
+  if (el.tagName === 'TABLE' && hasSimpleTableSections(el)) {
     return { table: el, wrapper: null, header: null };
   }
   return null;
@@ -240,7 +252,7 @@ function updateTailOffset(
     managedNode._tofuPreCodeCloseOffset = preCloseTagOffset(tail, html, offset);
     delete managedNode._tofuListLiEnds;
     delete managedNode._tofuTableRowInfo;
-  } else if (tail.tagName === 'TABLE' || (tail.tagName === 'DIV' && tail.classList.contains('md-table-wrapper'))) {
+  } else if (isStreamingTable(tail)) {
     managedNode._tofuTableRowInfo = recordTableRowInfo(tail, html, offset);
     delete managedNode._tofuListLiEnds;
     delete managedNode._tofuPreCodeCloseOffset;
@@ -317,7 +329,10 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
     // make completion quadratic in the number of already-rendered blocks.
     const unchangedLength = commonPrefixLength(previous, html);
     const children = Array.from(node.children);
-    hasPatchableBlock = node.lastElementChild?.tagName === 'P' || children.some(isExpandedCodeBlock);
+    const tail = node.lastElementChild;
+    hasPatchableBlock = (tail !== null && (tail.tagName === 'P' || tail.tagName === 'OL'
+      || tail.tagName === 'UL' || isStreamingTable(tail)))
+      || children.some(isExpandedCodeBlock);
     for (const child of children) {
       const serialized = child.outerHTML;
       const start = previous.indexOf(serialized, boundary);
@@ -335,12 +350,13 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
   template.innerHTML = html.slice(boundary);
   const appendedSingleElement = template.content.children.length === 1;
   // The last tokens can arrive with highlighting. Keep expanded fences and
-  // the unchanged part of the final paragraph connected through settlement.
+  // the reader's place in the final paragraph, list or table through settlement.
   if (hasPatchableBlock) {
     let current = retained ? retained.nextElementSibling : node.firstElementChild;
     for (const next of Array.from(template.content.children)) {
       if (!current) break;
-      if ((current === node.lastElementChild && patchInlinePrefix(current, next))
+      if ((current === node.lastElementChild
+        && (patchInlinePrefix(current, next) || patchStreamingList(current, next) || patchStreamingTable(current, next)))
         || (isExpandedCodeBlock(current) && patchStreamingPre(current, next))) {
         while (current.previousSibling && current.previousSibling !== retained) {
           current.previousSibling.remove();
@@ -431,6 +447,10 @@ function isExpandedCodeBlock(element: Element): boolean {
 function patchInlinePrefix(tail: Element, nextTail: Element): boolean {
   if ((tail.tagName !== 'P' && tail.tagName !== 'LI') || nextTail.tagName !== tail.tagName
     || tail.attributes.length || nextTail.attributes.length) return false;
+  return patchInlineChildren(tail, nextTail);
+}
+
+function patchInlineChildren(tail: Element, nextTail: Element): boolean {
   let retained: ChildNode | null = null;
   let next = nextTail.firstChild;
   for (let child = tail.firstChild; child && next; child = child.nextSibling) {
@@ -450,13 +470,17 @@ function patchInlinePrefix(tail: Element, nextTail: Element): boolean {
     next = next.nextSibling;
   }
   if (!retained) return false;
-  while (retained.nextSibling) retained.nextSibling.remove();
+  replaceChildSuffix(tail, retained, next);
+  return true;
+}
+
+function replaceChildSuffix(tail: Element, retained: ChildNode | null, next: ChildNode | null): void {
+  while (tail.lastChild && tail.lastChild !== retained) tail.lastChild.remove();
   while (next) {
     const sibling = next.nextSibling;
     tail.appendChild(next);
     next = sibling;
   }
-  return true;
 }
 
 function patchStreamingPre(tail: Element, nextTail: Element): boolean {
@@ -589,15 +613,8 @@ function patchTableRowInPlace(oldTr: Element, newTr: Element): boolean {
     const newCell = newCells[i];
     if (oldCell.tagName !== newCell.tagName || !sameAttributes(oldCell, newCell)) {
       oldTr.replaceChild(newCell, oldCell);
-    } else if (isPlainTextElement(oldCell) && isPlainTextElement(newCell)) {
-      const prevText = oldCell.textContent ?? '';
-      const nextText = newCell.textContent ?? '';
-      if (prevText !== nextText) {
-        if (nextText.startsWith(prevText)) appendPlainTextDelta(oldCell, nextText);
-        else setStableText(oldCell, nextText);
-      }
-    } else if (oldCell.innerHTML !== newCell.innerHTML) {
-      oldCell.innerHTML = newCell.innerHTML;
+    } else if (!patchInlineChildren(oldCell, newCell)) {
+      replaceChildSuffix(oldCell, null, newCell.firstChild);
     }
   }
   tableNodeOuterHtmlCache.delete(oldTr);
@@ -619,34 +636,25 @@ function patchStreamingTable(tail: Element, nextTail: Element): boolean {
   const oldTable = oldParts.table;
   const newTable = newParts.table;
   if (!sameAttributes(oldTable, newTable)) return false;
-  for (const child of Array.from(oldTable.children)) {
-    if (child.tagName !== 'THEAD' && child.tagName !== 'TBODY') return false;
-  }
-  for (const child of Array.from(newTable.children)) {
-    if (child.tagName !== 'THEAD' && child.tagName !== 'TBODY') return false;
-  }
   const oldHead = directTagChild(oldTable, 'THEAD');
   const newHead = directTagChild(newTable, 'THEAD');
   if (Boolean(oldHead) !== Boolean(newHead)) return false;
+  const oldBody = directTagChild(oldTable, 'TBODY');
+  const newBody = directTagChild(newTable, 'TBODY');
+  // Validate the body before moving a changed head out of the fallback markup.
+  if (oldBody && newBody && (!sameAttributes(oldBody, newBody)
+    || !isPureTagContainer(oldBody, 'TR') || !isPureTagContainer(newBody, 'TR'))) return false;
   if (oldHead && newHead && cachedTableNodeOuterHtml(oldHead) !== newHead.outerHTML) {
     tableNodeOuterHtmlCache.delete(oldHead);
     oldTable.replaceChild(newHead, oldHead);
   }
-  const oldBody = directTagChild(oldTable, 'TBODY');
-  const newBody = directTagChild(newTable, 'TBODY');
-  if (!oldBody && !newBody) return true;
-  if (!oldBody && newBody) {
-    oldTable.appendChild(newBody);
+  if (!oldBody || !newBody) {
+    if (newBody) oldTable.appendChild(newBody);
+    else oldBody?.remove();
     return true;
   }
-  if (oldBody && !newBody) {
-    oldTable.removeChild(oldBody);
-    return true;
-  }
-  if (!sameAttributes(oldBody!, newBody!)) return false;
-  if (!isPureTagContainer(oldBody!, 'TR') || !isPureTagContainer(newBody!, 'TR')) return false;
-  const oldRows = Array.from(oldBody!.children);
-  const newRows = Array.from(newBody!.children);
+  const oldRows = Array.from(oldBody.children);
+  const newRows = Array.from(newBody.children);
   let retainedCount = 0;
   while (retainedCount < oldRows.length && retainedCount < newRows.length
       && cachedTableNodeOuterHtml(oldRows[retainedCount]) === newRows[retainedCount].outerHTML) {
@@ -657,15 +665,10 @@ function patchStreamingTable(tail: Element, nextTail: Element): boolean {
       retainedCount += 1;
     }
   }
-  if (retainedCount === 0) {
-    oldBody!.replaceChildren(...newRows);
-    return true;
-  }
-  const tailAnchor = oldRows[retainedCount - 1];
-  while (tailAnchor.nextSibling) oldBody!.removeChild(tailAnchor.nextSibling);
-  for (let i = retainedCount; i < newRows.length; i += 1) {
-    oldBody!.appendChild(newRows[i]);
-  }
+  // Keep the parser's row separators so a completed table still matches the
+  // serialized prefix when a following paragraph settles.
+  replaceChildSuffix(oldBody, retainedCount ? oldRows[retainedCount - 1] : null,
+    retainedCount ? newRows[retainedCount - 1].nextSibling : newBody.firstChild);
   return true;
 }
 
@@ -726,11 +729,8 @@ function patchStreamingTableFromOffsets(
       suffixIndex += 1;
     }
   }
-  const tailAnchor = tbody.children[retainedCount - 1];
-  while (tailAnchor.nextSibling) tbody.removeChild(tailAnchor.nextSibling);
-  for (let i = suffixIndex; i < newSuffixRows.length; i += 1) {
-    tbody.appendChild(newSuffixRows[i]);
-  }
+  replaceChildSuffix(tbody, tbody.children[retainedCount - 1],
+    suffixIndex ? newSuffixRows[suffixIndex - 1].nextSibling : suffixBody.firstChild);
   while (tail.nextSibling) node.removeChild(tail.nextSibling);
   template.content.removeChild(parsedRoot);
   const hadTrailingSiblings = template.content.children.length > 0;

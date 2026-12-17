@@ -8,10 +8,7 @@
  * `classic-conversation-renderers.ts` stays 100% synchronous for direct unit
  * and golden-rendering specs.
  */
-import {
-  disposeRichMarkdownIfLoaded,
-  disposeRichResponseIfLoaded,
-} from '../../rich-response/detect';
+import { disposeRichResponseIfLoaded } from '../../rich-response/detect';
 import type { ConversationSurfaceRenderers } from './surface-contracts';
 import type { ClassicConversationRendererPorts } from './renderers/ports';
 import {
@@ -22,6 +19,7 @@ import {
 import { renderCompactionBlock } from './renderers/compaction-block';
 import {
   renderTextBlock,
+  disposeRichMarkdown,
   disposeThinkingBody,
   renderThinkingBlock,
   renderLiveStatusBlock,
@@ -127,7 +125,7 @@ export function createLazyClassicConversationRenderers(
       goalRecoveryLoader.get()?.disposeGoalRecoveryNotice(node);
       toolEffectNoticeLoader.get()?.disposeToolEffectNotice(node);
       const body = node.querySelector<HTMLElement>('.md-content');
-      if (body) disposeRichMarkdownIfLoaded(body);
+      if (body) disposeRichMarkdown(body);
       node.querySelectorAll<HTMLElement>('[data-tool-rich-response]').forEach(disposeRichResponseIfLoaded);
       lazyToolResultLoader.get()?.disposeLazyToolResult(node);
       toolBlocksLoader.get()?.disposeToolBody(node);

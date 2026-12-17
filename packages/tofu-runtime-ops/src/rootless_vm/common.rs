@@ -1,10 +1,10 @@
 //! Shared helpers for pure-Rust `rootless_vm/` domain operations.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -356,73 +356,6 @@ pub fn check_existing_private_dir(
     Ok(resolved)
 }
 
-pub fn atomic_write_private_bytes(
-    path: &Path,
-    bytes: &[u8],
-    fsync_file: bool,
-    suffix_token: Option<&str>,
-) -> OpsResult<()> {
-    if let Some(parent) = path.parent() {
-        mkdir_p_mode(parent, 0o700)?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| OpsError::value_error(format!("invalid file path: {}", path.display())))?;
-    let temp_name = match suffix_token {
-        Some(tok) => format!(".{file_name}.{tok}.partial"),
-        None => format!(".{file_name}.partial"),
-    };
-    let temporary = path.with_file_name(temp_name);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(&temporary)
-        .map_err(|e| map_io_err(e, &temporary))?;
-    if let Err(err) = file.write_all(bytes) {
-        let _ = fs::remove_file(&temporary);
-        return Err(map_io_err(err, &temporary));
-    }
-    if let Err(err) = file.flush() {
-        let _ = fs::remove_file(&temporary);
-        return Err(map_io_err(err, &temporary));
-    }
-    if fsync_file {
-        if let Err(err) = file.sync_all() {
-            let _ = fs::remove_file(&temporary);
-            return Err(map_io_err(err, &temporary));
-        }
-    }
-    drop(file);
-    #[cfg(unix)]
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-        .map_err(|e| map_io_err(e, &temporary))?;
-    fs::rename(&temporary, path).map_err(|e| {
-        let _ = fs::remove_file(&temporary);
-        map_io_err(e, path)
-    })?;
-    Ok(())
-}
-
-pub fn atomic_write_private_json(
-    path: &Path,
-    value: &Value,
-    sort_keys: bool,
-    fsync_file: bool,
-) -> OpsResult<()> {
-    let to_write = if sort_keys {
-        sort_json_value(value)
-    } else {
-        value.clone()
-    };
-    let mut rendered = serde_json::to_string_pretty(&to_write)
-        .map_err(|e| OpsError::value_error(format!("JSON encode failed: {e}")))?;
-    rendered.push('\n');
-    atomic_write_private_bytes(path, rendered.as_bytes(), fsync_file, None)
-}
-
 pub fn req_str<'a>(payload: &'a Value, key: &str) -> OpsResult<&'a str> {
     payload
         .get(key)
@@ -459,7 +392,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -533,7 +466,7 @@ mod tests {
 
         let dir = ScopedDir::new("digest");
         let file = dir.0.join("sample.bin");
-        atomic_write_private_bytes(&file, b"abc", false, Some("tok")).expect("atomic write");
+        fs::write(&file, b"abc").expect("write sample file");
         assert_eq!(sha256_file(&file).unwrap(), abc_sha256);
         assert_eq!(sha512_file(&file).unwrap().len(), 128);
         assert_eq!(
@@ -544,17 +477,6 @@ mod tests {
             verify_file_sha256(&file, &"0".repeat(64), "artifact").expect_err("digest mismatch");
         assert_eq!(mismatch.error_type, "ValueError");
         assert_eq!(mismatch.message, "artifact SHA-256 mismatch");
-
-        let json_path = dir.0.join("nested").join("receipt.json");
-        atomic_write_private_json(&json_path, &a, true, false).expect("atomic json write");
-        let content = fs::read_to_string(&json_path).unwrap();
-        assert!(content.ends_with('\n'));
-        assert!(content.find("\"a\"").unwrap() < content.find("\"b\"").unwrap());
-        #[cfg(unix)]
-        {
-            let mode = fs::metadata(&json_path).unwrap().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
     }
 
     #[test]

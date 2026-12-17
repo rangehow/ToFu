@@ -68,6 +68,23 @@ describe('settings/edition controller', () => {
     document.body.innerHTML = editionMarkup;
   });
 
+  it('shows separate local expiry and grace times and never calls an invalid key perpetual', async () => {
+    const current = sampleStatus('pro', true);
+    current.status = 'grace_period';
+    current.grace_until = current.expires_at! + 86400;
+    const ctrl = createEditionPanelController({status: async () => current, activate:vi.fn(), deactivate:vi.fn()}, document);
+    await ctrl.refresh();
+    const stats = document.getElementById('edStatsStrip')!;
+    expect(stats.textContent).toContain(t('settings.editionStatExpires'));
+    expect(stats.textContent).toContain(t('settings.editionGraceUntil'));
+    current.status = 'malformed';
+    current.expires_at = null;
+    current.grace_until = null;
+    await ctrl.refresh();
+    expect(stats.textContent).not.toContain(t('settings.editionPerpetual'));
+    ctrl.destroy();
+  });
+
   it('renders live status, toggles currency, activates Pro offline token, and deactivates cleanly', async () => {
     const status = vi.fn(async () => sampleStatus('community', false));
     const activate = vi.fn(async () => sampleStatus('pro', true));

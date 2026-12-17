@@ -159,6 +159,10 @@ Runtime healthcheck also uses the reported server port by default. An explicit
 `--port` selects the endpoint, and a different port uses the local project
 configuration for filesystem diagnostics. With the supervisor offline, the
 commands resolve paths from the local project and environment.
+With `--wait`, the runtime check polls until the storage authority reports
+ready or the startup wait expires. A reachable server with unavailable storage
+returns a failing check and reports its last storage state when the wait
+expires. The default runtime check takes one health snapshot.
 Storage diagnostics use the running server's health response and inspect
 authority files on disk. The CLI can list a `tofu-sql-authority` executable
 beside `tofu` without starting it. SQL Sidecar health is reported when a serving

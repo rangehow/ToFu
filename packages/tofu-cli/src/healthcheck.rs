@@ -22,7 +22,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::envpolicy::{self, Env};
-use tofu_manager::json::python_pretty;
+use tofu_manager::json::{python_pretty, Object};
 use tofu_manager::lockstatus;
 use tofu_manager::probe;
 
@@ -55,7 +55,7 @@ Options:
   --front-port N           Front-door /healthz port override
   --supervisor-host HOST   Supervisor bind host (default: TOFU_SUPERVISOR_HOST or 127.0.0.1)
   --supervisor-port N      Supervisor TCP port (default: TOFU_SUPERVISOR_PORT or 15001)
-  --wait SECONDS           Wait up to this long for runtime startup (0-3600, default: 0)
+  --wait SECONDS           Wait for runtime storage readiness (0-3600, default: 0)
   --require-browser        Treat an unavailable browser engine as a runtime failure
   --project PATH           Project checkout path (default: auto-detected)
   --timeout SECONDS        Per-probe HTTP timeout override
@@ -487,6 +487,13 @@ fn find_browser_binary(ambient: &Env) -> Option<PathBuf> {
     None
 }
 
+fn ready_runtime_storage(health: &Object) -> Option<&Object> {
+    health
+        .get("storage")
+        .and_then(Value::as_object)
+        .filter(|storage| storage.get("ready") == Some(&Value::Bool(true)))
+}
+
 fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
     let ambient = envpolicy::process_environment();
@@ -545,17 +552,29 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         ["http", "https"]
     };
 
-    let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
-    let mut matched_scheme: Option<&str> = None;
-    let mut health_payload: Option<Value> = None;
+    let deadline = (wait_secs > 0.0).then(|| Instant::now() + Duration::from_secs_f64(wait_secs));
+    let mut last_health = None;
     let mut last_error = String::new();
 
-    loop {
+    'startup: loop {
         for &scheme in &schemes {
-            match probe::get_json_over(port, "/api/health", probe_timeout, scheme) {
-                Ok((200, obj)) => {
-                    matched_scheme = Some(scheme);
-                    health_payload = Some(Value::Object(obj));
+            let timeout = deadline.map_or(probe_timeout, |deadline| {
+                probe_timeout.min(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64(),
+                )
+            });
+            if timeout == 0.0 {
+                break 'startup;
+            }
+            match probe::get_json_over(port, "/api/health", timeout, scheme) {
+                Ok((200, health)) => {
+                    let ready = ready_runtime_storage(&health).is_some();
+                    last_health = Some((scheme, health));
+                    if ready {
+                        break 'startup;
+                    }
                     break;
                 }
                 Ok((status, _)) => {
@@ -566,14 +585,17 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
                 }
             }
         }
-        if matched_scheme.is_some() || Instant::now() >= deadline {
+        let Some(deadline) = deadline else {
+            break;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(remaining.min(Duration::from_millis(250)));
     }
 
-    let Some(scheme) = matched_scheme else {
+    let Some((scheme, health)) = last_health else {
         let targets = schemes
             .iter()
             .map(|s| format!("{s}://127.0.0.1:{port}/api/health"))
@@ -608,7 +630,6 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     };
 
     let base = format!("{scheme}://127.0.0.1:{port}");
-    let health = health_payload.unwrap_or_else(|| json!({}));
     let version = health.get("version").and_then(Value::as_str).unwrap_or("?");
     let boot_short: String = health
         .get("bootId")
@@ -622,7 +643,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
 
     // 2. Storage authority snapshot (strict contract: storage.ready == true)
     let storage = health.get("storage").and_then(Value::as_object);
-    let storage_ready = storage.filter(|s| s.get("ready") == Some(&Value::Bool(true)));
+    let storage_ready = ready_runtime_storage(&health);
     let storage_ok = storage_ready.is_some();
     let storage_msg = if let Some(s) = storage_ready {
         let backend = s.get("backend").and_then(Value::as_str).unwrap_or("?");

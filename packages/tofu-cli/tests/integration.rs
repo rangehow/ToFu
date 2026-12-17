@@ -2461,6 +2461,8 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let stop_bg = stop.clone();
     let storage_ok = Arc::new(AtomicBool::new(true));
     let storage_ok_bg = storage_ok.clone();
+    let recover_after_health = Arc::new(AtomicBool::new(false));
+    let recover_after_health_bg = Arc::clone(&recover_after_health);
     let private = Arc::new(AtomicBool::new(false));
     let private_bg = Arc::clone(&private);
     let handle = std::thread::spawn(move || {
@@ -2473,6 +2475,9 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
                         let (status, ct, body) = match req.path.as_str() {
                             "/api/health" => {
                                 let ready = storage_ok_bg.load(Ordering::SeqCst);
+                                if recover_after_health_bg.swap(false, Ordering::SeqCst) {
+                                    storage_ok_bg.store(true, Ordering::SeqCst);
+                                }
                                 let payload = json!({
                                     "ok": true,
                                     "version": "0.19.4",
@@ -2589,6 +2594,43 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad.stdout).contains("storage sidecar NOT ready"));
+
+    let probe_with_wait = |seconds| {
+        Command::new(tofu_bin())
+            .args([
+                "healthcheck",
+                "--runtime",
+                "--supervisor-port",
+                &supervisor.port.to_string(),
+                "--port",
+                &port.to_string(),
+                "--project",
+                &project_str,
+                "--wait",
+                seconds,
+                "--json",
+            ])
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .output()
+            .unwrap()
+    };
+    let expired = probe_with_wait("0.3");
+    assert_eq!(expired.status.code(), Some(1));
+    let payload: Value = serde_json::from_slice(&expired.stdout).unwrap();
+    assert_eq!(payload["reachable"], true);
+    assert_eq!(payload["storageReady"], false);
+    assert_eq!(payload["storage"]["last_error"], "sidecar exited");
+
+    recover_after_health.store(true, Ordering::SeqCst);
+    let recovered = probe_with_wait("3");
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stdout)
+    );
+    let payload: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(payload["reachable"], true);
+    assert_eq!(payload["storageReady"], true);
 
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", port));

@@ -165,21 +165,20 @@ fn is_tool_carrier(value: &Value) -> bool {
         || is_truthy(obj.get("toolCallId"))
 }
 
-fn execution_batch_keys(values: &[Value]) -> Vec<BatchKey> {
+fn execution_batch_keys(values: &[Value]) -> Vec<(usize, BatchKey)> {
     let mut occurrence_counts: HashMap<BaseBatchKey, usize> = HashMap::new();
-    let mut keys: Vec<BatchKey> = Vec::with_capacity(values.len());
+    let mut keys = Vec::with_capacity(values.len());
     let mut previous_base: Option<BaseBatchKey> = None;
     let mut previous_value: Option<&Value> = None;
     let mut current_key: Option<BatchKey> = None;
     let mut current_has_tool = false;
-    let empty_obj = Value::Object(Map::new());
 
-    for (position, raw_value) in values.iter().enumerate() {
-        let value = if raw_value.is_object() {
-            raw_value
-        } else {
-            &empty_obj
-        };
+    for (position, value) in values.iter().enumerate() {
+        // Only visible rounds advance the batch. Legacy block IDs still use the
+        // original archive position, including gaps left by skipped rows.
+        if !value.is_object() || is_synthetic_inbox_round(value) {
+            continue;
+        }
         let (attempt_id, task_id) = execution_identity(value);
         let scope = if !attempt_id.is_empty() {
             attempt_id.clone()
@@ -225,7 +224,7 @@ fn execution_batch_keys(values: &[Value]) -> Vec<BatchKey> {
             current_has_tool = false;
         }
 
-        keys.push(current_key.clone().expect("initialized"));
+        keys.push((position, current_key.clone().expect("initialized")));
         current_has_tool = current_has_tool || is_tool_carrier(value);
         previous_base = Some(base);
         previous_value = Some(value);
@@ -846,28 +845,19 @@ pub fn assemble_archived_rounds_and_tail(
     content: &str,
     thinking: &str,
 ) -> Vec<Value> {
-    let ordered_batch_keys = if rounds.is_empty() {
-        Vec::new()
-    } else {
-        execution_batch_keys(rounds)
-    };
-
     let mut segments_out: Vec<Value> = Vec::new();
     let mut previous_batch_key: Option<BatchKey> = None;
     let mut trailing_first_tool_index: Option<usize> = None;
     let mut trailing_batch_live = false;
     let mut trailing_batch_prose = false;
 
-    for (idx, r) in rounds.iter().enumerate() {
-        if !r.is_object() || is_synthetic_inbox_round(r) {
-            continue;
-        }
-        let batch_key = ordered_batch_keys[idx].clone();
+    for (idx, batch_key) in execution_batch_keys(rounds) {
+        let r = &rounds[idx];
+        let occurrence = batch_key.occurrence;
         let new_batch = previous_batch_key.as_ref() != Some(&batch_key);
         if new_batch {
-            previous_batch_key = Some(batch_key.clone());
+            previous_batch_key = Some(batch_key);
         }
-        let occurrence = batch_key.occurrence;
         let (round_segs, batch_emitted_prose) = build_round_segments(r, idx, occurrence, new_batch);
         segments_out.extend(round_segs);
         if new_batch {
@@ -902,6 +892,13 @@ pub fn assemble_archived_rounds_and_tail(
 mod tests {
     use super::*;
 
+    fn block_ids(segments: &[Value]) -> Vec<&str> {
+        segments
+            .iter()
+            .map(|s| s["blockId"].as_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn assembles_archived_rounds_and_places_injected_notes() {
         let rounds = vec![
@@ -933,6 +930,73 @@ mod tests {
         assert_eq!(merged[0]["type"], SEG_SYSTEM_NOTE);
         assert_eq!(merged[1]["type"], "text");
         assert_eq!(merged[2]["type"], "tool_use");
+    }
+
+    #[test]
+    fn archived_tail_stays_outside_a_tool_batch_across_interruption_and_recovery() {
+        let mut rounds = [
+            json!({
+                "attemptId": "a", "llmRound": 1, "roundNum": 1,
+                "toolCallId": "read", "status": "done"
+            }),
+            json!({"_programSynthetic": true, "_programCallId": "program", "roundNum": 2}),
+            json!({
+                "attemptId": "a", "llmRound": 1, "roundNum": 3,
+                "toolCallId": "check", "status": "executing"
+            }),
+        ];
+
+        let interrupted = assemble_archived_rounds_and_tail(&rounds, "Checking", "plan");
+        assert_eq!(
+            block_ids(&interrupted),
+            [
+                "thinking:terminal",
+                "text:terminal",
+                "tool:read",
+                "tool:check"
+            ]
+        );
+
+        rounds[2]["status"] = json!("done");
+        rounds[2]["toolContent"] = json!("ok");
+        let recovered = assemble_archived_rounds_and_tail(&rounds, "Checked", "result");
+        assert_eq!(
+            block_ids(&recovered),
+            [
+                "tool:read",
+                "tool:check",
+                "thinking:terminal",
+                "text:terminal"
+            ]
+        );
+        assert_eq!(recovered[1]["result"]["content"], "ok");
+        assert_eq!(recovered[3]["text"], "Checked");
+    }
+
+    #[test]
+    fn skipped_rows_preserve_restart_occurrences_and_legacy_positions() {
+        let rounds = [
+            json!({"llmRound": 0, "roundNum": 1, "toolCallId": "first"}),
+            Value::Null,
+            json!({"_userSteerInject": true, "llmRound": 0, "roundNum": 9000001}),
+            json!({"llmRound": 0, "roundNum": 2, "toolCallId": "second"}),
+            json!({
+                "llmRound": 0, "roundNum": 1, "toolCallId": "retry", "assistantContent": "Resuming"
+            }),
+            json!({"assistantContent": "Legacy"}),
+        ];
+        let segments = assemble_archived_rounds_and_tail(&rounds, "", "");
+        assert_eq!(
+            block_ids(&segments),
+            [
+                "tool:first",
+                "tool:second",
+                "text:llm-0:occurrence-1",
+                "tool:retry",
+                "text:legacy-5",
+                "tool:legacy-5",
+            ]
+        );
     }
 
     #[test]

@@ -6,7 +6,6 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-use super::segments::projection_with_stable_segments;
 use super::support::{load, now_ms, prefix_chars};
 use crate::codec::{self, py_eq};
 use crate::error::{fail, internal, OpResult};
@@ -15,6 +14,7 @@ use crate::ops::knowledge::{
     knowledge_document_create, knowledge_document_find_digest, safe_stored_name, validate_document,
 };
 use crate::ops::turns::append_conversation_change;
+use crate::ops::turns::projection_with_stable_segments;
 use crate::params;
 use crate::payload::{integer, required_text, Payload};
 use crate::session::{Session, SqlValue};

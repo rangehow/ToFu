@@ -499,6 +499,44 @@ fn short_sha_hex(sha256_hash: &[u8; 32]) -> String {
     hex12
 }
 
+const RECEIPT_PREFIX: &str = "[ToolReceipt seq=";
+const RECEIPT_HEAD: &str = "\n--- HEAD ---\n";
+const RECEIPT_DIAGNOSTICS: &str = "\n--- DIAGNOSTICS ---\n";
+const RECEIPT_TAIL: &str = "\n--- TAIL ---\n";
+
+fn receipt_footer(seq_no: SeqNo) -> String {
+    format!("\n[EndReceipt: call recall_span(seq_start={seq_no}, seq_end={seq_no}, byte_offset=0) to paginate full output]")
+}
+
+/// Borrow only the evidence admitted to L1. The generated sequence, digest,
+/// diagnostic line numbers and recall instructions are presentation metadata.
+pub(super) fn failure_evidence(seq_no: SeqNo, stub: &str) -> (&str, &str) {
+    let stub = stub.trim();
+    let receipt = stub
+        .strip_prefix(RECEIPT_PREFIX)
+        .and_then(|s| s.strip_suffix(&receipt_footer(seq_no)))
+        .and_then(|s| s.split_once(RECEIPT_HEAD));
+    let Some((_, body)) = receipt else {
+        let anchor = stub.lines().find(|line| is_diagnostic_anchor_line(line));
+        return (anchor.unwrap_or_default().trim(), stub);
+    };
+
+    let (front, tail) = body.rsplit_once(RECEIPT_TAIL).unwrap_or((body, ""));
+    let (head, diagnostics) = front
+        .rsplit_once(RECEIPT_DIAGNOSTICS)
+        .unwrap_or((front, ""));
+    // Start at the first diagnostic. A generic final FAILED line may already
+    // be present in the tail and would mask the cause.
+    let anchor = diagnostics
+        .lines()
+        .filter_map(|line| line.split_once(": ").map(|(_, text)| text))
+        .find(|line| is_diagnostic_anchor_line(line))
+        .unwrap_or_default();
+    // Older receipts may have a head and no tail, including multi-line logs.
+    let end = if tail.trim().is_empty() { head } else { tail };
+    (anchor.trim(), end.trim())
+}
+
 /// Builds the deterministic L1 body for one span. Short bodies pass through
 /// unchanged; large ones keep a head, a tail, and (for failed tools) the
 /// diagnostic window plus a pagination receipt.
@@ -541,18 +579,31 @@ pub fn build_l1_content_stub(
                 };
                 (h, t)
             } else {
-                let head_raw: String = lines
+                // On failure, split overlapping windows at the midpoint so even
+                // a short log with long lines keeps its terminal evidence. The
+                // middle of three lines may hold the result before an exit code.
+                let head_end = if *is_error {
+                    lines.len() / 2
+                } else {
+                    lines.len()
+                }
+                .min(10);
+                let head_raw: String = lines[..head_end]
                     .iter()
-                    .take(10)
                     .map(|l| utf8_prefix_by_bytes(l, 200))
                     .collect::<Vec<_>>()
                     .join("\n");
                 let h = utf8_prefix_by_bytes(&head_raw, 600).to_owned();
-                let tail_start = lines.len().saturating_sub(10).max(10.min(lines.len()));
+                let tail_start = lines.len().saturating_sub(10).max(head_end);
                 let t = if tail_start < lines.len() {
+                    let clip = if *is_error {
+                        utf8_suffix_by_bytes
+                    } else {
+                        utf8_prefix_by_bytes
+                    };
                     let tail_raw: String = lines[tail_start..]
                         .iter()
-                        .map(|l| utf8_prefix_by_bytes(l, 200))
+                        .map(|l| clip(l, 200))
                         .collect::<Vec<_>>()
                         .join("\n");
                     utf8_suffix_by_bytes(&tail_raw, 600).to_owned()
@@ -568,7 +619,7 @@ pub fn build_l1_content_stub(
                 if diag.is_empty() {
                     String::new()
                 } else {
-                    format!("\n--- DIAGNOSTICS ---\n{diag}")
+                    format!("{RECEIPT_DIAGNOSTICS}{diag}")
                 }
             } else {
                 String::new()
@@ -576,13 +627,14 @@ pub fn build_l1_content_stub(
             let tail_section = if tail.is_empty() || tail == head {
                 String::new()
             } else {
-                format!("\n--- TAIL ---\n{tail}")
+                format!("{RECEIPT_TAIL}{tail}")
             };
 
             format!(
-                "[ToolReceipt seq={seq_no} tool={tool_name} status={status} total_bytes={} sha256={}]\n--- HEAD ---\n{head}{diag_section}{tail_section}\n[EndReceipt: call recall_span(seq_start={seq_no}, seq_end={seq_no}, byte_offset=0) to paginate full output]",
+                "{RECEIPT_PREFIX}{seq_no} tool={tool_name} status={status} total_bytes={} sha256={}]{RECEIPT_HEAD}{head}{diag_section}{tail_section}{}",
                 content_text.len(),
-                short_sha_hex(sha256_hash)
+                short_sha_hex(sha256_hash),
+                receipt_footer(seq_no),
             )
         }
     }

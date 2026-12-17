@@ -1059,6 +1059,15 @@ authority; it grants no new budget. terminal_persistence(existing_port_arc)
 binds the exact retained Store without accepting a replacement. release remains
 an explicit execution-owner action after joined pause/terminal handling.
 
+Reading a saved snapshot alone cannot restore its pricing, quota or deadline.
+The one-shot policy load validates the snapshot and runs `Recovery::restore`
+without holding a journal lock. Only a successful return admits `begin`,
+`pending`, `complete` and `reconcile`, including on recovered and transferred
+leases. Returning an error or unwinding poisons that lease. A direct
+`Lease::load` caller still owns restoration before exposing the state to an
+agent. Explicit release or seal of an unused lease excludes a racing load.
+The separate terminal persistence path retains its durable retry semantics.
+
 Borrowed and owned calls share one Arc of token/generation/loading/ready/poison flags. An immutable callback scope is borrowed; no scope strings or history are copied for metadata calls. Durable CAS remains the concurrency authority. One-shot load, stale generation, unknown-delivery poisoning, committed Suspend and frozen terminal retries retain existing semantics. Drop never releases. **Alternatives rejected:** leaked/self-referential journals obscure lifecycle; reattaching tokens can resurrect stale owners; a Python journal duplicates the transition authority. No worker, timer, authority or history cache is added. Verify checkpoint_journal/agent tests, native-store reopen and fault neighbors, MSRV and examples/checkpoint_owned_cost.rs. The benchmark compares metadata-only acquire/load/release over a memory fixture; it excludes storage I/O and cannot certify application latency. FFI/semantic application binding and the production Rust default remain pending.
 
 Local release measurement (2026-10-10, six alternating 10,000-cycle samples)

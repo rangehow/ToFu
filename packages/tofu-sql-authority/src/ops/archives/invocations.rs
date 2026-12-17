@@ -1,27 +1,16 @@
-//! `operations_pkg/_invocations`: immutable child birth evidence in the
-//! task-result authority, with a private port of
-//! `operations_pkg/_worker_jobs::_require_conversation_publication_claim`
-//! (shared owner: worker_jobs).
+//! Immutable child birth evidence in the task-result authority.
 
 use serde_json::{json, Map, Value};
 
 use super::task_result_codec::{encoded_task_result_document, task_result_get};
-use super::worker_process::process_claim_protected;
 use crate::codec::py_eq;
 use crate::error::{fail, internal, OpResult};
 use crate::json::truthy;
-use crate::ops::conversations::support::{load, now_ms, py_int, py_str};
+use crate::ops::conversations::support::{load, now_ms};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
-use crate::session::{Session, SqlValue};
-
-const WORKER_JOB_COLUMNS: &str = "task_id, user_id, tenant_id, task_kind, payload_json, idempotency_key, \
-request_digest, status, priority, available_at_ms, claim_owner, \
-lease_deadline_ms, lease_authority_epoch, fencing_token, attempt_no, heartbeat_at_ms, \
-cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, \
-result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms";
-const WORKER_LEASE_EPOCH_CHARACTERS: usize = 32;
-const WORKER_LEASE_MAX_NOW_MS: i64 = 9223372036854475000;
+use crate::session::Session;
 
 /// Python `mapping.get(key)` on a value that must be a dict (`AttributeError`
 /// otherwise, an internal failure).
@@ -104,79 +93,6 @@ fn worker_root_for_task(session: &Session<'_>, task_id: &str, user_id: Option<i6
     }
 }
 
-/// `_lease_authority(session)`: `(epoch, now)`.
-fn lease_authority(session: &Session<'_>) -> OpResult<(String, i64)> {
-    let snapshot = session.worker_lease_authority()?;
-    let valid = snapshot.epoch.len() == WORKER_LEASE_EPOCH_CHARACTERS
-        && snapshot.epoch.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && 0 < snapshot.lease_now_ms
-        && snapshot.lease_now_ms <= WORKER_LEASE_MAX_NOW_MS
-        && 0 < snapshot.utc_now_ms
-        && snapshot.utc_now_ms <= snapshot.lease_now_ms;
-    if !valid {
-        return fail("database_internal", "Worker lease authority clock is invalid");
-    }
-    Ok((snapshot.epoch, snapshot.lease_now_ms))
-}
-
-/// `_require_conversation_publication_claim(..., terminal=False, drain_entered=False)`.
-fn require_conversation_publication_claim(
-    session: &Session<'_>,
-    attempt_id: &str,
-    task_id: &str,
-    user_id: i64,
-    proof: &Value,
-) -> OpResult<()> {
-    let proof = match proof {
-        Value::Null => None,
-        Value::Object(map) if map.len() == 2 => match (map.get("worker_id"), map.get("fencing_token")) {
-            (Some(Value::String(worker)), Some(Value::Number(number)))
-                if !worker.is_empty() && worker.chars().count() <= 256 =>
-            {
-                let Some(token) = number.as_i64().filter(|token| *token > 0) else {
-                    return fail("database_protocol_error", "Invalid worker publication claim");
-                };
-                Some((worker.clone(), token))
-            }
-            _ => return fail("database_protocol_error", "Invalid worker publication claim"),
-        },
-        _ => return fail("database_protocol_error", "Invalid worker publication claim"),
-    };
-    if task_id != format!("conversation-attempt:{attempt_id}") {
-        if proof.is_some() {
-            return fail("database_conflict", "Attempt has no durable worker binding");
-        }
-        return Ok(());
-    }
-    let Some((worker_id, fence)) = proof else {
-        return fail("database_conflict", "Durable attempt requires a worker claim");
-    };
-    session.lock_key("worker_job", task_id);
-    let row = session.fetch_one_for_update(
-        &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id=? AND user_id=?"),
-        &params![task_id, user_id],
-    )?;
-    let (epoch, now) = lease_authority(session)?;
-    let refused = || fail("database_conflict", "Worker claim cannot publish this attempt");
-    let Some(row) = row else { return refused() };
-    let live = py_str(row.get("status")) == "running"
-        && py_str(row.get("claim_owner")) == worker_id
-        && py_int(row.get("fencing_token"))? == fence
-        && py_str(row.get("lease_authority_epoch")) == epoch
-        && (py_int(row.get("lease_deadline_ms"))? > now || process_claim_protected(&py_str(row.get("claim_owner"))));
-    if !live || *row.get("task_kind") != SqlValue::Text("conversation-attempt".into()) {
-        return refused();
-    }
-    let job_payload = or_empty(&load(row.get("payload_json"))?);
-    if !py_eq(dict_get(&job_payload, "attemptId")?, &Value::String(attempt_id.to_owned())) {
-        return refused();
-    }
-    if py_int(row.get("cancel_requested_at_ms"))? > 0 {
-        return refused();
-    }
-    Ok(())
-}
-
 /// `require_child(session, scope, conversation_id, user_id)`.
 pub fn require_child(session: &Session<'_>, scope: &str, conversation_id: &str, user_id: i64) -> OpResult<Value> {
     let mut payload = Map::new();
@@ -238,7 +154,7 @@ pub fn register_child(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     if root.is_some() || !claim.is_null() {
         let task_id = root.clone().unwrap_or_else(|| parent.clone());
         let attempt_id = task_id.strip_prefix("conversation-attempt:").unwrap_or(&task_id).to_owned();
-        require_conversation_publication_claim(session, &attempt_id, &task_id, user_id, claim)?;
+        Publication::Record.check(session, &attempt_id, &task_id, user_id, claim, AfterCancel::Deny)?;
     }
     session.lock_key("record", &format!("task_results:{child}"));
     let current_child = task_result_get(session, &child)?;

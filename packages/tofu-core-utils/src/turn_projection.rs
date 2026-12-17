@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::turn_steer::{ORIGIN_FORWARDED_FIELDS, VALID_ORIGIN_FIELDS};
 
 use crate::pycompat::{
     canonical_image_ref, identity_text, is_synthetic_inbox_round, legacy_route_snapshot, py_eq,
@@ -130,27 +131,6 @@ const TRANSLATION_FIELDS: &[&str] = &[
     "sendFailure",
     "skippedReason",
 ];
-const ORIGIN_FIELDS: &[&str] = &[
-    "blockId",
-    "initiator",
-    "sourceConversationId",
-    "peerHuman",
-    "brain",
-    "autopilotRunId",
-    "boardTaskId",
-    "scheduledTaskId",
-    "channel",
-    "forwardedFrom",
-];
-const FORWARDED_FROM_FIELDS: &[&str] = &[
-    "conversationId",
-    "turnId",
-    "steerId",
-    "instructionId",
-    "questionId",
-    "question",
-    "excerpt",
-];
 const COMPACTION_FIELDS: &[&str] = &[
     "blockId",
     "archiveId",
@@ -240,7 +220,7 @@ fn legacy_initiator(projection: &Map<String, Value>) -> String {
 }
 
 fn normalize_origin(projection: &Map<String, Value>) -> Option<Value> {
-    let mut origin = copy_named_mapping(projection.get("origin"), ORIGIN_FIELDS);
+    let mut origin = copy_named_mapping(projection.get("origin"), &VALID_ORIGIN_FIELDS);
     let mut brain = copy_named_mapping(origin.get("brain"), BRAIN_FIELDS);
     let legacy_brain = copy_named_mapping(projection.get("_brainEpic"), BRAIN_FIELDS);
     for (k, v) in legacy_brain {
@@ -272,7 +252,7 @@ fn normalize_origin(projection: &Map<String, Value>) -> Option<Value> {
     }
 
     let raw_fwd = origin.shift_remove("forwardedFrom");
-    let forwarded = copy_named_mapping(raw_fwd.as_ref(), FORWARDED_FROM_FIELDS);
+    let forwarded = copy_named_mapping(raw_fwd.as_ref(), &ORIGIN_FORWARDED_FIELDS);
     if forwarded.contains_key("conversationId")
         && forwarded.contains_key("turnId")
         && forwarded
@@ -3205,7 +3185,11 @@ mod tests {
             "_brainEpic": {"epicId": "ep-1", "stage": "build"},
             "origin": {
                 "channel": {"channel": "slack", "thread": "th-9", "eventIds": [101, "102"]},
-                "forwardedFrom": {"conversationId": "c-prev", "turnId": "t-prev"},
+                "forwardedFrom": {
+                    "conversationId": "c-prev", "turnId": "t-prev", "steerId": "s-prev",
+                    "instructionId": "i", "questionId": "q", "question": "Continue?",
+                    "excerpt": "summary", "unknown": "drop"
+                },
             },
             "_fromConv": "c-src",
             "_peerHuman": 1,
@@ -3279,7 +3263,14 @@ mod tests {
         assert_eq!(obj["origin"]["brain"]["epicId"], "ep-1");
         assert_eq!(obj["origin"]["channel"]["channel"], "slack");
         assert_eq!(obj["origin"]["channel"]["eventIds"], json!(["101", "102"]));
-        assert_eq!(obj["origin"]["forwardedFrom"]["turnId"], "t-prev");
+        assert_eq!(
+            obj["origin"]["forwardedFrom"],
+            json!({
+                "conversationId": "c-prev", "turnId": "t-prev", "steerId": "s-prev",
+                "instructionId": "i", "questionId": "q", "question": "Continue?",
+                "excerpt": "summary"
+            })
+        );
         assert_eq!(obj["origin"]["sourceConversationId"], "c-src");
         assert_eq!(obj["origin"]["peerHuman"], true);
         assert_eq!(obj["origin"]["autopilotRunId"], "run-7");

@@ -208,6 +208,19 @@ conversation identity. Streams subscribe before their first replay. An unchanged
 watch cursor needs no replay query: quiet stream heartbeats report the last
 delivered cursor, while reconnect and invalidation resume canonical replay.
 
+The [domain broker](../../packages/tofu-conversation-sync/src/broker_state.rs)
+deduplicates lineage-free `c1` hints within each owner and conversation.
+After a restore, a new change can reuse a sequence at or below the old high
+water mark. Explicit invalidation therefore clears that mark for each named
+scope, or for all scopes on a watch gap or epoch change. This also covers
+overlapping stream generations. An ordinary wake without a sequence leaves
+the mark intact. Subscription ownership and the durable `c2` replay cursor
+remain independent of this hint state.
+
+The [HTTP SSE broker](../../packages/tofu-front-rs/host/src/conversation_sse.rs)
+routes commit-watch invalidations directly to live subscriptions and uses
+unsequenced wakes for local mutation notifications.
+
 The offline specification the owning crate's test suite
 opens and closes a client read stream before a benign local fixture tool runs,
 then reconnects with `Last-Event-ID` after settlement. Applying retained patches

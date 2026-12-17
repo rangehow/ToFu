@@ -247,7 +247,7 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
     select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
-    restartRuntime: () => { if (typeof restartServer === 'function') restartServer(); },
+    restartRuntime: () => { runtimeScope.restartServer?.(); },
     isCoordinatorConversation: () => {
       const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
       const id = conv?.id || '';
@@ -1012,15 +1012,12 @@ let _flowMenuRenderGeneration = 0;
 function openOrchestrationFromAgentMode() {
   _closeAgentModeMenu();
   if (typeof closeMobileSheet === 'function') closeMobileSheet();
-  /* The Studio stylesheet lives in the lazy features/orchestration chunk.
-   * Only the feature-bridge stub on runtimeScope loads that chunk; calling
-   * the lexical openOrchestration directly mounts the shell unstyled. */
-  const lexical = typeof openOrchestration === 'function' ? openOrchestration : null;
-  const routed = (typeof runtimeScope !== 'undefined'
-      && typeof runtimeScope.openOrchestration === 'function'
-      && runtimeScope.openOrchestration !== lexical)
+  /* The Studio stylesheet lives in the lazy features/orchestration chunk;
+   * route through the feature-bridge stub on runtimeScope so it loads styled. */
+  const routed = typeof runtimeScope !== 'undefined'
+    && typeof runtimeScope.openOrchestration === 'function'
     ? runtimeScope.openOrchestration
-    : lexical;
+    : null;
   if (!routed) return false;
   routed();
   return true;

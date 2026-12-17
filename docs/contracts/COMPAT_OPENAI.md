@@ -39,6 +39,8 @@ Owned by `packages/tofu-front-rs/host/src/routes/compat_llm.rs`, `packages/tofu-
 
 ### Cross-protocol streaming, pre-first-byte failover & Responses SSE
 
+The compatibility handler classifies the route once, validates the owner and chat scope, then parses POST bodies with the appropriate protocol error format. All four blocking inference endpoints try the ranked candidates in the same order. Non-retryable HTTP errors return immediately. Completions must pass the protocol decoder before they mark a candidate healthy. Embeddings retain their JSON response format and separate deadline.
+
 * **Pre-first-byte streaming candidate failover:** `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with `stream: true` probe ranked candidates via `open_streaming_candidate_with_failover` (`packages/tofu-front-rs/host/src/routes/http_client.rs::open_post_stream`) **before** committing HTTP 200 SSE. Any 429/401/402/5xx or connection error records candidate health into `HealthTable` and transparently fails over to the next healthy candidate before writing the first SSE frame.
 * OpenAI ↔ Anthropic streaming translates text deltas, `thinking_delta` ↔ `reasoning_content`, `tool_use` / `input_json_delta` ↔ `tool_calls`, mapped `finish_reason` / `stop_reason`, and token usage.
 * `POST /v1/responses` with `stream: true` emits spec-compliant `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta` / `done`, `response.function_call_arguments.delta` / `done`, `response.output_item.done`, and `response.completed`, persisting completed responses when `store != false`.

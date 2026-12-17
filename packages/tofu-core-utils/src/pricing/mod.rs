@@ -82,10 +82,16 @@ pub fn pricing_tables() -> &'static Value {
 /// Active pricing tables: compiled-in `pricing_tables.json` merged with any
 /// verified cloud catalog overlay installed at runtime.
 pub fn effective_pricing_tables() -> Arc<Value> {
+    pricing_snapshot().0
+}
+
+/// Read both under one lock so a concurrent overlay cannot pair a new table
+/// with the digest of its predecessor.
+pub fn pricing_snapshot() -> (Arc<Value>, [u8; 32]) {
     let guard = pricing_overlay_lock()
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(&guard.tables)
+    (Arc::clone(&guard.tables), guard.digest)
 }
 
 /// SHA-256 fingerprint of the active (built-in + cloud overlay) pricing tables.
@@ -194,8 +200,34 @@ pub fn is_claude_model(model_id: &str) -> bool {
 }
 
 pub fn is_free_tier_model_id(model_id: &str) -> bool {
-    let lower = model_id.trim().to_ascii_lowercase();
-    lower.ends_with("-free") || lower.ends_with(":free")
+    let bytes = model_id.trim().as_bytes();
+    let suffix = &bytes[bytes.len().saturating_sub(b"-free".len())..];
+    suffix.eq_ignore_ascii_case(b"-free") || suffix.eq_ignore_ascii_case(b":free")
+}
+
+/// Exact legacy rows win over provider-stripped aliases. Only paid Qwen
+/// models can fall back to the generic estimate.
+pub fn legacy_pricing_row<T>(model_id: &str, lookup: impl Fn(&str) -> Option<T>) -> Option<T> {
+    if let Some(row) = lookup(model_id) {
+        return Some(row);
+    }
+    let mut bare = model_id;
+    if let Some((_, suffix)) = model_id.split_once('/') {
+        if let Some(row) = lookup(suffix) {
+            return Some(row);
+        }
+        bare = suffix;
+    }
+    if !is_free_tier_model_id(model_id)
+        && bare
+            .as_bytes()
+            .windows(b"qwen".len())
+            .any(|part| part.eq_ignore_ascii_case(b"qwen"))
+    {
+        lookup("_default")
+    } else {
+        None
+    }
 }
 
 fn lookup_table_entry<'a>(
@@ -232,73 +264,42 @@ fn lookup_table_entry<'a>(
 /// pricing tables with case-insensitive matching, ISO/MMDD date folding, and
 /// provider/resource prefix stripping (`openai/`, `anthropic/`, `models/`, etc.).
 pub fn pricing_for_model_owned(model_id: &str) -> Option<Map<String, Value>> {
-    let trimmed = model_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     let guard = pricing_overlay_lock()
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    let table = guard.tables.get("model_pricing")?.as_object()?;
-    if let Some(row) = lookup_table_entry(table, &guard.model_pricing_lower, trimmed) {
-        return Some(row.clone());
-    }
-    if !is_free_tier_model_id(trimmed) {
-        if let Some((_, suffix)) = trimmed.rsplit_once('/') {
-            if !suffix.is_empty() {
-                if let Some(row) = lookup_table_entry(table, &guard.model_pricing_lower, suffix) {
-                    return Some(row.clone());
-                }
-            }
-        }
-    }
-    None
+    model_price(&guard.tables, &guard.model_pricing_lower, model_id).cloned()
 }
 
 pub fn pricing_for_model(model_id: &str) -> Option<&'static Map<String, Value>> {
     static STATIC_LOWER: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     let lower_index = STATIC_LOWER.get_or_init(|| build_lower_index(pricing_tables()));
+    model_price(pricing_tables(), lower_index, model_id)
+}
+
+fn model_price<'a>(
+    tables: &'a Value,
+    lower_index: &BTreeMap<String, String>,
+    model_id: &str,
+) -> Option<&'a Map<String, Value>> {
     let trimmed = model_id.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let table = pricing_tables().get("model_pricing")?.as_object()?;
-    if let Some(row) = lookup_table_entry(table, lower_index, trimmed) {
-        return Some(row);
-    }
-    // Support provider-prefixed model ids such as `anthropic/claude-opus-4.8`
-    // or `deepseek/deepseek-v4.1-flash-1017` without masking free-tier suffixes.
-    if !is_free_tier_model_id(trimmed) {
-        if let Some((_, suffix)) = trimmed.rsplit_once('/') {
-            if !suffix.is_empty() {
-                if let Some(row) = lookup_table_entry(table, lower_index, suffix) {
-                    return Some(row);
-                }
-            }
+    let table = tables.get("model_pricing")?.as_object()?;
+    lookup_table_entry(table, lower_index, trimmed).or_else(|| {
+        let (_, suffix) = trimmed.rsplit_once('/')?;
+        if suffix.is_empty() || is_free_tier_model_id(trimmed) {
+            return None;
         }
-    }
-    None
+        lookup_table_entry(table, lower_index, suffix)
+    })
 }
 
-fn legacy_context_tiers(model_id: &str) -> Vec<Value> {
-    let tables = effective_pricing_tables();
+fn legacy_context_tiers(tables: &Value, model_id: &str) -> Vec<Value> {
     let Some(qwen_table) = tables.get("qwen_pricing_cny").and_then(Value::as_object) else {
         return Vec::new();
     };
-    let lookup_id = model_id
-        .split_once('/')
-        .map_or(model_id, |(_, suffix)| suffix);
-    let row = qwen_table
-        .get(model_id)
-        .and_then(Value::as_object)
-        .or_else(|| qwen_table.get(lookup_id).and_then(Value::as_object))
-        .or_else(|| {
-            if !is_free_tier_model_id(model_id) && lookup_id.to_ascii_lowercase().contains("qwen") {
-                qwen_table.get("_default").and_then(Value::as_object)
-            } else {
-                None
-            }
-        });
+    let row = legacy_pricing_row(model_id, |id| qwen_table.get(id).and_then(Value::as_object));
     let Some(row) = row else {
         return Vec::new();
     };
@@ -351,11 +352,15 @@ fn legacy_context_tiers(model_id: &str) -> Vec<Value> {
     tiers
 }
 
-fn normalize_pricing(model_id: &str, info: Option<&Map<String, Value>>) -> Map<String, Value> {
+fn normalize_pricing(
+    tables: &Value,
+    model_id: &str,
+    info: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
     let mut row = info.cloned().unwrap_or_default();
     let raw_tiers: Vec<Value> = match row.get("contextTiers").and_then(Value::as_array) {
         Some(arr) if !arr.is_empty() => arr.clone(),
-        _ => legacy_context_tiers(model_id),
+        _ => legacy_context_tiers(tables, model_id),
     };
     let row_currency = row
         .get("currency")
@@ -432,113 +437,84 @@ fn normalize_pricing(model_id: &str, info: Option<&Map<String, Value>>) -> Map<S
 }
 
 pub fn build_rate_card() -> Value {
-    let tables = effective_pricing_tables();
-    let model_table = tables.get("model_pricing").and_then(Value::as_object);
-    let qwen_table = tables.get("qwen_pricing_cny").and_then(Value::as_object);
-    let provider_table = tables.get("provider_pricing").and_then(Value::as_object);
+    rate_card_from_tables(&effective_pricing_tables())
+}
 
-    let mut all_ids = BTreeSet::new();
-    if let Some(m) = model_table {
-        for k in m.keys() {
-            all_ids.insert(k.clone());
-        }
+/// Render a whole rate card against one immutable pricing snapshot.
+pub fn rate_card_from_tables(tables: &Value) -> Value {
+    let model_table = tables.get("model_pricing").and_then(Value::as_object);
+    let qwen = tables.get("qwen_pricing_cny").and_then(Value::as_object);
+    let mut ids = BTreeSet::new();
+    if let Some(rows) = model_table {
+        ids.extend(rows.keys());
     }
-    if let Some(q) = qwen_table {
-        for k in q.keys() {
-            if k != "_default" {
-                all_ids.insert(k.clone());
-            }
-        }
+    if let Some(rows) = qwen {
+        ids.extend(rows.keys().filter(|id| *id != "_default"));
     }
 
     let mut models = Map::new();
-    for model_id in all_ids {
-        let base = model_table
-            .and_then(|m| m.get(&model_id))
+    for id in ids {
+        let raw = model_table
+            .and_then(|rows| rows.get(id))
             .and_then(Value::as_object);
-        let row = normalize_pricing(&model_id, base);
-        let name = row
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(&model_id)
-            .to_owned();
-        if let Some(tiers) = row.get("contextTiers").and_then(Value::as_array) {
-            if !tiers.is_empty() {
-                models.insert(
-                    model_id,
-                    json!({
-                        "name": name,
-                        "kind": "tiered",
-                        "contextTiers": tiers,
-                    }),
-                );
+        let row = normalize_pricing(tables, id, raw);
+        let name = row.get("name").and_then(Value::as_str).unwrap_or(id);
+        models.insert(id.clone(), rate_card_entry(&row, Some(name)));
+    }
+
+    let mut providers = Map::new();
+    if let Some(provider_table) = tables.get("provider_pricing").and_then(Value::as_object) {
+        for (provider, rows) in provider_table {
+            let Some(rows) = rows.as_object() else {
                 continue;
+            };
+            let mut entries = Map::new();
+            let mut ids: Vec<_> = rows.keys().collect();
+            ids.sort();
+            for id in ids {
+                let row = normalize_pricing(tables, id, rows[id].as_object());
+                entries.insert(id.clone(), rate_card_entry(&row, None));
             }
+            providers.insert(provider.clone(), Value::Object(entries));
         }
+    }
+    json!({"models": models, "providers": providers})
+}
+
+fn rate_card_entry(row: &Map<String, Value>, name: Option<&str>) -> Value {
+    let mut entry = Map::new();
+    if let Some(name) = name {
+        entry.insert("name".into(), json!(name));
+    }
+    if let Some(tiers) = row
+        .get("contextTiers")
+        .and_then(Value::as_array)
+        .filter(|t| !t.is_empty())
+    {
+        entry.insert("kind".into(), json!("tiered"));
+        entry.insert("contextTiers".into(), json!(tiers));
+    } else {
         let currency = row
             .get("currency")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("USD")
             .to_ascii_uppercase();
-        models.insert(
-            model_id,
-            json!({
-                "name": name,
-                "kind": "flat",
-                "currency": currency,
-                "input": row.get("input").and_then(Value::as_f64).unwrap_or(0.0),
-                "output": row.get("output").and_then(Value::as_f64).unwrap_or(0.0),
-                "cacheWriteMul": row.get("cacheWriteMul").and_then(Value::as_f64).unwrap_or(1.25),
-                "cacheReadMul": row.get("cacheReadMul").and_then(Value::as_f64).unwrap_or(0.10),
-            }),
-        );
-    }
-
-    let mut providers = Map::new();
-    if let Some(pt) = provider_table {
-        for (pid, rows_val) in pt {
-            let Some(rows_map) = rows_val.as_object() else {
-                continue;
-            };
-            let mut pout = Map::new();
-            let mut sorted_mids: Vec<&String> = rows_map.keys().collect();
-            sorted_mids.sort();
-            for mid in sorted_mids {
-                let raw = rows_map.get(mid).and_then(Value::as_object);
-                let row = normalize_pricing(mid, raw);
-                if let Some(tiers) = row.get("contextTiers").and_then(Value::as_array) {
-                    if !tiers.is_empty() {
-                        pout.insert(
-                            mid.clone(),
-                            json!({"kind": "tiered", "contextTiers": tiers}),
-                        );
-                        continue;
-                    }
-                }
-                let currency = row
-                    .get("currency")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("USD")
-                    .to_ascii_uppercase();
-                pout.insert(
-                    mid.clone(),
-                    json!({
-                        "kind": "flat",
-                        "currency": currency,
-                        "input": row.get("input").and_then(Value::as_f64).unwrap_or(0.0),
-                        "output": row.get("output").and_then(Value::as_f64).unwrap_or(0.0),
-                        "cacheWriteMul": row.get("cacheWriteMul").and_then(Value::as_f64).unwrap_or(1.25),
-                        "cacheReadMul": row.get("cacheReadMul").and_then(Value::as_f64).unwrap_or(0.10),
-                    }),
-                );
-            }
-            providers.insert(pid.clone(), Value::Object(pout));
+        entry.insert("kind".into(), json!("flat"));
+        entry.insert("currency".into(), Value::String(currency));
+        for (key, default) in [
+            ("input", 0.0),
+            ("output", 0.0),
+            ("cacheWriteMul", 1.25),
+            ("cacheReadMul", 0.10),
+        ] {
+            entry.insert(
+                key.into(),
+                json!(row.get(key).and_then(Value::as_f64).unwrap_or(default)),
+            );
         }
     }
-
-    json!({"models": models, "providers": providers})
+    Value::Object(entry)
 }
 
 fn peak_multiplier(info: &Map<String, Value>, at: f64) -> f64 {
@@ -592,7 +568,10 @@ pub fn lookup_pricing(
 ) -> Option<Map<String, Value>> {
     let mut info: Option<Map<String, Value>> = None;
     let mut source = "";
-    let tables = effective_pricing_tables();
+    let guard = pricing_overlay_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let tables = &*guard.tables;
     if let Some(pid) = provider_id.filter(|s| !s.is_empty()) {
         if let Some(row) = tables
             .get("provider_pricing")
@@ -607,8 +586,8 @@ pub fn lookup_pricing(
         }
     }
     if info.is_none() {
-        if let Some(row) = pricing_for_model_owned(model_id) {
-            info = Some(row);
+        if let Some(row) = model_price(tables, &guard.model_pricing_lower, model_id) {
+            info = Some(row.clone());
             source = "model_table";
         }
     }
@@ -622,7 +601,7 @@ pub fn lookup_pricing(
         info = Some(free_row);
         source = "free_tier";
     }
-    if info.is_none() && !legacy_context_tiers(model_id).is_empty() {
+    if info.is_none() && !legacy_context_tiers(tables, model_id).is_empty() {
         info = Some(Map::new());
         let in_qwen = tables
             .get("qwen_pricing_cny")
@@ -634,8 +613,8 @@ pub fn lookup_pricing(
             "qwen_default_estimate"
         };
     }
-    let mut resolved = normalize_pricing(model_id, info.as_ref());
-    info.as_ref()?;
+    let mut resolved = normalize_pricing(tables, model_id, Some(info.as_ref()?));
+    drop(guard);
     if let Some(tiers) = resolved.get("contextTiers").and_then(Value::as_array) {
         if !tiers.is_empty() {
             let prompt = prompt_tokens.max(0);
@@ -960,12 +939,15 @@ mod tests {
         }
 
         // Hot-swap cloud overlay installs new pricing row without restart and updates digest.
+        let (before_tables, snapshot_digest) = pricing_snapshot();
+        let before_card = build_rate_card();
         let before_digest = effective_pricing_tables_digest();
         assert!(pricing_for_model_owned("gpt-99-cloud-test").is_none());
         install_pricing_overlay(
             "2026.12.15.test",
             &json!({
                 "model_pricing": {
+                    "proxy/qwen-test-free": {"input": 0.0, "output": 0.0},
                     "gpt-99-cloud-test": {
                         "name": "GPT-99 Cloud Test",
                         "input": 3.0,
@@ -984,7 +966,13 @@ mod tests {
         let cloud_row =
             pricing_for_model_owned("openai/gpt-99-cloud-test").expect("cloud pricing row");
         assert_eq!(cloud_row["input"], json!(3.0));
+        assert_eq!(before_digest, snapshot_digest);
+        assert_eq!(rate_card_from_tables(&before_tables), before_card);
+        let card = build_rate_card();
+        assert_eq!(card["models"]["gpt-99-cloud-test"]["input"], 3.0);
+        assert_eq!(card["models"]["proxy/qwen-test-free"]["kind"], "flat");
         clear_pricing_overlay();
+        assert_eq!(build_rate_card(), before_card);
         assert!(pricing_for_model_owned("gpt-99-cloud-test").is_none());
         assert_eq!(effective_pricing_tables_digest(), before_digest);
     }

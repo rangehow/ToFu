@@ -23,11 +23,11 @@ with four layers: system prompt, append-only archive (eras/episodes), an
 anchored rule board, and the live stream (L1 skeletons plus the L0 verbatim
 tail). The pure foundation now lives in
 `packages/tofu-compaction/src/context_ledger/{span_ledger,l1_skeleton,reconcile_watermarks,context_compiler}.rs`;
-`packages/tofu-core-rs/src/engine/seal_codec.rs` owns archive prompt assembly,
-strict validation and deterministic fallback. The L1 dehydrator keeps UTF-8
-boundaries, legal JSON arguments, diagnostic windows and the exact
-Anthropic/Gemini reasoning signatures; the write-time reconciler freezes
-tombstones once and caps the compiled view at four cache breakpoints.
+`packages/tofu-core-rs/src/engine/seal_codec.rs` owns archive prompt assembly
+and strict validation. The L1 dehydrator keeps UTF-8 boundaries, legal JSON
+arguments, diagnostic windows and the exact Anthropic/Gemini reasoning
+signatures. The write-time reconciler freezes tombstones once and caps the
+compiled view at four cache breakpoints.
 
 **Status (2026-12-04):** the unified ledger is now the authoritative context
 path for the native engine and the SQL/native authorities.
@@ -279,6 +279,28 @@ compiled view).
 - `session.rs` invokes `ToolPort::on_context_compacted()` on every compaction event (pre-round budget enforcement, overflow healing, and synchronous ledger fallback), advancing `ProductionToolPort`'s `compaction_epoch` so subsequent `read_file` calls deliver fresh content rather than referencing compacted calls.
 
 **Alternatives rejected:** Matching historical tool calls by heuristic text scanning or time-based dedup TTLs (non-deterministic and violates AGENTS.md Principle 5).
+
+#### Failed tool evidence in deterministic episode seals
+
+A prefix of a long tool receipt mostly identifies the invocation. Including
+its sequence in the deduplication key lets retries consume every open thread,
+while clipping plain results before comparison can hide conflicting outcomes.
+
+Both the emergency seal and a failed asynchronous summary use
+[the same synthesizer](../packages/tofu-compaction/src/context_ledger/fallback_seal.rs).
+The L1 writer keeps failed logs' terminal
+line suffixes within the existing per-line and per-window byte limits. When
+the two line windows overlap, it divides the lines between them. The reader
+also accepts earlier receipts without a tail. It uses only stored L1 evidence,
+so the seal never expands an omitted range from the raw log.
+
+The first matching diagnostic and the conclusion share the existing 220-byte
+UTF-8 excerpt. Each of the eight available open threads keeps the first
+sequence that reported its evidence. Equality compares the tool name,
+diagnostic and conclusion before clipping, preserving case-sensitive identifiers
+and excluding generated receipt metadata. The sequence remains available for
+explicit recall. See `fallback_seal_*` and the emergency archive snapshot test in
+[context_ledger_behavior.rs](../packages/tofu-compaction/tests/context_ledger_behavior.rs).
 
 #### Structured closed-taxonomy receipts, continuity deduplication & single-authority presentation (2026-12-16)
 

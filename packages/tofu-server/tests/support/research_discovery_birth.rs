@@ -2,6 +2,7 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
+use tofu_research::research::survey::MAP_BATCH_MAX_ITEMS;
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const SEEDS: [&str; 3] = ["2210.00001", "2210.00002", "2210.00003"];
@@ -529,7 +530,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                         .unwrap();
                 }
                 let map = if reduce {
-                    json!({"summary":"s".repeat(1600),"support":"p".repeat(1600),"counterevidence":"c".repeat(1600),"method_matrix":[{"paper":mock_seeds[(call_index - 2)*25],"method":"toy"}]})
+                    json!({"summary":"s".repeat(1600),"support":"p".repeat(1600),"counterevidence":"c".repeat(1600),"method_matrix":[{"paper":mock_seeds[(call_index - 2)*MAP_BATCH_MAX_ITEMS],"method":"toy"}]})
                 } else {
                     json!({"summary":"Compared saved methods","support":"Three sources",
                         "counterevidence":"Limited coverage","method_matrix":[{"paper":SEEDS[0],"method":"toy"}]})
@@ -553,7 +554,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                     json!({"summary":"Combined methods","support":"Grouped support","counterevidence":"Grouped contrary evidence"})
                 } else if second_map {
                     json!({"summary":"Compared the final saved method","support":"Last source",
-                        "counterevidence":"Single-source batch","method_matrix":[{"paper":mock_seeds[25],"method":"toy"}]})
+                        "counterevidence":"Single-source batch","method_matrix":[{"paper":mock_seeds[MAP_BATCH_MAX_ITEMS],"method":"toy"}]})
                 } else {
                     json!({"survey_md":"The reviewed snapshots compared toy methods.",
                         "gap_map":{"open_gaps":[{"gap":"Unmeasured synthetic fixture result"}]}})
@@ -769,7 +770,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         assert_eq!(request["stream_options"]["include_usage"], true);
         let sent = request["messages"][1]["content"].as_str().unwrap();
         let prompt: Value = serde_json::from_str(sent).unwrap();
-        let first_batch = seeds.len().min(25);
+        let first_batch = seeds.len().min(MAP_BATCH_MAX_ITEMS);
         assert_eq!(prompt["cards"].as_array().unwrap().len(), first_batch);
         assert_eq!(prompt["cards"][0]["quote"], text.replacen("Toy", "Two", 1));
         assert_eq!(prompt["cards"][0]["entailment"], "unverified");
@@ -967,7 +968,8 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                     .collect::<Vec<_>>();
                 assert_eq!(
                     ids,
-                    seeds[(ordinal - 1) * 25..(ordinal * 25).min(seeds.len())]
+                    seeds[(ordinal - 1) * MAP_BATCH_MAX_ITEMS
+                        ..(ordinal * MAP_BATCH_MAX_ITEMS).min(seeds.len())]
                 );
                 release_followup.send(()).unwrap();
                 wait_survey_fixture_job(
@@ -1083,7 +1085,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             if second_map {
                 let cards = prompt["cards"].as_array().unwrap();
                 assert_eq!(cards.len(), 1);
-                assert_eq!(cards[0]["arxiv_id"], seeds[25]);
+                assert_eq!(cards[0]["arxiv_id"], seeds[MAP_BATCH_MAX_ITEMS]);
                 assert_eq!(cards[0]["entailment"], "unverified");
             } else {
                 assert_eq!(prompt["summaries"][0]["paper_ids"], json!(SEEDS));
@@ -1180,17 +1182,21 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let actual = journal_rows();
             if settled {
                 if second_map {
-                    assert_eq!(followup["intent"]["paper_ids"], json!([seeds[25]]));
+                    assert_eq!(
+                        followup["intent"]["paper_ids"],
+                        json!([seeds[MAP_BATCH_MAX_ITEMS]])
+                    );
                     assert_eq!(
                         followup["settlement"]["response"]["map_summary"]["summary"]["paper_ids"],
-                        json!([seeds[25]])
+                        json!([seeds[MAP_BATCH_MAX_ITEMS]])
                     );
                     assert!(current_checkpoint["survey_synthesis_v1"].is_null());
                 } else {
                     let result = &followup["settlement"]["response"]["synthesis"];
-                    assert_eq!(
-                        result["survey_md"],
-                        "The reviewed snapshots compared toy methods."
+                    assert_survey_markdown(
+                        result,
+                        "The reviewed snapshots compared toy methods.",
+                        &seeds,
                     );
                     assert_eq!(result["gap_evidence_verified"], false);
                     assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
@@ -1346,7 +1352,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
             let summaries = payload["summaries"].as_array().unwrap();
             assert_eq!(summaries.len(), 2);
-            let split = if reduce { 100 } else { 25 };
+            let split = if reduce { 100 } else { MAP_BATCH_MAX_ITEMS };
             assert_eq!(summaries[0]["paper_ids"], json!(seeds[..split]));
             assert_eq!(summaries[1]["paper_ids"], json!(seeds[split..]));
             let methods = payload["method_matrix"].as_array().unwrap();
@@ -1357,7 +1363,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 if reduce {
                     seeds[150].as_str()
                 } else {
-                    seeds[25].as_str()
+                    seeds[MAP_BATCH_MAX_ITEMS].as_str()
                 }
             );
             let reserved = journal_rows();
@@ -1416,10 +1422,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let actual = journal_rows();
             if settled {
                 let result = &synthesis["settlement"]["response"]["synthesis"];
-                assert_eq!(
-                    result["survey_md"],
-                    "The complete frozen corpus was surveyed."
-                );
+                assert_survey_markdown(result, "The complete frozen corpus was surveyed.", &seeds);
                 assert_eq!(result["gap_evidence_verified"], false);
                 assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
                 assert_public_survey_evidence(&server, task, result);
@@ -1503,6 +1506,24 @@ fn wait_survey_fixture_job(
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn assert_survey_markdown(result: &Value, summary: &str, papers: &[String]) {
+    let mut expected = format!(
+        "{summary}\n\n### Peer comparisons (— means unknown from excerpts)\n\n\
+        | Paper | Method | Mechanism | Assumptions | Tasks and baselines | Budget | Failure regime |\n\
+        |---|---|---|---|---|---|---|\n"
+    );
+    // The mock map reports a method only for the first paper of each batch.
+    for batch in papers.chunks(MAP_BATCH_MAX_ITEMS) {
+        for (index, paper) in batch.iter().enumerate() {
+            let method = if index == 0 { "toy" } else { "—" };
+            expected.push_str(&format!(
+                "| arXiv:{paper} | {method} | — | — | — | — | — |\n"
+            ));
+        }
+    }
+    assert_eq!(result["survey_md"], expected);
 }
 
 fn assert_bound_evidence(result: &Value, quote: &str) {

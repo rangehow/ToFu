@@ -3,11 +3,13 @@
 //!    when `pdflatex` is present): verifies `paper_frame -> paper_figure (200-DPI PNG vision)
 //!    -> paper_table (200-DPI PNG vision) -> paper_algorithm -> paper_compile (multi-pass
 //!    pdflatex + bibtex + pages_sheet.jpg vision) -> paper_audit`.
-//! 2. `live_deepseek_v41_flash_paper_studio_ccfa_e2e` (`#[ignore]`, opt-in live test):
-//!    runs a REAL end-to-end interactive CCF-A paper authoring session on OpenCode Go's
-//!    `deepseek-v4.1-flash` using ToFu's production `ResilientStreamingProvider` +
+//! 2. `live_paper_studio_ccfa_e2e` (`#[ignore]`, opt-in live test):
+//!    uses the owner's network policy and the requested provider and model with
+//!    ToFu's production `ResilientStreamingProvider` +
 //!    `ProductionToolPort` with vision PNG attachment and the exact baseline `experiment_results.md`
 //!    + `refs.bib` benchmark.
+//! 3. The separate OpenCode ACP smoke requests a text-only opening for a
+//!    constructed example in a fresh workspace, then renders it with ToFu.
 
 #![cfg(unix)]
 
@@ -22,7 +24,7 @@ use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::ports::{ProviderRequest, ToolPort};
 use tofu_core_rs::engine::provider_routing::{RouteLookup, StorageProviderResolver};
 use tofu_core_rs::engine::provider_wire::{
-    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+    OwnerProviderNetwork, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use tofu_core_rs::engine::tools::surface;
 use tofu_core_rs::engine::tools::ProductionToolPort;
@@ -272,12 +274,111 @@ fn paper_studio_compile_and_vision_staging_local_smoke() {
 }
 
 #[test]
-#[ignore = "Live network test hitting OpenCode Go deepseek-v4.1-flash; run explicitly with TOFU_LIVE_DATA_ROOT"]
-fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
-    let data_root = PathBuf::from(
-        std::env::var("TOFU_LIVE_DATA_ROOT")
-            .unwrap_or_else(|_| "/mnt/rangehow/github-recovery-2026-11/ToFu/data".to_string()),
+#[ignore = "Explicit OpenCode ACP text call with TOFU_LIVE_MODEL=provider/model and local TeX"]
+fn live_opencode_acp_paper_opening() {
+    use tofu_agent_runtime::{
+        acp::{AcpRuntime, OPENCODE_DRIVER},
+        RuntimeBinding, TurnRequest, TurnStatus,
+    };
+    use tofu_research::research::{document, figures, venue};
+    assert!(has_pdflatex(), "local TeX required for this test");
+    let model = std::env::var("TOFU_LIVE_MODEL").expect("specify the OpenCode provider/model");
+    assert!(model
+        .split_once('/')
+        .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty()));
+    let ws = unique_dir("opencode-opening");
+    let workspace = ws.to_string_lossy().into_owned();
+    let mut runtime = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "paper-opening".into(),
+        driver: OPENCODE_DRIVER.into(),
+        environment_id: "local".into(),
+        executable: String::new(),
+        cwd: workspace.clone(),
+        model_provider: "opencode".into(),
+        options: Default::default(),
+    })
+    .unwrap();
+    let session = runtime
+        .open_session("", &workspace, &Default::default())
+        .unwrap();
+    let source = "Constructed example. A gets 2 of 2 and 0 of 8 correct. B gets 0 of 2 and 4 of 8. Averaging test sets equally gives A 50% and B 25%. Pooling examples gives A 20% and B 40%.";
+    let schema = r#"{"title":"","abstract":"","introduction":"","figure1_caption":"","figure1_spec":{"kind":"paradigm_contrast","prior_title":"","prior_steps":[{"title":"","role":"input"},{"title":"","role":"failure"}],"failure_callout":"","ours_title":"","ours_steps":[{"title":"","role":"input"},{"title":"","role":"novel"}],"invariant_callout":""}}"#;
+    let request = TurnRequest {
+        model,
+        text: format!("No tools or file access. Return only one JSON object with plain text, no TeX or markdown. Write an English methods note opening on why rankings reverse, and when to use each average. Use the same short input label on both paths. Include each pair of percentages and its winner on its path. No caption prefix. Use only these observations.\n{source}\nSchema\n{schema}"),
+        workspace,
+        approval_policy: "never".into(),
+        metadata: Default::default(),
+    };
+    let result = runtime.run_turn(&session, &request, &mut |_| {});
+    let _ = runtime.close_session(&session);
+    runtime.close();
+    let result = result.unwrap();
+    assert_eq!(result.status, TurnStatus::Completed);
+    let draft: Value = serde_json::from_str(&result.text).expect("a raw JSON draft");
+    let plain = |key: &str| {
+        let text = draft[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .expect(key);
+        assert!(!text.contains(['\\', '$']), "plain text expected");
+        figures::tex_escape(text)
+    };
+    let spec = draft["figure1_spec"].to_string();
+    assert!(!spec.contains(['\\', '$']));
+    for accuracy in ["50%", "25%", "20%", "40%"] {
+        assert!(spec.contains(accuracy), "opening omitted {accuracy}");
+    }
+    assert!(!draft["figure1_caption"]
+        .as_str()
+        .unwrap()
+        .contains(['\\', '$']));
+    let opening = document::opening_figure(&draft, &json!({"sources_text":source}))
+        .unwrap()
+        .unwrap();
+    let float = figures::wrap_figure_float(
+        "overview.tex",
+        &opening.caption,
+        "fig:overview",
+        opening.wide,
     );
+    let paper = ws.join("paper");
+    fs::create_dir(&paper).unwrap();
+    fs::write(ws.join("draft.json"), result.text).unwrap();
+    fs::write(paper.join("overview.tex"), opening.tex).unwrap();
+    let main = venue::frame_fallback_ccfa_tex(
+        "ACL",
+        &plain("title"),
+        "Constructed example",
+        &plain("abstract"),
+        &format!(
+            "{float}\n\\section{{Introduction}}\n{}",
+            plain("introduction")
+        ),
+        "",
+        &figures::figure_preamble_packages(figures::PalettePreset::Editorial),
+        true,
+    );
+    fs::write(paper.join("main.tex"), main).unwrap();
+    let (output, _) = tofu_core_rs::engine::tools::paper_studio::run_paper_studio_tool(
+        &ws,
+        1,
+        "paper_compile",
+        &json!({"project_dir":"paper","attach_sheet":false}),
+    )
+    .unwrap();
+    let qa: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(qa["ok"], true, "{qa}");
+    assert_eq!(qa["compile_qa"]["overfull_count"], 0, "{qa}");
+    assert!(paper.join("main.pdf").is_file());
+    eprintln!("OpenCode opening compiled in {}", paper.display());
+}
+
+#[test]
+#[ignore = "Live paper authoring with TOFU_LIVE_DATA_ROOT and TOFU_LIVE_MODEL"]
+fn live_paper_studio_ccfa_e2e() {
+    let data_root =
+        PathBuf::from(std::env::var_os("TOFU_LIVE_DATA_ROOT").expect("TOFU_LIVE_DATA_ROOT"));
     let storage_cfg_path = data_root.join("native-storage-connection.json");
     let storage_cfg = tofu_storage_client::read_connection_file(&storage_cfg_path)
         .expect("read native-storage-connection.json");
@@ -288,19 +389,23 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
     } else {
         data_root.clone()
     };
+    let transport = OwnerProviderNetwork::new(owner_id, config_dir.clone())
+        .expect("owner network policy")
+        .transport;
     let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), config_dir);
 
-    let model =
-        std::env::var("TOFU_LIVE_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash-1017".to_string());
+    let model = std::env::var("TOFU_LIVE_MODEL").expect("TOFU_LIVE_MODEL");
+    let provider_id =
+        std::env::var("TOFU_LIVE_PROVIDER").unwrap_or_else(|_| "opencode_go".to_string());
     let mut lookup = RouteLookup::for_model(owner_id, &model);
-    lookup.preferred_provider_id =
-        Some(std::env::var("TOFU_LIVE_PROVIDER").unwrap_or_else(|_| "opencode_go".to_string()));
-    let resolved = resolver
+    lookup.preferred_provider_id = Some(provider_id.clone());
+    let mut resolved = resolver
         .resolve_all(&lookup)
-        .expect("resolve opencode_go route for deepseek-v4.1-flash");
+        .expect("resolve configured provider");
+    resolved.retain(|r| r.provider_id == provider_id);
     assert!(
         !resolved.is_empty(),
-        "no authorized route found for {model}"
+        "no authorized route found for {provider_id}/{model}"
     );
     eprintln!(
         "LIVE ROUTE RESOLVED: provider={} wire_model={} max_out={:?}",
@@ -309,7 +414,7 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
 
     let out_ws = std::env::var("TOFU_LIVE_OUT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| unique_dir("ds-live-v2"));
+        .unwrap_or_else(|_| unique_dir("paper-studio-live"));
     fs::create_dir_all(&out_ws).unwrap();
     fs::write(
         out_ws.join("experiment_results.md"),
@@ -340,16 +445,11 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
 
     let targets: Vec<WireEndpointTarget> = resolved
         .into_iter()
-        .map(|r| {
-            let mut t = WireEndpointTarget::from_resolved(r, 16_384);
-            t.max_tokens = 16_384;
-            t
-        })
+        .map(|r| WireEndpointTarget::from_resolved(r, 16_384))
         .collect();
     let mut routes = HashMap::new();
     routes.insert(model.clone(), targets);
 
-    let transport = HttpStreamingTransport::new().expect("TLS transport");
     let provider = ResilientStreamingProvider {
         routes,
         transport,
@@ -382,10 +482,10 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
         2. Create at least 4 pure-vector figures via `paper_figure`:\n\
            - `paper/figures/fig_overview.tex` (`composite` or `paradigm_contrast`, label `fig:overview`)\n\
            - `paper/figures/fig_arch.tex` (`architecture_flow` or `staged_pipeline`, label `fig:arch`)\n\
-           - `paper/figures/fig_scaling.tex` (`line` chart of 8K–128K Context-Length Scaling from `experiment_results.md` with CI error bars + Full-KV reference line, label `fig:scaling`)\n\
+           - `paper/figures/fig_scaling.tex` (`line` chart of 8K–128K Context-Length Scaling from `experiment_results.md` with the reported spread, only for arms actually present in the scaling series, label `fig:scaling`)\n\
            - `paper/figures/fig_ablation.tex` (`bar` chart of 32K vs 128K Component Ablation with error bars, label `fig:ablation`)\n\
         3. Create the main `booktabs` comparison table (`paper/tables/tab_main.tex`, label `tab:main`) via `paper_table` with `is_oracle: true` on Full-KV, `is_ours: true` on SpecFold, `±` std, and deltas, PLUS `paper_algorithm` (`alg:specfold`) AND a Key Insight `takeaway_box`.\n\
-        4. Write substantive, deeply analytical CCF-A sections (`method.tex` with numbered equations & Theorem 1, `experiments.tex`, `introduction.tex`, `related_work.tex`, `limitations.tex`, `conclusion.tex`, `abstract.tex`) referencing EVERY figure, table, and algorithm, with ZERO invented numbers and ZERO AI-slop.\n\
+        4. Label the data as a synthetic test fixture, preserve uncertainty labels exactly as supplied, and state evidence gaps. Write sections (`method.tex` with numbered equations and only provable claims, `experiments.tex`, `introduction.tex`, `related_work.tex`, `limitations.tex`, `conclusion.tex`, `abstract.tex`) referencing EVERY figure, table, and algorithm, with ZERO invented numbers and ZERO AI-slop.\n\
         5. Compile with `paper_compile`, visually inspect the attached contact sheet, run `paper_audit` with `source_files: [\"experiment_results.md\"]`, and fix any errors before finishing!";
 
     let mut messages = vec![
@@ -405,7 +505,7 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
                 text,
                 reasoning_blocks,
                 tool_calls,
-                usage,
+                usage: _,
                 finish_reason,
             } => {
                 let thinking_len: usize = reasoning_blocks
@@ -414,7 +514,7 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
                     .map(str::len)
                     .sum();
                 eprintln!(
-                    "[Round {round:02}] attempts={attempts} finish={finish_reason} text_len={} thinking_len={thinking_len} tool_calls={} usage={usage}",
+                    "[Round {round:02}] attempts={attempts} finish={finish_reason} text_len={} thinking_len={thinking_len} tool_calls={}",
                     text.len(),
                     tool_calls.len()
                 );
@@ -427,6 +527,10 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
                     break;
                 }
                 for tc in &tool_calls {
+                    assert!(
+                        tool_names.contains(&tc.name.as_str()),
+                        "unexpected live tool"
+                    );
                     eprintln!("   -> TOOL: {} (args {}B)", tc.name, tc.arguments.len());
                     tool_calls_log.push(tc.name.clone());
                     let (out_str, is_err) = match port.run_in_round(tc, round as u32, &cancel) {
@@ -469,7 +573,15 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
                     messages.push(img_msg);
                 }
             }
-            other => panic!("provider failed on round {round}: {other:?}"),
+            ProviderOutcome::HttpError { status, detail, .. } => {
+                let region =
+                    tofu_core_rs::engine::provider_wire::is_region_restriction(status, &detail);
+                let kind = if region { "RegionError" } else { "HTTP error" };
+                panic!(
+                    "{provider_id}/{model} round {round}, attempts={attempts}: {kind} ({status})"
+                );
+            }
+            _ => panic!("incomplete provider response on round {round} for {provider_id}/{model}"),
         }
     }
 
@@ -481,11 +593,11 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
         final_text.len()
     );
 
-    // Independent verification of DeepSeek V4.1 Flash's output!
+    // Recompile from source and check the artifact independently of model claims.
     let pdf_path = out_ws.join("paper/main.pdf");
     assert!(
         pdf_path.is_file(),
-        "DeepSeek V4.1 Flash must produce paper/main.pdf! Workspace contents: {:?}",
+        "{provider_id}/{model} must produce paper/main.pdf! Workspace contents: {:?}",
         list_tree(&out_ws)
     );
     let (compile_out, _) = tofu_core_rs::engine::tools::paper_studio::run_paper_studio_tool(

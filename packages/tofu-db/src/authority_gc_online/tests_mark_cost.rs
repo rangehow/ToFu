@@ -546,7 +546,7 @@ fn located_mark_reads_each_index_once_and_one_candidate_per_block_with_identical
         admitted.is_empty(),
         "a located mark admitted {admitted:?} to the payload cache"
     );
-    let exact_collector = OnlineGarbageCollector::new(test_budget());
+    let exact_collector = OnlineGarbageCollector::new_without_subtree_cache(test_budget());
     let (exact_marks, exact) = mark(&vfs, &database, &exact_collector, &catalog, false);
     report("exact_catalog_path", &exact);
 

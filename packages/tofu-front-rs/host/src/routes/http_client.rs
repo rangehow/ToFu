@@ -591,6 +591,9 @@ pub(crate) async fn request_bytes_validated_redirects_after_initial(
                 !k.eq_ignore_ascii_case("authorization")
                     && !k.eq_ignore_ascii_case("cookie")
                     && !k.eq_ignore_ascii_case("proxy-authorization")
+                    && !k.eq_ignore_ascii_case("x-goog-api-key")
+                    && !k.eq_ignore_ascii_case("x-api-key")
+                    && !k.eq_ignore_ascii_case("chatgpt-account-id")
             });
         }
         if resp.status == 303
@@ -1022,6 +1025,135 @@ mod native_http_client_tests {
         .unwrap_err();
         assert!(!too_many.timed_out);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn validated_redirects_strip_provider_auth_headers_cross_origin() {
+        const ENV_KEY: &str = "TOFU_TEST_REDIRECT_ALLOW_HOSTS_STRIP_HDRS";
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(ENV_KEY);
+            }
+        }
+        std::env::set_var(ENV_KEY, "127.0.0.1");
+        let _guard = EnvGuard;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let seen_cross_headers = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let seen_cross_clone = std::sync::Arc::clone(&seen_cross_headers);
+        let target_server = crate::spawn_task(async move {
+            let (mut socket, _) = target_listener.accept().await.unwrap();
+            let (_line, headers, _body) = read_http_head(&mut socket).await;
+            *seen_cross_clone.lock().unwrap() = headers;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\ncross",
+                )
+                .await
+                .unwrap();
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let seen_same_headers = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let seen_same_clone = std::sync::Arc::clone(&seen_same_headers);
+        let origin_server = crate::spawn_task(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                let seen_same = std::sync::Arc::clone(&seen_same_clone);
+                crate::spawn_task(async move {
+                    let (req_line, headers, _) = read_http_head(&mut socket).await;
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let reply = match path {
+                        "/to-cross" => format!(
+                            "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://{target_addr}/dest\r\nContent-Length: 0\r\n\r\n"
+                        ),
+                        "/to-same" => "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /same-dest\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                        "/same-dest" => {
+                            *seen_same.lock().unwrap() = headers;
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nsame".to_owned()
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let headers = vec![
+            ("Authorization".into(), "Bearer tok".into()),
+            ("Cookie".into(), "sid=1".into()),
+            ("Proxy-Authorization".into(), "Basic abc".into()),
+            ("X-Goog-Api-Key".into(), "goog-secret".into()),
+            ("x-api-key".into(), "ant-secret".into()),
+            ("ChatGPT-Account-Id".into(), "acct-secret".into()),
+            ("X-Safe-Trace".into(), "keep-me".into()),
+        ];
+
+        let cross_resp = request_bytes_validated_redirects_after_initial(
+            "GET",
+            &format!("http://{origin_addr}/to-cross"),
+            &headers,
+            None,
+            5,
+            1024,
+            false,
+            Some(ENV_KEY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_resp.body, b"cross");
+        target_server.await.unwrap();
+        let cross_got = seen_cross_headers.lock().unwrap().clone();
+        for forbidden in [
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-goog-api-key",
+            "x-api-key",
+            "chatgpt-account-id",
+        ] {
+            assert!(
+                !cross_got.contains_key(forbidden),
+                "header {forbidden} must be stripped on cross-origin redirect, got: {cross_got:?}"
+            );
+        }
+        assert_eq!(
+            cross_got.get("x-safe-trace").map(String::as_str),
+            Some("keep-me")
+        );
+
+        let same_resp = request_bytes_validated_redirects_after_initial(
+            "GET",
+            &format!("http://{origin_addr}/to-same"),
+            &headers,
+            None,
+            5,
+            1024,
+            false,
+            Some(ENV_KEY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(same_resp.body, b"same");
+        origin_server.await.unwrap();
+        let same_got = seen_same_headers.lock().unwrap().clone();
+        assert_eq!(
+            same_got.get("x-goog-api-key").map(String::as_str),
+            Some("goog-secret")
+        );
+        assert_eq!(
+            same_got.get("x-api-key").map(String::as_str),
+            Some("ant-secret")
+        );
+        assert_eq!(
+            same_got.get("chatgpt-account-id").map(String::as_str),
+            Some("acct-secret")
+        );
     }
 
     #[tokio::test]

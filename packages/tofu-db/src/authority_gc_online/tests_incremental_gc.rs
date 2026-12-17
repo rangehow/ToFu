@@ -543,7 +543,7 @@ fn local_write_skips_unchanged_merkle_subtrees_and_matches_cold_mark_exactly() {
     // Incremental mark on the warmed collector must skip unchanged subtrees and
     // match a fresh cold collector bit-for-bit!
     let (inc_marks, inc_shape) = collect_marked_ids(&database, &collector);
-    let fresh_cold_collector = OnlineGarbageCollector::new(test_budget());
+    let fresh_cold_collector = OnlineGarbageCollector::new_without_subtree_cache(test_budget());
     let (fresh_cold_marks, fresh_cold_shape) = collect_marked_ids(&database, &fresh_cold_collector);
 
     assert!(
@@ -558,10 +558,10 @@ fn local_write_skips_unchanged_merkle_subtrees_and_matches_cold_mark_exactly() {
         fresh_cold_shape.walked_pages
     );
     assert!(
-        inc_shape.spill_bytes < fresh_cold_shape.spill_bytes,
-        "incremental spill_bytes ({}) must be smaller than cold ({})",
+        inc_shape.spill_bytes < cold_shape_before.spill_bytes,
+        "incremental spill_bytes ({}) must be smaller than cold cache-enabled mark ({})",
         inc_shape.spill_bytes,
-        fresh_cold_shape.spill_bytes
+        cold_shape_before.spill_bytes
     );
     assert_eq!(
         inc_marks, fresh_cold_marks,
@@ -638,7 +638,7 @@ fn benchmark_cold_vs_incremental_mark_and_idle_skip() {
         collect_marked_ids_measuring_build(&vfs, &database, &cold_collector);
 
     // Cross-check exact equality against a fresh cold mark.
-    let verify_cold = OnlineGarbageCollector::new(test_budget());
+    let verify_cold = OnlineGarbageCollector::new_without_subtree_cache(test_budget());
     let (verify_marks, _) = collect_marked_ids(&database, &verify_cold);
     assert_eq!(inc_marks, verify_marks);
     assert!(!cold_marks.is_empty());
@@ -786,7 +786,7 @@ fn consecutive_gc_epochs_both_achieve_subtree_cache_hits_without_alternating_thr
             guard.merge_entity_overlay_fully().unwrap();
         }
         let (inc_marks, inc_shape) = collect_marked_ids(&database, &collector);
-        let cold_verify = OnlineGarbageCollector::new(test_budget());
+        let cold_verify = OnlineGarbageCollector::new_without_subtree_cache(test_budget());
         let (expected_marks, expected_shape) = collect_marked_ids(&database, &cold_verify);
         assert_eq!(
             inc_marks, expected_marks,
@@ -1482,4 +1482,162 @@ fn multi_group_consolidation_packs_multiple_groups_per_epoch_and_preserves_s10_a
     let marks_at_settle = metrics(&collector).marks_built;
     run_epoch(&mut collector, &database);
     assert_eq!(metrics(&collector).marks_built, marks_at_settle);
+}
+
+#[test]
+fn catalog_pressure_drains_across_multiple_deferred_retirement_waves_in_one_epoch() {
+    let (_vfs, database) = authority();
+    let total_segments = crate::payload_segment::MAX_DEFERRED_RETIREMENTS + 16;
+    let mut live_ids = Vec::with_capacity(total_segments);
+    {
+        let mut guard = database.lock().unwrap();
+        for seg in 0..total_segments {
+            let payload = format!("wave-live-seg-{seg:03}-{}", "w".repeat(128)).into_bytes();
+            let id = guard.commit_block_payload_for_test(&payload).unwrap();
+            guard.compact_payload_blocks_for_test(&[id]).unwrap();
+            live_ids.push((id, payload));
+        }
+        assert_eq!(guard.payload_segment_count_for_test(), total_segments);
+    }
+
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    collector.set_catalog_pressure_floor_for_test(4);
+    collector.set_catalog_expedite_floor_for_test(10);
+
+    // One epoch must drain past a single `MAX_DEFERRED_RETIREMENTS` (64) wave
+    // and drop the catalog strictly below the pressure floor (4).
+    run_epoch(&mut collector, &database);
+    let m = metrics(&collector);
+    assert!(
+        m.total_consolidated_victims > crate::payload_segment::MAX_DEFERRED_RETIREMENTS as u64,
+        "expected >{} consolidated victims in one epoch, got {m:?}",
+        crate::payload_segment::MAX_DEFERRED_RETIREMENTS
+    );
+    assert!(
+        m.total_consolidations >= 2,
+        "expected multiple consolidation waves in one epoch, got {m:?}"
+    );
+    let remaining = database.lock().unwrap().payload_segment_count_for_test();
+    assert!(
+        remaining < 4,
+        "expected < 4 segments after multi-wave consolidation, got {remaining}"
+    );
+    let guard = database.lock().unwrap();
+    for (id, payload) in &live_ids {
+        assert_eq!(guard.read_block_for_test(*id).unwrap(), *payload);
+    }
+}
+
+#[test]
+fn subtree_mark_store_persists_across_restart_and_recovers_fail_closed_on_corruption() {
+    let (vfs, database) = authority();
+    {
+        let mut guard = database.lock().unwrap();
+        populate_multilevel_tree(&mut guard, 3_000);
+    }
+
+    // Collector 1 warms and persists `subtree.mark` + `subtree.idx`.
+    let (cold_marks, cold_shape) = {
+        let collector1 = OnlineGarbageCollector::new(test_budget());
+        collect_marked_ids(&database, &collector1)
+    };
+    assert!(cold_shape.walked_pages >= 50);
+
+    let runs_dir = Path::new("/data")
+        .join(WORK_DIRECTORY)
+        .join(SUBTREE_CACHE_DIRECTORY)
+        .join("gc-runs");
+    let mark_path = runs_dir.join(subtree_cache::SUBTREE_SPILL_FILE_NAME);
+    let idx_path = runs_dir.join(subtree_cache::SUBTREE_INDEX_FILE_NAME);
+    assert!(vfs.metadata(&mark_path).is_ok());
+    assert!(vfs.metadata(&idx_path).is_ok());
+
+    // `wipe_work_directories` (called on clean reopen) must preserve the cache.
+    wipe_work_directories(Path::new("/data"), vfs.as_ref());
+    assert!(vfs.metadata(&mark_path).is_ok());
+    assert!(vfs.metadata(&idx_path).is_ok());
+
+    // Collector 2 (fresh instance simulating restart) hits the persisted cache
+    // immediately on epoch 1 with zero walked pages and identical marks.
+    {
+        let collector2 = OnlineGarbageCollector::new(test_budget());
+        let (warm_marks, warm_shape) = collect_marked_ids(&database, &collector2);
+        assert_eq!(warm_marks, cold_marks);
+        assert_eq!(
+            warm_shape.walked_pages, 0,
+            "restarted collector must hit persisted root cache (shape={warm_shape:?})"
+        );
+        assert_eq!(warm_shape.skipped_pages as usize, cold_shape.walked_pages);
+    }
+
+    let flip_byte = |path: &Path, offset: u64| {
+        let mut file = vfs
+            .open(
+                path,
+                OpenRequest {
+                    read: true,
+                    write: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        file.read_exact_at(offset, &mut byte).unwrap();
+        byte[0] ^= 0xff;
+        file.write_all_at(offset, &byte).unwrap();
+        crate::vfs::sync_all_barrier(file.as_mut()).unwrap();
+    };
+    let file_len = |path: &Path| {
+        vfs.open(
+            path,
+            OpenRequest {
+                read: true,
+                ..OpenRequest::default()
+            },
+        )
+        .unwrap()
+        .len()
+        .unwrap()
+    };
+    let cache_root = Path::new("/data")
+        .join(WORK_DIRECTORY)
+        .join(SUBTREE_CACHE_DIRECTORY);
+
+    // Corrupt index header magic, index footer/checksum, and spill record byte:
+    // each case must discard both files fail-closed and rebuild cleanly.
+    let idx_len = file_len(&idx_path);
+    let mark_len = file_len(&mark_path);
+    for (target, offset) in [
+        (idx_path.as_path(), 0_u64),
+        (idx_path.as_path(), idx_len - 1),
+        (idx_path.as_path(), idx_len - 12),
+        (mark_path.as_path(), mark_len - 1),
+        (mark_path.as_path(), 0_u64),
+    ] {
+        flip_byte(target, offset);
+        let reopened = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+        assert_eq!(
+            reopened.entry_count(),
+            0,
+            "corruption at {target:?}@{offset} must discard persisted cache fail-closed"
+        );
+        assert_eq!(reopened.internal_entry_count(), 0);
+        drop(reopened);
+        assert_eq!(
+            vfs.metadata(&idx_path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            vfs.metadata(&mark_path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Rebuild cleanly and verify the rebuilt marks and persisted files.
+        let rebuilt = OnlineGarbageCollector::new(test_budget());
+        let (rebuilt_marks, rebuilt_shape) = collect_marked_ids(&database, &rebuilt);
+        assert_eq!(rebuilt_marks, cold_marks);
+        assert_eq!(rebuilt_shape.walked_pages, cold_shape.walked_pages);
+        assert!(vfs.metadata(&mark_path).is_ok());
+        assert!(vfs.metadata(&idx_path).is_ok());
+    }
 }

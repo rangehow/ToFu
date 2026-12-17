@@ -556,3 +556,43 @@ Each agent received the same user instruction, starter bytes, Node 22.23.5, Linu
 All 299 requests used a common non-streaming chat gateway with SSE conversion for streaming clients, 32,768 output tokens per request and a required `go-plus` billing source. The DeepSeek request pinned `deepseek-v4.1-flash-1017`. The service returned `deepseek-v4.1-flash`, so the exact underlying revision cannot be confirmed. Divide total `usage.opencode.allowance` across all attempts by the number of solves. This measures subscription usage. It does not estimate the invoice.
 
 ToFu's smaller first request did not guarantee lower cost per solve. On DeepSeek the extra misses were a wrong adjacency rule and an inferred parameter order. On Muse the three harnesses tied on task count. One ToFu verification command iterating a billion values took 129.1 of the 179.1 seconds on `sum-of-multiples`. Keep this trial in both the total and the median. The sample size, public exercises, service cache state and concurrent host activity limit generalization.
+
+## 11. Same-base headless optimization comparison on OpenCode Go (2026-12-17)
+
+A shorter static prompt and fewer checkpoint subprocesses could reduce fixed costs but also change how much verification the model performs. Compare the two changes together against their own baseline, alongside the same external releases as Section 10. Use cold starts, include failures and separately report tasks all four solved. Restricting the comparison to common successes would conceal the cost of missed tasks.
+
+Both ToFu minimal release executables came from `d39ddd1da`. The candidate includes the production changes in `f07f060d2` and `1521a36a4`. Subsequent test additions and unrelated integrations were outside the measured executables. The reference arms were pi 1.10.0 and OpenCode 2.5.1.
+
+| Go model | Harness | Aider JS | MBXP JS | HumanEval JS | Total | Timeouts | Total seconds | Median seconds | Go allowance | Allowance / solve |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash low | ToFu baseline | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 359.1 | 21.0 | 0.023705 | 0.002963 |
+| DeepSeek V4.1 Flash low | ToFu candidate | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 360.4 | 21.2 | 0.020068 | 0.002508 |
+| DeepSeek V4.1 Flash low | pi | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 415.9 | 12.7 | 0.031544 | 0.003943 |
+| DeepSeek V4.1 Flash low | OpenCode | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 443.4 | 18.6 | 0.034389 | 0.004299 |
+| Muse Ember 1.1 max | ToFu baseline | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 463.2 | 26.1 | 0.042829 | 0.005354 |
+| Muse Ember 1.1 max | ToFu candidate | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 418.8 | 22.9 | 0.038107 | 0.004763 |
+| Muse Ember 1.1 max | pi | 0/4 | 4/4 | 4/4 | 8/12 | 3 | 981.7 | 20.0 | 0.062720 | 0.007840 |
+| Muse Ember 1.1 max | OpenCode | 0/4 | 4/4 | 4/4 | 8/12 | 0 | 619.0 | 21.7 | 0.060027 | 0.007503 |
+
+Use all 96 single attempts. 568 of 568 requests had Go usage records. All reported costs include metered usage from failed attempts. The same service and model revision caveats as Section 10 apply. The following intersection gives total seconds / total allowance in each cell. It conditions on passing and can favor easy problems.
+
+| Go model | Common solves | ToFu baseline | ToFu candidate | pi | OpenCode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash low | 8 | 138.7 / 0.005281 | 162.9 / 0.006872 | 78.2 / 0.005626 | 136.8 / 0.010925 |
+| Muse Ember 1.1 max | 8 | 182.8 / 0.011566 | 151.9 / 0.011387 | 242.0 / 0.023906 | 144.1 / 0.008272 |
+
+The full-task verdicts tied on both models. On DeepSeek the candidate saved 15.3% of allowance overall and took 0.4% longer. On the eight common successes the request count rose from 34 to 41, elapsed time rose 17.5% and allowance rose 30.1%. All net savings came from the failed tasks. On Muse the candidate used 11.0% less allowance and 9.6% less time overall. Common successes used 1.5% less allowance and 16.9% less time than the baseline. The candidate had the lowest full-set allowance on both models. Pi had the lowest full-set median latency on both. OpenCode had the lowest time and allowance for common Muse successes.
+
+Three Muse pi attempts timed out. Three Muse OpenCode attempts exited 1 on unanswered Web Search confirmations. Its rational-numbers submission passed all 36 code checks. A code-only criterion gives OpenCode 9/12 on Muse, ahead of the other three at 8/12. Keep that distinction visible. On DeepSeek, candidate rational-numbers returned 15.999999999999998 for an exact expectation of 16. The go-counting grader required a neutral territory marker absent from the visible instructions and starter. Keep both misses. Excluding JS 152 leaves 7/11 complete successes for every arm on both models.
+
+### Frozen inputs and controls
+
+Take positions four through seven in the SHA-256 order for each pinned source in Section 10. The sets are `rest-api`, `go-counting`, `rational-numbers`, `beer-song` for Polyglot, 879, 86, 566, 701 for MBJSP and 22, 144, 152, 45 for HumanEval JS. The upstream JS 152 test helper collides with the function under test. Before running any scored attempt, rename only the helper and its references to `judgeEqual` for all four arms. Verify all positive controls and reject all starter files. Regrade the saved submissions independently.
+
+Interleave sources as in Section 10. Index sources, samples and models from zero in the order above. At each position in [0, 1, 3, 2], add source index, sample index and twice the model index, then reduce modulo four to select [candidate, pi, baseline, OpenCode]. Within each source and model every arm occupies each position once and every ordered adjacent pair occurs once. Run two lanes per model by alternating tasks, with all four attempts for one task sequential in its lane. Keep the same user prompt, starter, isolated judge, native surfaces, Go settings and 240-second cold-start limit. No result-dependent retries.
+
+### Controlled local replay
+
+Scripted responses exercise the same read, command, edit and verification sequence without a model. Across three sets of 12 paired runs both versions produced identical pre/post trees and captured two checkpoints. Each of five serialized requests shrank by 278 bytes. A separate syscall trace counted 15 versus 11 checkpoint Git calls and 10 file or directory syncs each. One unrelated Git discovery call per version was excluded.
+
+Single-file alternating runs took 28.4 versus 25.0 seconds in total. With 228 additional engine files the same order took 71.4 versus 88.3 seconds. Synchronized starts on the larger fixture took 64.9 versus 56.9 seconds, with 10.2 versus 9.9 CPU seconds. Storage contention and run order limit wall-time claims. This comparison establishes a reduction in deterministic work, without isolating the effect of each change on live model behavior.

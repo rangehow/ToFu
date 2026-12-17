@@ -1,9 +1,6 @@
-# ToFu Studio — One-Command Commercial & University Lab Deployment
-#
-# Quick start (zero coding):
-#   1. Open http://localhost:15000/admin -> "零代码上线与部署" -> copy .env to deploy/.env
-#   2. Run: docker compose -f deploy/docker-compose.commercial.yml up -d
-#   3. Your HTTPS ToFu Studio + /admin console is live with automatic TLS!
+# Controlled, verification-only deployment. Use a separate private issuer.
+# Set TOFU_LICENSE_PUBLIC_KEYS in deploy/.env before starting this example.
+# This general app proxy is not an isolated member gateway.
 
 services:
   tofu-studio:
@@ -15,7 +12,7 @@ services:
     restart: unless-stopped
     environment:
       PORT: "${PORT:-15000}"
-      TOFU_LICENSE_PUBLIC_KEYS: "${TOFU_LICENSE_PUBLIC_KEYS:-}"
+      TOFU_LICENSE_PUBLIC_KEYS: "${TOFU_LICENSE_PUBLIC_KEYS:?Set trusted issuer public keys before starting the commercial verifier}"
       TOFU_AUTH_MODE: "${TOFU_AUTH_MODE:-multi-user}"
     volumes:
       - tofu_data:/app/data

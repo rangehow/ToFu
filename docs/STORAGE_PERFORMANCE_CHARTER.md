@@ -70,15 +70,44 @@ to the cross-stack test crate.
 cargo test --release --locked --offline -p tofu-engine-e2e --test embedded_kv -- --include-ignored --test-threads=1 --nocapture
 ```
 
-The ordinary parity test uses 128 rows. The manual measurement runs six
-alternating legs on 8,192 rows and prints the native source digest, SQLite
-version, volume and elapsed nanoseconds. Omit the first of eleven read
-windows per leg for warm measurements. Each point window interleaves hits
-and misses over a permutation of 16,384 keys, returning owned bytes on hits.
-The ordered scans visit all 8,192 entries with borrowed keys and values.
-`native.transaction` separately measures 128-row owned pages with conflict
-tracking. Overlay materialization and SQLite WAL checkpointing do different
-work and are timed separately from insert, close, reopen and first read.
+Ordinary tests check read parity on 128 rows, updates and deletions across
+two commits on 256 rows, and warmup exclusion and percentile arithmetic.
+For timings, set `TMPDIR` to a private directory on the volume under test.
+Run all three manual tests above or select one with
+`-- --ignored --exact <test_name> --test-threads=1 --nocapture`.
+
+| Manual test | Rows | Operations after the initial load and reopen |
+|---|---:|---|
+| `measure_embedded_binary_keys` | 8,192 | Mixed hits and misses, ordered scans |
+| `measure_large_embedded_binary_keys` | 65,536 | Same operations after 512 strict insert batches |
+| `measure_mixed_embedded_binary_keys` | 8,192 | Read, update or delete, read again within each transaction, reopen and verify all keys |
+
+Each test alternates engine order across six legs. Every leg starts with
+fresh databases. The header identifies the Tofu-DB source digest, SQLite
+version, volume, workload and row count. Raw timings retain the original
+`engine.metric elapsed ns` form. The fixture buffers them until both
+engines finish each leg to avoid charging terminal I/O to the workload.
+Summary lines give sample count, median and nearest-rank P95 in nanoseconds.
+The final `verified` line requires all six legs to finish every assertion.
+
+* `insert` covers the entire load. `insert_batch` measures each transaction
+  through commit, giving 384 or 3,072 samples. Overlay materialization and
+  SQLite checkpointing do different work. Their separate timers precede
+  close, reopen and the first correct read. `open_to_first` includes both
+  reopen and the first read. `end_to_end` starts before database creation
+  and ends after that read. These intervals overlap. For six-sample
+  lifecycle metrics P95 is the observed maximum.
+* Each read window interleaves hits and misses over a permutation of twice
+  the row count, returning owned bytes on hits. Forward and reverse scans
+  visit every row with borrowed keys and values. `native.transaction`
+  separately measures 128-row owned pages with conflict tracking. The first
+  of eleven windows per leg stays in the raw data but is excluded from the
+  summary. Each of the 60 retained samples measures a complete window.
+* `mixed` visits every existing key once in a deterministic permutation,
+  updating even keys and deleting odd ones. Each `mixed_batch` transaction
+  checks the original and staged values for 128 keys. `mixed_to_verified`
+  also includes normal close, reopen without an explicit pre-close drain,
+  and a read of every affected key against the expected final state.
 
 This is a local single-reader comparison. It excludes the application
 protocol, remote volumes, full-text search, concurrent writers, large

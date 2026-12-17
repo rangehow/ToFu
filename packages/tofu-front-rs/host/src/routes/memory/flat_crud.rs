@@ -2039,19 +2039,10 @@ pub(super) async fn handle_search_memories(
             request_id,
         ));
     }
-    let q = query_param(query, "q")
+    let raw_q = query_param(query, "q")
         .or_else(|| query_param(query, "query"))
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if q.chars().count() > 2_048 {
-        return Some(v4_bad_request(
-            method,
-            "query exceeds 2,048 characters",
-            path,
-            request_id,
-        ));
-    }
+        .unwrap_or_default();
+    let q = tofu_contracts::storage_protocol::normalize_hybrid_index_query(&raw_q).to_owned();
     let scope_raw = query_param(query, "scope").unwrap_or_else(|| "all".to_owned());
     let scope_filter = match scope_raw.trim() {
         "" | "all" => None,
@@ -2620,4 +2611,96 @@ pub(super) async fn handle_promote_memory(
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod search_query_tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::fmt::Write as _;
+    use std::sync::{Arc, Mutex};
+    use tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS;
+
+    struct RecordingStore {
+        calls: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl ApiStoragePort for RecordingStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payload.clone()));
+            Ok(json!({ "mode": "bm25", "count": 0, "hits": [] }))
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Err(RouteStorageError::new(
+                "database_unsupported",
+                "unused in test",
+                false,
+                None,
+                None,
+            ))
+        }
+    }
+
+    fn percent_encode(input: &str) -> String {
+        let mut out = String::with_capacity(input.len() * 3);
+        for byte in input.as_bytes() {
+            let _ = write!(out, "%{byte:02X}");
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn handle_search_memories_clamps_long_utf8_query_and_succeeds() {
+        let store = Arc::new(RecordingStore {
+            calls: Mutex::new(Vec::new()),
+        });
+        let data_dir = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(data_dir.path());
+        let principal = AuthContext {
+            key_id: "k1".to_owned(),
+            name: "test".to_owned(),
+            scopes: BTreeSet::from(["agents:memory".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "acct-7".to_owned(),
+            tenant_id: Some("1".to_owned()),
+        };
+        let raw_query = format!("  {}🦀  ", "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS + 500));
+        let qs = format!("q={}", percent_encode(&raw_query));
+        let response = handle_search_memories(
+            &routes,
+            &Method::GET,
+            "/api/v4/memory/search",
+            Some(&qs),
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-long-query",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let calls = store.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "hybrid_index.search");
+        let forwarded = calls[0].1["query"].as_str().unwrap();
+        assert_eq!(forwarded.chars().count(), HYBRID_INDEX_MAX_QUERY_CHARS);
+        assert_eq!(forwarded, "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+    }
 }

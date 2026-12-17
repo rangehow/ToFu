@@ -270,6 +270,9 @@ pub(crate) mod packed_filter_counters {
 /// and verified, so an unlocated ID is in no catalogued segment.
 #[derive(Default)]
 pub(crate) struct CarriedRecoveryLookup {
+    /// Reused only during this open. The envelope bounds one carried
+    /// payload independently of the number of records in the WAL.
+    hash_input: Vec<u8>,
     locations: BTreeMap<BlockId, (Option<(PayloadSegmentReference, u32)>, bool)>,
     complete: bool,
     /// The persisted recovery witness matched CONTROL's payload manifest:
@@ -285,6 +288,15 @@ pub(crate) struct CarriedRecoveryLookup {
 }
 
 impl CarriedRecoveryLookup {
+    fn carried_id(&mut self, payload: &[u8]) -> BlockId {
+        // A single contiguous hash lets BLAKE3 process independent chunks
+        // together, even though the domain is shorter than one chunk.
+        self.hash_input.clear();
+        self.hash_input.extend_from_slice(BlockId::DOMAIN);
+        self.hash_input.extend_from_slice(payload);
+        BlockId(*blake3::hash(&self.hash_input).as_bytes())
+    }
+
     pub(crate) fn is_witnessed(&self) -> bool {
         self.witnessed
     }
@@ -353,9 +365,11 @@ impl fmt::Debug for BlockId {
 }
 
 impl BlockId {
+    const DOMAIN: &'static [u8] = b"tofu-db:block:v1\0";
+
     pub fn for_payload(payload: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tofu-db:block:v1\0");
+        hasher.update(Self::DOMAIN);
         hasher.update(payload);
         Self(*hasher.finalize().as_bytes())
     }
@@ -735,12 +749,14 @@ impl PendingBlocks {
         self.staged_order.remove(&id);
     }
 
-    fn insert_staged(&mut self, id: BlockId, payload: Arc<Vec<u8>>) -> bool {
-        if self.payloads.contains_key(&id) {
+    fn insert_staged(&mut self, id: BlockId, payload: DeferredBlockInput<'_>) -> bool {
+        // The same carried content may occur in many records. Let the
+        // pending map itself deduplicate before taking ownership of bytes.
+        let std::collections::btree_map::Entry::Vacant(slot) = self.payloads.entry(id) else {
             return false;
-        }
+        };
         self.staged_bytes = self.staged_bytes.saturating_add(payload.len() as u64);
-        self.payloads.insert(id, payload);
+        slot.insert(payload.into_shared());
         self.next_stage_seq = self.next_stage_seq.wrapping_add(1);
         self.staged_order.entry(id).or_insert(self.next_stage_seq);
         true
@@ -768,8 +784,13 @@ enum BackgroundPack {
         ids: BTreeSet<BlockId>,
     },
     Completed {
-        reference: PayloadSegmentReference,
+        segment_id: Uuid,
+        reference: Option<PayloadSegmentReference>,
         packed: BTreeSet<BlockId>,
+        /// Staged blocks skipped because they were already observed in the
+        /// named installed payload segment; confirmed under `&mut Engine`
+        /// (with `note_relink`) before their staged copies are retired.
+        deduplicated: BTreeMap<BlockId, Uuid>,
     },
     Publishing {
         segment_id: Uuid,
@@ -777,20 +798,32 @@ enum BackgroundPack {
     },
 }
 
+/// Completed background pack handed off to the authority for publication.
+pub(crate) struct CompletedBackgroundPack {
+    pub segment_id: Uuid,
+    pub reference: Option<PayloadSegmentReference>,
+    pub packed: BTreeSet<BlockId>,
+    pub deduplicated: BTreeMap<BlockId, Uuid>,
+}
+
 impl BackgroundPack {
-    fn ids(&self) -> Option<&BTreeSet<BlockId>> {
+    fn contains_id(&self, id: &BlockId) -> bool {
         match self {
-            Self::Creating { ids, .. } => Some(ids),
-            Self::Completed { packed, .. } => Some(packed),
-            Self::Publishing { .. } => None,
+            Self::Creating { ids, .. } => ids.contains(id),
+            Self::Completed {
+                packed,
+                deduplicated,
+                ..
+            } => packed.contains(id) || deduplicated.contains_key(id),
+            Self::Publishing { .. } => false,
         }
     }
 
     fn segment_id(&self) -> Uuid {
         match self {
-            Self::Creating { segment_id, .. } => *segment_id,
-            Self::Completed { reference, .. } => reference.segment_id,
-            Self::Publishing { segment_id, .. } => *segment_id,
+            Self::Creating { segment_id, .. }
+            | Self::Completed { segment_id, .. }
+            | Self::Publishing { segment_id, .. } => *segment_id,
         }
     }
 }
@@ -829,6 +862,7 @@ pub(crate) struct BackgroundPackPublication<'a> {
     segment_id: Uuid,
 }
 
+#[cfg(test)]
 type BackgroundPackHandoff<'a> = (
     PayloadSegmentReference,
     BTreeSet<BlockId>,
@@ -2260,7 +2294,7 @@ impl BlockStore {
         Ok(shard)
     }
 
-    fn note_relink(&self, id: BlockId) {
+    pub(crate) fn note_relink(&self, id: BlockId) {
         let mut fence = self
             .relink_fence
             .lock()
@@ -2917,6 +2951,7 @@ impl BlockStore {
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<CarriedRecoveryLookup> {
         let mut lookup = CarriedRecoveryLookup {
+            hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: true,
             witnessed: false,
@@ -3025,6 +3060,7 @@ impl BlockStore {
         ids: BTreeSet<BlockId>,
     ) -> CarriedRecoveryLookup {
         CarriedRecoveryLookup {
+            hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: false,
             witnessed: true,
@@ -3069,7 +3105,7 @@ impl BlockStore {
         payload: &[u8],
         lookup: &mut CarriedRecoveryLookup,
     ) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        let id = lookup.carried_id(payload);
         // This proof is scoped to the exclusive open and to content bytes,
         // including verified historical copies. Check it before consulting
         // history: that lookup can read cold routing pages and source files.
@@ -3216,7 +3252,7 @@ impl BlockStore {
             return Ok(());
         }
         let payload_len = payload.len();
-        if pending.insert_staged(id, payload.into_shared()) {
+        if pending.insert_staged(id, payload) {
             self.sync_pending_count(&pending);
             self.blocks_staged.fetch_add(1, Ordering::Relaxed);
             self.bytes_staged.fetch_add(
@@ -3468,8 +3504,7 @@ impl BlockStore {
                     !background
                         .active
                         .as_ref()
-                        .and_then(BackgroundPack::ids)
-                        .is_some_and(|ids| ids.contains(id))
+                        .is_some_and(|pack| pack.contains_id(id))
                 })
                 .map(|(id, payload)| (*id, Arc::clone(payload)))
                 .collect(),
@@ -3531,7 +3566,7 @@ impl BlockStore {
             .map_err(|_| io::Error::other("pending block set poisoned"))?;
         let mut ids = Vec::new();
         let mut bytes = 0_u64;
-        let mut stopped_on_byte_cap = false;
+        let mut stopped_on_cap = false;
         // The covered rotation generation drains first; within each tier,
         // sort by staging sequence ascending (temporal locality) rather than
         // random cryptographic BlockId order so cold settled turns pack
@@ -3561,9 +3596,6 @@ impl BlockStore {
             .collect();
         live.sort_unstable_by_key(|(seq, id, _)| (*seq, *id));
         for (_, id, len) in draining.into_iter().chain(live) {
-            if ids.len() >= crate::payload_segment::MAX_SEGMENT_BLOCKS {
-                break;
-            }
             if bytes + len > maximum_bytes {
                 if ids.is_empty() {
                     // A lone payload larger than the segment budget cannot
@@ -3573,13 +3605,19 @@ impl BlockStore {
                 // The batch is as full as the byte budget allows: that alone
                 // qualifies it, even below `minimum_bytes` — the minimum only
                 // filters out undersized *tail* batches.
-                stopped_on_byte_cap = true;
+                stopped_on_cap = true;
                 break;
             }
             ids.push(id);
             bytes += len;
+            if ids.len() >= crate::payload_segment::MAX_SEGMENT_BLOCKS {
+                // Reaching the per-segment block-count ceiling also produces a
+                // full segment even when tiny blocks sum below `minimum_bytes`.
+                stopped_on_cap = true;
+                break;
+            }
         }
-        if bytes < minimum_bytes && !stopped_on_byte_cap {
+        if bytes < minimum_bytes && !stopped_on_cap {
             return Ok(None);
         }
         let segment_id = next_id();
@@ -3596,10 +3634,25 @@ impl BlockStore {
     /// whose reservation the checkpoint drain already stole returns
     /// `Stale`: its payloads reached durable storage through the foreground,
     /// so its segment is redundant and must be discarded quietly.
+    #[cfg(test)]
     pub(crate) fn complete_background_pack(
         &self,
         segment_id: Uuid,
         reference: PayloadSegmentReference,
+    ) -> io::Result<BackgroundPackCompletion> {
+        self.complete_background_pack_with_dedup(segment_id, Some(reference), BTreeMap::new())
+    }
+
+    /// Records the durably created segment for foreground publication along
+    /// with staged blocks skipped because they were already verified in an
+    /// installed payload segment (`deduplicated`). When every reserved block
+    /// was already catalogued, `reference` is `None` and no segment file was
+    /// written.
+    pub(crate) fn complete_background_pack_with_dedup(
+        &self,
+        segment_id: Uuid,
+        reference: Option<PayloadSegmentReference>,
+        deduplicated: BTreeMap<BlockId, Uuid>,
     ) -> io::Result<BackgroundPackCompletion> {
         let mut background = self
             .background_pack
@@ -3610,8 +3663,34 @@ impl BlockStore {
                 segment_id: active,
                 ids,
             }) if *active == segment_id => {
-                let packed = ids.clone();
-                background.active = Some(BackgroundPack::Completed { reference, packed });
+                if deduplicated.keys().any(|id| !ids.contains(id)) {
+                    return Err(invalid_data(
+                        "background pack deduplicated block was not reserved",
+                    ));
+                }
+                let packed: BTreeSet<BlockId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !deduplicated.contains_key(id))
+                    .collect();
+                if reference.is_some() == packed.is_empty() {
+                    return Err(invalid_data(
+                        "background pack segment reference disagrees with packed blocks",
+                    ));
+                }
+                if let Some(reference) = reference {
+                    if reference.segment_id != segment_id {
+                        return Err(invalid_data(
+                            "background pack segment reference ID mismatch",
+                        ));
+                    }
+                }
+                background.active = Some(BackgroundPack::Completed {
+                    segment_id,
+                    reference,
+                    packed,
+                    deduplicated,
+                });
                 BackgroundPackCompletion::Published
             }
             _ if background.abandoned == Some(segment_id) => {
@@ -3672,24 +3751,33 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Hands the finished pack to the authority-locked publication path.
-    pub(crate) fn take_completed_background_pack(
+    /// Hands the finished pack (including any skipped catalogued duplicates)
+    /// to the authority-locked publication path.
+    pub(crate) fn take_completed_background_pack_with_dedup(
         &self,
-    ) -> io::Result<Option<BackgroundPackHandoff<'_>>> {
+    ) -> io::Result<Option<(CompletedBackgroundPack, BackgroundPackPublication<'_>)>> {
         let mut background = self
             .background_pack
             .lock()
             .map_err(|_| io::Error::other("background pack state poisoned"))?;
         match background.active.take() {
-            Some(BackgroundPack::Completed { reference, packed }) => {
-                let segment_id = reference.segment_id;
+            Some(BackgroundPack::Completed {
+                segment_id,
+                reference,
+                packed,
+                deduplicated,
+            }) => {
                 background.active = Some(BackgroundPack::Publishing {
                     segment_id,
                     merge_id: None,
                 });
                 Ok(Some((
-                    reference,
-                    packed,
+                    CompletedBackgroundPack {
+                        segment_id,
+                        reference,
+                        packed,
+                        deduplicated,
+                    },
                     BackgroundPackPublication {
                         store: self,
                         segment_id,
@@ -3703,17 +3791,36 @@ impl BlockStore {
         }
     }
 
+    /// Hands the finished pack to the authority-locked publication path.
+    #[cfg(test)]
+    pub(crate) fn take_completed_background_pack(
+        &self,
+    ) -> io::Result<Option<BackgroundPackHandoff<'_>>> {
+        let Some((completed, publication)) = self.take_completed_background_pack_with_dedup()?
+        else {
+            return Ok(None);
+        };
+        match completed.reference {
+            Some(reference) => Ok(Some((reference, completed.packed, publication))),
+            None => Ok(None),
+        }
+    }
+
     /// Reclaims only a completed pack that no publisher has taken. The worker
     /// calls this before releasing its registration on exit. The same handoff
     /// guard excludes concurrent publication; staged/WAL source bytes remain.
     pub(crate) fn discard_completed_background_pack(&self) -> io::Result<Option<u64>> {
-        let Some((reference, _packed, _publication)) = self.take_completed_background_pack()?
+        let Some((completed, _publication)) = self.take_completed_background_pack_with_dedup()?
         else {
             return Ok(None);
         };
-        self.payload_segment_store()?
-            .remove_segment(reference.segment_id)
-            .map(Some)
+        match completed.reference {
+            Some(reference) => self
+                .payload_segment_store()?
+                .remove_segment(reference.segment_id)
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Test observation of a reservation still owned by an active create.
@@ -6230,6 +6337,82 @@ impl BlockStore {
             })?;
         validate_open_segment(&segment, reference)?;
         Ok(segment)
+    }
+
+    /// Exact catalog membership probe for pack deduplication. Returns
+    /// `Ok(None)` without scanning unindexed segment files when neither
+    /// `CatalogLocationTable` nor `packed_filter` is built yet (preventing a
+    /// full-catalog index scan before the read path warms up). Any `Some`
+    /// result is verified against the exact 32-byte `BlockId` in a segment of
+    /// the installed manifest (never a Bloom-only hit); a concurrent catalog
+    /// publication during the probe fails safe to `Ok(None)`.
+    pub(crate) fn catalogued_payload_segment_if_indexed(
+        &self,
+        id: BlockId,
+    ) -> io::Result<Option<Uuid>> {
+        let publication = self
+            .installed_payload_catalog_publication
+            .load(Ordering::Acquire);
+        if publication == 0 {
+            return Ok(None);
+        }
+        if !self.packed_filter_may_contain(id)? {
+            return Ok(None);
+        }
+        match self.resolve_in_published_catalog(id, |store, reference, position| {
+            Ok(store
+                .located_entry_names(reference, position, id)?
+                .then_some(reference.segment_id))
+        }) {
+            PublishedCatalogAnswer::Held(segment_id) => return Ok(Some(segment_id)),
+            PublishedCatalogAnswer::Absent(_) => return Ok(None),
+            PublishedCatalogAnswer::Unknown => {}
+        }
+        let filter_hit = {
+            let filter = self
+                .packed_filter
+                .read()
+                .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?;
+            filter.built && filter.may_contain(id)
+        };
+        if !filter_hit {
+            return Ok(None);
+        }
+        let candidates = self.payload_segment_candidates(id)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let store = self.payload_segments.as_ref().ok_or_else(|| {
+            invalid_data("CONTROL payload manifest has no payload segment directory")
+        })?;
+        let may_contain = match store.segments_that_may_contain(&candidates, id) {
+            Ok(list) => list,
+            Err(_)
+                if self
+                    .installed_payload_catalog_publication
+                    .load(Ordering::Acquire)
+                    != publication =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        for reference in may_contain.iter().rev() {
+            match self.open_catalogued_payload_segment(reference) {
+                Ok(segment) if segment.contains(id) => return Ok(Some(reference.segment_id)),
+                Ok(_) => {}
+                Err(_)
+                    if self
+                        .installed_payload_catalog_publication
+                        .load(Ordering::Acquire)
+                        != publication =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     /// Exact membership for maintenance planning. A negative filter result

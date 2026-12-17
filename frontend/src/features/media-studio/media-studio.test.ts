@@ -886,4 +886,108 @@ describe('UnifiedMediaStudioController', () => {
 
     controller.dispose();
   });
+
+  it('subscribes to PushHub in openGallery, catches failed background fetches, and preserves music/speech modalities', async () => {
+    const pushHandlers: Array<(frame: Record<string, unknown>) => void> = [];
+    const subscribePush = vi.fn((_ch: string, _tid: string, handler: (frame: Record<string, unknown>) => void) => {
+      pushHandlers.push(handler);
+      return () => {};
+    });
+    const listSpy = vi.fn().mockRejectedValue(new Error('list boom'));
+    const getSpy = vi.fn().mockRejectedValue(new Error('get boom'));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (event: PromiseRejectionEvent) => { unhandled.push(event.reason); };
+    window.addEventListener('unhandledrejection', onUnhandled);
+
+    const mockApi = {
+      capabilities: vi.fn().mockResolvedValue(sampleCatalog()),
+      listGenerations: listSpy,
+      createGeneration: vi.fn(),
+      getGeneration: getSpy,
+      cancelGeneration: vi.fn(),
+      assetUrl: (id: string) => `/api/v4/media/assets/${id}`,
+    } as unknown as MediaStudioApiClient;
+
+    try {
+      const controller = new UnifiedMediaStudioController(document, {
+        api: mockApi,
+        subscribePush,
+      });
+      controller.setCatalog(sampleCatalog());
+
+      // Opening gallery without mounting toolbar must still register PushHub subscription
+      // and swallow rejected refreshJobs without an unhandled rejection.
+      controller.openGallery('all');
+      expect(subscribePush).toHaveBeenCalledTimes(1);
+      expect(subscribePush).toHaveBeenCalledWith('media_generation', '*', expect.any(Function));
+
+      // Trigger rejected getGeneration on both unknown updated frame and settled frame.
+      pushHandlers[0]?.({ type: 'media_generation.updated', generationId: 'mgen_missing' });
+      pushHandlers[0]?.({ type: 'media_generation.settled', generationId: 'mgen_missing' });
+
+      await vi.waitFor(() => {
+        expect(listSpy).toHaveBeenCalledTimes(1);
+        expect(getSpy).toHaveBeenCalledTimes(2);
+        expect(warnSpy).toHaveBeenCalledTimes(3);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toHaveLength(0);
+
+      // receiveExternalAsset preserves music and speech (does not coerce to image).
+      controller.receiveExternalAsset({
+        modality: 'music',
+        assetId: 'masset_mus_1',
+        name: 'score.mp3',
+        prompt: 'Ambient synth',
+      });
+      expect(controller.getState().modality).toBe('music');
+      expect(controller.getState().inputRefs.at(-1)).toEqual(expect.objectContaining({
+        role: 'source_audio',
+        asset_id: 'masset_mus_1',
+      }));
+
+      controller.receiveExternalAsset({
+        modality: 'speech',
+        assetId: 'masset_tts_1',
+        name: 'voice.wav',
+        prompt: 'Narration line',
+      });
+      expect(controller.getState().modality).toBe('speech');
+      expect(controller.getState().inputRefs.at(-1)).toEqual(expect.objectContaining({
+        role: 'source_audio',
+        asset_id: 'masset_tts_1',
+      }));
+
+      // remixFromCard preserves music and speech modalities and model selection.
+      controller.remixFromCard({
+        generationId: 'mgen_mus_2',
+        modality: 'music',
+        status: 'ready',
+        prompt: 'Lo-fi piano',
+        modelId: 'lyria-3-pro',
+        providerId: 'oauth_google_gemini',
+        assets: [{ assetId: 'masset_mus_2', url: '/api/v4/media/assets/masset_mus_2', modality: 'music', ok: true }],
+      });
+      expect(controller.getState().modality).toBe('music');
+      expect(controller.getState().selectedModelId).toBe('lyria-3-pro');
+
+      controller.remixFromCard({
+        generationId: 'mgen_tts_2',
+        modality: 'speech',
+        status: 'ready',
+        prompt: 'Hello world',
+        modelId: 'gemini-2.5-flash-preview-tts',
+        providerId: 'oauth_google_gemini',
+        assets: [{ assetId: 'masset_tts_2', url: '/api/v4/media/assets/masset_tts_2', modality: 'speech', ok: true }],
+      });
+      expect(controller.getState().modality).toBe('speech');
+      expect(controller.getState().selectedModelId).toBe('gemini-2.5-flash-preview-tts');
+
+      controller.dispose();
+    } finally {
+      window.removeEventListener('unhandledrejection', onUnhandled);
+      warnSpy.mockRestore();
+    }
+  });
 });

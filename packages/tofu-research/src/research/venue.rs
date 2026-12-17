@@ -1312,6 +1312,13 @@ pub fn frame_fallback_ccfa_tex(
             ""
         };
         let lineno_start = if is_anonymous { "\\linenumbers\n" } else { "" };
+        // A second output routine would interfere with review line numbers.
+        let balance = if is_anonymous || extra.contains("{balance}") || extra.contains("{flushend}")
+        {
+            ""
+        } else {
+            "\\IfFileExists{flushend.sty}{\\usepackage{flushend}}{}\n"
+        };
         return format!(
             "\\documentclass[11pt,twocolumn,a4paper]{{article}}\n\
              \\usepackage[utf8]{{inputenc}}\n\
@@ -1319,7 +1326,8 @@ pub fn frame_fallback_ccfa_tex(
              \\usepackage{{times}}\n\
              \\usepackage{{latexsym}}\n\
              \\usepackage{{inconsolata}}\n\
-             \\usepackage[a4paper,textwidth=16.0cm,textheight=24.7cm,columnsep=0.6cm,top=2.5cm,bottom=2.5cm,left=2.5cm,right=2.5cm]{{geometry}}\n\
+             \\usepackage[a4paper,columnsep=0.6cm,margin=2.5cm]{{geometry}}\n\
+             {balance}\
              \\usepackage{{microtype}}\n\
              \\usepackage[{natbib_opt}]{{natbib}}\n\
              \\usepackage[font=small,labelfont=bf,skip=5pt]{{caption}}\n\
@@ -2156,6 +2164,14 @@ mod tests {
             acl_fb.contains("inconsolata") && acl_fb.contains("microtype"),
             "{acl_fb}"
         );
+        assert!(!acl_fb.contains("textwidth=") && !acl_fb.contains("textheight="));
+        assert!(
+            !acl_fb.contains("flushend"),
+            "keep anonymous line numbering intact"
+        );
+        let short =
+            frame_fallback_ccfa_tex("ACL", "Title", "Author", "Abstract", body, "", "", true);
+        assert!(short.contains(r"\IfFileExists{flushend.sty}"));
         assert!(
             acl_fb.contains("\\begin{abstract}"),
             "ACL places abstract inside left column, not ICML spanning twocolumn box: {acl_fb}"

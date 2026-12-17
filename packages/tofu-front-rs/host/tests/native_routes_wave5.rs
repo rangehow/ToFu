@@ -2227,8 +2227,8 @@ async fn wave5_site_packs_crud_readback_and_rfc7807() {
     assert_eq!(initial.status, 200);
     assert!(initial.json()["data"]["packs"].is_array());
 
-    // Invalid manifest -> RFC 7807 400
-    let bad = send_body(
+    // Non-admin principals cannot install or remove site packs (403).
+    let denied_post = send_body(
         server.addr,
         "POST",
         "/api/v4/site-packs",
@@ -2236,14 +2236,33 @@ async fn wave5_site_packs_crud_readback_and_rfc7807() {
         br#"{"id":"INVALID_UPPER"}"#,
     )
     .await;
-    assert_rfc7807_problem(&bad, 400, "bad_request");
-
-    // Missing delete -> RFC 7807 404
-    let miss_del = send(
+    assert_eq!(denied_post.status, 403);
+    let denied_del = send(
         server.addr,
         "DELETE",
         "/api/v4/site-packs/nonexistent_pack",
         &[AUTH1],
+    )
+    .await;
+    assert_eq!(denied_del.status, 403);
+
+    // Invalid manifest (as admin) -> RFC 7807 400
+    let bad = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/site-packs",
+        &[ADMIN, JSON_CT],
+        br#"{"id":"INVALID_UPPER"}"#,
+    )
+    .await;
+    assert_rfc7807_problem(&bad, 400, "bad_request");
+
+    // Missing delete (as admin) -> RFC 7807 404
+    let miss_del = send(
+        server.addr,
+        "DELETE",
+        "/api/v4/site-packs/nonexistent_pack",
+        &[ADMIN],
     )
     .await;
     assert_rfc7807_problem(&miss_del, 404, "not_found");
@@ -2266,7 +2285,7 @@ async fn wave5_site_packs_crud_readback_and_rfc7807() {
         server.addr,
         "POST",
         "/api/v4/site-packs",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         serde_json::to_vec(&valid_pack).unwrap().as_slice(),
     )
     .await;
@@ -2291,7 +2310,7 @@ async fn wave5_site_packs_crud_readback_and_rfc7807() {
         server.addr,
         "DELETE",
         "/api/v4/site-packs/demo_site_pack",
-        &[AUTH1],
+        &[ADMIN],
     )
     .await;
     assert_eq!(deleted.status, 200, "site-pack delete: {}", deleted.text());

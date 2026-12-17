@@ -94,6 +94,7 @@ struct ConfigSnapshot {
     revoked_stamp: FileStamp,
     public_keys: Vec<String>,
     revoked: HashSet<String>,
+    revocations_valid: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +103,7 @@ struct CachedOwnerReport {
     keys_stamp: FileStamp,
     revoked_stamp: FileStamp,
     has_stored_license: bool,
+    evaluated_at: u64,
     valid_through_unix: u64,
     report: EntitlementReport,
 }
@@ -208,19 +210,9 @@ impl LicenseStore {
         }
     }
 
-    /// Create a store seeded with `TOFU_LICENSE_PUBLIC_KEYS` (comma-separated base64url Ed25519 keys).
+    /// Release keys are embedded at build time and override runtime configuration.
     pub fn from_env(data_dir: impl AsRef<Path>) -> Self {
-        let env_keys = std::env::var("TOFU_LICENSE_PUBLIC_KEYS")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self::new(data_dir, env_keys)
+        Self::new(data_dir, super::distribution::public_keys())
     }
 
     fn owners_dir(&self) -> PathBuf {
@@ -238,6 +230,27 @@ impl LicenseStore {
     fn owner_file(&self, owner_user_id: &str) -> Result<PathBuf, StoreError> {
         let trimmed = validate_owner_id(owner_user_id)?;
         Ok(self.owners_dir().join(format!("{trimmed}.json")))
+    }
+
+    pub(super) fn read_revocations(&self) -> Result<HashSet<String>, StoreError> {
+        let ids: Vec<String> = serde_json::from_slice(&fs::read(self.revoked_file())?)?;
+        Ok(ids
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect())
+    }
+
+    fn checked_config(&self) -> Result<ConfigSnapshot, StoreError> {
+        let config = self.load_config();
+        if self.is_commercial_enforced() && !config.revocations_valid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Cannot read license revocations",
+            )
+            .into());
+        }
+        Ok(config)
     }
 
     fn load_config(&self) -> ConfigSnapshot {
@@ -269,21 +282,17 @@ impl LicenseStore {
             }
         }
 
-        let mut revoked = HashSet::new();
-        if revoked_stamp.exists {
-            if let Ok(raw) = fs::read_to_string(&revoked_path) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-                    for id in parsed {
-                        let trimmed = id.trim();
-                        if !trimmed.is_empty() {
-                            revoked.insert(trimmed.to_owned());
-                        }
-                    }
-                }
+        let (revoked, revocations_valid) = match self.read_revocations() {
+            Ok(ids) => (ids, true),
+            Err(StoreError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && !revoked_stamp.exists =>
+            {
+                (HashSet::new(), true)
             }
-        }
-
+            Err(_) => (HashSet::new(), false),
+        };
         let snapshot = ConfigSnapshot {
+            revocations_valid,
             keys_stamp,
             revoked_stamp,
             public_keys,
@@ -315,7 +324,7 @@ impl LicenseStore {
     ) -> Result<OwnerLicenseSnapshot, StoreError> {
         let owner_path = self.owner_file(owner_user_id)?;
         let owner_stamp = FileStamp::read(&owner_path);
-        let cfg = self.load_config();
+        let cfg = self.checked_config()?;
         let cache_key = format!("{}::{}", owner_user_id.trim(), tenant_id.unwrap_or(""));
 
         if let Ok(guard) = self.owner_cache.read() {
@@ -323,6 +332,8 @@ impl LicenseStore {
                 if entry.owner_stamp == owner_stamp
                     && entry.keys_stamp == cfg.keys_stamp
                     && entry.revoked_stamp == cfg.revoked_stamp
+                    && entry.evaluated_at <= now_unix
+                    && entry.report.status != LicenseStatus::Malformed
                     && now_unix <= entry.valid_through_unix
                 {
                     return Ok(OwnerLicenseSnapshot {
@@ -381,6 +392,7 @@ impl LicenseStore {
             guard.insert(
                 cache_key,
                 CachedOwnerReport {
+                    evaluated_at: now_unix,
                     owner_stamp,
                     keys_stamp: cfg.keys_stamp,
                     revoked_stamp: cfg.revoked_stamp,
@@ -429,7 +441,7 @@ impl LicenseStore {
         now_unix: u64,
     ) -> Result<OwnerLicenseSnapshot, StoreError> {
         let owner_path = self.owner_file(owner_user_id)?;
-        let cfg = self.load_config();
+        let cfg = self.checked_config()?;
         if cfg.public_keys.is_empty() {
             return Err(StoreError::NoTrustedKeys);
         }
@@ -497,6 +509,7 @@ impl LicenseStore {
             guard.insert(
                 cache_key,
                 CachedOwnerReport {
+                    evaluated_at: now_unix,
                     owner_stamp,
                     keys_stamp: cfg.keys_stamp,
                     revoked_stamp: cfg.revoked_stamp,
@@ -613,6 +626,27 @@ mod tests {
             order_ref: Some("ord_1".to_owned()),
         })
         .expect("sign")
+    }
+
+    #[test]
+    fn cached_activation_cannot_survive_clock_rollback_or_invalid_revocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = SigningKeypair::generate().unwrap();
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        let token = make_token(&kp, CommercialTier::Pro, "1", 1000, Some(2000), None);
+        assert!(store.activate("1", None, &token, 999).is_err());
+        store.activate("1", None, &token, 1050).unwrap();
+        assert_eq!(
+            store.status("1", None, 999).unwrap().report.tier,
+            CommercialTier::Community
+        );
+        assert_eq!(
+            store.status("1", None, 1000).unwrap().report.status,
+            LicenseStatus::Active
+        );
+        std::fs::write(store.revoked_file(), "{bad").unwrap();
+        assert!(store.status("1", None, 1001).is_err());
+        assert!(store.activate("1", None, &token, 1001).is_err());
     }
 
     #[test]
@@ -746,7 +780,6 @@ mod tests {
             .evaluate_export_gate(
                 "1",
                 None,
-                crate::licensing::model::CommercialFeature::PaperStudioCleanExport,
                 crate::licensing::ledger::DeliverableKind::PaperPdf,
                 "Author Manuscript",
                 Some(10),

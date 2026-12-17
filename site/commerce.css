@@ -18,7 +18,7 @@ dialog p { font-size: 13px; color: #595042; margin: 10px 0 20px; }
 .order-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .order-actions .btn { flex: auto; justify-content: center; }
 #pay { margin-bottom: 16px; width: 100%; background: #216044; justify-content: center; overflow-wrap: anywhere; white-space: normal; }
-#pay + label { padding-top: 12px; border-top: 1px solid #dfd5c3; }
+#creatorProfile + label { padding-top: 12px; border-top: 1px solid #dfd5c3; }
 #pay[hidden] ~ .order-actions #requestMail { background: #894921; }
 #labCalc, section[id] { scroll-margin-top: 80px; }
 #calcDetail { font-size: 13px; margin: 4px 0; }
@@ -53,3 +53,14 @@ dialog p { font-size: 13px; color: #595042; margin: 10px 0 20px; }
   .pricing-head, .addon-bar { flex-wrap: wrap; }
   .hero-grid > *, .lab-calc > *, .grid-2 > * { min-width: 0; }
 }
+#creatorProfile { display: flex; margin: 0 0 20px; }
+#teams { margin-top: 28px; }
+#teams summary { cursor: pointer; font-size: 16px; font-weight: 600; padding: 16px 0; color: var(--ink-secondary); border-top: 1px solid var(--border); }
+.sample-actions { display: grid; justify-items: start; gap: 8px; margin-top: 18px; }
+.sample-actions small { font-size: 13px; color: var(--ink-secondary); }
+.sample-files { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: center; gap: clamp(18px,4vw,56px); margin: 36px 0 0; }
+.sample-files img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 8px 28px #38271b0e; }
+.sample-files h3 { font-size: 23px; margin: 0; }
+.sample-files p { color: var(--ink-secondary); margin: 10px 0 18px; }
+.sample-files .btn { margin: 0 4px 8px 0; }
+@media (max-width: 720px) { .sample-files { grid-template-columns: 1fr; } }

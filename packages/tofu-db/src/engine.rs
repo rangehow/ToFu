@@ -4468,7 +4468,13 @@ impl Engine {
                 next_active_log_generation,
                 sealed_predecessor_wal,
                 checkpoint_batch_bytes: self.checkpoint_materialize_batch_bytes,
-                present_manifest_pages: self.present_history_pages(),
+                // Only the sealed path builds the manifest off-authority.
+                // The unsealed path takes its skip set at installation.
+                present_manifest_pages: if self.state.sealed_log.is_some() {
+                    self.present_history_pages()
+                } else {
+                    BTreeSet::new()
+                },
             },
         )))
     }

@@ -282,6 +282,33 @@ could miss external moves or removals. Trusting a forward pointer alone would
 accept a copied `.git` file. Run `bench_integration_writer` in a linked
 development checkout with `cargo test --locked --offline --release -p tofu-project --lib bench_integration_writer -- --ignored --nocapture`.
 
+### Retiring verified worker checkouts
+
+**Problem.** DAG and Swarm workers supplied an empty list of authorized lane
+parents to general lane removal. The ownership check rejected even a clean,
+merged checkout. DAG leaked it. Swarm then trusted a directory prefix and
+could remove a different worker while pruning unrelated Git registrations.
+
+**Decision.** `git_lanes_engine::reclaim_worker_lane` takes the worker owner's
+root and the expected branch. Swarm supplies its recorded path. DAG supplies
+the verified commit and resolves the checkout in the same Git query as the
+branch tip, target and saved work. Project discovery runs outside the repository
+admin lock. DAG and forced discards also check other processes' working
+directories on Linux before taking the lock. Ordinary Swarm retirement has
+an explicit path and keeps Git's dirty check without a host-wide process scan.
+Within the lock, verify
+the refs, direct parent, linked repository, reciprocal Git pointers, branch,
+operation markers, integration leases and the caller's working directory before asking
+Git to remove just that path. Normal removal keeps dirty trees and unmerged
+branches. Explicit Swarm discard can override those two checks while retaining
+the ownership and activity checks. A refusal has no filesystem fallback.
+
+**Alternatives considered.** A shared per-user directory can contain branches
+of several repositories. Treating it as a pool of reusable spares would cross
+repository boundaries. A broad prune can invalidate unrelated registrations.
+Run `cargo test --locked --offline --release -p tofu-core-rs --lib bench_worker_cleanup -- --ignored --nocapture`
+to time cleanup alone in a private repository.
+
 ### Lock narrowing and batching decisions (2026-12-11)
 
 - **Problem**: Slow private work (verification gates, worktree checkouts/deletions,
@@ -296,12 +323,10 @@ development checkout with `cargo test --locked --offline --release -p tofu-proje
      for shared ref CAS (`apply_intent` / `update_integration_refs`), with
      explicit `FileExt::unlock` on drop so concurrently forked Git children
      never pin a flock.
-  2. DAG worktree creation/cleanup (`lanes_create_with_admin_lock` /
-     `lanes_remove_with_admin_lock`) hold the per-repo admin lock only for
-     `.git/worktrees` and ref registration/pruning (`worktree add --no-checkout`,
-     atomic rename + `worktree prune` + `branch -d`), while working-tree
-     population (`git reset --hard`), dependency bridging, recursive directory
-     deletion, and `verify_node`'s `publication::land` execute unlocked.
+  2. DAG worktree creation (`lanes_create_with_admin_lock`) holds the per-repo
+     admin lock for `worktree add --no-checkout`. Working-tree population,
+     dependency bridging and `verify_node`'s `publication::land` execute unlocked.
+     Verified retirement uses the targeted checks above.
   3. Competing native publishers serialize cleanly via blocking `flock` on
      `tofu-landing-publication.lock` (keeping external `.git/index.lock`
      detection fail-fast via `OwnedGitLock`), automatically replan when `HEAD`

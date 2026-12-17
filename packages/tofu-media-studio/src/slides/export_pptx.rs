@@ -2490,6 +2490,107 @@ mod tests {
     }
 
     #[test]
+    fn straight_connectors_survive_import_and_page_preview() {
+        use super::super::{
+            import_pptx::{import_pptx, import_pptx_preview},
+            ooxml::{clark, parse_xml_strict, parse_zip_directory, read_zip_entry, NS_A, NS_P},
+            pptd::validate_deck,
+            pptx_qa::inspect_pptx_package,
+            render_html::render_page_html,
+        };
+
+        let dir = temp_dir("connectors");
+        let source = dir.join("source.pptx");
+        write_pptx_package(&json!({
+            "out_path": source,
+            "deck": {"pages": [{"elements": [
+                {"elementId": "timeline--rail", "elementType": "line",
+                 "bounds": [40,99,400,2], "viewBox": [400,2], "points": "0,1 400,1",
+                 "border": {"width": 2, "color": "#16283C", "style": "solid"}},
+                {"elementId": "return", "elementType": "line", "arrow": [false, true],
+                 "bounds": [40,150,180,80], "viewBox": [180,80], "points": "180,0 0,80",
+                 "border": {"width": 3, "color": "#B04010", "style": "dash"}},
+                {"elementId": "return", "elementType": "line", "arrow": [true, false],
+                 "bounds": [300,150,1.5,80], "viewBox": [1.5,80], "points": "0.75,80 0.75,0",
+                 "border": {"width": 1.5, "color": "#123456", "style": "dot"}}
+            ]}]}
+        }))
+        .unwrap();
+        let root = dir.to_str().unwrap();
+        let path = source.to_str().unwrap();
+        let imported = import_pptx(path, root, "", None).unwrap();
+        let preview = import_pptx_preview(path, root, 1).unwrap();
+        let page = &imported["pages"][0]["data"];
+        let preview_page = &preview["pages"][0]["data"];
+        let rendered = render_page_html(
+            1280,
+            720,
+            root,
+            &preview["theme"],
+            preview_page,
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        let deck = json!({"pages": [page]});
+        let out = dir.join("roundtrip.pptx");
+        write_pptx_package(&json!({"out_path": out, "deck": deck})).unwrap();
+        let qa = inspect_pptx_package(out.to_str().unwrap(), Some(1));
+        let bytes = std::fs::read(out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(qa["ok"], true, "{qa}");
+        assert_eq!(validate_deck(&deck), Vec::<String>::new());
+        assert_eq!(page, preview_page);
+        let elements = &page["elements"];
+        assert_eq!(elements.as_array().unwrap().len(), 3, "{elements}");
+        // PowerPoint display names can repeat, but edits require distinct IDs.
+        assert_eq!(elements[1]["elementId"], "return");
+        assert_eq!(elements[2]["elementId"], "return-2");
+        assert_eq!(elements[0]["elementId"], "timeline--rail");
+        assert_eq!(elements[0]["elementType"], "line");
+        assert_eq!(elements[0]["bounds"], json!([40.0, 99.0, 400.0, 2.0]));
+        assert_eq!(elements[2]["bounds"], json!([300.0, 150.0, 1.5, 80.0]));
+        let html = rendered["html"].as_str().unwrap();
+        assert!(html.contains(r#"d="M0.0,1.0 L400.0,1.0""#), "{html}");
+        assert!(
+            html.contains(r##"stroke="#B04010" stroke-width="3.0" stroke-dasharray="8,5""##),
+            "{html}"
+        );
+        assert!(html.contains(r#"marker-end="url(#ah1)""#), "{html}");
+        assert!(html.contains(r#"marker-start="url(#ah2)""#), "{html}");
+        assert!(html.contains(r#"orient="auto-start-reverse""#), "{html}");
+
+        let entry = parse_zip_directory(&bytes)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "ppt/slides/slide1.xml")
+            .unwrap();
+        let raw = read_zip_entry(&bytes, &entry, entry.uncompressed_size).unwrap();
+        let slide = parse_xml_strict(&raw).unwrap();
+        let lines = slide.findall_path(&[
+            &clark(NS_P, "cSld"),
+            &clark(NS_P, "spTree"),
+            &clark(NS_P, "cxnSp"),
+        ]);
+        assert_eq!(lines.len(), 3);
+        let attr = |idx: usize, tag: &str, key: &str| {
+            lines[idx]
+                .find_descendant(&clark(NS_A, tag))
+                .unwrap()
+                .get_attr(key)
+                .unwrap()
+        };
+        assert_eq!(attr(0, "off", "y"), "1270000");
+        assert_eq!(attr(0, "ext", "cy"), "0");
+        assert_eq!(attr(1, "xfrm", "flipH"), "1");
+        assert_eq!(attr(1, "tailEnd", "type"), "triangle");
+        assert_eq!(attr(2, "ext", "cx"), "0");
+        assert_eq!(attr(2, "xfrm", "flipV"), "1");
+        assert_eq!(attr(2, "headEnd", "type"), "triangle");
+        assert_eq!(attr(2, "prstDash", "val"), "sysDot");
+    }
+
+    #[test]
     fn solid_backgrounds_survive_import_and_page_preview() {
         use super::super::{
             import_pptx::{import_pptx, import_pptx_preview},

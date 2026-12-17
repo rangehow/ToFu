@@ -249,7 +249,7 @@ pub(super) fn build_table_element(
     }))
 }
 
-pub(super) fn ensure_unique_element_ids(elements: &mut [Value], page_num: usize) {
+pub(in crate::slides) fn ensure_unique_element_ids(elements: &mut [Value], page_num: usize) {
     let mut seen: HashSet<String> = HashSet::new();
     for (idx, el) in elements.iter_mut().enumerate() {
         let Some(obj) = el.as_object_mut() else {

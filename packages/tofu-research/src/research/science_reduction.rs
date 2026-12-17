@@ -43,6 +43,43 @@ pub(super) fn failed_observation_body<'a>(
     body.contains('{').then_some(body)
 }
 
+fn observation_text(receipt: &Value) -> &str {
+    receipt
+        .get("observation_excerpt")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .or_else(|| receipt.get("result_excerpt").and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+fn reports_measurement(receipt: &Value) -> bool {
+    if !receipt["result_digest"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    if receipt["observation_incomplete"] == true {
+        return true;
+    }
+    let Some(body) = failed_observation_body(observation_text(receipt), None) else {
+        return false;
+    };
+    // Also recognize escaped JSON keys without treating a quoted option
+    // name in an ordinary setup error as a failed measurement.
+    failed_scientific_marker(body)
+        || (body.contains('\\')
+            && decode_observation_json(body).is_ok_and(|p| {
+                p.get("scientific_outcome").is_some() || p.get("scientific_observations").is_some()
+            }))
+}
+
+pub(super) fn run_has_measurement(run: &Value) -> bool {
+    run["tool_receipts"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(reports_measurement))
+}
+
 #[derive(Debug, Clone)]
 pub struct ScientificReceiptReducer {
     pub protocol: Value,
@@ -100,38 +137,24 @@ impl ScientificReceiptReducer {
             .get("result_digest")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if rdig.is_empty() || !matches!(state, "completed" | "failed") {
+        if rdig.is_empty() {
             return;
         }
-
-        let raw = robj
-            .get("observation_excerpt")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| robj.get("result_excerpt").and_then(Value::as_str))
-            .unwrap_or("");
-        let incomplete = robj.get("observation_incomplete").and_then(Value::as_bool) == Some(true);
-        let failed = state == "failed";
-        let raw = if failed {
-            if !self.numeric_rule {
-                return;
+        if state != "completed" {
+            // Provisional and failed measurements cannot establish a verdict.
+            // They also cannot disappear behind another trial's success.
+            if self.numeric_rule && reports_measurement(receipt) {
+                self.valid_numeric = false;
             }
-            match failed_observation_body(raw, None) {
-                Some(body) => body,
-                None if incomplete => raw,
-                None => return,
-            }
-        } else if status == "done" {
-            self.observed_receipts += 1;
-            raw
-        } else {
             return;
-        };
-        let marked = if failed {
-            failed_scientific_marker(raw)
-        } else {
-            MARKERS.iter().any(|key| raw.contains(*key))
-        };
+        }
+        if status != "done" {
+            return;
+        }
+        self.observed_receipts += 1;
+        let raw = observation_text(receipt);
+        let incomplete = robj.get("observation_incomplete").and_then(Value::as_bool) == Some(true);
+        let marked = MARKERS.iter().any(|key| raw.contains(*key));
 
         let payload: Value = if incomplete {
             match loaded_original {
@@ -173,12 +196,6 @@ impl ScientificReceiptReducer {
 
         let explicit = pobj.contains_key("scientific_outcome");
         let has_measurement = explicit || pobj.contains_key("scientific_observations");
-        if failed {
-            // A failed trial grants no evidence. Its measurement still prevents
-            // a verdict from selecting only the successful retry.
-            self.valid_numeric &= !has_measurement;
-            return;
-        }
         if explicit {
             match pobj.get("scientific_outcome").and_then(Value::as_str) {
                 Some(o @ ("supported" | "refuted" | "inconclusive")) => {
@@ -439,7 +456,7 @@ mod tests {
     use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
 
     #[test]
-    fn audit_v9_paged_summaries_require_current_verification_but_stay_readable() {
+    fn audit_v10_paged_summaries_require_current_verification_but_stay_readable() {
         use crate::research::decisions::{authoritative, effective_outcome, manuscript_audit};
 
         let (protocol, _, receipt) =
@@ -475,9 +492,11 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| c["ok"] == false));
-        run["receipt_evidence"]["audit_version"] = json!(8);
-        assert!(authoritative(&run));
-        assert_eq!(outcome(&run), "inconclusive");
+        for version in [8, 9] {
+            run["receipt_evidence"]["audit_version"] = json!(version);
+            assert!(authoritative(&run));
+            assert_eq!(outcome(&run), "inconclusive");
+        }
         assert_eq!(verified["audit_version"], AUDIT_VERSION);
         run["receipt_evidence"] = verified;
         assert_eq!(outcome(&run), "supported");

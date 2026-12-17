@@ -2,9 +2,9 @@
 //! atomic job/asset persistence, media magic-byte sniffer, and spend ledger
 //! recording (`contracts/media_generation_v1.schema.json`).
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fs2::FileExt;
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tofu_contracts::generated_media_generation::{
     MediaAsset, MediaGenerationJob, MediaGenerationStatus, MediaModality,
 };
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::motion::cinema::budget::{record_spend_and_check_budget, LedgerEntry, MediaSpendKind};
 
@@ -222,23 +223,483 @@ fn is_safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn is_single_normal_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return false;
     }
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        ASSET_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn parse_owner_dir_id(name: &str) -> Option<i64> {
+    let suffix = name.strip_prefix("owner_")?;
+    if suffix.is_empty()
+        || !suffix.bytes().all(|b| b.is_ascii_digit())
+        || (suffix.len() > 1 && suffix.starts_with('0'))
     {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        f.sync_all()?;
+        return None;
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let parsed = suffix.parse::<u64>().ok()?;
+    i64::try_from(parsed).ok()
+}
+
+fn json_entry_stem(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".json")?;
+    (!stem.is_empty()).then_some(stem)
+}
+
+fn read_open_regular_bounded(
+    file: fs::File,
+    meta: &fs::Metadata,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > limit_u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn map_open_errno(err: rustix::io::Errno) -> io::Error {
+    use rustix::io::Errno;
+    match err {
+        Errno::LOOP => io::Error::new(io::ErrorKind::InvalidInput, "refusing to follow symlink"),
+        Errno::ISDIR | Errno::NXIO => {
+            io::Error::new(io::ErrorKind::InvalidData, "path is not a regular file")
+        }
+        other => io::Error::from(other),
+    }
+}
+
+#[cfg(unix)]
+fn map_dir_open_errno(err: rustix::io::Errno) -> io::Error {
+    use rustix::io::Errno;
+    match err {
+        Errno::LOOP => io::Error::new(io::ErrorKind::InvalidInput, "refusing to follow symlink"),
+        // On Linux, open/openat with O_DIRECTORY | O_NOFOLLOW returns ENOTDIR for symlinks too.
+        Errno::NOTDIR => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must be a non-symlink directory",
+        ),
+        other => io::Error::from(other),
+    }
+}
+
+#[cfg(unix)]
+struct DirHandle(std::os::fd::OwnedFd);
+
+#[cfg(not(unix))]
+struct DirHandle(PathBuf);
+
+#[cfg(unix)]
+impl DirHandle {
+    fn open(path: &Path) -> io::Result<Self> {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_dir_open_errno)?;
+        Ok(Self(fd))
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Self> {
+        use rustix::fs::{openat, Mode, OFlags};
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory name must be a single path segment",
+            ));
+        }
+        let fd = openat(
+            &self.0,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_dir_open_errno)?;
+        Ok(Self(fd))
+    }
+
+    fn open_or_create_subdir(&self, name: &str) -> io::Result<Self> {
+        use rustix::fs::{mkdirat, Mode};
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory name must be a single path segment",
+            ));
+        }
+        match mkdirat(&self.0, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(err) => return Err(map_open_errno(err)),
+        }
+        self.open_subdir(name)
+    }
+
+    fn open_regular(&self, name: &str) -> io::Result<(fs::File, fs::Metadata)> {
+        use rustix::fs::{openat, Mode, OFlags};
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name must be a single path segment",
+            ));
+        }
+        let fd = openat(
+            &self.0,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_open_errno)?;
+        let file = fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "path is not a regular file",
+            ));
+        }
+        Ok((file, meta))
+    }
+
+    fn open_lock_file(&self, name: &str) -> io::Result<fs::File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lock file name must be a single path segment",
+            ));
+        }
+        let fd = openat(
+            &self.0,
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(map_open_errno)?;
+        let file = fs::File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid media generation jobs lock file",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn list_utf8_names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&self.0).map_err(io::Error::from)? {
+            let entry = entry.map_err(io::Error::from)?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+        Ok(names)
+    }
+
+    fn atomic_write(&self, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+        use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+        if !is_single_normal_filename(file_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name must be a single path segment",
+            ));
+        }
+        let tmp_name = format!(
+            "{file_name}.tmp.{}.{}",
+            std::process::id(),
+            ASSET_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let fd = openat(
+            &self.0,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(map_open_errno)?;
+        struct TempFileGuard<'a> {
+            dir: &'a std::os::fd::OwnedFd,
+            name: &'a str,
+            armed: bool,
+        }
+        impl Drop for TempFileGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = unlinkat(self.dir, self.name, AtFlags::empty());
+                }
+            }
+        }
+        let mut guard = TempFileGuard {
+            dir: &self.0,
+            name: &tmp_name,
+            armed: true,
+        };
+        {
+            let mut file = fs::File::from(fd);
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+        }
+        renameat(&self.0, &tmp_name, &self.0, file_name).map_err(map_open_errno)?;
+        guard.armed = false;
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+impl DirHandle {
+    fn open(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "path is not a directory",
+            ));
+        }
+        Ok(Self(path.to_path_buf()))
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Self> {
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory name must be a single path segment",
+            ));
+        }
+        Self::open(&self.0.join(name))
+    }
+
+    fn open_or_create_subdir(&self, name: &str) -> io::Result<Self> {
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory name must be a single path segment",
+            ));
+        }
+        let path = self.0.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        Self::open(&path)
+    }
+
+    fn open_regular(&self, name: &str) -> io::Result<(fs::File, fs::Metadata)> {
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name must be a single path segment",
+            ));
+        }
+        let candidate = self.0.join(name);
+        let lmeta = fs::symlink_metadata(&candidate)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+        if !lmeta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "path is not a regular file",
+            ));
+        }
+        let canon_dir = fs::canonicalize(&self.0)?;
+        let canon_file = fs::canonicalize(&candidate)?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+        let file = fs::File::open(&candidate)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "path is not a regular file",
+            ));
+        }
+        Ok((file, meta))
+    }
+
+    fn open_lock_file(&self, name: &str) -> io::Result<fs::File> {
+        if !is_single_normal_filename(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lock file name must be a single path segment",
+            ));
+        }
+        let path = self.0.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to follow symlink",
+                ));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid media generation jobs lock file",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid media generation jobs lock file",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn list_utf8_names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.0)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    fn atomic_write(&self, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+        if !is_single_normal_filename(file_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file name must be a single path segment",
+            ));
+        }
+        let tmp = self.0.join(format!(
+            "{file_name}.tmp.{}.{}",
+            std::process::id(),
+            ASSET_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        struct TempFileGuard<'a> {
+            path: &'a Path,
+            armed: bool,
+        }
+        impl Drop for TempFileGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = fs::remove_file(self.path);
+                }
+            }
+        }
+        let mut guard = TempFileGuard {
+            path: &tmp,
+            armed: true,
+        };
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, self.0.join(file_name))?;
+        guard.armed = false;
+        Ok(())
+    }
+}
+
+impl DirHandle {
+    fn open_or_create_root(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        Self::open(path)
+    }
+
+    fn open_if_exists(path: &Path) -> io::Result<Option<Self>> {
+        match Self::open(path) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_subdir_if_exists(&self, name: &str) -> io::Result<Option<Self>> {
+        match self.open_subdir(name) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_regular_if_exists(&self, name: &str) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+        match self.open_regular(name) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn read_regular_bounded_if_exists(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some((file, meta)) = self.open_regular_if_exists(name)? else {
+            return Ok(None);
+        };
+        read_open_regular_bounded(file, &meta, max_bytes).map(Some)
+    }
+}
+
+fn atomic_write_bytes(dir: &DirHandle, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+    dir.atomic_write(file_name, bytes)
 }
 
 /// Outcome of a lock-fenced job write on [`GenerationStore`].
@@ -268,6 +729,7 @@ impl GenerationStore {
         self.root.join(format!("owner_{owner_user_id}"))
     }
 
+    #[cfg(test)]
     fn jobs_dir(&self, owner_user_id: i64) -> PathBuf {
         self.owner_dir(owner_user_id).join("jobs")
     }
@@ -276,27 +738,35 @@ impl GenerationStore {
         self.owner_dir(owner_user_id).join("assets")
     }
 
+    fn open_owner_subdir_nofollow_if_exists(
+        &self,
+        owner_user_id: i64,
+        leaf: &str,
+    ) -> io::Result<Option<DirHandle>> {
+        let Some(root_dir) = DirHandle::open_if_exists(&self.root)? else {
+            return Ok(None);
+        };
+        let owner_name = format!("owner_{owner_user_id}");
+        let Some(owner_dir) = root_dir.open_subdir_if_exists(&owner_name)? else {
+            return Ok(None);
+        };
+        owner_dir.open_subdir_if_exists(leaf)
+    }
+
+    fn ensure_owner_subdir_nofollow(
+        &self,
+        owner_user_id: i64,
+        leaf: &str,
+    ) -> io::Result<DirHandle> {
+        let root_dir = DirHandle::open_or_create_root(&self.root)?;
+        let owner_name = format!("owner_{owner_user_id}");
+        let owner_dir = root_dir.open_or_create_subdir(&owner_name)?;
+        owner_dir.open_or_create_subdir(leaf)
+    }
+
     fn lock_owner_jobs(&self, owner_user_id: i64) -> io::Result<fs::File> {
-        let dir = self.jobs_dir(owner_user_id);
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(".jobs.lock");
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid media generation jobs lock file",
-                ));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let dir = self.ensure_owner_subdir_nofollow(owner_user_id, "jobs")?;
+        let file = dir.open_lock_file(".jobs.lock")?;
         FileExt::lock_exclusive(&file)?;
         Ok(file)
     }
@@ -308,12 +778,11 @@ impl GenerationStore {
                 "invalid generation_id",
             ));
         }
-        let path = self
-            .jobs_dir(job.owner_user_id)
-            .join(format!("{}.json", job.generation_id));
+        let dir = self.ensure_owner_subdir_nofollow(job.owner_user_id, "jobs")?;
+        let file_name = format!("{}.json", job.generation_id);
         let bytes = serde_json::to_vec_pretty(job)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write_bytes(&path, &bytes)
+        atomic_write_bytes(&dir, &file_name, &bytes)
     }
 
     /// Persist `job` under the owner's exclusive job lock unless the on-disk
@@ -382,17 +851,25 @@ impl GenerationStore {
         if !is_safe_id(generation_id) {
             return Ok(None);
         }
-        let path = self
-            .jobs_dir(owner_user_id)
-            .join(format!("{generation_id}.json"));
-        if !path.is_file() {
+        let Some(jobs_dir) = self.open_owner_subdir_nofollow_if_exists(owner_user_id, "jobs")?
+        else {
             return Ok(None);
-        }
-        let raw = fs::read(&path)?;
+        };
+        let file_name = format!("{generation_id}.json");
+        let Some(raw) = jobs_dir.read_regular_bounded_if_exists(&file_name, MAX_PAYLOAD_BYTES)?
+        else {
+            return Ok(None);
+        };
         let job: MediaGenerationJob = serde_json::from_slice(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if job.owner_user_id != owner_user_id {
             return Ok(None);
+        }
+        if job.generation_id != generation_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "media generation job generation_id mismatch",
+            ));
         }
         Ok(Some(job))
     }
@@ -405,24 +882,23 @@ impl GenerationStore {
         conversation_id: Option<&str>,
         limit: usize,
     ) -> io::Result<(Vec<MediaGenerationJob>, usize)> {
-        let dir = self.jobs_dir(owner_user_id);
-        if !dir.is_dir() {
+        let Some(jobs_dir) = self.open_owner_subdir_nofollow_if_exists(owner_user_id, "jobs")?
+        else {
             return Ok((Vec::new(), 0));
-        }
+        };
         let mut jobs = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        for name in jobs_dir.list_utf8_names()? {
+            let Some(stem) = json_entry_stem(&name) else {
                 continue;
-            }
-            let Ok(raw) = fs::read(&path) else {
+            };
+            let Ok(Some(raw)) = jobs_dir.read_regular_bounded_if_exists(&name, MAX_PAYLOAD_BYTES)
+            else {
                 continue;
             };
             let Ok(job) = serde_json::from_slice::<MediaGenerationJob>(&raw) else {
                 continue;
             };
-            if job.owner_user_id != owner_user_id {
+            if job.owner_user_id != owner_user_id || job.generation_id != stem {
                 continue;
             }
             if modality.is_some_and(|m| job.modality != m) {
@@ -472,9 +948,8 @@ impl GenerationStore {
         } else {
             None
         };
-        let assets_dir = self.assets_dir(owner_user_id);
-        let blob_path = assets_dir.join(&filename);
-        atomic_write_bytes(&blob_path, bytes)?;
+        let assets_dir = self.ensure_owner_subdir_nofollow(owner_user_id, "assets")?;
+        atomic_write_bytes(&assets_dir, &filename, bytes)?;
 
         let asset_url = format!("/api/v4/media/assets/{asset_id}");
         let preview_url = (modality == MediaModality::Image).then(|| asset_url.clone());
@@ -494,10 +969,10 @@ impl GenerationStore {
             preview_url,
             created_at_ms: now_ms,
         };
-        let meta_path = assets_dir.join(format!("{asset_id}.meta.json"));
+        let meta_name = format!("{asset_id}.meta.json");
         let meta_bytes = serde_json::to_vec_pretty(&asset)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write_bytes(&meta_path, &meta_bytes)?;
+        atomic_write_bytes(&assets_dir, &meta_name, &meta_bytes)?;
         Ok(asset)
     }
 
@@ -509,21 +984,41 @@ impl GenerationStore {
         if !is_safe_id(asset_id) {
             return Ok(None);
         }
-        let assets_dir = self.assets_dir(owner_user_id);
-        let meta_path = assets_dir.join(format!("{asset_id}.meta.json"));
-        if !meta_path.is_file() {
+        let Some(assets_handle) =
+            self.open_owner_subdir_nofollow_if_exists(owner_user_id, "assets")?
+        else {
             return Ok(None);
-        }
-        let raw = fs::read(&meta_path)?;
+        };
+        let meta_name = format!("{asset_id}.meta.json");
+        let Some(raw) =
+            assets_handle.read_regular_bounded_if_exists(&meta_name, MAX_PAYLOAD_BYTES)?
+        else {
+            return Ok(None);
+        };
         let asset: MediaAsset = serde_json::from_slice(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if asset.owner_user_id != owner_user_id {
             return Ok(None);
         }
-        let blob_path = assets_dir.join(&asset.filename);
-        if !blob_path.is_file() {
+        if asset.asset_id != asset_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "media asset metadata asset_id mismatch",
+            ));
+        }
+        if !is_single_normal_filename(&asset.filename) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid media asset filename",
+            ));
+        }
+        if assets_handle
+            .open_regular_if_exists(&asset.filename)?
+            .is_none()
+        {
             return Ok(None);
         }
+        let blob_path = self.assets_dir(owner_user_id).join(&asset.filename);
         Ok(Some((asset, blob_path)))
     }
 
@@ -555,28 +1050,35 @@ impl GenerationStore {
     /// Returns jobs that already have a `provider_task_id` (resumable pollers)
     /// and marks pre-submission orphaned jobs as failed cleanly.
     pub fn recover_inflight_jobs(&self, now_ms: i64) -> io::Result<Vec<MediaGenerationJob>> {
-        if !self.root.is_dir() {
+        let Some(root_dir) = DirHandle::open_if_exists(&self.root)? else {
             return Ok(Vec::new());
-        }
+        };
         let mut resumable = Vec::new();
-        for owner_entry in fs::read_dir(&self.root)? {
-            let owner_entry = owner_entry?;
-            let jobs_dir = owner_entry.path().join("jobs");
-            if !jobs_dir.is_dir() {
+        for owner_name in root_dir.list_utf8_names()? {
+            let Some(owner_id) = parse_owner_dir_id(&owner_name) else {
                 continue;
-            }
-            for job_entry in fs::read_dir(&jobs_dir)? {
-                let job_entry = job_entry?;
-                let path = job_entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            };
+            let Ok(Some(owner_dir)) = root_dir.open_subdir_if_exists(&owner_name) else {
+                continue;
+            };
+            let Ok(Some(jobs_dir)) = owner_dir.open_subdir_if_exists("jobs") else {
+                continue;
+            };
+            for job_name in jobs_dir.list_utf8_names()? {
+                let Some(stem) = json_entry_stem(&job_name) else {
                     continue;
-                }
-                let Ok(raw) = fs::read(&path) else {
+                };
+                let Ok(Some(raw)) =
+                    jobs_dir.read_regular_bounded_if_exists(&job_name, MAX_PAYLOAD_BYTES)
+                else {
                     continue;
                 };
                 let Ok(mut job) = serde_json::from_slice::<MediaGenerationJob>(&raw) else {
                     continue;
                 };
+                if job.owner_user_id != owner_id || job.generation_id != stem {
+                    continue;
+                }
                 if job.status.is_terminal() {
                     continue;
                 }
@@ -841,5 +1343,452 @@ mod tests {
         assert_eq!(third.job.status, MediaGenerationStatus::Cancelled);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "tofu_media_gen_{label}_{}_{}",
+                std::process::id(),
+                next_generation_id(1)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn save_sample_png(store: &GenerationStore, owner: i64, gen_id: &str) -> MediaAsset {
+        let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fake_png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        fake_png.extend_from_slice(&4u32.to_be_bytes());
+        fake_png.extend_from_slice(&4u32.to_be_bytes());
+        store
+            .save_asset(
+                owner,
+                gen_id,
+                MediaModality::Image,
+                &fake_png,
+                Some("image/png"),
+                None,
+                5000,
+            )
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn create_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_asset_rejects_symlinked_meta_blob_and_dir() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TestDir::new("asset_symlink");
+        let outside = TestDir::new("asset_symlink_outside");
+        let store = GenerationStore::open(tmp.path());
+        let asset = save_sample_png(&store, 7, "mgen_sym_1");
+        let assets_dir = store.assets_dir(7);
+        let meta_path = assets_dir.join(format!("{}.meta.json", asset.asset_id));
+        let blob_path = assets_dir.join(&asset.filename);
+
+        let outside_blob = outside.path().join("secret.png");
+        fs::write(&outside_blob, b"secret-blob").unwrap();
+        let outside_meta = outside.path().join("secret.meta.json");
+        fs::copy(&meta_path, &outside_meta).unwrap();
+
+        // Symlinked blob.
+        fs::remove_file(&blob_path).unwrap();
+        symlink(&outside_blob, &blob_path).unwrap();
+        let err = store
+            .read_asset(7, &asset.asset_id)
+            .expect_err("symlinked blob must be rejected");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected blob symlink err: {err}"
+        );
+
+        // Restore real blob, replace .meta.json with symlink.
+        fs::remove_file(&blob_path).unwrap();
+        fs::write(&blob_path, b"real").unwrap();
+        fs::remove_file(&meta_path).unwrap();
+        symlink(&outside_meta, &meta_path).unwrap();
+        let err = store
+            .read_asset(7, &asset.asset_id)
+            .expect_err("symlinked .meta.json must be rejected");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected meta symlink err: {err}"
+        );
+
+        // Symlinked assets directory.
+        let outside_assets = outside.path().join("assets");
+        fs::create_dir_all(&outside_assets).unwrap();
+        fs::copy(
+            &outside_meta,
+            outside_assets.join(format!("{}.meta.json", asset.asset_id)),
+        )
+        .unwrap();
+        fs::write(outside_assets.join(&asset.filename), b"real").unwrap();
+        fs::remove_dir_all(&assets_dir).unwrap();
+        symlink(&outside_assets, &assets_dir).unwrap();
+        let err = store
+            .read_asset(7, &asset.asset_id)
+            .expect_err("symlinked assets_dir must be rejected");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected assets_dir symlink err: {err}"
+        );
+
+        // Symlinked owner directory.
+        let outside_owner = outside.path().join("owner_7");
+        fs::create_dir_all(outside_owner.join("assets")).unwrap();
+        fs::copy(
+            &outside_meta,
+            outside_owner
+                .join("assets")
+                .join(format!("{}.meta.json", asset.asset_id)),
+        )
+        .unwrap();
+        fs::write(outside_owner.join("assets").join(&asset.filename), b"real").unwrap();
+        let owner_dir = store.owner_dir(7);
+        fs::remove_dir_all(&owner_dir).unwrap();
+        symlink(&outside_owner, &owner_dir).unwrap();
+        let err = store
+            .read_asset(7, &asset.asset_id)
+            .expect_err("symlinked owner_dir must be rejected");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected owner_dir symlink err: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_asset_rejects_fifo_without_blocking() {
+        let tmp = TestDir::new("asset_fifo");
+        let store = GenerationStore::open(tmp.path());
+        let asset = save_sample_png(&store, 7, "mgen_fifo_1");
+        let assets_dir = store.assets_dir(7);
+        let meta_path = assets_dir.join(format!("{}.meta.json", asset.asset_id));
+        let blob_path = assets_dir.join(&asset.filename);
+
+        // FIFO at blob.
+        fs::remove_file(&blob_path).unwrap();
+        create_fifo(&blob_path);
+        let err = store
+            .read_asset(7, &asset.asset_id)
+            .expect_err("FIFO blob must be rejected");
+        assert!(
+            err.to_string().contains("regular"),
+            "unexpected blob FIFO err: {err}"
+        );
+
+        // FIFO at .meta.json.
+        fs::remove_file(&meta_path).unwrap();
+        create_fifo(&meta_path);
+        let err = store
+            .read_asset(7, &asset.asset_id)
+            .expect_err("FIFO .meta.json must be rejected");
+        assert!(
+            err.to_string().contains("regular"),
+            "unexpected meta FIFO err: {err}"
+        );
+    }
+
+    #[test]
+    fn read_asset_rejects_filename_traversal_and_identity_mismatch() {
+        let tmp = TestDir::new("asset_traversal");
+        let store = GenerationStore::open(tmp.path());
+        let asset = save_sample_png(&store, 7, "mgen_trav_1");
+        let owner_dir = store.owner_dir(7);
+        let assets_dir = store.assets_dir(7);
+        let meta_path = assets_dir.join(format!("{}.meta.json", asset.asset_id));
+
+        fs::write(owner_dir.join("escape.png"), b"escape").unwrap();
+        let sub = assets_dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("file.png"), b"nested").unwrap();
+        let abs_target = tmp.path().join("abs.png");
+        fs::write(&abs_target, b"abs").unwrap();
+
+        let bad_names = [
+            "../escape.png",
+            "/etc/passwd",
+            abs_target.to_str().unwrap(),
+            "sub/file.png",
+            "sub\\file.png",
+            ".",
+            "..",
+            "",
+            "bad\0.png",
+            "./escape.png",
+            "sub/",
+        ];
+        for bad in bad_names {
+            let mut tampered = asset.clone();
+            tampered.filename = bad.to_owned();
+            fs::write(&meta_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+            let res = store.read_asset(7, &asset.asset_id);
+            assert!(
+                res.is_err(),
+                "expected Err for traversed filename {bad:?}, got {res:?}"
+            );
+        }
+
+        // Mismatched asset_id.
+        let mut wrong_id = asset.clone();
+        wrong_id.asset_id = "masset_other".to_owned();
+        fs::write(&meta_path, serde_json::to_vec(&wrong_id).unwrap()).unwrap();
+        assert!(
+            store.read_asset(7, &asset.asset_id).is_err(),
+            "mismatched asset_id must be rejected"
+        );
+
+        // Mismatched owner_user_id.
+        let mut wrong_owner = asset.clone();
+        wrong_owner.owner_user_id = 999;
+        fs::write(&meta_path, serde_json::to_vec(&wrong_owner).unwrap()).unwrap();
+        assert!(
+            store.read_asset(7, &asset.asset_id).unwrap().is_none(),
+            "mismatched owner_user_id must be rejected"
+        );
+    }
+
+    #[test]
+    fn read_asset_rejects_oversized_sparse_metadata() {
+        let tmp = TestDir::new("asset_oversize");
+        let store = GenerationStore::open(tmp.path());
+        let assets_dir = store.assets_dir(7);
+        fs::create_dir_all(&assets_dir).unwrap();
+        let meta_path = assets_dir.join("masset_huge.meta.json");
+        let file = fs::File::create(&meta_path).unwrap();
+        file.set_len((tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+
+        let err = store
+            .read_asset(7, "masset_huge")
+            .expect_err("oversized sparse .meta.json must be rejected");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected oversize meta err: {err}"
+        );
+
+        // Exact boundary passes, boundary + 1 fails.
+        let handle = DirHandle::open(&assets_dir).unwrap();
+        fs::write(assets_dir.join("exact.txt"), b"1234").unwrap();
+        assert_eq!(
+            handle
+                .read_regular_bounded_if_exists("exact.txt", 4)
+                .unwrap()
+                .as_deref(),
+            Some(b"1234".as_slice())
+        );
+        let err = handle
+            .read_regular_bounded_if_exists("exact.txt", 3)
+            .expect_err("file over bound must fail");
+        assert!(err.to_string().contains("exceeds"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_owner_jobs_rejects_symlink_and_fifo_and_atomic_write_cleans_temp() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = TestDir::new("lock_nofollow");
+        let outside = TestDir::new("lock_outside");
+        let store = GenerationStore::open(tmp.path());
+        let jobs_dir = store.jobs_dir(7);
+        fs::create_dir_all(&jobs_dir).unwrap();
+        let lock_path = jobs_dir.join(".jobs.lock");
+        let dangling_target = outside.path().join("must_not_exist");
+        symlink(&dangling_target, &lock_path).unwrap();
+
+        let err = store
+            .lock_owner_jobs(7)
+            .expect_err("symlinked .jobs.lock must be rejected");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected lock symlink err: {err}"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
+
+        // FIFO at .jobs.lock must be rejected without blocking.
+        fs::remove_file(&lock_path).unwrap();
+        create_fifo(&lock_path);
+        assert!(
+            store.lock_owner_jobs(7).is_err(),
+            "FIFO .jobs.lock must be rejected"
+        );
+
+        // Regular lock file is created with mode 0o600.
+        fs::remove_file(&lock_path).unwrap();
+        let guard = store.lock_owner_jobs(7).unwrap();
+        let mode = guard.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "lock file mode must be 0o600");
+        drop(guard);
+
+        // Symlinked owner dir must also be rejected on writes and locks without touching target.
+        let outside_owner = outside.path().join("owner_9");
+        fs::create_dir_all(&outside_owner).unwrap();
+        symlink(&outside_owner, store.owner_dir(9)).unwrap();
+        let owner9_job = sample_job(9, "mgen_escape", MediaModality::Image);
+        assert!(store.save_job(&owner9_job).is_err());
+        assert!(store.lock_owner_jobs(9).is_err());
+        assert!(!outside_owner.join("jobs").exists());
+
+        // Atomic write creates 0o600 file and cleans temp file when rename fails (target is a dir).
+        let jobs_handle = DirHandle::open(&jobs_dir).unwrap();
+        let target_file = jobs_dir.join("mgen_mode.json");
+        atomic_write_bytes(&jobs_handle, "mgen_mode.json", b"{}").unwrap();
+        let file_mode = fs::metadata(&target_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "atomic write file mode must be 0o600");
+
+        let dir_target = jobs_dir.join("mgen_is_dir.json");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(atomic_write_bytes(&jobs_handle, "mgen_is_dir.json", b"{}").is_err());
+        for entry in fs::read_dir(&jobs_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "leaked temp file after failed rename: {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_job_list_jobs_and_recover_reject_symlinks_oversize_and_owner_mismatch() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TestDir::new("jobs_nofollow");
+        let outside = TestDir::new("jobs_outside");
+        let store = GenerationStore::open(tmp.path());
+
+        let mut real_job = sample_job(42, "mgen_real", MediaModality::Image);
+        real_job.provider_task_id = Some("task_42".into());
+        store.save_job(&real_job).unwrap();
+
+        let jobs_dir = store.jobs_dir(42);
+        let outside_job_path = outside.path().join("mgen_ext.json");
+        let mut ext_job = sample_job(42, "mgen_ext", MediaModality::Image);
+        ext_job.provider_task_id = Some("task_ext".into());
+        fs::write(&outside_job_path, serde_json::to_vec(&ext_job).unwrap()).unwrap();
+
+        // Symlinked job file.
+        symlink(&outside_job_path, jobs_dir.join("mgen_ext.json")).unwrap();
+        let err = store
+            .get_job(42, "mgen_ext")
+            .expect_err("symlinked job file must be rejected by get_job");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected get_job symlink err: {err}"
+        );
+
+        // Oversized sparse job file.
+        let huge_path = jobs_dir.join("mgen_huge.json");
+        fs::File::create(&huge_path)
+            .unwrap()
+            .set_len((tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES as u64) + 1)
+            .unwrap();
+        let err = store
+            .get_job(42, "mgen_huge")
+            .expect_err("oversized job file must be rejected by get_job");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected get_job oversize err: {err}"
+        );
+
+        // Mismatched owner_user_id inside owner_42/jobs (e.g. forged owner 77) and owner_bad dir.
+        let mut forged = sample_job(77, "mgen_forged", MediaModality::Image);
+        forged.provider_task_id = Some("task_forged".into());
+        fs::write(
+            jobs_dir.join("mgen_forged.json"),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+
+        // Symlinked owner dir.
+        let outside_owner = outside.path().join("owner_88");
+        fs::create_dir_all(outside_owner.join("jobs")).unwrap();
+        let mut sym_owner_job = sample_job(88, "mgen_sym_owner", MediaModality::Image);
+        sym_owner_job.provider_task_id = Some("task_88".into());
+        fs::write(
+            outside_owner.join("jobs/mgen_sym_owner.json"),
+            serde_json::to_vec(&sym_owner_job).unwrap(),
+        )
+        .unwrap();
+        symlink(&outside_owner, store.owner_dir(88)).unwrap();
+
+        // Non-numeric owner dir name.
+        let bad_owner = store.root.join("owner_abc/jobs");
+        fs::create_dir_all(&bad_owner).unwrap();
+        fs::write(
+            bad_owner.join("mgen_forged.json"),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+
+        // Leading-zero owner dir name must not alias owner_42.
+        let zero_owner = store.root.join("owner_042/jobs");
+        fs::create_dir_all(&zero_owner).unwrap();
+        let mut zero_job = sample_job(42, "mgen_zero", MediaModality::Image);
+        zero_job.provider_task_id = Some("task_zero".into());
+        fs::write(
+            zero_owner.join("mgen_zero.json"),
+            serde_json::to_vec(&zero_job).unwrap(),
+        )
+        .unwrap();
+
+        // FIFO job entry must be rejected by get_job and skipped by list_jobs/recover without blocking.
+        create_fifo(&jobs_dir.join("mgen_fifo.json"));
+        assert!(store.get_job(42, "mgen_fifo").is_err());
+
+        // Renamed/mismatched generation_id must be rejected by get_job and ignored by list/recover.
+        let mut wrong_stem = sample_job(42, "mgen_other_id", MediaModality::Image);
+        wrong_stem.provider_task_id = Some("task_wrong_stem".into());
+        fs::write(
+            jobs_dir.join("mgen_spoof.json"),
+            serde_json::to_vec(&wrong_stem).unwrap(),
+        )
+        .unwrap();
+        assert!(store.get_job(42, "mgen_spoof").is_err());
+
+        // Symlinked jobs subdir inside a valid owner dir must be skipped by recover and rejected by list/get.
+        let owner55 = store.owner_dir(55);
+        fs::create_dir_all(&owner55).unwrap();
+        symlink(outside_owner.join("jobs"), owner55.join("jobs")).unwrap();
+        assert!(store.get_job(55, "mgen_sym_owner").is_err());
+        assert!(store.list_jobs(55, None, None, None, 0).is_err());
+
+        let (listed, total) = store.list_jobs(42, None, None, None, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(listed[0].generation_id, "mgen_real");
+
+        let resumable = store.recover_inflight_jobs(9000).unwrap();
+        assert_eq!(resumable.len(), 1, "resumable: {resumable:?}");
+        assert_eq!(resumable[0].generation_id, "mgen_real");
     }
 }

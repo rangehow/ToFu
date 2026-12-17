@@ -291,16 +291,19 @@ struct IncrementalMarkOutcome {
     skipped_pages: u64,
     cross_epoch_skipped_pages: u64,
     reused_subtrees: Vec<SubtreeCacheKey>,
-    new_subtrees: Vec<PendingSubtreeWrite>,
+    streamed_leaf_keys: HashSet<SubtreeCacheKey>,
+    streamed_spill_bytes: u64,
+    bumped_epoch_seq: bool,
     new_internals: Vec<PendingInternalNode>,
 }
 
 fn mark_entity_graphs_incremental(
     roots: &[Option<BlockId>],
     reader: &crate::block::TraversalReader<'_>,
-    subtree_store: Option<&SubtreeMarkStore>,
+    subtree_store: Option<&mut SubtreeMarkStore>,
     stopped: &dyn Fn() -> io::Result<()>,
     insert_delta: &dyn Fn(BlockId) -> io::Result<()>,
+    on_new_subtree_block: &dyn Fn(BlockId),
 ) -> io::Result<IncrementalMarkOutcome> {
     let manifests = RefCell::new(Vec::<(
         BlockId,
@@ -310,7 +313,13 @@ fn mark_entity_graphs_incremental(
         BlobReference,
         Vec<u8>,
     )>::new());
-    let subtree_ids = RefCell::new(Vec::<(Vec<BlockId>, u64)>::new());
+    let has_store = subtree_store.is_some();
+    let store_cell = RefCell::new(subtree_store);
+    let subtree_ids = RefCell::new(HashMap::<usize, (Vec<BlockId>, u64)>::new());
+    let pending_flush = RefCell::new((Vec::<PendingSubtreeWrite>::new(), 0_usize));
+    let streamed_leaf_keys = RefCell::new(HashSet::<SubtreeCacheKey>::new());
+    let streamed_spill_bytes = RefCell::new(0_u64);
+    let bumped_epoch_seq = RefCell::new(false);
     let reused_subtrees = RefCell::new(Vec::<SubtreeCacheKey>::new());
     let reused_seen = RefCell::new(HashSet::<SubtreeCacheKey>::new());
 
@@ -319,15 +328,53 @@ fn mark_entity_graphs_incremental(
         match owner_subtree {
             Some(sid) => {
                 let mut buffers = subtree_ids.borrow_mut();
-                if buffers.len() <= sid {
-                    buffers.resize_with(sid + 1, || (Vec::new(), 0));
-                }
-                buffers[sid].0.push(block_id);
-                buffers[sid].1 = buffers[sid].1.saturating_add(1);
+                let entry = buffers.entry(sid).or_insert_with(|| (Vec::new(), 0));
+                entry.0.push(block_id);
+                entry.1 = entry.1.saturating_add(1);
                 Ok(())
             }
             None => insert_delta(block_id),
         }
+    };
+
+    let flush_pending_subtrees = || -> io::Result<()> {
+        let batch = {
+            let mut pending = pending_flush.borrow_mut();
+            if pending.0.is_empty() {
+                return Ok(());
+            }
+            pending.1 = 0;
+            std::mem::take(&mut pending.0)
+        };
+        let mut store_ref = store_cell.borrow_mut();
+        let Some(store) = store_ref.as_deref_mut() else {
+            return Ok(());
+        };
+        if !*bumped_epoch_seq.borrow() {
+            // Advance `epoch_seq` BEFORE the first streamed append so even an
+            // aborted mark invalidates dirty-segment reuse next epoch.
+            store.bump_epoch_seq();
+            *bumped_epoch_seq.borrow_mut() = true;
+        }
+        {
+            let mut keys = streamed_leaf_keys.borrow_mut();
+            for item in &batch {
+                let key = SubtreeCacheKey {
+                    root: item.summary.block_id,
+                    discover_persistent_roots: item.summary.discover_persistent_roots,
+                };
+                if !store.contains_leaf(&key) {
+                    for &block_id in &item.block_ids {
+                        on_new_subtree_block(block_id);
+                    }
+                }
+                keys.insert(key);
+            }
+        }
+        let (_, written_bytes) = store.append_batch(batch)?;
+        let mut total = streamed_spill_bytes.borrow_mut();
+        *total = total.saturating_add(written_bytes);
+        Ok(())
     };
 
     let resolve_manifests = || -> io::Result<()> {
@@ -381,7 +428,9 @@ fn mark_entity_graphs_incremental(
             expanded: &mut expanded,
         },
         |block_id, discover| {
-            subtree_store
+            store_cell
+                .borrow()
+                .as_deref()
                 .and_then(|store| store.lookup(block_id, discover))
                 .map(|(_, summary)| summary)
         },
@@ -418,19 +467,48 @@ fn mark_entity_graphs_incremental(
                 },
             )
         },
+        |sid, built| {
+            if !manifests.borrow().is_empty() {
+                resolve_manifests()?;
+            }
+            let Some((ids, raw_references)) = subtree_ids.borrow_mut().remove(&sid) else {
+                return Ok(());
+            };
+            if built.complete_for_cache && !ids.is_empty() && has_store {
+                let should_flush = {
+                    let mut pending = pending_flush.borrow_mut();
+                    pending.1 = pending.1.saturating_add(ids.len());
+                    pending.0.push(PendingSubtreeWrite {
+                        summary: built.summary.clone(),
+                        block_ids: ids,
+                        raw_references,
+                    });
+                    pending.1 >= crate::backup_gc::IDS_PER_RUN
+                };
+                if should_flush {
+                    flush_pending_subtrees()?;
+                }
+            } else {
+                for block_id in ids {
+                    stopped()?;
+                    insert_delta(block_id)?;
+                }
+            }
+            Ok(())
+        },
     )?;
     resolve_manifests()?;
-
-    let mut buffers = subtree_ids.into_inner();
-    let mut new_subtrees = Vec::new();
+    // Drain any residual unclosed entry (defensive; `visit_entity_page_graphs_incremental`
+    // closes every built subtree before returning).
+    let mut remaining_buffers = subtree_ids.into_inner();
     for (sid, built) in graphs.built_subtrees.into_iter().enumerate() {
-        let (ids, raw_references) = if sid < buffers.len() {
-            std::mem::take(&mut buffers[sid])
-        } else {
-            (Vec::new(), 0)
+        let Some((ids, raw_references)) = remaining_buffers.remove(&sid) else {
+            continue;
         };
-        if built.complete_for_cache && !ids.is_empty() && subtree_store.is_some() {
-            new_subtrees.push(PendingSubtreeWrite {
+        if built.complete_for_cache && !ids.is_empty() && has_store {
+            let mut pending = pending_flush.borrow_mut();
+            pending.1 = pending.1.saturating_add(ids.len());
+            pending.0.push(PendingSubtreeWrite {
                 summary: built.summary,
                 block_ids: ids,
                 raw_references,
@@ -442,8 +520,9 @@ fn mark_entity_graphs_incremental(
             }
         }
     }
+    flush_pending_subtrees()?;
 
-    let new_internals = if subtree_store.is_some() {
+    let new_internals = if has_store {
         graphs
             .built_internals
             .into_iter()
@@ -469,7 +548,9 @@ fn mark_entity_graphs_incremental(
         skipped_pages: graphs.skipped_pages,
         cross_epoch_skipped_pages: graphs.cross_epoch_skipped_pages,
         reused_subtrees: reused_subtrees.into_inner(),
-        new_subtrees,
+        streamed_leaf_keys: streamed_leaf_keys.into_inner(),
+        streamed_spill_bytes: streamed_spill_bytes.into_inner(),
+        bumped_epoch_seq: bumped_epoch_seq.into_inner(),
         new_internals,
     })
 }
@@ -945,8 +1026,10 @@ pub struct OnlineGarbageCollector {
     state_change_generation: Arc<AtomicU64>,
     quiescent: Arc<AtomicBool>,
     previous: PreviousEpoch,
-    /// Process-local cross-epoch Merkle subtree mark cache.
+    /// Persistent, BLAKE3-verified cross-epoch Merkle subtree mark cache.
     subtree_store: Arc<Mutex<Option<SubtreeMarkStore>>>,
+    #[cfg(test)]
+    use_subtree_cache: bool,
     /// Persistent state fingerprint recorded once an epoch settles with zero
     /// remaining confirmable work; matching this fingerprint skips the next
     /// epoch in O(1) without touching entity pages or mark spills.
@@ -1056,6 +1139,8 @@ impl OnlineGarbageCollector {
                 subtree_state: None,
             },
             subtree_store: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            use_subtree_cache: true,
             settled_state: None,
             settled_has_pins: false,
             settled_mutation_generation: 0,
@@ -1067,6 +1152,13 @@ impl OnlineGarbageCollector {
             last_epoch_ended: None,
             last_epoch_duration: Duration::ZERO,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_subtree_cache(budget: AuthorityGarbageCollectionBudget) -> Self {
+        let mut collector = Self::new(budget);
+        collector.use_subtree_cache = false;
+        collector
     }
 
     /// Defers the first epoch (daemon boot grace): startup is the
@@ -1876,30 +1968,42 @@ impl OnlineGarbageCollector {
         )?;
         let marks_runs = marks_directory.join("gc-runs");
         ensure_directory(&marks_runs, &marks_directory, epoch.capture.vfs.as_ref())?;
-        let subtree_cache_dir = work_directory.join(SUBTREE_CACHE_DIRECTORY);
-        ensure_directory(
-            &subtree_cache_dir,
-            &work_directory,
-            epoch.capture.vfs.as_ref(),
-        )?;
-        let subtree_cache_runs = subtree_cache_dir.join("gc-runs");
-        ensure_directory(
-            &subtree_cache_runs,
-            &subtree_cache_dir,
-            epoch.capture.vfs.as_ref(),
-        )?;
+        let subtree_cache_enabled = {
+            #[cfg(test)]
+            {
+                self.use_subtree_cache
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
         let mut store_guard = self
             .subtree_store
             .lock()
             .map_err(|_| io::Error::other("online GC subtree cache lock poisoned"))?;
-        if store_guard
-            .as_ref()
-            .is_none_or(|store| store.directory() != subtree_cache_runs)
-        {
-            *store_guard = Some(SubtreeMarkStore::initialize(
+        if subtree_cache_enabled {
+            let subtree_cache_dir = work_directory.join(SUBTREE_CACHE_DIRECTORY);
+            ensure_directory(
                 &subtree_cache_dir,
-                Arc::clone(&epoch.capture.vfs),
-            )?);
+                &work_directory,
+                epoch.capture.vfs.as_ref(),
+            )?;
+            let subtree_cache_runs = subtree_cache_dir.join("gc-runs");
+            ensure_directory(
+                &subtree_cache_runs,
+                &subtree_cache_dir,
+                epoch.capture.vfs.as_ref(),
+            )?;
+            if store_guard
+                .as_ref()
+                .is_none_or(|store| store.directory() != subtree_cache_runs)
+            {
+                *store_guard = Some(SubtreeMarkStore::initialize(
+                    &subtree_cache_dir,
+                    Arc::clone(&epoch.capture.vfs),
+                )?);
+            }
         }
         let mut live = SpillMarkSet::initialize(&marks_directory, Arc::clone(&epoch.capture.vfs))?;
         let mark_result = (|| -> io::Result<(
@@ -1935,14 +2039,50 @@ impl OnlineGarbageCollector {
             // and a restart would repeat the same work. Each read may be a
             // network-volume round trip and each insert may flush a run, so
             // both observe the stop flag first.
+            let mut covered_location_segments = HashMap::new();
+            let can_track_dirty = match (
+                store_guard.as_ref(),
+                self.previous.delta_marks.as_ref(),
+                reader.location_table(),
+            ) {
+                (Some(store), Some(_), Some(locations))
+                    if self.previous.subtree_state
+                        == Some((store.instance_id(), store.epoch_seq()))
+                        && !self.previous.segment_scan_cache.is_empty() =>
+                {
+                    covered_location_segments = locations
+                        .segments()
+                        .iter()
+                        .map(|reference| (reference.segment_id, *reference))
+                        .collect();
+                    true
+                }
+                _ => false,
+            };
+            let total_covered = covered_location_segments.len();
+            let streamed_dirty = RefCell::new(HashSet::<Uuid>::new());
             let mut roots = vec![snapshot.authority_state_root];
             roots.extend(snapshot.pinned_roots.iter().map(|root| Some(*root)));
             let graphs = mark_entity_graphs_incremental(
                 &roots,
                 &reader,
-                store_guard.as_ref(),
+                store_guard.as_mut(),
                 &stopped,
                 &|block_id| live_cell.borrow_mut().insert(block_id),
+                &|block_id| {
+                    if !can_track_dirty {
+                        return;
+                    }
+                    let mut dirty = streamed_dirty.borrow_mut();
+                    if dirty.len() >= total_covered {
+                        return;
+                    }
+                    if let Some(locations) = reader.location_table() {
+                        for (_, reference, _) in locations.candidates(block_id) {
+                            dirty.insert(reference.segment_id);
+                        }
+                    }
+                },
             )?;
             if let Some(manifest_id) = snapshot.history_manifest_block_id {
                 live_cell.borrow_mut().insert(manifest_id)?;
@@ -2014,75 +2154,47 @@ impl OnlineGarbageCollector {
             // read error) leaves `dirty_segments_valid = false` and falls back
             // cleanly to full-catalog scanning.
             let mut dirty_segments_valid = false;
-            let mut dirty_segments = HashSet::new();
-            let mut covered_location_segments = HashMap::new();
-            if let (Some(store), Some(prev_delta), Some(locations)) = (
-                store_guard.as_ref(),
-                self.previous.delta_marks.as_ref(),
-                reader.location_table(),
-            ) {
-                if self.previous.subtree_state == Some((store.instance_id(), store.epoch_seq()))
-                    && !self.previous.segment_scan_cache.is_empty()
-                {
-                    covered_location_segments = locations
-                        .segments()
-                        .iter()
-                        .map(|reference| (reference.segment_id, *reference))
-                        .collect();
-                    let total_covered = covered_location_segments.len();
+            let mut dirty_segments = streamed_dirty.into_inner();
+            if can_track_dirty {
+                if let (Some(store), Some(prev_delta), Some(locations)) = (
+                    store_guard.as_ref(),
+                    self.previous.delta_marks.as_ref(),
+                    reader.location_table(),
+                ) {
                     let mut all_active_leaf_keys = active_leaf_keys.clone();
-                    for item in &graphs.new_subtrees {
-                        all_active_leaf_keys.insert(SubtreeCacheKey {
-                            root: item.summary.block_id,
-                            discover_persistent_roots: item.summary.discover_persistent_roots,
-                        });
-                    }
+                    all_active_leaf_keys.extend(graphs.streamed_leaf_keys.iter().copied());
                     let evicted_reads = store.evicted_reads(&all_active_leaf_keys);
-                    let mut all_dirty = dirty_segments.len() >= total_covered;
-                    let mut mark_dirty = |block_id: BlockId| -> io::Result<bool> {
-                        if dirty_segments.len() >= total_covered {
-                            return Ok(false);
-                        }
-                        for (_, reference, _) in locations.candidates(block_id) {
-                            dirty_segments.insert(reference.segment_id);
-                        }
-                        Ok(dirty_segments.len() < total_covered)
-                    };
+                    let mark_dirty =
+                        |dirty: &mut HashSet<Uuid>, block_id: BlockId| -> io::Result<bool> {
+                            if dirty.len() >= total_covered {
+                                return Ok(false);
+                            }
+                            for (_, reference, _) in locations.candidates(block_id) {
+                                dirty.insert(reference.segment_id);
+                            }
+                            Ok(dirty.len() < total_covered)
+                        };
                     let diff_ok = (|| -> io::Result<()> {
-                        store.visit_subtrees(&evicted_reads, &mut mark_dirty)?;
-                        for item in &graphs.new_subtrees {
-                            if all_dirty {
-                                break;
-                            }
-                            let key = SubtreeCacheKey {
-                                root: item.summary.block_id,
-                                discover_persistent_roots: item.summary.discover_persistent_roots,
-                            };
-                            if store.contains_leaf(&key) {
-                                continue;
-                            }
-                            for &block_id in &item.block_ids {
-                                if !mark_dirty(block_id)? {
-                                    all_dirty = true;
-                                    break;
-                                }
-                            }
+                        if dirty_segments.len() < total_covered {
+                            store.visit_subtrees(&evicted_reads, &mut |id| {
+                                mark_dirty(&mut dirty_segments, id)
+                            })?;
                         }
-                        if !all_dirty {
+                        if dirty_segments.len() < total_covered {
                             SpillMarkSet::visit_symmetric_diff(
                                 prev_delta,
                                 &live_cell.borrow(),
-                                &mut mark_dirty,
+                                &mut |id| mark_dirty(&mut dirty_segments, id),
                             )?;
                         }
                         if snapshot.payload_manifest_block_id
                             != self.previous.payload_manifest_block_id
                         {
                             if let Some(id) = snapshot.payload_manifest_block_id {
-                                let _ = mark_dirty(id)?;
+                                let _ = mark_dirty(&mut dirty_segments, id)?;
                             }
                             if let Some(id) = self.previous.payload_manifest_block_id {
-                                let _ = mark_dirty(id)?;
+                                let _ = mark_dirty(&mut dirty_segments, id)?;
                             }
                         }
                         Ok(())
@@ -2103,20 +2215,21 @@ impl OnlineGarbageCollector {
                 mark_fingerprint,
                 subtree_state_next,
             ) = if let Some(store) = store_guard.as_mut() {
-                // Advance `epoch_seq` BEFORE mutating `store` so even a failed
-                // append/compaction invalidates dirty-segment reuse next epoch.
-                store.bump_epoch_seq();
-                let (appended, new_subtree_spill_bytes) =
-                    store.append_batch(graphs.new_subtrees)?;
-                for (key, _, _) in &appended {
-                    active_leaf_keys.insert(*key);
+                // Advance `epoch_seq` BEFORE mutating `store` if streaming did
+                // not already advance it, so even a failed compaction
+                // invalidates dirty-segment reuse next epoch.
+                if !graphs.bumped_epoch_seq {
+                    store.bump_epoch_seq();
                 }
+                let new_subtree_spill_bytes = graphs.streamed_spill_bytes;
+                active_leaf_keys.extend(graphs.streamed_leaf_keys);
                 store.insert_internals(
                     graphs.new_internals,
                     &active_leaf_keys,
                     &mut active_internal_keys,
                 );
                 store.retain_only(&active_leaf_keys, &active_internal_keys)?;
+                store.persist_index()?;
                 let subtree_state_next = Some((store.instance_id(), store.epoch_seq()));
                 let mut sorted_leaf_keys: Vec<SubtreeCacheKey> =
                     active_leaf_keys.iter().copied().collect();
@@ -2552,17 +2665,18 @@ impl OnlineGarbageCollector {
         segments_len >= self.catalog_expedite_floor
     }
 
-    /// Packs small/dead-heavy segments into multiple disjoint format-bounded
-    /// replacement segments (up to `MAX_SEGMENT_BLOCKS` and `byte_limit` per
-    /// group, and bounded across the epoch by `MAX_DEFERRED_RETIREMENTS` total
-    /// victims so parked reader-grace slots are never forcibly evicted) until
-    /// the projected catalog count drops below `catalog_pressure_floor` or no
-    /// further mergeable pair exists.
+    /// Packs one consolidation wave of disjoint format-bounded replacement
+    /// segments (up to `MAX_SEGMENT_BLOCKS` and `byte_limit` per group, and up
+    /// to `MAX_DEFERRED_RETIREMENTS` total victims per wave) until the
+    /// projected catalog count drops below `catalog_pressure_floor` or no
+    /// further mergeable pair exists. Unconsumed candidates remain in
+    /// `epoch.pressure_candidates` so `reclaim_planned_segments` can sweep
+    /// expired retirements and schedule subsequent waves within the same epoch.
     fn plan_consolidation(&self, epoch: &mut Epoch, segments_len: usize) {
         if !self.catalog_pressure(segments_len) || !epoch.consolidations_planned.is_empty() {
             return;
         }
-        let mut remaining: Vec<_> = epoch.pressure_candidates.clone();
+        let mut remaining = std::mem::take(&mut epoch.pressure_candidates);
         // Prefer fully-dead and lowest-retained-byte segments first so catalog
         // pressure frees maximum segment slots and disk space per consolidation.
         remaining.sort_by_key(|(reference, _retained, _dead, live_bytes)| {
@@ -2629,6 +2743,12 @@ impl OnlineGarbageCollector {
                 break;
             }
         }
+        epoch.pressure_candidates =
+            if !plans.is_empty() || self.catalog_pressure(projected_segments) {
+                remaining
+            } else {
+                Vec::new()
+            };
         if !plans.is_empty() {
             let consolidated_ids: HashSet<Uuid> = plans
                 .iter()
@@ -2642,11 +2762,18 @@ impl OnlineGarbageCollector {
             epoch.rewrite_planned = !epoch.rewrite_victims.is_empty();
             epoch.consolidations_planned = plans;
         }
-        // Keep only confirmed dead bitsets needed by planned Phase-4 victims.
+        // Keep confirmed dead bitsets needed by this wave, later waves'
+        // remaining pressure candidates, and planned rewrite victims.
         let planned_ids: HashSet<Uuid> = epoch
             .consolidations_planned
             .iter()
             .flat_map(|plan| plan.victims.iter().map(|v| v.segment_id))
+            .chain(
+                epoch
+                    .pressure_candidates
+                    .iter()
+                    .map(|(reference, ..)| reference.segment_id),
+            )
             .chain(epoch.rewrite_victims.iter().map(|r| r.segment_id))
             .collect();
         epoch
@@ -2824,82 +2951,85 @@ impl OnlineGarbageCollector {
         };
 
         let mut uncached: Vec<PayloadSegmentReference> = Vec::new();
-        let record_segment =
-            |epoch: &mut Epoch, reference: &PayloadSegmentReference, segment: WindowSegment| {
-                let WindowSegment {
-                    confirmed_retained_blocks,
+        let record_segment = |epoch: &mut Epoch,
+                              reference: &PayloadSegmentReference,
+                              segment: WindowSegment| {
+            let WindowSegment {
+                confirmed_retained_blocks,
+                digest,
+                dead_bits,
+                confirmed_dead_bits,
+                dead_blocks: dead,
+                confirmed_dead_blocks,
+                confirmed_dead_bytes,
+                confirmed_live_bytes,
+                total_dead_bytes,
+                total_live_bytes,
+                live_blocks,
+                contains_protected_manifest,
+            } = segment;
+            epoch.segment_scan_cache_next.insert(
+                reference.segment_id,
+                CachedSegmentScan {
+                    file_bytes: reference.file_bytes,
+                    block_count: reference.block_count,
+                    first_block_id: reference.first_block_id,
+                    last_block_id: reference.last_block_id,
                     digest,
-                    dead_bits,
-                    confirmed_dead_bits,
+                    dead_bits: dead_bits.clone(),
                     dead_blocks: dead,
-                    confirmed_dead_blocks,
-                    confirmed_dead_bytes,
-                    confirmed_live_bytes,
+                    live_blocks,
                     total_dead_bytes,
                     total_live_bytes,
-                    live_blocks,
                     contains_protected_manifest,
-                } = segment;
-                epoch.segment_scan_cache_next.insert(
-                    reference.segment_id,
-                    CachedSegmentScan {
-                        file_bytes: reference.file_bytes,
-                        block_count: reference.block_count,
-                        first_block_id: reference.first_block_id,
-                        last_block_id: reference.last_block_id,
-                        digest,
-                        dead_bits: dead_bits.clone(),
-                        dead_blocks: dead,
-                        live_blocks,
-                        total_dead_bytes,
-                        total_live_bytes,
-                        contains_protected_manifest,
-                    },
-                );
-                let confirmed = confirmed_dead_blocks > 0;
-                if dead != 0 {
-                    epoch.segment_dead_next.insert(reference.segment_id, digest);
-                    epoch
-                        .segment_dead_bits_next
-                        .insert(reference.segment_id, dead_bits);
-                }
-                // Only count newly dead blocks as pending confirmation when
-                // confirming them would actually make this segment eligible
-                // for retirement, rewrite, or catalog-pressure consolidation.
-                let unconfirmed_dead = dead > confirmed_dead_blocks;
-                let actionable_when_confirmed = live_blocks == 0
-                    || (total_dead_bytes >= total_live_bytes
-                        && total_live_bytes <= self.budget.maximum_temporary_bytes)
-                    || self.catalog_pressure(manifest_segments_len);
-                if unconfirmed_dead && actionable_when_confirmed {
-                    epoch.has_confirmable_segment_work = true;
-                }
-                let is_pressure_candidate = self.catalog_pressure(manifest_segments_len)
-                    && (confirmed
-                        || (dead == 0
-                            && reference.file_bytes <= self.budget.maximum_temporary_bytes / 4));
-                if is_pressure_candidate {
-                    epoch.pressure_candidates.push((
-                        *reference,
-                        confirmed_retained_blocks,
-                        confirmed_dead_blocks,
-                        confirmed_live_bytes,
-                    ));
-                }
-                let is_rewrite_victim = confirmed
-                    && (confirmed_retained_blocks == 0
-                        || (confirmed_dead_bytes >= confirmed_live_bytes
-                            && confirmed_live_bytes <= self.budget.maximum_temporary_bytes));
-                if is_rewrite_victim {
-                    epoch.rewrite_planned = true;
-                    epoch.rewrite_victims.push(*reference);
-                }
-                if is_pressure_candidate || is_rewrite_victim {
-                    epoch
-                        .planned_confirmed_dead_bits
-                        .insert(reference.segment_id, confirmed_dead_bits);
-                }
-            };
+                },
+            );
+            let confirmed = confirmed_dead_blocks > 0;
+            if dead != 0 {
+                epoch.segment_dead_next.insert(reference.segment_id, digest);
+                epoch
+                    .segment_dead_bits_next
+                    .insert(reference.segment_id, dead_bits);
+            }
+            // Only count newly dead blocks as pending confirmation when
+            // confirming them would actually make this segment eligible
+            // for retirement, rewrite, or catalog-pressure consolidation.
+            let unconfirmed_dead = dead > confirmed_dead_blocks;
+            let actionable_when_confirmed = live_blocks == 0
+                || (total_dead_bytes >= total_live_bytes
+                    && total_live_bytes <= self.budget.maximum_temporary_bytes)
+                || self.catalog_pressure(manifest_segments_len);
+            if unconfirmed_dead && actionable_when_confirmed {
+                epoch.has_confirmable_segment_work = true;
+            }
+            // Small segments are eligible under catalog pressure even when
+            // they have unconfirmed first-mark-dead blocks: consolidation
+            // copies `confirmed_retained_blocks` (rule S1), so unconfirmed
+            // blocks are safely retained until a second mark confirms them.
+            let is_pressure_candidate = self.catalog_pressure(manifest_segments_len)
+                && (confirmed || reference.file_bytes <= self.budget.maximum_temporary_bytes / 4);
+            if is_pressure_candidate {
+                epoch.pressure_candidates.push((
+                    *reference,
+                    confirmed_retained_blocks,
+                    confirmed_dead_blocks,
+                    confirmed_live_bytes,
+                ));
+            }
+            let is_rewrite_victim = confirmed
+                && (confirmed_retained_blocks == 0
+                    || (confirmed_dead_bytes >= confirmed_live_bytes
+                        && confirmed_live_bytes <= self.budget.maximum_temporary_bytes));
+            if is_rewrite_victim {
+                epoch.rewrite_planned = true;
+                epoch.rewrite_victims.push(*reference);
+            }
+            if is_pressure_candidate || is_rewrite_victim {
+                epoch
+                    .planned_confirmed_dead_bits
+                    .insert(reference.segment_id, confirmed_dead_bits);
+            }
+        };
 
         for reference in &references {
             if stop.load(Ordering::Acquire) {
@@ -3043,49 +3173,85 @@ impl OnlineGarbageCollector {
         marks: &M,
         stop: &AtomicBool,
     ) -> io::Result<()> {
-        let planned_consolidations = std::mem::take(&mut epoch.consolidations_planned);
-        for plan in planned_consolidations {
-            if stop.load(Ordering::Acquire) {
-                return Err(would_block("online GC epoch stopped"));
+        // Reuse one paced `SingleFileHolds` across consolidation waves so
+        // multi-wave pressure draining keeps the 50% authority-mutex duty rule
+        // while draining past a single `MAX_DEFERRED_RETIREMENTS` window.
+        let mut consolidation_holds = SingleFileHolds::new(blocks, Duration::ZERO, stop);
+        loop {
+            let planned_consolidations = std::mem::take(&mut epoch.consolidations_planned);
+            if planned_consolidations.is_empty() {
+                break;
             }
-            let mut retained_per_victim = Vec::with_capacity(plan.victims.len());
-            for victim in &plan.victims {
-                retained_per_victim
-                    .push(self.retained_ids_for_victim(epoch, blocks, marks, victim, stop)?);
-            }
-            let plan = ConsolidationPlanBuild {
-                victims: plan.victims,
-                retained_per_victim,
-            };
-            let built = self.build_consolidation_segment(blocks, &plan)?;
-            let built_reference = built.as_ref().map(|built| built.1);
-            let publish = publish_under_hold(database, blocks, stop, |database| {
-                database.online_gc_finish_consolidation(
-                    &plan.victims,
-                    &plan.retained_per_victim,
-                    built_reference,
-                )
-            });
-            match publish {
-                Ok(metrics) => {
-                    epoch.reclaimed_bytes += metrics.retired_file_bytes;
-                    epoch.consolidations += 1;
-                    epoch.consolidated_victims += u64::from(metrics.victims);
+            let mut wave_consolidated = 0_u64;
+            for plan in planned_consolidations {
+                if stop.load(Ordering::Acquire) {
+                    return Err(would_block("online GC epoch stopped"));
                 }
-                Err(error) => {
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
-                    ) {
-                        if let Some((segment, _)) = built {
-                            self.discard_built_segment(blocks, &segment);
+                let mut retained_per_victim = Vec::with_capacity(plan.victims.len());
+                for victim in &plan.victims {
+                    retained_per_victim
+                        .push(self.retained_ids_for_victim(epoch, blocks, marks, victim, stop)?);
+                }
+                let plan = ConsolidationPlanBuild {
+                    victims: plan.victims,
+                    retained_per_victim,
+                };
+                let built = self.build_consolidation_segment(blocks, &plan)?;
+                let built_reference = built.as_ref().map(|built| built.1);
+                let publish = consolidation_holds.attempt(database, |database| {
+                    database.online_gc_finish_consolidation(
+                        &plan.victims,
+                        &plan.retained_per_victim,
+                        built_reference,
+                    )
+                });
+                match publish {
+                    Ok(metrics) => {
+                        epoch.reclaimed_bytes += metrics.retired_file_bytes;
+                        epoch.consolidations += 1;
+                        epoch.consolidated_victims += u64::from(metrics.victims);
+                        wave_consolidated += 1;
+                    }
+                    Err(error) => {
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+                        ) {
+                            if let Some((segment, _)) = built {
+                                self.discard_built_segment(blocks, &segment);
+                            }
+                        } else {
+                            return Err(error);
                         }
-                    } else {
-                        return Err(error);
                     }
                 }
             }
+            let _ = blocks.sweep_deferred_segment_retirements(
+                crate::payload_segment::segment_retirement_delay(),
+            );
+            if wave_consolidated == 0
+                || stop.load(Ordering::Acquire)
+                || epoch.pressure_candidates.len() < 2
+            {
+                break;
+            }
+            let current_segments = blocks
+                .installed_payload_manifest()?
+                .map_or(0, |manifest| manifest.segments.len());
+            if !self.catalog_pressure(current_segments) {
+                break;
+            }
+            self.plan_consolidation(epoch, current_segments);
         }
+        epoch.pressure_candidates.clear();
+        let rewrite_ids: HashSet<Uuid> = epoch
+            .rewrite_victims
+            .iter()
+            .map(|reference| reference.segment_id)
+            .collect();
+        epoch
+            .planned_confirmed_dead_bits
+            .retain(|id, _| rewrite_ids.contains(id));
 
         let victims = std::mem::take(&mut epoch.rewrite_victims);
         for reference in &victims {
@@ -3432,14 +3598,16 @@ impl OnlineGarbageCollector {
     }
 }
 
-/// Best-effort removal of the online collector's spill runs. Only files
-/// the collector itself names are touched; anything else is left in place.
+/// Best-effort removal of the online collector's ephemeral per-epoch spill
+/// runs. Only files the collector itself names are touched; anything else is
+/// left in place. The BLAKE3-verified `subtree-cache` is preserved across
+/// clean restarts so epoch 1 skips unchanged Merkle subtrees instead of
+/// cold-walking the full tree.
 pub(crate) fn wipe_work_directories(data_dir: &Path, vfs: &dyn Vfs) {
     let work = data_dir.join(WORK_DIRECTORY);
     for leaf in [
         MARKS_DIRECTORY,
         PREVIOUS_MARKS_DIRECTORY,
-        SUBTREE_CACHE_DIRECTORY,
         SUSPECTS_DIRECTORIES[0],
         SUSPECTS_DIRECTORIES[1],
     ] {
@@ -3740,6 +3908,7 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                                     &stop,
                                     pause_packed_filter_build,
                                 );
+                                crate::reclaim_thread_allocator_on_park();
                                 let ended = Instant::now();
                                 held_builds_due = (now + collector.min_epoch_interval)
                                     .max(ended + ended.saturating_duration_since(now));
@@ -3843,6 +4012,10 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                                         }
                                         blocks.has_parked_segment_retirements()
                                     });
+                            // Release freed pages from this thread's mimalloc
+                            // heap (including forced collection after bulk
+                            // drops on other threads) before parking quiescent.
+                            crate::reclaim_thread_allocator_on_park();
                             // True event-driven quiescent sleep: arm the flag
                             // and re-check every wake condition before parking
                             // so no concurrent write or doorbell can be missed.

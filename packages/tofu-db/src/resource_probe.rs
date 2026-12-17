@@ -13,6 +13,7 @@ use crate::generated_storage_v2::{FRAME_MEMORY_HEADROOM_DIVISOR, MAX_CONNECTION_
 use crate::generated_tofudb_ir::SEARCH_PROJECTION_VOLUME_FREE_PERCENT;
 use crate::generated_tofudb_ir::{
     MAX_CHECKPOINT_MATERIALIZE_BATCH_BYTES, PAYLOAD_SEGMENT_CACHE_BYTES,
+    RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES, RESOURCE_GATE_REFERENCE_RETAINED_BYTES,
 };
 pub use crate::generated_tofudb_ir::{MAX_SEARCH_PROJECTION_BYTES, MIN_SEARCH_PROJECTION_BYTES};
 
@@ -20,20 +21,21 @@ const MIB: u64 = 1024 * 1024;
 const MAX_SYSTEM_FILE_BYTES: u64 = 16 * 1024;
 const LEAN_CONNECTIONS: usize = 4;
 
-// Hot-data residency budgets. The historical fixed defaults (32 MiB block
-// payloads, 16 MiB decoded entity pages) were sized for a low-end host: on a
-// large host the authority thrashed the tiny caches and every miss became a
-// network-volume round trip (2026-09-22 cgroup memory-pressure incident:
-// 30s+ cold reads against a 210 GiB cgroup). Both budgets now scale with the
-// probed memory headroom — up as well as down — between the legacy defaults
-// as floors and machine-derived ceilings, so the live working set stays resident in
-// the engine's own (unreclaimable on swapless hosts) heap instead of relying
-// on the kernel page cache the pressure reclaim keeps evicting. Explicit
-// TOFU_DB_BLOCK_CACHE_MIB / TOFU_DB_PAGE_CACHE_MIB overrides win.
+// Hot-data residency budgets (evict-only `retention` caches; never limit or
+// refuse user work). The probed budgets scale linearly with memory headroom
+// between the legacy personal floors and explicit hardware-independent upper
+// bounds (32× the floor, matching `overlay_budget_bytes` and
+// `resident_projections_max_bytes`, and aligning with the existing
+// `RESOURCE_GATE_REFERENCE_RETAINED_BYTES` / `RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES`
+// contract bounds) so a 1 TiB host does not duplicate tens of GiB of file data
+// into anonymous heap instead of letting the OS page cache hold multi-GB
+// working sets. Explicit `TOFU_DB_BLOCK_CACHE_MIB` / `TOFU_DB_PAGE_CACHE_MIB`
+// overrides remain honored up to a quarter of observed headroom.
 const MIN_BLOCK_CACHE_BYTES: usize = 32 * MIB as usize;
+const MAX_BLOCK_CACHE_BYTES: usize = RESOURCE_GATE_REFERENCE_RETAINED_BYTES as usize;
 const MIN_PAGE_CACHE_BYTES: usize = 16 * MIB as usize;
-// Each explicit override may use at most a quarter of observed headroom;
-// defaults together use 3/32, leaving room for application work and other caches.
+const MAX_PAGE_CACHE_BYTES: usize = RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES as usize;
+// Each explicit override may use at most a quarter of observed headroom.
 const HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR: u64 = 4;
 
 // Write-path and segment-index budgets. Same derivation contract as the
@@ -51,9 +53,14 @@ const HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR: u64 = 4;
 //   the 8 MiB floor; other volumes scale to 32 MiB (the packer's own
 //   steady-state segment target) with headroom.
 // * payload segment index cache: parsed verified indexes, floored at the
-//   legacy 64 MiB, scaling with headroom inside the consumer's 16 GiB clamp.
+//   legacy 64 MiB and probed up to `RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES`
+//   (512 MiB, matching the 32 GiB reference headroom of `overlay_budget_bytes`
+//   and `resident_projections_max_bytes`); the explicit override retains the
+//   consumer's 16 GiB clamp (including 0 = disabled).
 const MIN_OVERLAY_BUDGET_PROBED_BYTES: usize = 8 * MIB as usize;
 const MAX_MATERIALIZE_BATCH_PROBED_BYTES: u64 = 32 * MIB;
+const MAX_PAYLOAD_SEGMENT_CACHE_PROBED_BYTES: usize =
+    RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES as usize;
 const BYTES_PER_CONNECTION: u64 = 16 * MIB;
 pub const CONNECTION_STACK_BYTES: usize = 1024 * 1024;
 pub use crate::generated_storage_v2::MIN_WRITABLE_VOLUME_FREE_BYTES;
@@ -162,12 +169,14 @@ impl DaemonResourceBudget {
             block_cache_bytes: cache_capacity_bytes(
                 memory_headroom_bytes / 16,
                 MIN_BLOCK_CACHE_BYTES,
+                MAX_BLOCK_CACHE_BYTES,
                 memory_headroom_bytes,
                 overrides.block_cache_mib.as_deref(),
             ),
             entity_page_cache_bytes: cache_capacity_bytes(
                 memory_headroom_bytes / 32,
                 MIN_PAGE_CACHE_BYTES,
+                MAX_PAGE_CACHE_BYTES,
                 memory_headroom_bytes,
                 overrides.page_cache_mib.as_deref(),
             ),
@@ -248,24 +257,27 @@ impl ResourceOverrides {
 }
 
 /// Resolve one hot-data cache budget: the probed share clamped between the
-/// legacy floor and a headroom-derived ceiling, with an explicit MiB override
-/// winning over the probe (matching the timer-cap override convention).
+/// legacy floor and the explicit hardware-independent retention ceiling, with
+/// an explicit MiB override winning over the probe up to `headroom / 4`.
 fn cache_capacity_bytes(
     probed_share: u64,
     floor: usize,
+    probed_ceiling: usize,
     memory_headroom_bytes: u64,
     override_mib: Option<&str>,
 ) -> usize {
-    let ceiling = usize::try_from(memory_headroom_bytes / HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR)
-        .unwrap_or(usize::MAX)
-        .max(floor);
+    let override_ceiling =
+        usize::try_from(memory_headroom_bytes / HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR)
+            .unwrap_or(usize::MAX)
+            .max(floor);
+    let effective_probed_ceiling = probed_ceiling.min(override_ceiling).max(floor);
     let probed = usize::try_from(probed_share)
-        .unwrap_or(usize::MAX)
-        .clamp(floor, ceiling);
+        .unwrap_or(effective_probed_ceiling)
+        .clamp(floor, effective_probed_ceiling);
     override_mib
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
-        .map(|mib| mib.saturating_mul(MIB as usize).min(ceiling))
+        .map(|mib| mib.saturating_mul(MIB as usize).min(override_ceiling))
         .unwrap_or(probed)
 }
 
@@ -333,15 +345,14 @@ fn checkpoint_materialize_batch_bytes(
 }
 
 /// Verified open-segment index cache: headroom/64 between the legacy 64 MiB
-/// floor and the consumer's 16 GiB clamp; the explicit override keeps the
-/// consumer's exact semantics (including 0 = disabled).
+/// floor and the 512 MiB hardware-independent retention ceiling; the explicit
+/// override keeps the consumer's exact semantics (0 = disabled, up to 16 GiB).
 fn payload_segment_cache_bytes(memory_headroom_bytes: u64, override_bytes: Option<&str>) -> usize {
+    let probed_ceiling = MAX_PAYLOAD_SEGMENT_CACHE_PROBED_BYTES
+        .min(crate::payload_segment::MAX_SEGMENT_CACHE_BUDGET_BYTES);
     let probed = usize::try_from(memory_headroom_bytes / 64)
-        .unwrap_or(usize::MAX)
-        .clamp(
-            PAYLOAD_SEGMENT_CACHE_BYTES,
-            crate::payload_segment::MAX_SEGMENT_CACHE_BUDGET_BYTES,
-        );
+        .unwrap_or(probed_ceiling)
+        .clamp(PAYLOAD_SEGMENT_CACHE_BYTES, probed_ceiling);
     crate::payload_segment::segment_cache_budget_override(override_bytes).unwrap_or(probed)
 }
 

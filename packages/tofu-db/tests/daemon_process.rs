@@ -191,7 +191,7 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
                     directories.push(entry.path());
                 } else {
                     let bytes = std::fs::read(entry.path()).unwrap();
-                    assert!(bytes.len() < 8 * 1024 * 1024);
+                    assert!(bytes.len() < 64 * 1024 * 1024);
                     files.insert(
                         entry.path().strip_prefix(root).unwrap().to_path_buf(),
                         (bytes.len() as u64, blake3::hash(&bytes)),
@@ -214,17 +214,25 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     drop(database);
     let mut engine = Engine::open(&data_dir).unwrap();
     // Replay can recover highly compressible history directly from its
-    // immutable record. Exercise the deferred payload pack path with a
-    // deterministic payload that remains above the packer admission size.
-    let mut payload = vec![0; 1536 * 1024];
-    blake3::Hasher::new()
-        .update(b"read-only-daemon-reopen-payload")
-        .finalize_xof()
-        .fill(&mut payload);
-    let id = engine
-        .commit_transaction(b"reopen-payload", &[&payload])
-        .unwrap()
-        .block_ids[0];
+    // immutable record. Exercise the deferred payload pack path with
+    // deterministic payloads whose total meets the steady-state 32 MiB packer
+    // admission target while keeping each commit below `MAX_CARRIED_PAYLOAD_BYTES`
+    // (2 MiB) and the WAL below rotation.
+    let mut seeded = Vec::new();
+    for index in 0..22_u32 {
+        let mut payload = vec![0; 1536 * 1024];
+        blake3::Hasher::new()
+            .update(format!("read-only-daemon-reopen-payload-{index:02}").as_bytes())
+            .finalize_xof()
+            .fill(&mut payload);
+        let id = engine
+            .commit_transaction(b"reopen-payload", &[&payload])
+            .unwrap()
+            .block_ids[0];
+        if index == 0 || index == 21 {
+            seeded.push((id, payload));
+        }
+    }
     drop(engine);
     let mut settled = None;
     for _ in 0..3 {
@@ -286,7 +294,9 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
         drop(read);
         drop(database);
         let engine = Engine::open(&data_dir).unwrap();
-        assert_eq!(engine.read_block(id).unwrap(), payload);
+        for (id, payload) in &seeded {
+            assert_eq!(engine.read_block(*id).unwrap(), *payload);
+        }
         // Either the adoption driver or idle maintenance can publish the
         // pack. Certify durable adoption and no subsequent file growth,
         // independently of which worker won the scheduling race.

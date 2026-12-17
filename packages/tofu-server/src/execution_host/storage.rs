@@ -32,7 +32,8 @@ use tofu_core_rs::engine::provider_routing::{
     ProviderDialect, RouteLookup, StorageProviderResolver,
 };
 use tofu_core_rs::engine::provider_wire::{
-    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+    HttpStreamingTransport, OwnerProviderNetwork, ResilientStreamingProvider, RetryBackoffConfig,
+    WireEndpointTarget,
 };
 use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
 use tofu_core_rs::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
@@ -81,6 +82,7 @@ pub type MediaProviderFactory =
 
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
+    provider_networks: Arc<ProviderNetworks>,
     command_registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
@@ -102,6 +104,29 @@ pub struct NativeEnginePortsFactory {
             ),
         >,
     >,
+}
+
+/// One connection pool per owner and network policy directory, shared by
+/// normal model calls and lazy compaction for the lifetime of this factory.
+#[derive(Default)]
+struct ProviderNetworks(Mutex<HashMap<(u64, PathBuf), OwnerProviderNetwork>>);
+
+impl ProviderNetworks {
+    fn get(&self, owner: u64, config_dir: PathBuf) -> Result<OwnerProviderNetwork, HostError> {
+        let mut networks = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        match networks.entry((owner, config_dir)) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let network =
+                    OwnerProviderNetwork::new(owner, entry.key().1.clone()).map_err(|_| {
+                        HostError::LaunchFailed {
+                            detail: "provider network initialization failed".into(),
+                        }
+                    })?;
+                Ok(entry.insert(network).clone())
+            }
+        }
+    }
 }
 
 struct ProjectedProvider {
@@ -127,6 +152,7 @@ struct SearchHosts {
 /// cloning `StartRequest.messages` / `provider.tools` on normal turns.
 struct LazyCompactionSpec {
     config: NativeEngineConfig,
+    provider_networks: Arc<ProviderNetworks>,
     model_routing_config_dir: PathBuf,
     client: Arc<StorageV2Client>,
     identity: TaskIdentity,
@@ -198,6 +224,7 @@ impl LazyCompactionSpec {
 
         Self {
             config: factory.config.clone(),
+            provider_networks: Arc::clone(&factory.provider_networks),
             model_routing_config_dir: factory.model_routing_config_dir(),
             client: Arc::clone(client),
             identity: task.identity.clone(),
@@ -216,10 +243,16 @@ impl LazyCompactionSpec {
             .map(|id| id.to_string())
             .unwrap_or_default();
         let config_dir = self.model_routing_config_dir.clone();
+        let network = self
+            .provider_networks
+            .get(self.identity.owner_user_id, config_dir.clone())
+            .ok()?;
         let oauth = tofu_core_rs::engine::oauth::OAuthTokenManager::new(
             Arc::new(Arc::clone(&self.client)),
-            Arc::new(tofu_core_rs::engine::oauth::RustlsOAuthRefreshTransport {
+            Arc::new(tofu_core_rs::engine::oauth::RoutedOAuthRefreshTransport {
                 web_config: Default::default(),
+                owner_id: self.identity.owner_user_id,
+                route_service: network.routes,
             }),
             tofu_core_rs::engine::provider_routing::SecretKeySource::ConfigDir(config_dir.clone()),
         );
@@ -257,17 +290,7 @@ impl LazyCompactionSpec {
                     WireEndpointTarget::from_resolved(route, cap)
                 })
                 .collect();
-            static SHARED_COMPACTION_TRANSPORT: OnceLock<
-                Result<Arc<HttpStreamingTransport>, String>,
-            > = OnceLock::new();
-            let transport = SHARED_COMPACTION_TRANSPORT
-                .get_or_init(|| {
-                    HttpStreamingTransport::new()
-                        .map(Arc::new)
-                        .map_err(|error| format!("compaction transport: {error:?}"))
-                })
-                .clone()
-                .ok()?;
+            let transport = network.transport;
             (
                 cheap_model.clone(),
                 Arc::new(ResilientStreamingProvider {
@@ -307,8 +330,9 @@ impl LazyCompactionSpec {
                 base_revision: 0,
                 context: self.fallback_context,
             };
-            let fallback_factory = NativeEnginePortsFactory::new(self.config)
+            let mut fallback_factory = NativeEnginePortsFactory::new(self.config)
                 .with_model_routing_config_dir(self.model_routing_config_dir);
+            fallback_factory.provider_networks = self.provider_networks;
             let provider = fallback_factory
                 .provider_with_tools(&summary_task, false)
                 .ok()?;
@@ -403,6 +427,7 @@ impl NativeEnginePortsFactory {
     pub fn new(config: NativeEngineConfig) -> Self {
         Self {
             config,
+            provider_networks: Arc::default(),
             command_registry: ActiveTurnRegistry::new(),
             human_gates: PendingHumanGateRegistry::new(),
             browser: None,
@@ -558,18 +583,14 @@ impl NativeEnginePortsFactory {
         &self.human_gates
     }
 
-    fn shared_provider_transport() -> Result<Arc<HttpStreamingTransport>, HostError> {
-        static SHARED_PROVIDER_TRANSPORT: std::sync::OnceLock<
-            Result<Arc<HttpStreamingTransport>, String>,
-        > = std::sync::OnceLock::new();
-        SHARED_PROVIDER_TRANSPORT
-            .get_or_init(|| {
-                HttpStreamingTransport::new()
-                    .map(Arc::new)
-                    .map_err(|error| format!("provider transport: {error:?}"))
-            })
-            .clone()
-            .map_err(|detail| HostError::LaunchFailed { detail })
+    fn shared_provider_transport(
+        &self,
+        owner: u64,
+    ) -> Result<Arc<HttpStreamingTransport>, HostError> {
+        Ok(self
+            .provider_networks
+            .get(owner, self.model_routing_config_dir())?
+            .transport)
     }
 
     fn provider(
@@ -804,7 +825,7 @@ impl NativeEnginePortsFactory {
             });
             routes.insert(fallback.clone(), fallback_targets);
         }
-        let transport = Self::shared_provider_transport()?;
+        let transport = self.shared_provider_transport(task.identity.owner_user_id)?;
         let caller_supplied_tools = provider.get("tools").and_then(Value::as_array).is_some();
         let mut tools = include_tools
             .then(|| provider.get("tools").and_then(Value::as_array).cloned())
@@ -2223,12 +2244,29 @@ mod tests {
 
     #[test]
     fn provider_transport_is_shared_across_tasks() {
-        let t1 = NativeEnginePortsFactory::shared_provider_transport().unwrap();
-        let t2 = NativeEnginePortsFactory::shared_provider_transport().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let factory = NativeEnginePortsFactory::new(NativeEngineConfig {
+            data_root: dir.path().into(),
+            storage_client: None,
+            default_provider_base_url: None,
+            default_provider_api_key: None,
+            default_protocol: None,
+        });
+        let t1 = factory.shared_provider_transport(7).unwrap();
+        let t2 = factory.shared_provider_transport(7).unwrap();
         assert!(
             Arc::ptr_eq(&t1, &t2),
             "provider tasks must share one pooled HttpStreamingTransport"
         );
+        assert!(!Arc::ptr_eq(
+            &t1,
+            &factory.shared_provider_transport(8).unwrap()
+        ));
+        let other = factory.with_model_routing_config_dir(dir.path().join("other"));
+        assert!(!Arc::ptr_eq(
+            &t1,
+            &other.shared_provider_transport(7).unwrap()
+        ));
     }
 
     #[test]

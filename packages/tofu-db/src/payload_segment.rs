@@ -1707,64 +1707,105 @@ impl PayloadSegmentStore {
         Ok(reclaimed)
     }
 
+    fn inspect_orphan_entry(
+        &self,
+        path: &Path,
+        referenced_segment_ids: &BTreeSet<Uuid>,
+        skip_temporary: bool,
+        candidate: &mut Option<PayloadSegmentOrphanCandidate>,
+        more_candidates: &mut bool,
+    ) -> io::Result<()> {
+        let file_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| invalid_data("payload segment filename is not UTF-8"))?;
+        let segment_id = parse_complete_segment_name(file_name)?;
+        let is_temporary = parse_temporary_segment_name(file_name)?;
+        if segment_id.is_none() && !is_temporary {
+            return Err(invalid_data(
+                "payload segment directory has an unknown entry",
+            ));
+        }
+        // A temporary filename is independent of its output UUID. The
+        // engine defers these candidates while a worker owns any build.
+        if is_temporary && skip_temporary {
+            *more_candidates = true;
+            return Ok(());
+        }
+        if segment_id.is_some_and(|id| referenced_segment_ids.contains(&id)) {
+            return Ok(());
+        }
+        if candidate.is_some() {
+            *more_candidates = true;
+            return Ok(());
+        }
+        if self.vfs.metadata(path)? != FileKind::File {
+            return Err(invalid_data("payload segment orphan is not a regular file"));
+        }
+        let file_bytes = open_read(self.vfs.as_ref(), path)?.len()?;
+        if file_bytes > MAX_SEGMENT_FILE_BYTES {
+            return Err(invalid_data(
+                "payload segment orphan exceeds the file bound",
+            ));
+        }
+        *candidate = Some(PayloadSegmentOrphanCandidate {
+            file_name: file_name.to_owned(),
+            segment_id,
+            file_bytes,
+        });
+        Ok(())
+    }
+
     pub(crate) fn plan_orphan_file(
         &self,
         referenced_segment_ids: &BTreeSet<Uuid>,
         skip_temporary: bool,
     ) -> io::Result<PayloadSegmentOrphanPlan> {
-        if referenced_segment_ids.len() >= MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED {
-            return Err(invalid_data(
-                "payload manifest exceeds orphan scan admission bound",
-            ));
-        }
         let bounded = self
             .vfs
             .read_directory_bounded(&self.root, MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED)?;
         let mut candidate = None;
         let mut more_candidates = bounded.has_more;
         for path in &bounded.entries {
-            let file_name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| invalid_data("payload segment filename is not UTF-8"))?;
-            let segment_id = parse_complete_segment_name(file_name)?;
-            let is_temporary = parse_temporary_segment_name(file_name)?;
-            if segment_id.is_none() && !is_temporary {
-                return Err(invalid_data(
-                    "payload segment directory has an unknown entry",
-                ));
-            }
-            // A temporary filename is independent of its output UUID. The
-            // engine defers these candidates while a worker owns any build.
-            if is_temporary && skip_temporary {
-                more_candidates = true;
-                continue;
-            }
-            if segment_id.is_some_and(|id| referenced_segment_ids.contains(&id)) {
-                continue;
-            }
-            if self.vfs.metadata(path)? != FileKind::File {
-                return Err(invalid_data("payload segment orphan is not a regular file"));
-            }
-            let file_bytes = open_read(self.vfs.as_ref(), path)?.len()?;
-            if file_bytes > MAX_SEGMENT_FILE_BYTES {
-                return Err(invalid_data(
-                    "payload segment orphan exceeds the file bound",
-                ));
-            }
-            let next = PayloadSegmentOrphanCandidate {
-                file_name: file_name.to_owned(),
-                segment_id,
-                file_bytes,
-            };
-            if candidate.is_some() {
-                more_candidates = true;
-            } else {
-                candidate = Some(next);
+            self.inspect_orphan_entry(
+                path,
+                referenced_segment_ids,
+                skip_temporary,
+                &mut candidate,
+                &mut more_candidates,
+            )?;
+        }
+        if candidate.is_some() || !bounded.has_more {
+            return Ok(PayloadSegmentOrphanPlan {
+                scanned_files: u32::try_from(bounded.entries.len()).unwrap_or(u32::MAX),
+                candidate,
+                more_candidates,
+            });
+        }
+        // Every entry in the initial bounded slice was referenced or a skipped
+        // temporary while additional directory entries exist (e.g. a full
+        // catalog with deferred retirements exceeding 4,163 files). Stream
+        // past referenced entries without hard-failing, bounding stat/open
+        // work to the single candidate returned per round.
+        drop(bounded);
+        let entries = self.vfs.read_directory_entries(&self.root)?;
+        let mut scanned_files = 0_usize;
+        more_candidates = false;
+        for DirectoryEntry { path, .. } in &entries {
+            scanned_files += 1;
+            self.inspect_orphan_entry(
+                path,
+                referenced_segment_ids,
+                skip_temporary,
+                &mut candidate,
+                &mut more_candidates,
+            )?;
+            if candidate.is_some() && more_candidates {
+                break;
             }
         }
         Ok(PayloadSegmentOrphanPlan {
-            scanned_files: bounded.entries.len() as u32,
+            scanned_files: u32::try_from(scanned_files).unwrap_or(u32::MAX),
             candidate,
             more_candidates,
         })
@@ -4064,6 +4105,61 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn plan_orphan_file_streams_past_scan_bound_without_failing() {
+        let vfs = DeterministicVfs::new(None);
+        let store = simulated_store(&vfs);
+        let mut referenced = BTreeSet::new();
+        for index in 1..=(MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED + 1) as u128 {
+            let id = Uuid::from_u128(index);
+            referenced.insert(id);
+            let path = store.root.join(format!("{}.pseg", id.simple()));
+            let _ = vfs
+                .open(
+                    &path,
+                    OpenRequest {
+                        write: true,
+                        create_new: true,
+                        ..OpenRequest::default()
+                    },
+                )
+                .unwrap();
+        }
+        // Choose the highest UUID so it sorts strictly after the initial 4,163
+        // referenced entries on `DeterministicVfs`.
+        let orphan_id = Uuid::from_u128(u128::MAX);
+        let orphan_name = format!("{}.pseg", orphan_id.simple());
+        let orphan_path = store.root.join(&orphan_name);
+        let mut orphan_file = vfs
+            .open(
+                &orphan_path,
+                OpenRequest {
+                    write: true,
+                    create_new: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        orphan_file.write_all_at(0, b"orphan-segment").unwrap();
+        drop(orphan_file);
+
+        let plan = store.plan_orphan_file(&referenced, false).unwrap();
+        assert_eq!(
+            plan.scanned_files as usize,
+            MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED + 2
+        );
+        assert!(!plan.more_candidates);
+        let candidate = plan.candidate.expect("orphan past scan bound is found");
+        assert_eq!(candidate.segment_id, Some(orphan_id));
+        assert_eq!(candidate.file_name, orphan_name);
+        assert_eq!(candidate.file_bytes, 14);
+        assert_eq!(store.remove_orphan_file(&candidate).unwrap(), 14);
+
+        let clean = store.plan_orphan_file(&referenced, false).unwrap();
+        assert!(clean.candidate.is_none());
+        assert!(!clean.more_candidates);
     }
 
     /// At-rest encryption publishes each segment through a re-encryption

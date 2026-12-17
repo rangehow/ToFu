@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -69,16 +69,19 @@ pub(super) fn check_write_allowed(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy an existing file into the root's file-history before mutating it.
+/// Copy an existing regular file into the root's file-history before mutating it.
 pub(super) fn snapshot(root: &Path, path: &Path) -> std::io::Result<Option<PathBuf>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
+    let max_bytes = crate::contract::limit("result_bytes_floor") as u64;
+    let bytes = match crate::util::read_regular_nofollow_bounded(path, max_bytes) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let digest = md5_hex(path.to_string_lossy().as_bytes());
     let dest_dir = root.join(".tofu").join("file-history").join(digest);
     fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(system_ns(SystemTime::now()).to_string());
-    fs::copy(path, &dest)?;
+    atomic_write_bytes(&dest, &bytes)?;
     crate::log::info(&format!(
         "[Project] snapshot {} → {}",
         path.display(),
@@ -87,19 +90,60 @@ pub(super) fn snapshot(root: &Path, path: &Path) -> std::io::Result<Option<PathB
     Ok(Some(dest))
 }
 
-/// Same-directory temp file + rename (`_project._atomic_write`).
-pub(super) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let mut temp = path.as_os_str().to_owned();
-    temp.push(format!(".tofu-tmp-{}", std::process::id()));
+    temp.push(format!(".tofu-tmp-{}", uuid::Uuid::new_v4().simple()));
     let temp = PathBuf::from(temp);
-    let result = fs::write(&temp, content.as_bytes()).and_then(|_| fs::rename(&temp, path));
+    let mut options = fs::OpenOptions::new();
+    // Preserve the process's default umask for user project files.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Same-directory temp file + rename (`_project._atomic_write`).
+pub(super) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+fn read_editable_file(
+    target: &Path,
+    tool: &str,
+    raw_path: Option<&Value>,
+) -> Result<Vec<u8>, String> {
+    let mut file = crate::util::open_regular_nofollow(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "{tool} edits an existing file — not found: {}",
+                py_repr_value(raw_path)
+            )
+        } else {
+            io_error(e)
+        }
+    })?;
+    check_write_allowed(target)?;
+    crate::util::read_file_bounded(
+        &mut file,
+        crate::contract::limit("result_bytes_floor") as u64,
+    )
+    .map_err(io_error)
 }
 
 pub(super) fn io_error(error: std::io::Error) -> String {
@@ -397,14 +441,11 @@ pub fn apply_diff(params: &Value) -> Value {
         let Some(replace) = params.get("replace").map_or(Some(""), Value::as_str) else {
             return Err("replace must be a string".into());
         };
-        if !target.is_file() {
-            return Err(format!(
-                "apply_diff edits an existing file — not found: {}",
-                py_repr_value(params.get("path"))
-            ));
-        }
-        check_write_allowed(&target)?;
-        let text = decode_text(&fs::read(&target).map_err(io_error)?);
+        let text = decode_text(&read_editable_file(
+            &target,
+            "apply_diff",
+            params.get("path"),
+        )?);
         let count = text.matches(search).count();
         if count == 0 {
             return Err("search text not found".into());
@@ -492,14 +533,9 @@ pub(super) fn edit_one(
     } else {
         None
     };
-    if !target.is_file() {
-        return Err(format!(
-            "edit_file edits an existing file — not found: {}",
-            py_repr_value(Some(&edit_path))
-        ));
-    }
-    check_write_allowed(&target)?;
-    let mut text = String::from_utf8_lossy(&fs::read(&target).map_err(io_error)?).into_owned();
+    let mut text =
+        String::from_utf8_lossy(&read_editable_file(&target, "edit_file", Some(&edit_path))?)
+            .into_owned();
     let mut anchor = anchor.to_string();
     let mut matches = text.matches(anchor.as_str()).count();
     if matches == 0 {
@@ -577,4 +613,86 @@ pub fn edit_file(params: &Value) -> Value {
         json!(format!("{header}\n{}", lines.join("\n"))),
         committed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_ignores_preplanted_pid_tmp_symlink_and_preserves_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note.txt");
+        let outside = dir.path().join("sentinel.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let mut predictable = target.as_os_str().to_owned();
+        predictable.push(format!(".tofu-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&outside, PathBuf::from(&predictable)).unwrap();
+
+        atomic_write(&target, "fresh").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "fresh");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
+        let sibling = dir.path().join("default_umask.txt");
+        fs::write(&sibling, "fresh").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
+            "atomic_write should preserve default umask"
+        );
+    }
+
+    #[test]
+    fn atomic_write_concurrent_writers_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = std::sync::Arc::new(dir.path().join("shared.txt"));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let target = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20 {
+                    atomic_write(&target, &format!("writer-{t}-iter-{i}")).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = fs::read_to_string(&*target).unwrap();
+        assert!(final_text.starts_with("writer-"), "{final_text}");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tofu-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let real = dir.path().join("outside.txt");
+        fs::write(&real, "secret").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(snapshot(&root, &link).is_err());
+        assert!(read_editable_file(&link, "apply_diff", Some(&json!("link.txt"))).is_err());
+        assert!(snapshot(&root, &root.join("missing.txt"))
+            .unwrap()
+            .is_none());
+
+        let ceiling = crate::contract::limit("result_bytes_floor") as u64;
+        let huge = root.join("huge.bin");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(ceiling + 1).unwrap();
+        drop(f);
+        stamp_read(&huge);
+        assert!(snapshot(&root, &huge).is_err());
+        assert!(read_editable_file(&huge, "edit_file", Some(&json!("huge.bin"))).is_err());
+    }
 }

@@ -84,17 +84,18 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
 }
 
 #[cfg(not(unix))]
-fn create_private(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
@@ -109,8 +110,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("config");
     let temp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut file = create_private(&temp)?;
     let result = (|| {
-        let mut file = create_private(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -128,15 +129,37 @@ pub fn update<T>(
     mutate: impl FnOnce(&mut Config) -> T,
     changed: impl Fn(&T) -> bool,
 ) -> Result<T, String> {
-    let path = absolute(&config_path());
+    update_at(absolute(&config_path()), mutate, changed)
+}
+
+fn update_at<T>(
+    path: PathBuf,
+    mutate: impl FnOnce(&mut Config) -> T,
+    changed: impl Fn(&T) -> bool,
+) -> Result<T, String> {
     if let Some(parent) = path.parent() {
         private_dir(parent).map_err(|e| format!("config directory {}: {e}", parent.display()))?;
     }
     let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let mut lock_options = OpenOptions::new();
+    lock_options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "config lock {}: refusing to follow symlink",
+                lock_path.display()
+            ));
+        }
+    }
+    let lock = lock_options
         .open(&lock_path)
         .map_err(|e| format!("config lock {}: {e}", lock_path.display()))?;
     // An unsupported lock (some network filesystems) leaves the transaction
@@ -144,7 +167,10 @@ pub fn update<T>(
     let locked = lock.lock().is_ok();
     let outcome = (|| {
         let mut cfg = defaults();
-        match fs::read(&path) {
+        match crate::util::read_regular_nofollow_bounded(
+            &path,
+            crate::contract::limit("stream_bytes_floor") as u64,
+        ) {
             Ok(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
                 let current: Value = serde_json::from_slice(&bytes).map_err(|e| {
                     format!(
@@ -187,16 +213,24 @@ pub fn update<T>(
 
 /// Read the config merged over defaults. Never fails.
 pub fn load() -> Config {
+    load_at(&config_path())
+}
+
+fn load_at(path: &Path) -> Config {
     let mut cfg = defaults();
-    let path = config_path();
+    let Ok(mut file) = crate::util::open_regular_nofollow(path) else {
+        return cfg;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+        return cfg;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    if let Ok(bytes) = fs::read(&path) {
+    let max_bytes = crate::contract::limit("stream_bytes_floor") as u64;
+    if let Ok(bytes) = crate::util::read_file_bounded(&mut file, max_bytes) {
         if let Ok(Value::Object(current)) = serde_json::from_slice::<Value>(&bytes) {
             cfg.extend(current);
         }
@@ -954,5 +988,86 @@ mod tests {
             route_list(&row),
             vec!["https://a.example", "http://10.0.0.1:15000"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_rejects_symlinks_without_changing_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        fs::write(&target, r#"{"agent_id": "secret"}"#).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg_link = dir.path().join("desktop_agent.json");
+        std::os::unix::fs::symlink(&target, &cfg_link).unwrap();
+
+        let loaded = load_at(&cfg_link);
+        assert_eq!(loaded["agent_id"], json!(""));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "load must not chmod symlink target"
+        );
+
+        let updated = update_at(
+            cfg_link,
+            |c| {
+                c.insert("agent_id".into(), json!("new"));
+            },
+            |_| true,
+        );
+        assert!(updated.is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let lock_target = dir.path().join("lock_target");
+        fs::write(&lock_target, "keep").unwrap();
+        fs::set_permissions(&lock_target, fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg_path = dir.path().join("real.json");
+        let lock_link = dir.path().join("real.json.lock");
+        std::os::unix::fs::symlink(&lock_target, &lock_link).unwrap();
+        let lock_res = update_at(
+            cfg_path,
+            |c| {
+                c.insert("agent_id".into(), json!("x"));
+            },
+            |_| true,
+        );
+        assert!(lock_res.is_err(), "update must reject symlinked lock file");
+        assert_eq!(fs::read_to_string(&lock_target).unwrap(), "keep");
+        assert_eq!(
+            fs::metadata(&lock_target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let regular = dir.path().join("good.json");
+        fs::write(&regular, r#"{"agent_id": "real"}"#).unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_at(&regular)["agent_id"], json!("real"));
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        update_at(regular.clone(), |_| (), |_| false).unwrap();
+        let regular_lock = dir.path().join("good.json.lock");
+        assert_eq!(
+            fs::metadata(&regular_lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            load_at(&dir.path().join("missing.json"))["agent_id"],
+            json!("")
+        );
+
+        let huge = dir.path().join("huge.json");
+        let f = File::create(&huge).unwrap();
+        f.set_len(crate::contract::limit("stream_bytes_floor") as u64 + 1)
+            .unwrap();
+        drop(f);
+        assert_eq!(load_at(&huge)["agent_id"], json!(""));
+        assert!(update_at(huge, |_| (), |_| false).is_err());
     }
 }

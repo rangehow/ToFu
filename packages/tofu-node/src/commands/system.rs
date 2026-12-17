@@ -85,9 +85,10 @@ fn overview() -> Value {
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::util::run_short_probe(cmd).ok()?;
     output
-        .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -443,15 +444,21 @@ fn terminate(pid: i64) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn terminate(pid: i64) -> std::io::Result<()> {
-    let status = Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .output()?
-        .status;
-    if status.success() {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/F", "/PID", &pid.to_string()]);
+    let output = crate::util::run_short_probe(cmd)?;
+    if output.timed_out {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "taskkill timed out",
+        ));
+    }
+    if output.status.success() {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
-            "taskkill exited with {status}"
+            "taskkill exited with {}",
+            output.status
         )))
     }
 }

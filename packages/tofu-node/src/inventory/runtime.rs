@@ -21,11 +21,11 @@ fn parse_version_token(raw: &str) -> Option<String> {
 
 fn probe_toolchain(candidates: &[&str], args: &[&str]) -> Option<Value> {
     let binary = candidates.iter().find_map(|bin| find_program(bin, None))?;
-    let version = Command::new(binary)
-        .args(args)
-        .output()
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    let version = crate::util::run_short_probe(cmd)
         .ok()
-        .filter(|out| out.status.success())
+        .filter(|out| out.success())
         .and_then(|out| {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);

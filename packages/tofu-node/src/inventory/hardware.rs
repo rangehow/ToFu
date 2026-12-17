@@ -86,11 +86,10 @@ fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
 
 #[cfg(target_os = "macos")]
 fn memory_bytes() -> Option<(u64, u64)> {
-    let output = Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut cmd = Command::new("sysctl");
+    cmd.args(["-n", "hw.memsize"]);
+    let output = crate::util::run_short_probe(cmd).ok()?;
+    if !output.success() {
         return None;
     }
     let total = String::from_utf8_lossy(&output.stdout)
@@ -150,16 +149,15 @@ fn disk_bytes() -> Option<(u64, u64)> {
 
 /// Detect local NVIDIA GPUs via read-only `nvidia-smi` query when installed.
 fn detect_accelerators() -> Vec<Value> {
-    let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let Ok(output) = crate::util::run_short_probe(cmd) else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if !output.success() {
         return Vec::new();
     }
     parse_nvidia_smi_gpus(&String::from_utf8_lossy(&output.stdout))
@@ -207,11 +205,10 @@ fn parse_nvidia_smi_gpus(stdout: &str) -> Vec<Value> {
 
 /// Live aggregate free GPU VRAM in GiB via read-only `nvidia-smi` query.
 fn free_accelerator_gib() -> Option<f64> {
-    let output = Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]);
+    let output = crate::util::run_short_probe(cmd).ok()?;
+    if !output.success() {
         return None;
     }
     parse_nvidia_smi_free_mib(&String::from_utf8_lossy(&output.stdout))

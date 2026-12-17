@@ -116,10 +116,11 @@ fn os_locale() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn os_locale() -> Option<String> {
-    let out = Command::new("defaults")
-        .args(["read", "-g", "AppleLocale"])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("defaults");
+    cmd.args(["read", "-g", "AppleLocale"]);
+    let out = crate::util::run_short_probe(cmd)
+        .ok()
+        .filter(|o| !o.timed_out)?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 

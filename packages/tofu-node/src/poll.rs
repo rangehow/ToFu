@@ -127,9 +127,11 @@ fn os_release_version() -> (String, String) {
     };
     let mut release = field(&uts.release);
     if cfg!(target_os = "macos") {
-        if let Ok(out) = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
+        let mut cmd = std::process::Command::new("sw_vers");
+        cmd.arg("-productVersion");
+        if let Some(out) = crate::util::run_short_probe(cmd)
+            .ok()
+            .filter(|o| !o.timed_out)
         {
             let mac = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !mac.is_empty() {
@@ -142,10 +144,11 @@ fn os_release_version() -> (String, String) {
 
 #[cfg(not(unix))]
 fn os_release_version() -> (String, String) {
-    let out = std::process::Command::new("cmd")
-        .args(["/d", "/c", "ver"])
-        .output();
-    let text = out
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/d", "/c", "ver"]);
+    let text = crate::util::run_short_probe(cmd)
+        .ok()
+        .filter(|o| !o.timed_out)
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     let version = text

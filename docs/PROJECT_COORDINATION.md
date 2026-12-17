@@ -132,6 +132,11 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
+When tasks share a title, board updates match unchanged rows to their existing
+keys first, then pair remaining rows in board order. This keeps a live task's
+key and Worker history intact when a failed assignment with the same task
+title is pruned.
+
 Task history cursors belong to one search and status group. Changing either
 clears the previous rows, counts and cursor together so a failed search cannot
 page through unrelated results. A board refresh keeps the current results

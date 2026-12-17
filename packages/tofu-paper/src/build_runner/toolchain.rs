@@ -225,14 +225,15 @@ fn environment(workdir: &Path, scratch: &Path) -> Outcome<Vec<(String, String)>>
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/etc/fonts/fonts.conf".to_string());
-    std::fs::write(
+    super::write_atomic_nofollow(
         &fonts,
         fonts_conf_text(
             workdir,
             &scratch.join("font-cache"),
             &base,
             texroot.as_deref(),
-        ),
+        )
+        .as_bytes(),
     )?;
     let text = |path: PathBuf| path.to_string_lossy().into_owned();
     envs.extend([
@@ -1017,5 +1018,64 @@ mod tests {
             matches!(over_err, Fault::Os(_)),
             "expected Fault::Os for oversized main.tex, got {over_err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_writes_fonts_conf_atomically_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&workdir).expect("mkdir work");
+
+        let victim = dir.path().join("victim.conf");
+        std::fs::write(&victim, b"sentinel").expect("write victim");
+
+        let scratch_link = dir.path().join("scratch-link");
+        std::fs::create_dir_all(&scratch_link).expect("mkdir scratch-link");
+        let fonts_link = scratch_link.join("fonts.conf");
+        std::os::unix::fs::symlink(&victim, &fonts_link).expect("symlink fonts.conf");
+        let err =
+            environment(&workdir, &scratch_link).expect_err("symlink fonts.conf must be refused");
+        assert!(matches!(err, Fault::Os(_)), "unexpected error: {err:?}");
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"sentinel");
+        assert!(std::fs::symlink_metadata(&fonts_link)
+            .expect("lstat link")
+            .file_type()
+            .is_symlink());
+        let entries: Vec<_> = std::fs::read_dir(&scratch_link)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec!["fonts.conf"]);
+
+        let scratch_dangling = dir.path().join("scratch-dangling");
+        std::fs::create_dir_all(&scratch_dangling).expect("mkdir scratch-dangling");
+        let missing_target = dir.path().join("never-created.conf");
+        std::os::unix::fs::symlink(&missing_target, scratch_dangling.join("fonts.conf"))
+            .expect("dangling symlink");
+        assert!(
+            environment(&workdir, &scratch_dangling).is_err(),
+            "dangling symlink fonts.conf must be refused"
+        );
+        assert!(!missing_target.exists());
+        let dangling_entries: Vec<_> = std::fs::read_dir(&scratch_dangling)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(dangling_entries, vec!["fonts.conf"]);
+
+        let scratch_ok = dir.path().join("scratch-ok");
+        let envs = environment(&workdir, &scratch_ok).expect("valid environment");
+        let fonts_path = scratch_ok.join("fonts.conf");
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "FONTCONFIG_FILE" && Path::new(v) == fonts_path));
+        let xml = std::fs::read_to_string(&fonts_path).expect("read fonts.conf");
+        assert!(xml.contains("<fontconfig>"));
+        let ok_entries: Vec<_> = std::fs::read_dir(&scratch_ok)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(ok_entries, vec!["fonts.conf"]);
     }
 }

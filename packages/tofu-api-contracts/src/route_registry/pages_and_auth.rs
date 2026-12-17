@@ -97,7 +97,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&["v4"], "api_v1_config_v4.get_server_config_0")
         .undocumented()
         .handler(CONFIG_SURFACE, "get_server_config"),
-    v4("POST", "/api/v4/server-config", Authenticated)
+    v4("POST", "/api/v4/server-config", Require(&["admin"]))
         .operation("api_v1_config_v4_save_server_config_5_post")
         .describe(&["v4"], "api_v1_config_v4.save_server_config_5")
         .undocumented()

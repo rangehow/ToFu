@@ -132,7 +132,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_browser_v4_browser_credit_hub_quota_2_get")
         .describe(&["capabilities"], "Latest CatPaw Credit-Hub quota snapshot")
         .handler(BROWSER_WITH_WS, "browser_credit_hub_quota"),
-    v4("POST", "/api/v4/browser/open-extensions", Authenticated)
+    v4("POST", "/api/v4/browser/open-extensions", Require(&["admin"]))
         .operation("api_v1_browser_v4_browser_open_extensions_7_post")
         .describe(&["capabilities"], "Open the local Chromium-family browser at its extensions page")
         .handler(BROWSER_WITH_WS, "browser_open_extensions"),

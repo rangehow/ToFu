@@ -1,7 +1,10 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 
 use serde_json::json;
@@ -52,6 +55,66 @@ fn spawn_loopback_http(
     (format!("http://{addr}"), handle)
 }
 
+/// Holds a bound loopback `TcpListener` whose background thread immediately
+/// drops every accepted stream without writing bytes. Keeping the listener
+/// bound prevents ephemeral port reuse races across concurrent tests; `Drop`
+/// sets `stop`, wakes `accept()` with a single loopback connection, and joins
+/// the thread cleanly.
+#[must_use]
+struct DeadLoopbackEndpoint {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DeadLoopbackEndpoint {
+    fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let handle = thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    if stop_loop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                    if stop_loop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+impl Drop for DeadLoopbackEndpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, HTTP_IO_TIMEOUT);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[test]
 fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     let manifest_body = r#"{"entry":"assets/app.js"}"#;
@@ -92,16 +155,49 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     assert!(!outcomes[3].ok && outcomes[3].detail.contains("JSON field 'nested.v' missing"));
     assert!(!outcomes[4].ok && outcomes[4].detail.contains("expected 'true'"));
 
-    // Closed port triggers connect error probe outcome
-    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed_listener.local_addr().unwrap().port();
-    drop(closed_listener);
+    // Dropping a dead endpoint before any connection joins cleanly.
+    drop(DeadLoopbackEndpoint::spawn());
+
+    // Dead loopback endpoint (bound listener that immediately drops accepted
+    // streams) fails probes without a bind-and-drop ephemeral port reuse race.
+    let dead_probe = DeadLoopbackEndpoint::spawn();
+    let dead_out = run_probes(
+        &dead_probe.url(),
+        &[
+            parse_probe_spec("/api/health").unwrap(),
+            parse_probe_spec("/api/ready").unwrap(),
+        ],
+    );
+    for outcome in &dead_out {
+        assert!(
+            !outcome.ok && outcome.status == 0,
+            "expected failed dead-endpoint probe, got ok={} status={} detail={}",
+            outcome.ok,
+            outcome.status,
+            outcome.detail
+        );
+        assert!(
+            outcome.detail.contains("malformed HTTP response")
+                || outcome.detail.contains("read GET ")
+                || outcome.detail.contains("write GET "),
+            "unexpected dead-endpoint detail: {}",
+            outcome.detail
+        );
+    }
+    drop(dead_probe);
+
+    // Reserved port 0 (RFC 6335) is never bound to a listener, so connect fails
+    // deterministically without a bind-and-drop ephemeral port reuse race.
     let closed_out = run_probes(
-        &format!("http://127.0.0.1:{closed_port}"),
+        "http://127.0.0.1:0",
         &[parse_probe_spec("/api/health").unwrap()],
     );
-    assert!(!closed_out[0].ok);
-    assert!(closed_out[0].detail.contains("connect 127.0.0.1:"));
+    assert!(!closed_out[0].ok && closed_out[0].status == 0);
+    assert!(
+        closed_out[0].detail.contains("connect 127.0.0.1:"),
+        "unexpected connect-error detail: {}",
+        closed_out[0].detail
+    );
 
     // Exercise poll_live_digest, measure_live_manifest_sha, and inspect_live
     let (srv_url, srv_handle) = spawn_loopback_http(vec![
@@ -490,13 +586,11 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
     assert_eq!(head.len(), 40);
     let _changed = git_changed_files_since(repo_root, Some(&head));
 
-    // End-to-end run_ship --plan against an ephemeral closed port (never touches 15000)
-    let unused_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let srv_port = unused_srv.local_addr().unwrap().port();
-    drop(unused_srv);
-    let unused_sup = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sup_port = unused_sup.local_addr().unwrap().port();
-    drop(unused_sup);
+    // End-to-end run_ship --plan against held dead loopback ports (never touches 15000)
+    let dead_srv = DeadLoopbackEndpoint::spawn();
+    let dead_sup = DeadLoopbackEndpoint::spawn();
+    let srv_port = dead_srv.port();
+    let sup_port = dead_sup.port();
     let plan_json_exit = run_ship(
         &[
             "--plan".into(),
@@ -1280,14 +1374,6 @@ fn write_executable_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(unix)]
-fn unused_loopback_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}")
-}
-
 fn list_stray_vite_entries(root: &Path) -> Vec<String> {
     let static_dir = root.join("static");
     let Ok(entries) = fs::read_dir(&static_dir) else {
@@ -1773,7 +1859,8 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
             poll_digest: Box::new(|_, _, _| Ok((5050, "boot-new".into()))),
             ..PublishHooks::default()
         };
-        let closed_url = unused_loopback_url();
+        let dead_endpoint = DeadLoopbackEndpoint::spawn();
+        let closed_url = dead_endpoint.url();
         let activated = build_and_activate_release_with(
             root,
             &plan,
@@ -1789,6 +1876,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
             ok_hooks,
         )
         .unwrap();
+        drop(dead_endpoint);
         assert_eq!(activated.release_dir, fs::canonicalize(&new_slot).unwrap());
         assert_eq!(activated.live_pid, 5050);
         assert_eq!(activated.live_boot_id, "boot-new");
@@ -2442,5 +2530,94 @@ fn rollback_verifies_every_step_restores_frontend_and_reports_restored_live_fiel
         );
         assert_eq!(outcome.status, "rollback_failed");
         assert!(outcome.detail.contains("symlink"), "{}", outcome.detail);
+    }
+}
+
+#[test]
+fn git_changed_files_since_ignores_transient_vite_restore_and_old_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+
+    let tracked = [
+        "static/vite/manifest.json",
+        "static/.vite-build-123/index.html",
+        "static/.vite-restore-123/index.html",
+        "static/.vite-restore-123/assets/app.js",
+        "static/.vite-old-123/index.html",
+        "static/.vite-old-123/assets/app.js",
+        "static/.vite-other-123/keep.txt",
+        "frontend/src/main.ts",
+    ];
+    for rel in tracked {
+        write_file_atomically(&root.join(rel), b"v1");
+    }
+    run_git(&["add", "-A"]);
+    run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
+    let head = git_head(root).unwrap();
+
+    // Dirty every tracked file (since git_changed_files_since passes
+    // --untracked-files=no, tracked entries exercise the :(exclude) pathspecs).
+    for rel in tracked {
+        write_file_atomically(&root.join(rel), b"v2");
+    }
+    write_file_atomically(&root.join("static/.vite-restore-123/staged.js"), b"s");
+    write_file_atomically(&root.join("static/.vite-old-123/staged.js"), b"s");
+    run_git(&[
+        "add",
+        "-f",
+        "static/.vite-restore-123/staged.js",
+        "static/.vite-old-123/staged.js",
+    ]);
+    write_file_atomically(&root.join("static/.vite-restore-999/untracked.js"), b"u");
+    write_file_atomically(&root.join("static/.vite-old-999/untracked.js"), b"u");
+
+    let expected = vec![
+        "frontend/src/main.ts".to_owned(),
+        "static/.vite-other-123/keep.txt".to_owned(),
+    ];
+    assert_eq!(git_changed_files_since(root, Some(&head)), expected);
+    assert_eq!(git_changed_files_since(root, None), expected);
+
+    // Confirm the repository .gitignore ignores both transient sibling globs.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for rel in [
+        "static/.vite-restore-123/",
+        "static/.vite-restore-123/index.html",
+        "static/.vite-old-123/",
+        "static/.vite-old-123/index.html",
+    ] {
+        let out = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["check-ignore", "-q", "--no-index", rel])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), ".gitignore must ignore {rel}");
     }
 }

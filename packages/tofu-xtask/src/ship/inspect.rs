@@ -169,7 +169,8 @@ pub(super) fn git_changed_files_since(root: &Path, base_rev: Option<&str>) -> Ve
             }
         }
     }
-    // Always include tracked uncommitted changes (excluding generated static/vite).
+    // Always include tracked uncommitted changes (excluding generated static/vite
+    // and transient build/restore/old swap siblings).
     if let Ok(out) = Command::new("git")
         .args([
             "-C",
@@ -181,6 +182,8 @@ pub(super) fn git_changed_files_since(root: &Path, base_rev: Option<&str>) -> Ve
             ".",
             ":(exclude)static/vite",
             ":(exclude)static/.vite-build-*",
+            ":(exclude)static/.vite-restore-*",
+            ":(exclude)static/.vite-old-*",
         ])
         .output()
     {

@@ -302,7 +302,7 @@ fn external_storage_install_and_preflight_require_no_local_engine() {
 }
 
 #[test]
-fn source_install_checks_the_worker_and_port_confirmed_by_start() {
+fn source_install_checks_the_worker_port_and_storage_confirmed_by_start() {
     let fixture = TempDir::new("source-install-ready-worker");
     let project = fs::canonicalize(fixture.path()).unwrap();
     write_source_install_checkout(&project);
@@ -356,21 +356,38 @@ fn source_install_checks_the_worker_and_port_confirmed_by_start() {
     });
     let ready_pid = Arc::new(AtomicU64::new(11111));
     let ready_start_time = Arc::new(AtomicU64::new(0));
+    let ready_storage_matches = Arc::new(AtomicBool::new(true));
     let supervisor = MockHttpServer::start({
         let project = project.clone();
         let ready_pid = Arc::clone(&ready_pid);
         let ready_start_time = Arc::clone(&ready_start_time);
+        let ready_storage_matches = Arc::clone(&ready_storage_matches);
+        let admitted_binding = Mutex::new(Value::Null);
         move |req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => (200, json!({"ok": true, "projects": [project]})),
-            ("POST", "/start-prepared") => (
-                200,
-                json!({
-                    "ok": true, "alreadyRunning": false, "observed": "running", "running": true,
-                    "ready": true, "liveness": true, "storageReady": true,
-                    "pid": ready_pid.load(Ordering::SeqCst), "port": port,
-                    "processStartTime": ready_start_time.load(Ordering::SeqCst),
-                }),
-            ),
+            ("POST", "/start-prepared") => {
+                let binding = req.body["storageBindingSha256"].clone();
+                assert_eq!(binding.as_str().unwrap().len(), 64);
+                *admitted_binding.lock().unwrap() = binding;
+                (200, json!({"ok": true, "observed": "starting"}))
+            }
+            ("GET", "/status") if req.query.get("probe").is_some_and(|probe| probe == "1") => {
+                let binding = if ready_storage_matches.load(Ordering::SeqCst) {
+                    admitted_binding.lock().unwrap().clone()
+                } else {
+                    json!("0".repeat(64))
+                };
+                (
+                    200,
+                    json!({
+                        "ok": true, "projectPath": project, "observed": "running", "running": true,
+                        "ready": true, "liveness": true, "storageReady": true,
+                        "pid": ready_pid.load(Ordering::SeqCst), "port": port,
+                        "processStartTime": ready_start_time.load(Ordering::SeqCst),
+                        "workerStorageBindingSha256": binding,
+                    }),
+                )
+            }
             ("GET", "/status") => (
                 200,
                 json!({
@@ -408,6 +425,9 @@ fn source_install_checks_the_worker_and_port_confirmed_by_start() {
     let (_socket, configured_port) = offline_port();
     ready_pid.store(serving_pid, Ordering::SeqCst);
     let on_reported_port = install(configured_port);
+    ready_storage_matches.store(false, Ordering::SeqCst);
+    let changed_storage = install(configured_port);
+    ready_storage_matches.store(true, Ordering::SeqCst);
     ready_start_time.store(1, Ordering::SeqCst);
     let changed_worker = install(configured_port);
     ready_pid.store(0, Ordering::SeqCst);
@@ -415,6 +435,13 @@ fn source_install_checks_the_worker_and_port_confirmed_by_start() {
     stop.store(true, Ordering::SeqCst);
     worker.join().unwrap();
     assert!(on_reported_port.status.success(), "{on_reported_port:?}");
+    assert_eq!(
+        changed_storage.status.code(),
+        Some(1),
+        "{changed_storage:?}"
+    );
+    assert!(String::from_utf8_lossy(&changed_storage.stderr)
+        .contains("could not verify the ready worker's storage selection"));
     assert_eq!(changed_worker.status.code(), Some(1), "{changed_worker:?}");
     assert!(String::from_utf8_lossy(&changed_worker.stdout)
         .contains("changed during runtime verification"));

@@ -180,7 +180,7 @@ pub(super) fn resource_record_kind(
             _ => None,
         };
     }
-    if namespace == &storage["config"] {
+    if namespace == &storage["config"] || namespace == &storage["remote_access_config"] {
         return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
     }
     if namespace == &storage["workspace_write"] {
@@ -363,6 +363,7 @@ impl SqlSession {
             == Some(crate::contract::PUBLIC_PAGES_NAMESPACE)
             || [
                 "config",
+                "remote_access_config",
                 "native_manifest",
                 "ssh_observation",
                 "workspace_write",

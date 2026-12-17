@@ -84,8 +84,16 @@ require a command receipt written in that same transaction.
 
 `query_many` pipelines independent reads in one exchange. Each element is
 exactly what the corresponding `query` returns, including its own error,
-owner scope and handler. A streamed upload is sent alone. A transient failure
-or unanswered read is retried through `query` under the same replay policy.
+owner scope and handler. Local validation failures keep their original slots.
+The client encodes valid requests once and matches replies in caller order
+before replaying individual transient or unanswered reads from the same bytes.
+The synchronous pipeline sends a streamed upload separately.
+
+The async writer and synchronous pipeline encode inline requests directly
+from borrowed payloads. The protocol encoder counts the header with the same
+field writer and reserves space for the complete frame before appending it.
+This avoids reallocating a payload-sized buffer to append its checksum.
+Both transports borrow streamed upload chunks from the encoded body.
 
 ## Conversation data
 
@@ -400,11 +408,28 @@ a writer failure; its owner re-reads and replays it.
 
 ## Client retry contract
 
-The client retries only classified transient failures, with a bounded backoff
-and stable command identity. It does not retry a non-idempotent command with a
-new id, and it does not retry an unknown outcome as if it were a fresh write.
-Caller Stop and the task deadline retire a retry. A supervised client may ride
-a backpressure window for as long as its authority is alive.
+Service deadline estimates use the operation's sample window when warm and
+otherwise the pooled window for its request kind. Copying both windows and
+sorting one was unnecessary. The nearest rank of p99 is the maximum throughout
+the default 64-sample window. The client scans that window in place. When the
+rank is interior, it snapshots only the chosen window and selects the exact
+rank outside the lock. Sample admission, FIFO eviction and budgets are unchanged.
+
+Synchronous and asynchronous calls share one replay decision. Only classified
+transient failures eligible for safe replay enter backoff. Retries keep the
+encoded body, command identity, owner and tenant across connection changes.
+Each attempt gets a fresh wire deadline. Standalone calls use the attempt cap.
+Supervised calls also check the live authority retry budget before waiting
+for recovery. Stop wakes standalone backoff and prevents a further attempt.
+
+The multiplexed writer claims each queued request before sending bytes.
+Cancellation and connection failure can report a queued request as unsent
+only if they prevent the writer from claiming it. After dispatch, cancellation
+releases the payload and keeps validating late chunks on the shared socket.
+Single reads, pipelines and multiplexed replies use the same stream validator.
+It checks the terminator before removing the caller, so a malformed stream
+reaches its caller as a protocol error. A dropped handshake releases its
+connection attempt for the next caller.
 
 ## Restart readiness and recovery
 

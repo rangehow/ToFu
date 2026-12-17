@@ -35,6 +35,10 @@ fn main() -> io::Result<()> {
     )?;
     db.commit(sale)?;
 
+    // Explicit maintenance bounds replay on reopen. The pre-sale snapshot
+    // remains readable after the committed pages move into indexed history.
+    db.checkpoint()?;
+    assert_eq!(db.writer_engine_mut()?.wal_len(), 0);
     let mut seen = 0;
     snapshot.scan_prefix(
         &db,

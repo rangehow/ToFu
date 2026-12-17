@@ -42,14 +42,14 @@ export function sectionHtml(heading: string, innerHtml: string): string {
 }
 
 /** Every disclosure inside a card opens from the tool rows' chevron, which turns down when open. */
-function toggleHtml(label: string): string {
-  return disclosureToggleHtml(escape(label));
+function toggleHtml(label: string, accessibleContext?: string): string {
+  return disclosureToggleHtml(escape(label), accessibleContext ? `${label} · ${accessibleContext}` : undefined);
 }
 
-/** A labeled disclosure around already-escaped markup. */
-export function disclosureHtml(label: string, innerHtml: string, open = false): string {
+/** Keep the visible label first when adding context to a disclosure's accessible name. */
+export function disclosureHtml(label: string, innerHtml: string, open = false, accessibleContext?: string): string {
   return innerHtml
-    ? `<details class="ptool-coord-more"${open ? ' open' : ''}>${toggleHtml(label)}${innerHtml}</details>`
+    ? `<details class="ptool-coord-more"${open ? ' open' : ''}>${toggleHtml(label, accessibleContext)}${innerHtml}</details>`
     : '';
 }
 

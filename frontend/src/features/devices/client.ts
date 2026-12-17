@@ -171,6 +171,7 @@ export function createDevicesClient(request: Request = transportRequest): Device
       const health = await get<Record<string, any>>('/api/health', signal);
       return {
         host: window.location.host,
+        androidUrl: typeof health?.mobile_client_url === 'string' ? health.mobile_client_url : undefined,
         version: typeof health?.version === 'string' ? health.version : undefined,
         bootId: typeof health?.bootId === 'string' ? health.bootId : undefined,
         bootedAt: typeof health?.bootProfile?.booted_at === 'number' ? health.bootProfile.booted_at * 1000 : null,

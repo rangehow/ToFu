@@ -53,3 +53,32 @@ mod source_identity;
 pub mod timing;
 pub mod toml_lite;
 pub mod win32;
+
+#[cfg(test)]
+/// Write `content` to `path` as a `0700` executable — from a CHILD process.
+///
+/// Not `std::fs::write`. This test binary is multi-threaded, and while one
+/// thread holds a descriptor open for writing, another thread's `clone`
+/// inherits that descriptor (`ETXTBSY` race under parallel load).
+pub(crate) fn write_executable(path: &std::path::Path, content: &str) {
+    use std::io::Write as _;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cat > "$1" && chmod 700 "$1""#)
+        .arg("sh")
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "could not write {path:?} as an executable"
+    );
+}

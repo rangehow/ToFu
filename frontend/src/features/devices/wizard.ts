@@ -24,6 +24,8 @@ export interface WizardPorts {
   /** Page base the pairing link is built on (origin + proxy prefix). */
   pageBase(): string;
   openBrowserExtension(): void;
+  openDesktopDownloads?(): void;
+  openMobile?(): void;
   now?(): number;
 }
 
@@ -132,6 +134,10 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     machine.append(el('h4', '', t('devicesPage.wizard.machineTitle')),
       el('p', 'devices-muted', t('devicesPage.wizard.machineBody')),
       el('p', 'devices-muted', `${t('devicesPage.wizard.kindComputerBody')} ${t('devicesPage.wizard.kindServerBody')}`));
+    if (ports.openDesktopDownloads) machine.append(createButton({
+      label: t('devicesPage.wizard.downloadDesktop'), variant: 'secondary', size: 'sm', wrap: true,
+      onClick: () => { dialog.close(); ports.openDesktopDownloads?.(); },
+    }));
     panel.append(machine);
 
     const notes = el('div', 'devices-wizard__notes');
@@ -141,7 +147,10 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       createButton({ label: t('devicesPage.wizard.browserOpen'), variant: 'secondary', size: 'sm',
         onClick: () => { dialog.close(); ports.openBrowserExtension(); } })));
     notes.append(note(t('devicesPage.wizard.kindPhone'), t('devicesPage.wizard.kindPhoneBody'),
-      t('devicesPage.wizard.phoneBody'), undefined, codeBlock(ports.pageBase() || window.location.origin)));
+      t('devicesPage.wizard.phoneBody'), ports.openMobile ? createButton({
+        label: t('devicesPage.hub.mobileConnectBtn'), variant: 'secondary', size: 'sm', wrap: true,
+        onClick: () => { dialog.close(); ports.openMobile?.(); },
+      }) : undefined, codeBlock(ports.pageBase() || window.location.origin)));
     notes.append(note(t('devicesPage.wizard.kindHome'), t('devicesPage.wizard.kindHomeBody'),
       t('devicesPage.wizard.homeBody')));
     panel.append(notes, footer(
@@ -191,6 +200,9 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       panel.append(waiting);
     }
     const actions = [back];
+    if (!expired) actions.push(createButton({
+      label: t('devicesPage.colab.refresh'), variant: 'secondary', onClick: () => void store.refresh(),
+    }));
     if (expired) actions.push(createButton({ label: t('devicesPage.wizard.newCode'), variant: 'primary', onClick: () => void mint() }));
     panel.append(footer(...actions));
     return panel;

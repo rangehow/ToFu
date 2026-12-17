@@ -18,6 +18,25 @@ fn start_is_ready(status: &Value) -> bool {
     status_is_ready(status) && status.get("storageReady").and_then(Value::as_bool) == Some(true)
 }
 
+fn start_was_stopped(status: &Value) -> bool {
+    status.get("desired").and_then(Value::as_str) == Some("stopped")
+        && status.get("observed").and_then(Value::as_str) == Some("stopped")
+}
+
+fn start_wait_is_complete(status: &Value) -> bool {
+    start_is_ready(status) || start_was_stopped(status)
+}
+
+fn start_retry_message(status: &Value) -> Option<&str> {
+    if status.get("retrying") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    status
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+}
+
 pub(super) fn cmd_start(
     config: &CtlConfig,
     args: &[String],
@@ -154,14 +173,16 @@ pub(super) fn cmd_start(
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
     let wait_for_start = wait_explicit && wait_secs > 0.0;
 
-    let mut final_status = if !wait_for_start || start_is_ready(&resp.json) {
+    let mut final_status = if !wait_for_start || start_wait_is_complete(&resp.json) {
         resp.json
     } else {
-        poll_until_ready(config, &project_text, wait_secs, start_is_ready).unwrap_or(resp.json)
+        poll_until_ready(config, &project_text, wait_secs, start_wait_is_complete)
+            .unwrap_or(resp.json)
     };
     let maintenance = final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
         || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true));
-    let ready = !wait_for_start || start_is_ready(&final_status);
+    let ready = !maintenance && start_is_ready(&final_status);
+    let success = !wait_for_start || ready;
     if status_is_ready(&final_status) && already_running {
         if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
             let actual_port = final_status
@@ -195,7 +216,7 @@ pub(super) fn cmd_start(
 
     if config.json {
         if let Some(output) = final_status.as_object_mut() {
-            if !ready {
+            if !success {
                 output.insert("ok".into(), json!(false));
             }
             if maintenance {
@@ -214,20 +235,49 @@ pub(super) fn cmd_start(
         print_status_human(&final_status, true);
     } else if ready {
         let label = if already_running {
-            "already running"
+            "is already running"
         } else {
-            "started"
+            "is ready"
         };
-        println!(
-            "Tofu {label} (PID {:?}, port {:?}).",
+        if let (Some(pid), Some(port)) = (
             final_status.get("pid").and_then(Value::as_i64),
-            final_status.get("port").and_then(Value::as_u64)
-        );
+            final_status.get("port").and_then(Value::as_u64),
+        ) {
+            println!("Tofu {label} (PID {pid}, port {port}).");
+        } else {
+            println!("Tofu {label}.");
+        }
         if let Some(url) = service_url(&final_status) {
             println!("Open  : {url}");
         }
+    } else if !wait_for_start {
+        if let Some(message) = start_retry_message(&final_status) {
+            println!("Tofu start accepted. {message}");
+        } else if let Some(pid) = final_status
+            .get("launcherPid")
+            .and_then(Value::as_u64)
+            .filter(|pid| *pid > 0)
+        {
+            println!("Tofu start accepted (launcher PID {pid}).");
+        } else {
+            println!("Tofu start accepted.");
+        }
     } else {
-        eprintln!("Tofu was launched but did not become ready within {wait_secs:.0}s.");
+        if start_was_stopped(&final_status) {
+            eprintln!("Tofu was stopped before it became ready.");
+        } else if matches!(
+            final_status.get("observed").and_then(Value::as_str),
+            Some("conflict" | "crashloop")
+        ) {
+            eprintln!("Tofu start failed before readiness.");
+        } else if startup_is_stuck(&final_status) {
+            eprintln!("Tofu startup stalled before readiness.");
+        } else {
+            eprintln!("Tofu did not become ready within {wait_secs}s.");
+        }
+        if let Some(message) = start_retry_message(&final_status) {
+            eprintln!("{message}");
+        }
         if let Some(detail) = final_status
             .get("storageError")
             .and_then(Value::as_str)
@@ -239,7 +289,7 @@ pub(super) fn cmd_start(
         }
         print_status_human(&final_status, true);
     }
-    if ready {
+    if success {
         0
     } else {
         1

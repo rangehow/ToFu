@@ -127,6 +127,9 @@ waits for application readiness and for the same worker to report storage
 ready. The wait starts after the manager accepts the launch and includes the
 time spent querying manager status. A timed-out JSON reply carries `ok: false`,
 the application readiness, and the last reported storage state and error.
+An accepted `--no-wait` start reports the launcher's PID when available or
+the manager's retry reason. If the manager confirms a stop during `--wait`,
+the wait ends with a failing exit status.
 During offline storage maintenance, `--no-wait` returns success once the
 manager queues the start.
 `--wait` keeps polling across maintenance and exits unsuccessfully if its

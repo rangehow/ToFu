@@ -20,11 +20,16 @@ use std::{
 };
 
 #[cfg(unix)]
+use std::io::Read;
+
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 #[cfg(unix)]
 use tar::Archive;
 use tempfile::TempDir;
+#[cfg(unix)]
+use tofu_core_utils::self_update::archive::MAX_EXTRACTED_BYTES;
 use tofu_front_host::routes::remote_access::{
     cloudflared_release_download, find_binary, frpc_release_asset_suffix, tailscale_static_arch,
     RemoteAccessBinary,
@@ -72,16 +77,33 @@ async fn install_tailscale(data_dir: PathBuf, network: Arc<ResourceNetwork>, own
         });
     };
 
-    if let (Some(ts), Some(tsd)) = (
-        find_binary(&data_dir, "tailscale"),
-        find_binary(&data_dir, "tailscaled"),
-    ) {
-        return json!({
-            "binary": "tailscale",
-            "status": "already",
-            "path": ts.to_string_lossy(),
-            "daemon_path": tsd.to_string_lossy(),
-        });
+    match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        move || {
+            (
+                find_binary(&data_dir, "tailscale"),
+                find_binary(&data_dir, "tailscaled"),
+            )
+        }
+    })
+    .await
+    {
+        Ok((Some(ts), Some(tsd))) => {
+            return json!({
+                "binary": "tailscale",
+                "status": "already",
+                "path": ts.to_string_lossy(),
+                "daemon_path": tsd.to_string_lossy(),
+            });
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return json!({
+                "binary": "tailscale",
+                "status": "failed",
+                "detail": "Install task failed.",
+            });
+        }
     }
 
     let Some(client) = network.client(owner) else {
@@ -181,12 +203,27 @@ async fn install_frpc(data_dir: PathBuf, network: Arc<ResourceNetwork>, owner: u
         });
     };
 
-    if let Some(existing) = find_binary(&data_dir, "frpc") {
-        return json!({
-            "binary": "frpc",
-            "status": "already",
-            "path": existing.to_string_lossy(),
-        });
+    match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        move || find_binary(&data_dir, "frpc")
+    })
+    .await
+    {
+        Ok(Some(existing)) => {
+            return json!({
+                "binary": "frpc",
+                "status": "already",
+                "path": existing.to_string_lossy(),
+            });
+        }
+        Ok(None) => {}
+        Err(_) => {
+            return json!({
+                "binary": "frpc",
+                "status": "failed",
+                "detail": "Install task failed.",
+            });
+        }
     }
 
     let Some(client) = network.client(owner) else {
@@ -433,7 +470,7 @@ where
     let bin_dir = data_dir.join("bin");
     let prepare_res = tokio::task::spawn_blocking({
         let bin_dir = bin_dir.clone();
-        move || -> Result<(File, TempDir), String> {
+        move || -> Result<Option<(File, TempDir)>, String> {
             fs::create_dir_all(&bin_dir)
                 .map_err(|e| format!("Failed to create bin directory: {e}"))?;
             let lock = OpenOptions::new()
@@ -445,34 +482,36 @@ where
                 .map_err(|e| format!("Failed to open install lock: {e}"))?;
             fs2::FileExt::lock_exclusive(&lock)
                 .map_err(|e| format!("Another installation is in progress: {e}"))?;
+            if binary_names.iter().all(|name| bin_dir.join(name).is_file()) {
+                return Ok(None);
+            }
             let scratch = tempfile::Builder::new()
                 .prefix(&format!("{label}-"))
                 .tempdir_in(&bin_dir)
                 .map_err(|e| format!("Failed to create staging dir: {e}"))?;
-            Ok((lock, scratch))
+            Ok(Some((lock, scratch)))
         }
     })
     .await;
 
     let (_lock, scratch) = match prepare_res {
-        Ok(Ok(parts)) => parts,
+        Ok(Ok(Some(parts))) => parts,
+        Ok(Ok(None)) => {
+            let primary = binary_names
+                .first()
+                .map(|n| bin_dir.join(n).to_string_lossy().into_owned());
+            return json!({
+                "binary": label,
+                "status": "already",
+                "path": primary,
+                "version": version,
+            });
+        }
         Ok(Err(detail)) => return json!({ "binary": label, "status": "failed", "detail": detail }),
         Err(_) => {
             return json!({ "binary": label, "status": "failed", "detail": "Install task failed." })
         }
     };
-
-    if binary_names.iter().all(|name| bin_dir.join(name).is_file()) {
-        let primary = binary_names
-            .first()
-            .map(|n| bin_dir.join(n).to_string_lossy().into_owned());
-        return json!({
-            "binary": label,
-            "status": "already",
-            "path": primary,
-            "version": version,
-        });
-    }
 
     let payload = match download_release_bytes(
         initial_url,
@@ -545,42 +584,122 @@ fn extract_named_binaries_from_tgz(
     staging_dir: &Path,
     binary_names: &[&'static str],
 ) -> Result<Vec<(&'static str, PathBuf)>, String> {
-    let gz = GzDecoder::new(bytes);
+    extract_named_binaries_from_tgz_with_limits(
+        bytes,
+        staging_dir,
+        binary_names,
+        MAX_BINARY_BYTES as u64,
+        MAX_EXTRACTED_BYTES,
+    )
+}
+
+#[cfg(unix)]
+fn extract_named_binaries_from_tgz_with_limits(
+    bytes: &[u8],
+    staging_dir: &Path,
+    binary_names: &[&'static str],
+    max_binary_bytes: u64,
+    max_stream_bytes: u64,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let stream_cap = max_stream_bytes.saturating_add(1);
+    let binary_cap = max_binary_bytes.saturating_add(1);
+    let gz = GzDecoder::new(bytes).take(stream_cap);
     let mut archive = Archive::new(gz);
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("Invalid tgz archive: {e}"))?;
     let mut found: Vec<(&'static str, PathBuf)> = Vec::new();
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("Archive entry error: {e}"))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
+    let cleanup = |staged: &[(&'static str, PathBuf)]| {
+        for (_, path) in staged {
+            let _ = fs::remove_file(path);
         }
-        let path = entry
-            .path()
-            .map_err(|e| format!("Archive path error: {e}"))?;
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(&matched) = binary_names.iter().find(|&&wanted| wanted == fname) else {
-            continue;
-        };
-        if found.iter().any(|(n, _)| *n == matched) {
-            continue;
+    };
+
+    let scan_result: Result<(), String> = (|| {
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("Invalid tgz archive: {e}"))?;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| format!("Archive entry error: {e}"))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(|e| format!("Archive path error: {e}"))?;
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(&matched) = binary_names.iter().find(|&&wanted| wanted == fname) else {
+                continue;
+            };
+            if found.iter().any(|(n, _)| *n == matched) {
+                return Err(format!(
+                    "Duplicate executable '{matched}' found inside release archive."
+                ));
+            }
+            if entry.size() > max_binary_bytes {
+                return Err(format!(
+                    "Extracted {matched} executable exceeds safety size ceiling."
+                ));
+            }
+            let dest = staging_dir.join(format!("{matched}.staged"));
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|e| format!("Failed to create extracted {matched}: {e}"))?;
+            let copy_res = {
+                let mut bounded_entry = (&mut entry).take(binary_cap);
+                io::copy(&mut bounded_entry, &mut out)
+            };
+            let written = match copy_res {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(out);
+                    let _ = fs::remove_file(&dest);
+                    return Err(format!("Failed to extract {matched}: {e}"));
+                }
+            };
+            if written == 0 {
+                drop(out);
+                let _ = fs::remove_file(&dest);
+                return Err(format!("Extracted {matched} executable is empty."));
+            }
+            if written > max_binary_bytes {
+                drop(out);
+                let _ = fs::remove_file(&dest);
+                return Err(format!(
+                    "Extracted {matched} executable exceeds safety size ceiling."
+                ));
+            }
+            out.sync_all().ok();
+            found.push((matched, dest));
         }
-        let dest = staging_dir.join(format!("{matched}.staged"));
-        let mut out = File::create(&dest)
-            .map_err(|e| format!("Failed to create extracted {matched}: {e}"))?;
-        let written = io::copy(&mut entry, &mut out)
-            .map_err(|e| format!("Failed to extract {matched}: {e}"))?;
-        if written == 0 {
-            return Err(format!("Extracted {matched} executable is empty."));
-        }
-        out.sync_all().ok();
-        found.push((matched, dest));
+        Ok(())
+    })();
+
+    let mut limited = archive.into_inner();
+    if stream_cap.saturating_sub(limited.limit()) > max_stream_bytes {
+        cleanup(&found);
+        return Err("Decompressed release archive exceeds safety size ceiling.".to_owned());
     }
+    if let Err(err) = scan_result {
+        cleanup(&found);
+        return Err(err);
+    }
+
+    // Drain to EOF within the same stream budget so `GzDecoder` verifies CRC32/ISIZE.
+    let drain_res = io::copy(&mut limited, &mut io::sink());
+    if stream_cap.saturating_sub(limited.limit()) > max_stream_bytes {
+        cleanup(&found);
+        return Err("Decompressed release archive exceeds safety size ceiling.".to_owned());
+    }
+    if let Err(e) = drain_res {
+        cleanup(&found);
+        return Err(format!("Invalid or corrupt gzip archive trailer: {e}"));
+    }
+
     for &wanted in binary_names {
         if !found.iter().any(|(n, _)| *n == wanted) {
+            cleanup(&found);
             return Err(format!(
                 "Required executable '{wanted}' not found inside release archive."
             ));
@@ -616,12 +735,27 @@ pub(crate) async fn install(data_dir: PathBuf, network: Arc<ResourceNetwork>, ow
         });
     };
 
-    if let Some(existing) = find_binary(&data_dir, "cloudflared") {
-        return json!({
-            "binary": "cloudflared",
-            "status": "already",
-            "path": existing.to_string_lossy(),
-        });
+    match tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        move || find_binary(&data_dir, "cloudflared")
+    })
+    .await
+    {
+        Ok(Some(existing)) => {
+            return json!({
+                "binary": "cloudflared",
+                "status": "already",
+                "path": existing.to_string_lossy(),
+            });
+        }
+        Ok(None) => {}
+        Err(_) => {
+            return json!({
+                "binary": "cloudflared",
+                "status": "failed",
+                "detail": "Install task failed.",
+            });
+        }
     }
 
     let Some(client) = network.client(owner) else {
@@ -672,9 +806,11 @@ where
     F: Fn(String, Duration) -> FetchHopFuture,
 {
     let bin_dir = data_dir.join("bin");
+    let target = bin_dir.join("cloudflared");
     let prepare_res = tokio::task::spawn_blocking({
         let bin_dir = bin_dir.clone();
-        move || -> Result<(File, TempDir, PathBuf), String> {
+        let target = target.clone();
+        move || -> Result<Option<(File, TempDir)>, String> {
             fs::create_dir_all(&bin_dir)
                 .map_err(|e| format!("Failed to create bin directory: {e}"))?;
             let lock = OpenOptions::new()
@@ -686,18 +822,28 @@ where
                 .map_err(|e| format!("Failed to open install lock: {e}"))?;
             fs2::FileExt::lock_exclusive(&lock)
                 .map_err(|e| format!("Another installation is in progress: {e}"))?;
+            // Re-check after acquiring exclusive lock in case a concurrent install just succeeded.
+            if target.is_file() {
+                return Ok(None);
+            }
             let scratch = tempfile::Builder::new()
                 .prefix("cloudflared-")
                 .tempdir_in(&bin_dir)
                 .map_err(|e| format!("Failed to create staging dir: {e}"))?;
-            let target = bin_dir.join("cloudflared");
-            Ok((lock, scratch, target))
+            Ok(Some((lock, scratch)))
         }
     })
     .await;
 
-    let (_lock, scratch, target) = match prepare_res {
-        Ok(Ok(parts)) => parts,
+    let (_lock, scratch) = match prepare_res {
+        Ok(Ok(Some(parts))) => parts,
+        Ok(Ok(None)) => {
+            return json!({
+                "binary": "cloudflared",
+                "status": "already",
+                "path": target.to_string_lossy(),
+            });
+        }
         Ok(Err(detail)) => {
             return json!({ "binary": "cloudflared", "status": "failed", "detail": detail })
         }
@@ -705,15 +851,6 @@ where
             return json!({ "binary": "cloudflared", "status": "failed", "detail": "Install task failed." })
         }
     };
-
-    // Re-check after acquiring exclusive lock in case a concurrent install just succeeded.
-    if target.is_file() {
-        return json!({
-            "binary": "cloudflared",
-            "status": "already",
-            "path": target.to_string_lossy(),
-        });
-    }
 
     let payload = match download_release_bytes(
         initial_url,
@@ -737,16 +874,21 @@ where
     };
 
     let publish_res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let staged = scratch.path().join("cloudflared.staged");
-        if is_tgz {
-            extract_cloudflared_from_tgz(&payload, &staged)?;
+        let staged = if is_tgz {
+            let mut extracted =
+                extract_named_binaries_from_tgz(&payload, scratch.path(), &["cloudflared"])?;
+            extracted.pop().map(|(_, path)| path).ok_or_else(|| {
+                "cloudflared executable not found inside release archive.".to_owned()
+            })?
         } else {
+            let staged = scratch.path().join("cloudflared.staged");
             let mut file =
                 File::create(&staged).map_err(|e| format!("Failed to write staged binary: {e}"))?;
             file.write_all(&payload)
                 .map_err(|e| format!("Failed to flush staged binary: {e}"))?;
             file.sync_all().ok();
-        }
+            staged
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -968,41 +1110,6 @@ fn validate_artifact_bytes(bytes: &[u8], is_tgz: bool) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn extract_cloudflared_from_tgz(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let gz = GzDecoder::new(bytes);
-    let mut archive = Archive::new(gz);
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("Invalid cloudflared tgz archive: {e}"))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("Archive entry error: {e}"))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|e| format!("Archive path error: {e}"))?;
-        if path.file_name().and_then(|n| n.to_str()) == Some("cloudflared") {
-            let mut out = File::create(dest)
-                .map_err(|e| format!("Failed to create extracted binary: {e}"))?;
-            let written = io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("Failed to extract binary: {e}"))?;
-            if written == 0 {
-                return Err("Extracted cloudflared executable is empty.".to_owned());
-            }
-            out.sync_all().ok();
-            return Ok(());
-        }
-    }
-    Err("cloudflared executable not found inside release archive.".to_owned())
-}
-
-#[cfg(not(unix))]
-fn extract_cloudflared_from_tgz(_bytes: &[u8], _dest: &Path) -> Result<(), String> {
-    Err("tgz cloudflared extraction is not supported on this platform.".to_owned())
 }
 
 #[cfg(test)]
@@ -1333,5 +1440,181 @@ mod tests {
             "https://github.com/fatedier/frp/releases/download/v0.61.1/frp_0.61.1_linux_amd64.tar.gz"
         );
         assert_eq!(frp_ver.as_deref(), Some("v0.61.1"));
+    }
+
+    #[cfg(unix)]
+    fn build_test_tgz(entries: &[(&str, &[u8])], trailing_zeros: usize) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use tar::{Builder, Header};
+
+        let mut raw_tar = Vec::new();
+        {
+            let mut tar = Builder::new(&mut raw_tar);
+            for (rel, content) in entries {
+                let mut hdr = Header::new_gnu();
+                hdr.set_size(content.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, rel, *content).expect("append");
+            }
+            tar.finish().expect("tar finish");
+        }
+        raw_tar.resize(raw_tar.len() + trailing_zeros, 0);
+
+        let mut tgz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut tgz, Compression::fast());
+            enc.write_all(&raw_tar).expect("gz write");
+            enc.finish().expect("gz finish");
+        }
+        tgz
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_oversized_tgz_binary_and_stream() {
+        let staging = tempfile::tempdir().expect("staging");
+        let big_bin = vec![0x90u8; 8192];
+        let tgz_big_bin = build_test_tgz(&[("cloudflared", &big_bin)], 0);
+        let err = extract_named_binaries_from_tgz_with_limits(
+            &tgz_big_bin,
+            staging.path(),
+            &["cloudflared"],
+            4096,
+            65536,
+        )
+        .expect_err("oversized binary must fail");
+        assert!(err.contains("size ceiling"), "unexpected err={err}");
+
+        let staging2 = tempfile::tempdir().expect("staging2");
+        let padding = vec![0u8; 16384];
+        let tgz_big_stream =
+            build_test_tgz(&[("cloudflared", b"\x7fELF-ok"), ("pad", &padding)], 0);
+        let err = extract_named_binaries_from_tgz_with_limits(
+            &tgz_big_stream,
+            staging2.path(),
+            &["cloudflared"],
+            4096,
+            4096,
+        )
+        .expect_err("oversized stream must fail");
+        assert!(err.contains("size ceiling"), "unexpected err={err}");
+
+        let staging3 = tempfile::tempdir().expect("staging3");
+        let tgz_trailing = build_test_tgz(&[("cloudflared", b"\x7fELF-ok")], 16384);
+        let err = extract_named_binaries_from_tgz_with_limits(
+            &tgz_trailing,
+            staging3.path(),
+            &["cloudflared"],
+            4096,
+            4096,
+        )
+        .expect_err("oversized trailing gzip zeros must fail");
+        assert!(err.contains("size ceiling"), "unexpected err={err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_corrupt_trailing_gzip_crc_and_duplicate_target_entries() {
+        let mut corrupt_crc = build_test_tgz(&[("cloudflared", b"\x7fELF-ok")], 0);
+        let len = corrupt_crc.len();
+        corrupt_crc[len - 6] ^= 0xff; // Flip a byte inside the gzip CRC32 trailer.
+        let staging = tempfile::tempdir().expect("staging");
+        let err = extract_named_binaries_from_tgz(&corrupt_crc, staging.path(), &["cloudflared"])
+            .expect_err("corrupt gzip CRC32 must fail");
+        assert!(!err.is_empty());
+        assert!(!staging.path().join("cloudflared.staged").exists());
+
+        let dup = build_test_tgz(
+            &[
+                ("a/cloudflared", b"\x7fELF-first"),
+                ("b/cloudflared", b"\x7fELF-second"),
+            ],
+            0,
+        );
+        let staging2 = tempfile::tempdir().expect("staging2");
+        let err = extract_named_binaries_from_tgz(&dup, staging2.path(), &["cloudflared"])
+            .expect_err("duplicate target entry must fail");
+        assert!(
+            err.to_ascii_lowercase().contains("duplicate"),
+            "unexpected err={err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloudflared_tgz_install_rejects_corrupt_trailing_gzip_crc() {
+        let mut corrupt = build_test_tgz(&[("cloudflared", b"\x7fELF-ok-payload")], 0);
+        let len = corrupt.len();
+        corrupt[len - 6] ^= 0xff;
+        let (base, server) = spawn_http_script(vec![("HTTP/1.1 200 OK\r\n", corrupt)]);
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_from_url(
+            data_dir.path().to_path_buf(),
+            &format!("{base}/cloudflared.tgz"),
+            true,
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            move |url, timeout| {
+                let client = client.clone();
+                Box::pin(async move {
+                    client
+                        .get(&url)
+                        .timeout(timeout)
+                        .send()
+                        .await
+                        .map_err(|e| format!("http error: {e}"))
+                })
+            },
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(!data_dir.path().join("bin/cloudflared").exists());
+        let _ = server.join().expect("server thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_corrupt_isize_and_allows_nested_directory_with_matching_name() {
+        use flate2::{write::GzEncoder, Compression};
+        use tar::{Builder, EntryType, Header};
+
+        let mut corrupt_isize = build_test_tgz(&[("cloudflared", b"\x7fELF-ok")], 0);
+        let len = corrupt_isize.len();
+        corrupt_isize[len - 1] ^= 0xff;
+        let staging = tempfile::tempdir().expect("staging");
+        assert!(
+            extract_named_binaries_from_tgz(&corrupt_isize, staging.path(), &["cloudflared"])
+                .is_err()
+        );
+
+        let mut tgz = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut tgz, Compression::fast());
+            let mut tar = Builder::new(enc);
+            let mut dir_hdr = Header::new_gnu();
+            dir_hdr.set_entry_type(EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_cksum();
+            tar.append_data(&mut dir_hdr, "cloudflared", io::empty())
+                .expect("dir");
+            let data = b"\x7fELF-nested";
+            let mut file_hdr = Header::new_gnu();
+            file_hdr.set_size(data.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            tar.append_data(&mut file_hdr, "cloudflared/cloudflared", &data[..])
+                .expect("file");
+            tar.into_inner().expect("tar").finish().expect("gz");
+        }
+        let staging2 = tempfile::tempdir().expect("staging2");
+        let extracted = extract_named_binaries_from_tgz(&tgz, staging2.path(), &["cloudflared"])
+            .expect("nested binary must succeed");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(fs::read(&extracted[0].1).unwrap(), b"\x7fELF-nested");
     }
 }

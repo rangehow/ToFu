@@ -573,7 +573,13 @@ pub(super) async fn handle_turn_round_directory(
         obj.entry("ok".to_owned()).or_insert(Value::Bool(true));
     }
     let bytes = serde_json::to_vec(&stored).unwrap_or_else(|_| b"{}".to_vec());
-    json_bytes_response(method, StatusCode::OK, bytes, None, &[])
+    json_bytes_response(
+        method,
+        StatusCode::OK,
+        bytes,
+        Some("private, no-store"),
+        &[],
+    )
 }
 
 // ── Conversation preview, message activity, compaction archives ───────

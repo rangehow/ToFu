@@ -213,3 +213,70 @@ async fn bounds_manifest_stream_and_fails_redirect_status() {
     );
     service.await.unwrap();
 }
+
+#[test]
+fn rejects_oversized_gzip_decompression() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = root.path().join("bomb.tar.gz");
+    {
+        let mut raw = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut raw);
+            let mut member = tar::Header::new_gnu();
+            member.set_size(EXECUTABLE.len() as u64);
+            member.set_mode(0o755);
+            builder
+                .append_data(&mut member, "antigravity", EXECUTABLE)
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        raw.resize(raw.len() + 16384, 0);
+        let file = File::create(&payload).unwrap();
+        let mut enc = GzEncoder::new(file, Compression::fast());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap();
+    }
+    let mut staged = NamedTempFile::new_in(root.path()).unwrap();
+    assert_eq!(
+        copy_executable_with_limit(File::open(&payload).unwrap(), &mut staged, 4096),
+        Err("archive_invalid")
+    );
+
+    let payload2 = root.path().join("big-bin.tar.gz");
+    {
+        let file = File::create(&payload2).unwrap();
+        let enc = GzEncoder::new(file, Compression::fast());
+        let mut builder = tar::Builder::new(enc);
+        let data = vec![b'x'; 8192];
+        let mut member = tar::Header::new_gnu();
+        member.set_size(data.len() as u64);
+        member.set_mode(0o755);
+        builder
+            .append_data(&mut member, "antigravity", &data[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let mut staged2 = NamedTempFile::new_in(root.path()).unwrap();
+    assert_eq!(
+        copy_executable_with_limit(File::open(&payload2).unwrap(), &mut staged2, 4096),
+        Err("archive_invalid")
+    );
+}
+
+#[tokio::test]
+async fn reports_download_failed_when_payload_download_exceeds_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let (fetch, service) = fixture(vec![("/payload", "200 OK", vec![b'a'; 32])]).await;
+    let dest = root.path().join("payload");
+    let err = download(
+        &fetch,
+        PAYLOAD_URL.to_owned(),
+        &dest,
+        Instant::now() + Duration::from_secs(10),
+        Some(16),
+        "download_failed",
+    )
+    .await;
+    service.await.unwrap();
+    assert_eq!(err, Err("download_failed"));
+}

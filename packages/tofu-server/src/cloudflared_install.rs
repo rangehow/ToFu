@@ -25,16 +25,18 @@ use std::io::Read;
 #[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use tar::Archive;
 use tempfile::TempDir;
+use tofu_bytes_util::{constant_time_eq, sha256_hex};
 #[cfg(unix)]
 use tofu_core_utils::self_update::archive::MAX_EXTRACTED_BYTES;
 use tofu_front_host::routes::remote_access::{
     cloudflared_release_download, find_binary, frpc_release_asset_suffix, tailscale_static_arch,
     RemoteAccessBinary,
 };
-use tofu_mcp::network::NetworkError;
+use tofu_mcp::network::{NetworkClient, NetworkError};
 
 use crate::resource_network::ResourceNetwork;
 
@@ -45,11 +47,39 @@ const MAX_BINARY_BYTES: usize = 160 * 1024 * 1024;
 const MIN_BINARY_BYTES: usize = 512 * 1024;
 /// Standard HTTP client redirect loop guard (matches `reqwest::redirect::Policy::default`).
 const MAX_REDIRECTS: usize = 10;
+const TAILSCALE_STABLE_BASE_URL: &str = "https://pkgs.tailscale.com/stable/";
 const TAILSCALE_STABLE_INDEX_URL: &str = "https://pkgs.tailscale.com/stable/?mode=json";
 const FRP_LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/fatedier/frp/releases/latest";
+const FRP_CHECKSUMS_ASSET_NAME: &str = "frp_sha256_checksums.txt";
+const CLOUDFLARED_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
 
 type FetchHopFuture = Pin<Box<dyn Future<Output = Result<reqwest::Response, String>> + Send>>;
+
+fn make_fetch_hop(
+    client: Arc<NetworkClient>,
+    accept: Option<&'static str>,
+) -> impl Fn(String, Duration) -> FetchHopFuture {
+    move |url: String, hop_timeout: Duration| -> FetchHopFuture {
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            client
+                .send(&url, |http| {
+                    let req = http
+                        .get(&url)
+                        .header("user-agent", "Tofu-RemoteAccess/1.0")
+                        .timeout(hop_timeout);
+                    match accept {
+                        Some(value) => req.header("accept", value),
+                        None => req,
+                    }
+                })
+                .await
+                .map_err(describe_network_error)
+        })
+    }
+}
 
 pub(crate) async fn install_binary(
     data_dir: PathBuf,
@@ -114,30 +144,47 @@ async fn install_tailscale(data_dir: PathBuf, network: Arc<ResourceNetwork>, own
         });
     };
 
-    let fetch_meta = {
-        let client = Arc::clone(&client);
-        move |url: String, hop_timeout: Duration| -> FetchHopFuture {
-            let client = Arc::clone(&client);
-            Box::pin(async move {
-                client
-                    .send(&url, |http| {
-                        http.get(&url)
-                            .header("user-agent", "Tofu-RemoteAccess/1.0")
-                            .header("accept", "application/json")
-                            .timeout(hop_timeout)
-                    })
-                    .await
-                    .map_err(describe_network_error)
-            })
-        }
-    };
+    let fetch_meta = make_fetch_hop(Arc::clone(&client), Some("application/json"));
+    let fetch_raw = make_fetch_hop(client, None);
 
-    let meta_bytes = match download_raw_bytes(
+    install_tailscale_from_index(
+        data_dir,
+        arch,
         TAILSCALE_STABLE_INDEX_URL,
-        MAX_METADATA_BYTES,
-        METADATA_TIMEOUT,
+        TAILSCALE_STABLE_BASE_URL,
+        MIN_BINARY_BYTES,
+        MAX_BINARY_BYTES,
+        DOWNLOAD_TIMEOUT,
         false,
         &fetch_meta,
+        fetch_raw,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_tailscale_from_index<FM, FR>(
+    data_dir: PathBuf,
+    arch: &str,
+    index_url: &str,
+    base_url: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    timeout: Duration,
+    allow_insecure_loopback: bool,
+    fetch_meta: &FM,
+    fetch_raw: FR,
+) -> Value
+where
+    FM: Fn(String, Duration) -> FetchHopFuture,
+    FR: Fn(String, Duration) -> FetchHopFuture,
+{
+    let meta_bytes = match download_raw_bytes(
+        index_url,
+        MAX_METADATA_BYTES,
+        METADATA_TIMEOUT,
+        allow_insecure_loopback,
+        fetch_meta,
     )
     .await
     {
@@ -151,8 +198,43 @@ async fn install_tailscale(data_dir: PathBuf, network: Arc<ResourceNetwork>, own
         }
     };
 
-    let (tarball_url, version) = match parse_tailscale_tarball_url(&meta_bytes, arch) {
+    let release = match parse_tailscale_release_with_base(
+        &meta_bytes,
+        arch,
+        base_url,
+        allow_insecure_loopback,
+    ) {
         Ok(v) => v,
+        Err(detail) => {
+            return json!({
+                "binary": "tailscale",
+                "status": "failed",
+                "detail": detail,
+            });
+        }
+    };
+
+    let checksum_bytes = match download_raw_bytes(
+        &release.checksum_url,
+        MAX_METADATA_BYTES,
+        METADATA_TIMEOUT,
+        allow_insecure_loopback,
+        &fetch_raw,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(detail) => {
+            return json!({
+                "binary": "tailscale",
+                "status": "failed",
+                "detail": format!("Failed to fetch Tailscale SHA-256 checksum: {detail}"),
+            });
+        }
+    };
+
+    let expected_sha256 = match parse_single_sha256_file(&checksum_bytes, &release.asset_name) {
+        Ok(digest) => digest,
         Err(detail) => {
             return json!({
                 "binary": "tailscale",
@@ -166,25 +248,14 @@ async fn install_tailscale(data_dir: PathBuf, network: Arc<ResourceNetwork>, own
         data_dir,
         "tailscale",
         &["tailscale", "tailscaled"],
-        &tarball_url,
-        version,
-        MIN_BINARY_BYTES,
-        MAX_BINARY_BYTES,
-        DOWNLOAD_TIMEOUT,
-        false,
-        move |url, hop_timeout| {
-            let client = Arc::clone(&client);
-            Box::pin(async move {
-                client
-                    .send(&url, |http| {
-                        http.get(&url)
-                            .header("user-agent", "Tofu-RemoteAccess/1.0")
-                            .timeout(hop_timeout)
-                    })
-                    .await
-                    .map_err(describe_network_error)
-            })
-        },
+        &release.tarball_url,
+        &expected_sha256,
+        release.version,
+        min_bytes,
+        max_bytes,
+        timeout,
+        allow_insecure_loopback,
+        fetch_raw,
     )
     .await
 }
@@ -234,30 +305,45 @@ async fn install_frpc(data_dir: PathBuf, network: Arc<ResourceNetwork>, owner: u
         });
     };
 
-    let fetch_meta = {
-        let client = Arc::clone(&client);
-        move |url: String, hop_timeout: Duration| -> FetchHopFuture {
-            let client = Arc::clone(&client);
-            Box::pin(async move {
-                client
-                    .send(&url, |http| {
-                        http.get(&url)
-                            .header("user-agent", "Tofu-RemoteAccess/1.0")
-                            .header("accept", "application/vnd.github+json")
-                            .timeout(hop_timeout)
-                    })
-                    .await
-                    .map_err(describe_network_error)
-            })
-        }
-    };
+    let fetch_meta = make_fetch_hop(Arc::clone(&client), Some("application/vnd.github+json"));
+    let fetch_raw = make_fetch_hop(client, None);
 
-    let meta_bytes = match download_raw_bytes(
+    install_frpc_from_api(
+        data_dir,
+        suffix,
         FRP_LATEST_RELEASE_API_URL,
-        MAX_METADATA_BYTES,
-        METADATA_TIMEOUT,
+        MIN_BINARY_BYTES,
+        MAX_BINARY_BYTES,
+        DOWNLOAD_TIMEOUT,
         false,
         &fetch_meta,
+        fetch_raw,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_frpc_from_api<FM, FR>(
+    data_dir: PathBuf,
+    suffix: &str,
+    api_url: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    timeout: Duration,
+    allow_insecure_loopback: bool,
+    fetch_meta: &FM,
+    fetch_raw: FR,
+) -> Value
+where
+    FM: Fn(String, Duration) -> FetchHopFuture,
+    FR: Fn(String, Duration) -> FetchHopFuture,
+{
+    let meta_bytes = match download_raw_bytes(
+        api_url,
+        MAX_METADATA_BYTES,
+        METADATA_TIMEOUT,
+        allow_insecure_loopback,
+        fetch_meta,
     )
     .await
     {
@@ -271,7 +357,7 @@ async fn install_frpc(data_dir: PathBuf, network: Arc<ResourceNetwork>, owner: u
         }
     };
 
-    let (tarball_url, version) = match parse_frp_release_url(&meta_bytes, suffix) {
+    let release = match parse_frp_release(&meta_bytes, suffix, allow_insecure_loopback) {
         Ok(v) => v,
         Err(detail) => {
             return json!({
@@ -282,37 +368,253 @@ async fn install_frpc(data_dir: PathBuf, network: Arc<ResourceNetwork>, owner: u
         }
     };
 
+    let checksum_bytes = match download_raw_bytes(
+        &release.checksum_url,
+        MAX_METADATA_BYTES,
+        METADATA_TIMEOUT,
+        allow_insecure_loopback,
+        &fetch_raw,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(detail) => {
+            return json!({
+                "binary": "frpc",
+                "status": "failed",
+                "detail": format!("Failed to fetch FRP SHA-256 checksums: {detail}"),
+            });
+        }
+    };
+
+    if let Some(expected_sums_sha) = release.expected_checksum_file_sha256.as_deref() {
+        let actual_sums_sha = sha256_hex(&checksum_bytes);
+        if let Err(detail) = verify_sha256_hex(
+            &actual_sums_sha,
+            expected_sums_sha,
+            FRP_CHECKSUMS_ASSET_NAME,
+        ) {
+            return json!({
+                "binary": "frpc",
+                "status": "failed",
+                "detail": detail,
+            });
+        }
+    }
+
+    let expected_sha256 = match parse_sha256_checksums_file(&checksum_bytes, &release.asset_name) {
+        Ok(digest) => digest,
+        Err(detail) => {
+            return json!({
+                "binary": "frpc",
+                "status": "failed",
+                "detail": detail,
+            });
+        }
+    };
+
+    if let Some(api_sha256) = release.expected_asset_sha256.as_deref() {
+        if !constant_time_eq(expected_sha256.as_bytes(), api_sha256.as_bytes()) {
+            return json!({
+                "binary": "frpc",
+                "status": "failed",
+                "detail": format!(
+                    "FRP release checksum for '{}' disagrees with GitHub release asset digest.",
+                    release.asset_name
+                ),
+            });
+        }
+    }
+
     install_tgz_binaries_from_url(
         data_dir,
         "frpc",
         &["frpc"],
-        &tarball_url,
-        version,
-        MIN_BINARY_BYTES,
-        MAX_BINARY_BYTES,
-        DOWNLOAD_TIMEOUT,
-        false,
-        move |url, hop_timeout| {
-            let client = Arc::clone(&client);
-            Box::pin(async move {
-                client
-                    .send(&url, |http| {
-                        http.get(&url)
-                            .header("user-agent", "Tofu-RemoteAccess/1.0")
-                            .timeout(hop_timeout)
-                    })
-                    .await
-                    .map_err(describe_network_error)
-            })
-        },
+        &release.tarball_url,
+        &expected_sha256,
+        release.version,
+        min_bytes,
+        max_bytes,
+        timeout,
+        allow_insecure_loopback,
+        fetch_raw,
     )
     .await
 }
 
-fn parse_tailscale_tarball_url(
+#[derive(Debug, PartialEq, Eq)]
+struct TailscaleRelease {
+    asset_name: String,
+    tarball_url: String,
+    checksum_url: String,
+    version: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FrpRelease {
+    asset_name: String,
+    tarball_url: String,
+    checksum_url: String,
+    expected_asset_sha256: Option<String>,
+    expected_checksum_file_sha256: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CloudflaredRelease {
+    download_url: String,
+    expected_sha256: String,
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '?', '#'])
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn asset_name_from_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let name = parsed.path_segments()?.next_back()?.trim();
+    is_safe_asset_filename(name).then(|| name.to_owned())
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn verify_sha256_hex(actual_raw: &str, expected_raw: &str, label: &str) -> Result<(), String> {
+    let expected = normalize_sha256_hex(expected_raw)
+        .ok_or_else(|| format!("Expected SHA-256 checksum for {label} is missing or malformed."))?;
+    let actual = normalize_sha256_hex(actual_raw)
+        .ok_or_else(|| format!("Computed SHA-256 checksum for {label} is malformed."))?;
+    if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        return Err(format!(
+            "SHA-256 checksum mismatch for {label} (expected {expected}, got {actual})."
+        ));
+    }
+    Ok(())
+}
+
+fn parse_github_asset_digest(asset: &Value, asset_name: &str) -> Result<Option<String>, String> {
+    let Some(value) = asset.get("digest") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let raw = value.as_str().ok_or_else(|| {
+        format!("Release metadata contains non-string digest for '{asset_name}'.")
+    })?;
+    let hex = raw.strip_prefix("sha256:").ok_or_else(|| {
+        format!("Release metadata digest for '{asset_name}' is not a SHA-256 digest.")
+    })?;
+    let normalized = normalize_sha256_hex(hex).ok_or_else(|| {
+        format!("Release metadata contains malformed SHA-256 digest for '{asset_name}'.")
+    })?;
+    Ok(Some(normalized))
+}
+
+fn parse_single_sha256_file(bytes: &[u8], expected_asset: &str) -> Result<String, String> {
+    if !is_safe_asset_filename(expected_asset) {
+        return Err("Invalid expected asset filename for SHA-256 verification.".to_owned());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| format!("SHA-256 checksum file for '{expected_asset}' is not valid UTF-8."))?;
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(line) = lines.next() else {
+        return Err(format!(
+            "SHA-256 checksum file for '{expected_asset}' is empty."
+        ));
+    };
+    if lines.next().is_some() {
+        return Err(format!(
+            "SHA-256 checksum file for '{expected_asset}' contains multiple entries."
+        ));
+    }
+    let mut parts = line.split_whitespace();
+    let Some(digest_raw) = parts.next() else {
+        return Err(format!(
+            "SHA-256 checksum file for '{expected_asset}' is empty."
+        ));
+    };
+    if let Some(name_raw) = parts.next() {
+        if parts.next().is_some() {
+            return Err(format!(
+                "SHA-256 checksum file for '{expected_asset}' is malformed."
+            ));
+        }
+        let entry_name = name_raw.strip_prefix('*').unwrap_or(name_raw);
+        if entry_name != expected_asset {
+            return Err(format!(
+                "SHA-256 checksum file targets '{entry_name}', expected '{expected_asset}'."
+            ));
+        }
+    }
+    normalize_sha256_hex(digest_raw).ok_or_else(|| {
+        format!("SHA-256 checksum file for '{expected_asset}' contains a malformed digest.")
+    })
+}
+
+fn parse_sha256_checksums_file(bytes: &[u8], expected_asset: &str) -> Result<String, String> {
+    if !is_safe_asset_filename(expected_asset) {
+        return Err("Invalid expected asset filename for SHA-256 verification.".to_owned());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "SHA-256 checksums file is not valid UTF-8.".to_owned())?;
+    let mut matched: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(digest_raw) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            if digest_raw.strip_prefix('*').unwrap_or(digest_raw) == expected_asset {
+                return Err(format!(
+                    "SHA-256 checksums file has malformed entry for '{expected_asset}'."
+                ));
+            }
+            continue;
+        };
+        let entry_name = name_raw.strip_prefix('*').unwrap_or(name_raw);
+        if entry_name != expected_asset {
+            continue;
+        }
+        if parts.next().is_some() {
+            return Err(format!(
+                "SHA-256 checksums file has malformed entry for '{expected_asset}'."
+            ));
+        }
+        let normalized = normalize_sha256_hex(digest_raw).ok_or_else(|| {
+            format!("SHA-256 checksums file has malformed digest for '{expected_asset}'.")
+        })?;
+        if matched.is_some() {
+            return Err(format!(
+                "SHA-256 checksums file contains duplicate entries for '{expected_asset}'."
+            ));
+        }
+        matched = Some(normalized);
+    }
+    matched.ok_or_else(|| {
+        format!("SHA-256 checksums file is missing an entry for '{expected_asset}'.")
+    })
+}
+
+fn parse_tailscale_release_with_base(
     meta_bytes: &[u8],
     arch: &str,
-) -> Result<(String, Option<String>), String> {
+    base_url: &str,
+    allow_insecure_loopback: bool,
+) -> Result<TailscaleRelease, String> {
     let doc: Value = serde_json::from_slice(meta_bytes)
         .map_err(|_| "Tailscale release index returned malformed JSON.".to_owned())?;
     let version = doc
@@ -329,19 +631,37 @@ fn parse_tailscale_tarball_url(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Tailscale release index missing tarball for arch '{arch}'."))?;
-    let base = reqwest::Url::parse("https://pkgs.tailscale.com/stable/")
+    if !is_safe_asset_filename(raw) {
+        return Err("Tailscale release index contains an invalid tarball filename.".to_owned());
+    }
+    let base = reqwest::Url::parse(base_url)
         .map_err(|_| "Invalid Tailscale release base URL.".to_owned())?;
     let resolved = base
         .join(raw)
         .map_err(|_| "Invalid Tailscale tarball URL.".to_owned())?;
-    validate_redirect_url(&resolved, false)?;
-    Ok((resolved.as_str().to_owned(), version))
+    // `pkgs.tailscale.com/stable/?mode=json` omits embedded digests; Tailscale publishes the
+    // canonical SHA-256 hex file alongside each tarball at `<tarball>.sha256`.
+    let checksum_url = base
+        .join(&format!("{raw}.sha256"))
+        .map_err(|_| "Invalid Tailscale checksum URL.".to_owned())?;
+    if resolved.origin() != base.origin() || checksum_url.origin() != base.origin() {
+        return Err("Tailscale release index resolved outside the release origin.".to_owned());
+    }
+    validate_redirect_url(&resolved, allow_insecure_loopback)?;
+    validate_redirect_url(&checksum_url, allow_insecure_loopback)?;
+    Ok(TailscaleRelease {
+        asset_name: raw.to_owned(),
+        tarball_url: resolved.as_str().to_owned(),
+        checksum_url: checksum_url.as_str().to_owned(),
+        version,
+    })
 }
 
-fn parse_frp_release_url(
+fn parse_frp_release(
     meta_bytes: &[u8],
     suffix: &str,
-) -> Result<(String, Option<String>), String> {
+    allow_insecure_loopback: bool,
+) -> Result<FrpRelease, String> {
     let doc: Value = serde_json::from_slice(meta_bytes)
         .map_err(|_| "FRP GitHub release API returned malformed JSON.".to_owned())?;
     let version = doc
@@ -354,21 +674,121 @@ fn parse_frp_release_url(
         .get("assets")
         .and_then(Value::as_array)
         .ok_or_else(|| "FRP release metadata missing assets list.".to_owned())?;
-    let url = assets
-        .iter()
-        .find(|a| {
-            a.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.starts_with("frp_") && n.ends_with(suffix))
-        })
-        .and_then(|a| a.get("browser_download_url"))
+    let mut asset_matches = assets.iter().filter(|a| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.starts_with("frp_") && n.ends_with(suffix))
+    });
+    let asset = asset_matches
+        .next()
+        .ok_or_else(|| format!("FRP release missing archive matching '{suffix}'."))?;
+    if asset_matches.next().is_some() {
+        return Err(format!(
+            "FRP release metadata contains multiple archives matching '{suffix}'."
+        ));
+    }
+    let asset_name = asset
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_safe_asset_filename(s))
+        .ok_or_else(|| "FRP release asset has an invalid filename.".to_owned())?;
+    let url = asset
+        .get("browser_download_url")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("FRP release missing archive matching '{suffix}'."))?;
+        .ok_or_else(|| format!("FRP release archive '{asset_name}' missing download URL."))?;
     let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid FRP asset URL.".to_owned())?;
-    validate_redirect_url(&parsed, false)?;
-    Ok((parsed.as_str().to_owned(), version))
+    validate_redirect_url(&parsed, allow_insecure_loopback)?;
+    let expected_asset_sha256 = parse_github_asset_digest(asset, asset_name)?;
+
+    let mut sums_matches = assets
+        .iter()
+        .filter(|a| a.get("name").and_then(Value::as_str) == Some(FRP_CHECKSUMS_ASSET_NAME));
+    let sums_asset = sums_matches.next().ok_or_else(|| {
+        format!(
+            "FRP release metadata missing official checksums asset '{FRP_CHECKSUMS_ASSET_NAME}'."
+        )
+    })?;
+    if sums_matches.next().is_some() {
+        return Err(format!(
+            "FRP release metadata contains duplicate checksums asset '{FRP_CHECKSUMS_ASSET_NAME}'."
+        ));
+    }
+    let sums_url_raw = sums_asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "FRP release checksums asset '{FRP_CHECKSUMS_ASSET_NAME}' missing download URL."
+            )
+        })?;
+    let sums_url =
+        reqwest::Url::parse(sums_url_raw).map_err(|_| "Invalid FRP checksums URL.".to_owned())?;
+    validate_redirect_url(&sums_url, allow_insecure_loopback)?;
+    let expected_checksum_file_sha256 =
+        parse_github_asset_digest(sums_asset, FRP_CHECKSUMS_ASSET_NAME)?;
+
+    Ok(FrpRelease {
+        asset_name: asset_name.to_owned(),
+        tarball_url: parsed.as_str().to_owned(),
+        checksum_url: sums_url.as_str().to_owned(),
+        expected_asset_sha256,
+        expected_checksum_file_sha256,
+        version,
+    })
+}
+
+/// Parse the pinned `browser_download_url` and SHA-256 digest from the GitHub Releases API JSON.
+///
+/// `cloudflare/cloudflared` publishes no `.sha256` sidecar asset, and its markdown release body
+/// hashes do not match the published macOS `.tgz` archives; GitHub's `assets[].digest` records
+/// the SHA-256 of the exact uploaded release asset bytes, and pulling both URL and digest from
+/// the same release response avoids `/releases/latest/download` TOCTOU skew.
+fn parse_cloudflared_release(
+    meta_bytes: &[u8],
+    asset_name: &str,
+    allow_insecure_loopback: bool,
+) -> Result<CloudflaredRelease, String> {
+    if !is_safe_asset_filename(asset_name) {
+        return Err("Invalid expected cloudflared asset filename.".to_owned());
+    }
+    let doc: Value = serde_json::from_slice(meta_bytes)
+        .map_err(|_| "Cloudflare GitHub release API returned malformed JSON.".to_owned())?;
+    let assets = doc
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Cloudflare release metadata missing assets list.".to_owned())?;
+    let mut matches = assets
+        .iter()
+        .filter(|a| a.get("name").and_then(Value::as_str) == Some(asset_name));
+    let asset = matches
+        .next()
+        .ok_or_else(|| format!("Cloudflare release missing asset '{asset_name}'."))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "Cloudflare release metadata contains duplicate asset '{asset_name}'."
+        ));
+    }
+    let url = asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Cloudflare release asset '{asset_name}' missing download URL."))?;
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| "Invalid cloudflared asset URL.".to_owned())?;
+    validate_redirect_url(&parsed, allow_insecure_loopback)?;
+    let expected_sha256 = parse_github_asset_digest(asset, asset_name)?.ok_or_else(|| {
+        format!("Cloudflare release metadata missing SHA-256 digest for '{asset_name}'.")
+    })?;
+    Ok(CloudflaredRelease {
+        download_url: parsed.as_str().to_owned(),
+        expected_sha256,
+    })
 }
 
 async fn download_raw_bytes<F>(
@@ -457,6 +877,7 @@ async fn install_tgz_binaries_from_url<F>(
     label: &'static str,
     binary_names: &'static [&'static str],
     initial_url: &str,
+    expected_sha256: &str,
     version: Option<String>,
     min_bytes: usize,
     max_bytes: usize,
@@ -516,6 +937,7 @@ where
     let payload = match download_release_bytes(
         initial_url,
         true,
+        expected_sha256,
         min_bytes,
         max_bytes,
         timeout,
@@ -766,27 +1188,90 @@ pub(crate) async fn install(data_dir: PathBuf, network: Arc<ResourceNetwork>, ow
         });
     };
 
-    install_from_url(
+    let Some(asset_name) = asset_name_from_url(download_url) else {
+        return json!({
+            "binary": "cloudflared",
+            "status": "failed",
+            "detail": "Invalid cloudflared release download URL.",
+        });
+    };
+
+    let fetch_meta = make_fetch_hop(Arc::clone(&client), Some("application/vnd.github+json"));
+    let fetch_raw = make_fetch_hop(client, None);
+
+    install_cloudflared_from_api(
         data_dir,
-        download_url,
+        &asset_name,
         is_tgz,
+        CLOUDFLARED_LATEST_RELEASE_API_URL,
         MIN_BINARY_BYTES,
         MAX_BINARY_BYTES,
         DOWNLOAD_TIMEOUT,
         false,
-        move |url, hop_timeout| {
-            let client = Arc::clone(&client);
-            Box::pin(async move {
-                client
-                    .send(&url, |http| {
-                        http.get(&url)
-                            .header("user-agent", "Tofu-RemoteAccess/1.0")
-                            .timeout(hop_timeout)
-                    })
-                    .await
-                    .map_err(describe_network_error)
-            })
-        },
+        &fetch_meta,
+        fetch_raw,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_cloudflared_from_api<FM, FR>(
+    data_dir: PathBuf,
+    asset_name: &str,
+    is_tgz: bool,
+    api_url: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    timeout: Duration,
+    allow_insecure_loopback: bool,
+    fetch_meta: &FM,
+    fetch_raw: FR,
+) -> Value
+where
+    FM: Fn(String, Duration) -> FetchHopFuture,
+    FR: Fn(String, Duration) -> FetchHopFuture,
+{
+    let meta_bytes = match download_raw_bytes(
+        api_url,
+        MAX_METADATA_BYTES,
+        METADATA_TIMEOUT,
+        allow_insecure_loopback,
+        fetch_meta,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(detail) => {
+            return json!({
+                "binary": "cloudflared",
+                "status": "failed",
+                "detail": detail,
+            });
+        }
+    };
+
+    let release = match parse_cloudflared_release(&meta_bytes, asset_name, allow_insecure_loopback)
+    {
+        Ok(v) => v,
+        Err(detail) => {
+            return json!({
+                "binary": "cloudflared",
+                "status": "failed",
+                "detail": detail,
+            });
+        }
+    };
+
+    install_from_url(
+        data_dir,
+        &release.download_url,
+        is_tgz,
+        &release.expected_sha256,
+        min_bytes,
+        max_bytes,
+        timeout,
+        allow_insecure_loopback,
+        fetch_raw,
     )
     .await
 }
@@ -796,6 +1281,7 @@ async fn install_from_url<F>(
     data_dir: PathBuf,
     initial_url: &str,
     is_tgz: bool,
+    expected_sha256: &str,
     min_bytes: usize,
     max_bytes: usize,
     timeout: Duration,
@@ -855,6 +1341,7 @@ where
     let payload = match download_release_bytes(
         initial_url,
         is_tgz,
+        expected_sha256,
         min_bytes,
         max_bytes,
         timeout,
@@ -920,9 +1407,11 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_release_bytes<F>(
     initial_url: &str,
     is_tgz: bool,
+    expected_sha256: &str,
     min_bytes: usize,
     max_bytes: usize,
     timeout: Duration,
@@ -932,6 +1421,8 @@ async fn download_release_bytes<F>(
 where
     F: Fn(String, Duration) -> FetchHopFuture,
 {
+    let expected_sha256 = normalize_sha256_hex(expected_sha256)
+        .ok_or_else(|| "Expected SHA-256 checksum is missing or malformed.".to_owned())?;
     let deadline = Instant::now() + timeout;
     let mut current_url = initial_url.to_owned();
     let mut response = None;
@@ -987,6 +1478,7 @@ where
         "Cloudflare release download did not receive a final response.".to_owned()
     })?;
     let mut payload = Vec::new();
+    let mut hasher = Sha256::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1000,6 +1492,7 @@ where
                 if payload.len().saturating_add(chunk.len()) > max_bytes {
                     return Err("Downloaded binary exceeded safety size ceiling.".to_owned());
                 }
+                hasher.update(&chunk);
                 payload.extend_from_slice(&chunk);
             }
             Ok(Ok(None)) => break,
@@ -1022,6 +1515,12 @@ where
         return Err("Downloaded cloudflared artifact appears truncated.".to_owned());
     }
     validate_artifact_bytes(&payload, is_tgz)?;
+    let actual_sha256 = format!("{:x}", hasher.finalize());
+    verify_sha256_hex(
+        &actual_sha256,
+        &expected_sha256,
+        "downloaded release artifact",
+    )?;
     Ok(payload)
 }
 
@@ -1131,8 +1630,17 @@ mod tests {
     fn spawn_http_script(
         responses: Vec<(&'static str, Vec<u8>)>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        spawn_http_with_base(move |_| responses)
+    }
+
+    fn spawn_http_with_base<F>(build: F) -> (String, std::thread::JoinHandle<Vec<String>>)
+    where
+        F: FnOnce(&str) -> Vec<(&'static str, Vec<u8>)>,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
+        let base = format!("http://{addr}");
+        let responses = build(&base);
         let handle = std::thread::spawn(move || {
             let mut seen_paths = Vec::new();
             for (head, body) in responses {
@@ -1188,10 +1696,12 @@ mod tests {
         let data_dir = tempfile::tempdir().expect("tempdir");
         let client = no_redirect_client();
         let initial_url = format!("{base}/releases/latest/download/cloudflared-linux-amd64");
+        let expected_sha = sha256_hex(&fake_elf);
         let result = install_from_url(
             data_dir.path().to_path_buf(),
             &initial_url,
             false,
+            &expected_sha,
             1024,
             MAX_BINARY_BYTES,
             Duration::from_secs(10),
@@ -1243,9 +1753,11 @@ mod tests {
         let (base, server) = spawn_http_script(responses);
         let client = no_redirect_client();
         let hops_counter = Arc::clone(&hops);
+        let dummy_sha = "0".repeat(64);
         let err = download_release_bytes(
             &format!("{base}/loop"),
             false,
+            &dummy_sha,
             16,
             MAX_BINARY_BYTES,
             Duration::from_secs(10),
@@ -1280,9 +1792,11 @@ mod tests {
         let html = b"<html><body>Please sign in to campus Wi-Fi</body></html>".repeat(40);
         let (base, server) = spawn_http_script(vec![("HTTP/1.1 200 OK\r\n", html)]);
         let client = no_redirect_client();
+        let dummy_sha = "0".repeat(64);
         let err = download_release_bytes(
             &format!("{base}/cloudflared"),
             false,
+            &dummy_sha,
             64,
             MAX_BINARY_BYTES,
             Duration::from_secs(10),
@@ -1409,6 +1923,7 @@ mod tests {
             enc.finish().expect("gz finish");
         }
 
+        let tgz_sha = sha256_hex(&tgz_buf);
         let (base, server) = spawn_http_script(vec![("HTTP/1.1 200 OK\r\n", tgz_buf)]);
         let data_dir = tempfile::tempdir().expect("tempdir");
         let client = no_redirect_client();
@@ -1417,6 +1932,7 @@ mod tests {
             "tailscale",
             &["tailscale", "tailscaled"],
             &format!("{base}/tailscale_1.80.0_amd64.tgz"),
+            &tgz_sha,
             Some("1.80.0".to_owned()),
             32,
             MAX_BINARY_BYTES,
@@ -1448,21 +1964,36 @@ mod tests {
 
         // Verify Tailscale & FRP metadata parsers on realistic payloads.
         let ts_meta = br#"{"Version":"1.80.2","TarballsVersion":"1.80.2","Tarballs":{"amd64":"tailscale_1.80.2_amd64.tgz","arm64":"tailscale_1.80.2_arm64.tgz"}}"#;
-        let (ts_url, ts_ver) = parse_tailscale_tarball_url(ts_meta, "amd64").expect("ts meta");
+        let ts_rel =
+            parse_tailscale_release_with_base(ts_meta, "amd64", TAILSCALE_STABLE_BASE_URL, false)
+                .expect("ts meta");
+        assert_eq!(ts_rel.asset_name, "tailscale_1.80.2_amd64.tgz");
         assert_eq!(
-            ts_url,
+            ts_rel.tarball_url,
             "https://pkgs.tailscale.com/stable/tailscale_1.80.2_amd64.tgz"
         );
-        assert_eq!(ts_ver.as_deref(), Some("1.80.2"));
-
-        let frp_meta = br#"{"tag_name":"v0.61.1","assets":[{"name":"frp_0.61.1_linux_amd64.tar.gz","browser_download_url":"https://github.com/fatedier/frp/releases/download/v0.61.1/frp_0.61.1_linux_amd64.tar.gz"}]}"#;
-        let (frp_url, frp_ver) =
-            parse_frp_release_url(frp_meta, "_linux_amd64.tar.gz").expect("frp meta");
         assert_eq!(
-            frp_url,
-            "https://github.com/fatedier/frp/releases/download/v0.61.1/frp_0.61.1_linux_amd64.tar.gz"
+            ts_rel.checksum_url,
+            "https://pkgs.tailscale.com/stable/tailscale_1.80.2_amd64.tgz.sha256"
         );
-        assert_eq!(frp_ver.as_deref(), Some("v0.61.1"));
+        assert_eq!(ts_rel.version.as_deref(), Some("1.80.2"));
+
+        let frp_meta = br#"{"tag_name":"v0.72.1","assets":[{"name":"frp_0.72.1_linux_amd64.tar.gz","browser_download_url":"https://github.com/fatedier/frp/releases/download/v0.72.1/frp_0.72.1_linux_amd64.tar.gz","digest":"sha256:2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394"},{"name":"frp_sha256_checksums.txt","browser_download_url":"https://github.com/fatedier/frp/releases/download/v0.72.1/frp_sha256_checksums.txt"}]}"#;
+        let frp_rel = parse_frp_release(frp_meta, "_linux_amd64.tar.gz", false).expect("frp meta");
+        assert_eq!(frp_rel.asset_name, "frp_0.72.1_linux_amd64.tar.gz");
+        assert_eq!(
+            frp_rel.tarball_url,
+            "https://github.com/fatedier/frp/releases/download/v0.72.1/frp_0.72.1_linux_amd64.tar.gz"
+        );
+        assert_eq!(
+            frp_rel.checksum_url,
+            "https://github.com/fatedier/frp/releases/download/v0.72.1/frp_sha256_checksums.txt"
+        );
+        assert_eq!(
+            frp_rel.expected_asset_sha256.as_deref(),
+            Some("2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394")
+        );
+        assert_eq!(frp_rel.version.as_deref(), Some("v0.72.1"));
     }
 
     #[cfg(unix)]
@@ -1570,6 +2101,7 @@ mod tests {
         let mut corrupt = build_test_tgz(&[("cloudflared", b"\x7fELF-ok-payload")], 0);
         let len = corrupt.len();
         corrupt[len - 6] ^= 0xff;
+        let corrupt_sha = sha256_hex(&corrupt);
         let (base, server) = spawn_http_script(vec![("HTTP/1.1 200 OK\r\n", corrupt)]);
         let data_dir = tempfile::tempdir().expect("tempdir");
         let client = no_redirect_client();
@@ -1577,6 +2109,7 @@ mod tests {
             data_dir.path().to_path_buf(),
             &format!("{base}/cloudflared.tgz"),
             true,
+            &corrupt_sha,
             16,
             MAX_BINARY_BYTES,
             Duration::from_secs(10),
@@ -1639,5 +2172,721 @@ mod tests {
             .expect("nested binary must succeed");
         assert_eq!(extracted.len(), 1);
         assert_eq!(fs::read(&extracted[0].1).unwrap(), b"\x7fELF-nested");
+    }
+
+    fn test_fetcher(client: reqwest::Client) -> impl Fn(String, Duration) -> FetchHopFuture {
+        move |url, timeout| {
+            let client = client.clone();
+            Box::pin(async move {
+                client
+                    .get(&url)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|e| format!("http error: {e}"))
+            })
+        }
+    }
+
+    #[test]
+    fn frp_release_without_checksum_asset_and_tailscale_traversal_are_rejected() {
+        let frp_no_sums = br#"{"tag_name":"v0.72.1","assets":[{"name":"frp_0.72.1_linux_amd64.tar.gz","browser_download_url":"https://github.com/fatedier/frp/releases/download/v0.72.1/frp_0.72.1_linux_amd64.tar.gz"}]}"#;
+        assert!(
+            parse_frp_release(frp_no_sums, "_linux_amd64.tar.gz", false).is_err(),
+            "FRP release missing frp_sha256_checksums.txt must fail closed"
+        );
+
+        let ts_traversal =
+            br#"{"Version":"1.106.6","Tarballs":{"amd64":"../evil/tailscale_1.106.6_amd64.tgz"}}"#;
+        assert!(
+            parse_tailscale_release_with_base(
+                ts_traversal,
+                "amd64",
+                TAILSCALE_STABLE_BASE_URL,
+                false
+            )
+            .is_err(),
+            "Tailscale tarball name with path traversal must fail closed"
+        );
+    }
+
+    #[test]
+    fn sha256_parsers_and_verifier_enforce_exact_hex_and_filename() {
+        let upper = "A1".repeat(32);
+        let lower = upper.to_ascii_lowercase();
+        let other = "b2".repeat(32);
+
+        assert_eq!(
+            normalize_sha256_hex(&upper).as_deref(),
+            Some(lower.as_str())
+        );
+        assert_eq!(
+            normalize_sha256_hex(&lower).as_deref(),
+            Some(lower.as_str())
+        );
+        for bad in ["", "abc", &"a".repeat(63), &"a".repeat(65), &"g".repeat(64)] {
+            assert_eq!(normalize_sha256_hex(bad), None, "bad={bad}");
+        }
+        assert!(verify_sha256_hex(&lower, &upper, "bin").is_ok());
+        assert!(verify_sha256_hex(&lower, &other, "bin").is_err());
+        assert!(verify_sha256_hex(&lower, "not-hex", "bin").is_err());
+
+        // Tailscale single-file `.sha256` parser (bare hex and `sha256sum` line).
+        let asset = "tailscale_1.106.6_amd64.tgz";
+        assert_eq!(
+            parse_single_sha256_file(format!("{upper}\n").as_bytes(), asset).expect("bare hex"),
+            lower
+        );
+        assert_eq!(
+            parse_single_sha256_file(format!("{upper}  {asset}\r\n").as_bytes(), asset)
+                .expect("named hex"),
+            lower
+        );
+        assert_eq!(
+            parse_single_sha256_file(format!("{lower} *{asset}").as_bytes(), asset)
+                .expect("binary marker"),
+            lower
+        );
+        let bad_ts_cases = [
+            b"".to_vec(),
+            b"   \n".to_vec(),
+            b"\xff\xfe".to_vec(),
+            b"short-hex".to_vec(),
+            format!("{lower}  tailscale_1.106.6_arm64.tgz").into_bytes(),
+            format!("{lower}  **{asset}").into_bytes(),
+            format!("{lower}  {asset} extra").into_bytes(),
+            format!("{lower}\n{other}\n").into_bytes(),
+        ];
+        for bad in &bad_ts_cases {
+            assert!(
+                parse_single_sha256_file(bad, asset).is_err(),
+                "expected rejection for tailscale checksum: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // FRP multi-line `frp_sha256_checksums.txt` parser.
+        let frp_asset = "frp_0.72.1_linux_amd64.tar.gz";
+        let sums = format!("{other}  frp_0.72.1_linux_arm64.tar.gz\r\n{upper}  *{frp_asset}\r\n");
+        assert_eq!(
+            parse_sha256_checksums_file(sums.as_bytes(), frp_asset).expect("frp entry"),
+            lower
+        );
+        let bad_frp_cases = [
+            b"".to_vec(),
+            b"\xff\xfe".to_vec(),
+            format!("{lower}  frp_0.72.1_linux_arm64.tar.gz\n").into_bytes(),
+            format!("{lower}  evil-{frp_asset}\n").into_bytes(),
+            format!("{lower}  {frp_asset}.sig\n").into_bytes(),
+            format!("{lower}  sub/{frp_asset}\n").into_bytes(),
+            format!("{lower}  **{frp_asset}\n").into_bytes(),
+            format!("not-hex  {frp_asset}\n{lower}  {frp_asset}\n").into_bytes(),
+            format!("{frp_asset}\n{lower}  {frp_asset}\n").into_bytes(),
+            format!("{lower}  {frp_asset} extra\n").into_bytes(),
+            format!("{lower}  {frp_asset}\n{lower}  {frp_asset}\n").into_bytes(),
+        ];
+        for bad in &bad_frp_cases {
+            assert!(
+                parse_sha256_checksums_file(bad, frp_asset).is_err(),
+                "expected rejection for frp checksums: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn release_metadata_parsers_reject_missing_malformed_or_mismatched_entries() {
+        let digest = "C3".repeat(32);
+        let digest_lower = digest.to_ascii_lowercase();
+
+        for (os, arch, expected_name) in [
+            ("linux", "x86_64", "cloudflared-linux-amd64"),
+            ("linux", "aarch64", "cloudflared-linux-arm64"),
+            ("macos", "x86_64", "cloudflared-darwin-amd64.tgz"),
+            ("macos", "aarch64", "cloudflared-darwin-arm64.tgz"),
+        ] {
+            let (url, _) = cloudflared_release_download(os, arch).expect("supported platform");
+            assert_eq!(asset_name_from_url(url).as_deref(), Some(expected_name));
+        }
+
+        // Cloudflared parser.
+        let cf_ok = json!({
+            "body": format!("cloudflared-linux-amd64: {}\ncloudflared-darwin-arm64.tgz: {}\n", "11".repeat(32), "22".repeat(32)),
+            "assets": [{
+                "name": "cloudflared-linux-amd64",
+                "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64",
+                "digest": format!("sha256:{digest}"),
+            }]
+        })
+        .to_string();
+        let parsed = parse_cloudflared_release(cf_ok.as_bytes(), "cloudflared-linux-amd64", false)
+            .expect("valid cloudflared release");
+        assert_eq!(parsed.expected_sha256, digest_lower);
+        assert!(
+            parse_cloudflared_release(cf_ok.as_bytes(), "cloudflared-linux-arm64", false).is_err()
+        );
+
+        for bad_cf in [
+            json!({"assets": [{"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64"}]}),
+            json!({"assets": [{"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64", "digest": null}]}),
+            json!({"assets": [{"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64", "digest": "md5:1234"}]}),
+            json!({"assets": [{"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64", "digest": format!("sha256: {digest}")}]}),
+            json!({"assets": [{"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64", "digest": "sha256:zzz"}]}),
+            json!({"assets": [{"name": "cloudflared-linux-amd64", "browser_download_url": "http://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64", "digest": format!("sha256:{digest}")}]}),
+            json!({"assets": [
+                {"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/a", "digest": format!("sha256:{digest}")},
+                {"name": "cloudflared-linux-amd64", "browser_download_url": "https://github.com/b", "digest": format!("sha256:{digest}")},
+            ]}),
+        ] {
+            let bytes = bad_cf.to_string().into_bytes();
+            assert!(
+                parse_cloudflared_release(&bytes, "cloudflared-linux-amd64", false).is_err(),
+                "expected cloudflared rejection for {bad_cf}"
+            );
+        }
+
+        // Tailscale parser rejects external/query/nested/traversal filenames.
+        for bad_name in [
+            "../other.tgz",
+            "sub/tailscale_1.tgz",
+            "tailscale_1.tgz?sig=1",
+            "https://evil.example/tailscale_1.tgz",
+            "",
+        ] {
+            let ts = json!({"Tarballs": {"amd64": bad_name}}).to_string();
+            assert!(
+                parse_tailscale_release_with_base(
+                    ts.as_bytes(),
+                    "amd64",
+                    TAILSCALE_STABLE_BASE_URL,
+                    false
+                )
+                .is_err(),
+                "expected tailscale rejection for {bad_name}"
+            );
+        }
+
+        // FRP parser rejects malformed digest, non-HTTPS checksum URL, and duplicate checksum asset.
+        for bad_frp in [
+            json!({"assets": [
+                {"name": "frp_0.72.1_linux_amd64.tar.gz", "browser_download_url": "https://github.com/a", "digest": "sha256:bad"},
+                {"name": "frp_sha256_checksums.txt", "browser_download_url": "https://github.com/s"},
+            ]}),
+            json!({"assets": [
+                {"name": "frp_0.72.1_linux_amd64.tar.gz", "browser_download_url": "https://github.com/a"},
+                {"name": "frp_sha256_checksums.txt", "browser_download_url": "http://github.com/s"},
+            ]}),
+            json!({"assets": [
+                {"name": "frp_0.72.1_linux_amd64.tar.gz", "browser_download_url": "https://github.com/a"},
+                {"name": "frp_sha256_checksums.txt", "browser_download_url": "https://github.com/s1"},
+                {"name": "frp_sha256_checksums.txt", "browser_download_url": "https://github.com/s2"},
+            ]}),
+        ] {
+            let bytes = bad_frp.to_string().into_bytes();
+            assert!(
+                parse_frp_release(&bytes, "_linux_amd64.tar.gz", false).is_err(),
+                "expected frp rejection for {bad_frp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudflared_api_install_verifies_sha256_and_rejects_tampering_or_missing_digest() {
+        let mut fake_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        fake_elf.resize(2048, 0x90);
+        let good_sha = sha256_hex(&fake_elf);
+
+        // 1. Valid release digest passes and installs.
+        let elf_ok = fake_elf.clone();
+        let sha_ok = good_sha.clone();
+        let (base, server) = spawn_http_with_base(move |base| {
+            let api = json!({
+                "assets": [{
+                    "name": "cloudflared-linux-amd64",
+                    "browser_download_url": format!("{base}/dl/cloudflared-linux-amd64"),
+                    "digest": format!("sha256:{sha_ok}"),
+                }]
+            })
+            .to_string()
+            .into_bytes();
+            vec![
+                ("HTTP/1.1 200 OK\r\n", api),
+                (
+                    "HTTP/1.1 302 Found\r\nLocation: http://{ADDR}/cdn/cloudflared-linux-amd64\r\n",
+                    Vec::new(),
+                ),
+                ("HTTP/1.1 200 OK\r\n", elf_ok),
+            ]
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_cloudflared_from_api(
+            data_dir.path().to_path_buf(),
+            "cloudflared-linux-amd64",
+            false,
+            &format!("{base}/releases/latest"),
+            1024,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "installed", "res={res}");
+        assert_eq!(
+            fs::read(data_dir.path().join("bin/cloudflared")).expect("installed"),
+            fake_elf
+        );
+        assert_eq!(
+            server.join().expect("server"),
+            vec![
+                "/releases/latest",
+                "/dl/cloudflared-linux-amd64",
+                "/cdn/cloudflared-linux-amd64",
+            ]
+        );
+
+        // 2. Tampered 1-byte binary is rejected before installing.
+        let mut tampered = fake_elf;
+        tampered[128] ^= 0x01;
+        let sha_expected = good_sha;
+        let (base, server) = spawn_http_with_base(move |base| {
+            let api = json!({
+                "assets": [{
+                    "name": "cloudflared-linux-amd64",
+                    "browser_download_url": format!("{base}/dl/cloudflared-linux-amd64"),
+                    "digest": format!("sha256:{sha_expected}"),
+                }]
+            })
+            .to_string()
+            .into_bytes();
+            vec![
+                ("HTTP/1.1 200 OK\r\n", api),
+                ("HTTP/1.1 200 OK\r\n", tampered),
+            ]
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_cloudflared_from_api(
+            data_dir.path().to_path_buf(),
+            "cloudflared-linux-amd64",
+            false,
+            &format!("{base}/releases/latest"),
+            1024,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(
+            res["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SHA-256 checksum mismatch"),
+            "res={res}"
+        );
+        assert!(!data_dir.path().join("bin/cloudflared").exists());
+        let _ = server.join().expect("server");
+
+        // 3. Missing digest fails closed before downloading the binary.
+        let (base, server) = spawn_http_with_base(|base| {
+            let api = json!({
+                "assets": [{
+                    "name": "cloudflared-linux-amd64",
+                    "browser_download_url": format!("{base}/dl/cloudflared-linux-amd64"),
+                }]
+            })
+            .to_string()
+            .into_bytes();
+            vec![("HTTP/1.1 200 OK\r\n", api)]
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_cloudflared_from_api(
+            data_dir.path().to_path_buf(),
+            "cloudflared-linux-amd64",
+            false,
+            &format!("{base}/releases/latest"),
+            1024,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(!data_dir.path().join("bin/cloudflared").exists());
+        assert_eq!(server.join().expect("server"), vec!["/releases/latest"]);
+
+        // 4. Empty or malformed expected digest rejects before making any HTTP call.
+        for bad_sha in ["", "not-a-digest", &"a".repeat(63)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_ref = Arc::clone(&calls);
+            let err = download_release_bytes(
+                "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64",
+                false,
+                bad_sha,
+                16,
+                MAX_BINARY_BYTES,
+                Duration::from_secs(5),
+                false,
+                &move |_, _| {
+                    calls_ref.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async { Err("unexpected fetch".to_owned()) })
+                },
+            )
+            .await
+            .expect_err("malformed expected digest must fail closed");
+            assert!(err.contains("missing or malformed"), "err={err}");
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tailscale_index_install_verifies_sha256_and_fails_closed() {
+        let tgz = build_test_tgz(
+            &[
+                ("tailscale_1.106.6_amd64/tailscale", b"\x7fELF-ts"),
+                ("tailscale_1.106.6_amd64/tailscaled", b"\x7fELF-tsd"),
+            ],
+            0,
+        );
+        let good_sha = sha256_hex(&tgz);
+        let index_body = json!({
+            "Version": "1.106.6",
+            "Tarballs": {"amd64": "tailscale_1.106.6_amd64.tgz"}
+        })
+        .to_string()
+        .into_bytes();
+
+        // 1. Valid `.sha256` sidecar passes.
+        let (base, server) = spawn_http_script(vec![
+            ("HTTP/1.1 200 OK\r\n", index_body.clone()),
+            ("HTTP/1.1 200 OK\r\n", good_sha.as_bytes().to_vec()),
+            ("HTTP/1.1 200 OK\r\n", tgz.clone()),
+        ]);
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_tailscale_from_index(
+            data_dir.path().to_path_buf(),
+            "amd64",
+            &format!("{base}/stable/?mode=json"),
+            &format!("{base}/stable/"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "installed", "res={res}");
+        assert_eq!(
+            fs::read(data_dir.path().join("bin/tailscale")).expect("ts"),
+            b"\x7fELF-ts"
+        );
+        assert_eq!(
+            fs::read(data_dir.path().join("bin/tailscaled")).expect("tsd"),
+            b"\x7fELF-tsd"
+        );
+        assert_eq!(
+            server.join().expect("server"),
+            vec![
+                "/stable/?mode=json",
+                "/stable/tailscale_1.106.6_amd64.tgz.sha256",
+                "/stable/tailscale_1.106.6_amd64.tgz",
+            ]
+        );
+
+        // 2. Tampered 1-byte archive is rejected before extraction/install.
+        let mut tampered = tgz;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let (base, server) = spawn_http_script(vec![
+            ("HTTP/1.1 200 OK\r\n", index_body.clone()),
+            ("HTTP/1.1 200 OK\r\n", good_sha.as_bytes().to_vec()),
+            ("HTTP/1.1 200 OK\r\n", tampered),
+        ]);
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_tailscale_from_index(
+            data_dir.path().to_path_buf(),
+            "amd64",
+            &format!("{base}/stable/?mode=json"),
+            &format!("{base}/stable/"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(
+            res["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SHA-256 checksum mismatch"),
+            "res={res}"
+        );
+        assert!(!data_dir.path().join("bin/tailscale").exists());
+        assert!(!data_dir.path().join("bin/tailscaled").exists());
+        let _ = server.join().expect("server");
+
+        // 3. Missing `.sha256` (404) and mismatched filename both fail closed before downloading `.tgz`.
+        for (head, body) in [
+            ("HTTP/1.1 404 Not Found\r\n", Vec::new()),
+            (
+                "HTTP/1.1 200 OK\r\n",
+                format!("{good_sha}  tailscale_1.106.6_arm64.tgz\n").into_bytes(),
+            ),
+        ] {
+            let (base, server) = spawn_http_script(vec![
+                ("HTTP/1.1 200 OK\r\n", index_body.clone()),
+                (head, body),
+            ]);
+            let data_dir = tempfile::tempdir().expect("tempdir");
+            let client = no_redirect_client();
+            let res = install_tailscale_from_index(
+                data_dir.path().to_path_buf(),
+                "amd64",
+                &format!("{base}/stable/?mode=json"),
+                &format!("{base}/stable/"),
+                16,
+                MAX_BINARY_BYTES,
+                Duration::from_secs(10),
+                true,
+                &test_fetcher(client.clone()),
+                test_fetcher(client),
+            )
+            .await;
+            assert_eq!(res["status"], "failed", "res={res}");
+            assert!(!data_dir.path().join("bin/tailscale").exists());
+            assert_eq!(
+                server.join().expect("server"),
+                vec![
+                    "/stable/?mode=json",
+                    "/stable/tailscale_1.106.6_amd64.tgz.sha256",
+                ]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frpc_api_install_verifies_checksums_and_fails_closed() {
+        let tgz = build_test_tgz(&[("frp_0.72.1_linux_amd64/frpc", b"\x7fELF-frpc")], 0);
+        let good_sha = sha256_hex(&tgz);
+        let sums = format!("{good_sha}  frp_0.72.1_linux_amd64.tar.gz\n").into_bytes();
+        let sums_sha = sha256_hex(&sums);
+
+        let make_api = |base: &str, asset_digest: Option<&str>, sums_digest: Option<&str>| {
+            json!({
+                "tag_name": "v0.72.1",
+                "assets": [
+                    {
+                        "name": "frp_0.72.1_linux_amd64.tar.gz",
+                        "browser_download_url": format!("{base}/dl/frp_0.72.1_linux_amd64.tar.gz"),
+                        "digest": asset_digest,
+                    },
+                    {
+                        "name": "frp_sha256_checksums.txt",
+                        "browser_download_url": format!("{base}/dl/frp_sha256_checksums.txt"),
+                        "digest": sums_digest,
+                    },
+                ]
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        // 1. Valid checksums file + matching API digest passes.
+        let asset_dig = format!("sha256:{good_sha}");
+        let sums_dig = format!("sha256:{sums_sha}");
+        let (base, server) = spawn_http_with_base({
+            let sums = sums.clone();
+            let tgz = tgz.clone();
+            let asset_dig = asset_dig.clone();
+            let sums_dig = sums_dig.clone();
+            move |base| {
+                vec![
+                    (
+                        "HTTP/1.1 200 OK\r\n",
+                        make_api(base, Some(&asset_dig), Some(&sums_dig)),
+                    ),
+                    ("HTTP/1.1 200 OK\r\n", sums),
+                    ("HTTP/1.1 200 OK\r\n", tgz),
+                ]
+            }
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_frpc_from_api(
+            data_dir.path().to_path_buf(),
+            "_linux_amd64.tar.gz",
+            &format!("{base}/releases/latest"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "installed", "res={res}");
+        assert_eq!(
+            fs::read(data_dir.path().join("bin/frpc")).expect("frpc"),
+            b"\x7fELF-frpc"
+        );
+        let _ = server.join().expect("server");
+
+        // 2. Tampered 1-byte archive rejected before install.
+        let mut tampered = tgz;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let (base, server) = spawn_http_with_base({
+            let sums = sums.clone();
+            let asset_dig = asset_dig.clone();
+            let sums_dig = sums_dig.clone();
+            move |base| {
+                vec![
+                    (
+                        "HTTP/1.1 200 OK\r\n",
+                        make_api(base, Some(&asset_dig), Some(&sums_dig)),
+                    ),
+                    ("HTTP/1.1 200 OK\r\n", sums),
+                    ("HTTP/1.1 200 OK\r\n", tampered),
+                ]
+            }
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_frpc_from_api(
+            data_dir.path().to_path_buf(),
+            "_linux_amd64.tar.gz",
+            &format!("{base}/releases/latest"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(
+            res["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SHA-256 checksum mismatch"),
+            "res={res}"
+        );
+        assert!(!data_dir.path().join("bin/frpc").exists());
+        let _ = server.join().expect("server");
+
+        // 3. Disagreement between API digest and `frp_sha256_checksums.txt` fails closed.
+        let wrong_dig = format!("sha256:{}", "d4".repeat(32));
+        let (base, server) = spawn_http_with_base({
+            let sums = sums.clone();
+            let sums_dig = sums_dig.clone();
+            move |base| {
+                vec![
+                    (
+                        "HTTP/1.1 200 OK\r\n",
+                        make_api(base, Some(&wrong_dig), Some(&sums_dig)),
+                    ),
+                    ("HTTP/1.1 200 OK\r\n", sums),
+                ]
+            }
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_frpc_from_api(
+            data_dir.path().to_path_buf(),
+            "_linux_amd64.tar.gz",
+            &format!("{base}/releases/latest"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(!data_dir.path().join("bin/frpc").exists());
+        assert_eq!(
+            server.join().expect("server"),
+            vec!["/releases/latest", "/dl/frp_sha256_checksums.txt"]
+        );
+
+        // 4. Tampered `frp_sha256_checksums.txt` (fails checksum-file API digest) fails closed.
+        let mut tampered_sums = sums;
+        tampered_sums[0] ^= 0x01;
+        let (base, server) = spawn_http_with_base(move |base| {
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\n",
+                    make_api(base, Some(&asset_dig), Some(&sums_dig)),
+                ),
+                ("HTTP/1.1 200 OK\r\n", tampered_sums),
+            ]
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_frpc_from_api(
+            data_dir.path().to_path_buf(),
+            "_linux_amd64.tar.gz",
+            &format!("{base}/releases/latest"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(!data_dir.path().join("bin/frpc").exists());
+        assert_eq!(
+            server.join().expect("server"),
+            vec!["/releases/latest", "/dl/frp_sha256_checksums.txt"]
+        );
+
+        // 5. Missing/mismatched filename in `frp_sha256_checksums.txt` fails closed.
+        let wrong_name_sums = format!("{good_sha}  frp_0.72.1_linux_arm64.tar.gz\n").into_bytes();
+        let (base, server) = spawn_http_with_base(move |base| {
+            vec![
+                ("HTTP/1.1 200 OK\r\n", make_api(base, None, None)),
+                ("HTTP/1.1 200 OK\r\n", wrong_name_sums),
+            ]
+        });
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let client = no_redirect_client();
+        let res = install_frpc_from_api(
+            data_dir.path().to_path_buf(),
+            "_linux_amd64.tar.gz",
+            &format!("{base}/releases/latest"),
+            16,
+            MAX_BINARY_BYTES,
+            Duration::from_secs(10),
+            true,
+            &test_fetcher(client.clone()),
+            test_fetcher(client),
+        )
+        .await;
+        assert_eq!(res["status"], "failed", "res={res}");
+        assert!(!data_dir.path().join("bin/frpc").exists());
+        assert_eq!(
+            server.join().expect("server"),
+            vec!["/releases/latest", "/dl/frp_sha256_checksums.txt"]
+        );
     }
 }

@@ -2310,6 +2310,10 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     let mac = send(srv.addr, "GET", "/api/v4/desktop/status?os=macos", &headers).await;
     assert_eq!(mac.json()["data"]["downloads"], json!([]));
     assert_eq!(mac.json()["data"]["rejected_downloads"], json!([]));
+    let all = send(srv.addr, "GET", "/api/v4/desktop/status?os=all", &phone).await;
+    assert_eq!(all.status, 200);
+    assert_eq!(all.json()["data"]["downloads"], body["data"]["downloads"]);
+    assert_eq!(all.json()["data"]["visitor_os"], "");
     let bad = send(
         srv.addr,
         "GET",

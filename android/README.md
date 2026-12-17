@@ -297,12 +297,11 @@ compatibility permits a forged update to read saved secrets.
 **`com.tofu.client.debug`**, so the public debug key cannot replace a production
 install. Debug verification needs no private release credentials.
 
-An explicitly pushed `android-v<versionName>` tag stages an owner-only private
-keystore, checks tag/build monotonicity, builds one release APK, verifies its
-signer and manifest, and publishes APK plus receipt to the Android repository.
-Missing configuration, a mismatched signer/tag/manifest, multiple APKs or missing
-assets fail publication. Key cleanup runs after failure too. Ordinary source
-pushes do not publish an APK.
+The workflow also supports manual runs. It verifies the APK signature, debug
+package identity and debuggable flag, then uploads `app-debug.apk` and its
+SHA-256 checksum as the `tofu-debug-apk` Actions artifact. It has read-only
+repository permissions. The server never picks up that artifact as a release.
+Private signing, release verification and publication remain separate operations.
 
 ### Private signing and migration
 
@@ -319,9 +318,8 @@ Gradle resolves the signing file relative to `android/app` and passes its
 (any Java 11+ source launcher runs it, so its specs need no Android JDK).
 That public path is the only argument; passwords remain in the environment.
 The guard verifies the real private-key entry, certificate validity and pin,
-including copied/renamed public debug keys. CI also requires
-`TOFU_ANDROID_KEYSTORE_BASE64` and `TOFU_ANDROID_RELEASE_PAT` as secrets.
-Release APK validation runs real `apksigner verify --print-certs` and
+including copied/renamed public debug keys.
+Release APK validation requires real `apksigner verify --print-certs` and
 `aapt dump badging`: exactly one pinned non-debug signer, the production package,
 expected version/build and a non-debuggable manifest are required. R8 and
 resource shrinking remain enabled.

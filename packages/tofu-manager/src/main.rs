@@ -215,6 +215,25 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Initialize direct O_APPEND file logging once source_root is known so
+    // systemd/journald units still populate `logs/server-manager.log`.
+    let startup_env = tofu_manager::envpolicy::process_environment();
+    let log_runtime_base = if startup_env
+        .get("TOFU_DATA_DIR")
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        tofu_manager::datapaths::runtime_base(&config.source_root, &startup_env)
+    } else {
+        config.source_root.clone()
+    };
+    let manager_log_path = log_runtime_base.join("logs").join("server-manager.log");
+    if let Err(error) = tofu_manager::log::init_file_sink(&manager_log_path) {
+        slog!(
+            Warning,
+            "could not open direct manager log sink {}: {error}; continuing with stderr only",
+            manager_log_path.display()
+        );
+    }
     // Bind before constructing managers: a second manager fails without
     // touching desired state or racing the active owner.
     let listener = match std::net::TcpListener::bind((config.host.as_str(), config.port)) {
@@ -283,13 +302,16 @@ fn main() {
                 .unwrap_or(""),
         );
         server.prepare_exec();
+        let sanitized_path = tofu_manager::envpolicy::process_environment().remove("PATH");
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let error = std::process::Command::new(&image)
-                .arg0(&server.executable)
-                .args(&args[1..])
-                .exec();
+            let mut cmd = std::process::Command::new(&image);
+            cmd.arg0(&server.executable).args(&args[1..]);
+            if let Some(ref path) = sanitized_path {
+                cmd.env("PATH", path);
+            }
+            let error = cmd.exec();
             slog!(Error, "re-exec failed: {error}");
             std::process::exit(1);
         }
@@ -297,6 +319,9 @@ fn main() {
         {
             let mut cmd = std::process::Command::new(&image);
             cmd.args(&args[1..]);
+            if let Some(ref path) = sanitized_path {
+                cmd.env("PATH", path);
+            }
             tofu_manager::win32::configure_background_command(&mut cmd);
             match cmd.spawn() {
                 Ok(_) => return,

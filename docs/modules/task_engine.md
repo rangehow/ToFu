@@ -56,6 +56,16 @@ that preserves the original index timestamp. Every capture still runs
 repositories, unavailable links and damaged caches use fresh staging.
 Published refs and the atomic manifest remain authoritative.
 
+On a cold capture, serial file and directory syncs delayed the first tool.
+Git needs the derived exclusion rules before staging. Each capture checks
+their content and installs changes via atomic rename. It retains the exact
+file handle through sync. The workspace metadata write, exclusion sync and
+private manifest write can then proceed independently. Both setup results
+must succeed before the manifest rename, including a synchronous fallback
+if a thread cannot start. A deduplicated capture still completes pending
+setup. A malformed history fails before staging. Treating it as a new store
+could replace a user's checkpoint history.
+
 The store mutex covers live staging, publication and rewind. Entries retire
 when the last holder or waiter exits. History reads use the atomic manifest
 and immutable trees. Rewind verifies a single binary-safe blob batch before

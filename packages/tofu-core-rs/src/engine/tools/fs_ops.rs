@@ -435,6 +435,25 @@ pub fn atomic_write_file_with_mode(
     data: &[u8],
     explicit_mode: Option<u32>,
 ) -> io::Result<()> {
+    atomic_write_inner(target, data, explicit_mode, || Ok(()))
+}
+
+/// Join independent prerequisites after the data is synced, but before the
+/// new file becomes visible. A failed prerequisite discards the staged file.
+pub(super) fn atomic_write_file_before_publish(
+    target: &Path,
+    data: &[u8],
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    atomic_write_inner(target, data, None, before_publish)
+}
+
+fn atomic_write_inner(
+    target: &Path,
+    data: &[u8],
+    explicit_mode: Option<u32>,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = explicit_mode;
     let parent = target
@@ -495,7 +514,7 @@ pub fn atomic_write_file_with_mode(
     // Sole descriptor closes unconditionally here, before rename or cleanup.
     drop(file);
 
-    if let Err(err) = write_outcome {
+    if let Err(err) = write_outcome.and_then(|()| before_publish()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }

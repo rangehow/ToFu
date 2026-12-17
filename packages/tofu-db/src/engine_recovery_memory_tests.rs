@@ -189,6 +189,41 @@ fn recovery_stages_only_the_verified_prefix_and_checks_every_copy() {
 }
 
 #[test]
+fn recovery_witness_cannot_admit_a_missing_identifier_beyond_control() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::initialize(directory.path()).unwrap();
+    engine.commit_transaction(b"first", &[b"checkpoint payload"]).unwrap();
+    engine.checkpoint().unwrap();
+    let state = engine.state().clone();
+    let manifest = state.payload_manifest_block_id.unwrap();
+    assert!(engine.blocks.recovery_witness_matches(manifest, state.durable_sequence));
+    drop(engine);
+
+    let orphan = b"tentative";
+    let orphan_id = BlockId::for_payload(orphan);
+    let tail = TransactionEnvelope {
+        block_ids: vec![orphan_id, BlockId::for_payload(b"missing")],
+        inline_payload: Vec::new(),
+        authority_state_update: None,
+    }
+    .encode_with_carried(&[Some(orphan), None], None)
+    .unwrap();
+    let mut wal = ActiveLog::open_generation_with_vfs(
+        directory.path(),
+        state.active_log_generation,
+        Arc::new(crate::vfs::RealVfs),
+    )
+    .unwrap();
+    wal.append(state.durable_sequence + 1, state.root_hash, &tail).unwrap();
+    drop(wal);
+    let reopened = Engine::open(directory.path()).unwrap();
+    assert_eq!(reopened.state().durable_sequence, state.durable_sequence);
+    assert_eq!(reopened.wal_len(), 0);
+    assert_eq!(reopened.block_write_metrics().blocks_staged, 0);
+    assert_eq!(reopened.read_block(orphan_id).unwrap_err().kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
 fn recovery_keeps_exact_valid_prefix_when_a_later_reference_is_missing() {
     for durable_tail in [false, true] {
         let directory = tempfile::tempdir().unwrap();

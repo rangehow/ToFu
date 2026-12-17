@@ -40,6 +40,15 @@ OpenAlex work ID. Normalization accepts a bare work ID or its complete
 OpenAlex URL. An unrelated URL ending in a work ID supplies no evidence.
 The arXiv fallback derives its DOI only from a complete supported Atom identifier.
 
+BibTeX discovery skips nested examples in complete entries and directives.
+Each append item must contain one record with the requested key.
+Audits and append deduplication read field assignments only at the
+entry's top level. A DOI mentioned inside a note or URL supplies no DOI
+claim. For an incomplete entry, conflicting DOI fields or a DOI that would
+be truncated, the audit keeps the key, file and line but withholds metadata
+to prevent a title-only match. Appending such a record fails with
+`bibtex_invalid`.
+
 For title-only audits the tool passes the OpenAlex search response intact
 to the selector. Skipped entries keep their citation key. Local source
 checks report `local_audit_only` separately from a failed lookup.

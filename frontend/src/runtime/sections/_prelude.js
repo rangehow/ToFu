@@ -176,7 +176,6 @@ async function pickPendingResumeTurn(...args) {
 import { createConversationProjectController, captureConversationProject, captureProjectStatus, projectStatusMatchesWorkspace, noteConversationProjectChoice, protectHydratingProjectSettings, withProjectHydration } from '../conversation/application/conversation-project';
 import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
-import { createProjectContext } from '../features/conversation-bar/project-context';
 import { createConversationModelController, captureComposerModel, commitComposerModel } from '../conversation/application/conversation-model';
 import { createBranchComposerSession } from '../conversation/application/branch-composer';
 import {
@@ -201,7 +200,6 @@ import {
 } from '../conversation/application/optimistic-user-turn';
 import { createHumanGuidancePresentationStore } from '../conversation/application/human-guidance-presentation';
 
-import { createAuthenticatedChoiceInteractionPorts } from '../conversation/application/choice-interaction';
 
 import { createTurnCommandId } from '../core/turn-command';
 import {

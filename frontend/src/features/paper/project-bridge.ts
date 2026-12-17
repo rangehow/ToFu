@@ -191,6 +191,8 @@ export function resetProjectPaperBridgeMemory(): void {
 export function setActiveFastReadSubTab(subTab: FastReadSubTab): void {
   if (!activeState || activeState.activeSubTab === subTab) return;
   activeState.activeSubTab = subTab;
+  activeState.sourceInspection = null;
+  activeState.highlightedStepId = '';
   emit();
 }
 

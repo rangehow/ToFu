@@ -191,7 +191,7 @@ export async function applyProjectPaperHandoff(handoff: ProjectPaperHandoff): Pr
   }
   switchPaperTab(handoff.tab ?? 'overview');
   renderPaperWorkbench();
-  setPaperMobileView(ms.pdf_url && handoff.page ? 'pdf' : 'reader');
+  setPaperMobileView(ms.pdf_url && handoff.page && !handoff.stepId && !validSource ? 'pdf' : 'reader');
 }
 
 export async function enterPaperMode(

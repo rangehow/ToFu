@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 use super::cancel::CancelToken;
 use super::ports::{HarnessHook, HookDecision, SettleDecision};
@@ -393,7 +395,7 @@ impl DeclarativeHookConfig {
     }
 
     pub fn load_file(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
+        let raw = read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES)
             .map_err(|e| format!("failed to read hooks config {}: {e}", path.display()))?;
         Self::parse_json(&raw, path.to_path_buf())
     }
@@ -1980,5 +1982,55 @@ mod tests {
                 panic!("PostToolUse hook did not abort promptly on cancel");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_load_file_rejects_symlink_fifo_and_oversize() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+        use std::sync::mpsc;
+        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, r#"{"hooks":{}}"#).unwrap();
+        let link = dir.path().join("hooks.json");
+        symlink(&target, &link).unwrap();
+        let err = DeclarativeHookConfig::load_file(&link).expect_err("symlink must fail");
+        assert!(err.contains("failed to read hooks config"), "{err}");
+
+        let fifo = dir.path().join("hooks.fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(DeclarativeHookConfig::load_file(&fifo_bg));
+        });
+        let fifo_err = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res.expect_err("fifo must fail"),
+            Err(_) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo);
+                panic!("DeclarativeHookConfig::load_file blocked on FIFO");
+            }
+        };
+        assert!(
+            fifo_err.contains("failed to read hooks config"),
+            "{fifo_err}"
+        );
+
+        let big = dir.path().join("big.json");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        let big_err = DeclarativeHookConfig::load_file(&big).expect_err("oversize must fail");
+        assert!(big_err.contains("exceeds maximum size"), "{big_err}");
     }
 }

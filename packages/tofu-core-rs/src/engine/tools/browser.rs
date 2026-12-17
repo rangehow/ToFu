@@ -1,7 +1,7 @@
 //! Browser tools execute against the live browser owner, with engine-owned
 //! cancellation and exact owner, device, tab and Chrome document targeting.
 use std::collections::BTreeSet;
-use std::io::Read as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,10 @@ use tofu_browser::dispatch::normalize_browser_args;
 use tofu_browser::generated_command_timeouts::{bridge_wait_timeout, BRIDGE_POLL_WAIT_MS};
 use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
 use tofu_browser::pdf_print::{managed_chromium, pdf_print};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::{
+    read_regular_nofollow_to_string_bounded, write_private_bytes_atomic,
+};
 use tofu_storage_client::StorageV2Client;
 
 use super::super::{
@@ -321,22 +325,22 @@ pub(crate) fn run_browser_preview_page(
                 "browser_preview_page 'path' must point to a .html or .htm file.".into(),
             );
         }
-        if !resolved.is_file() {
-            return ToolRun::Finished {
-                output: format!(
-                    "browser_preview_page file not found: {}",
-                    resolved.display()
-                ),
-                is_error: true,
-            };
-        }
-        match std::fs::read_to_string(&resolved) {
+        match read_regular_nofollow_to_string_bounded(&resolved, MAX_FRAME_BODY_BYTES) {
             Ok(text) => (resolved.to_string_lossy().into_owned(), text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "browser_preview_page file not found: {}",
+                        resolved.display()
+                    ),
+                    is_error: true,
+                };
+            }
             Err(err) => {
                 return ToolRun::Finished {
                     output: format!("failed reading {}: {err}", resolved.display()),
                     is_error: true,
-                }
+                };
             }
         }
     } else if let Some(raw_url) = url_arg {
@@ -346,7 +350,9 @@ pub(crate) fn run_browser_preview_page(
             Err(_) => return refuse("Invalid HTTP(S) URL.".into()),
         };
         if let Some(settings_path) = web_config.fetch_quality_settings.as_ref() {
-            if let Ok(src) = std::fs::read_to_string(settings_path) {
+            if let Ok(src) =
+                read_regular_nofollow_to_string_bounded(settings_path, MAX_FRAME_BODY_BYTES)
+            {
                 if let Ok(parsed) = tofu_search_native::json_lite::parse(&src) {
                     let skips = tofu_search_native::host_search::saved_fetch_skip_domains(
                         parsed.get("search"),
@@ -781,7 +787,9 @@ pub(crate) fn run_browser_download_url_to_server(
 
     // Enforce operator blocklist before any server or browser download.
     if let Some(settings_path) = web_config.fetch_quality_settings.as_ref() {
-        if let Ok(src) = std::fs::read_to_string(settings_path) {
+        if let Ok(src) =
+            read_regular_nofollow_to_string_bounded(settings_path, MAX_FRAME_BODY_BYTES)
+        {
             if let Ok(parsed) = tofu_search_native::json_lite::parse(&src) {
                 let skips =
                     tofu_search_native::host_search::saved_fetch_skip_domains(parsed.get("search"));
@@ -824,34 +832,63 @@ pub(crate) fn run_browser_download_url_to_server(
         Failed(String),
     }
 
+    struct Sha256Writer<W> {
+        inner: W,
+        hasher: Sha256,
+    }
+
+    impl<W: std::io::Write> std::io::Write for Sha256Writer<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.hasher.update(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    fn reject_symlink_path(path: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to replace symlink at target file path",
+            )),
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     // 1. Bounded server HTTP first.
-    let tmp_path = staging_dir.join(format!(".{}-{}.tmp", &url_hash[..12], std::process::id()));
     let http_attempt = (|| -> Result<(u64, String), ServerDownloadErr> {
-        let mut file = std::fs::File::create(&tmp_path)
+        reject_symlink_path(&staged_path).map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(".{}-", &url_hash[..12]))
+            .suffix(".tmp")
+            .tempfile_in(&staging_dir)
             .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
-        let (_, written) = web::download_to(web_config, &resolved_url, &mut file, cancel).map_err(
-            |e| match e {
+        let mut writer = Sha256Writer {
+            inner: temp,
+            hasher: Sha256::new(),
+        };
+        let (_, written) = web::download_to(web_config, &resolved_url, &mut writer, cancel)
+            .map_err(|e| match e {
                 web::HttpFetchError::Cancelled => ServerDownloadErr::Cancelled,
                 other => ServerDownloadErr::Failed(other.to_string()),
-            },
-        )?;
-        drop(file);
-        let mut reader =
-            std::fs::File::open(&tmp_path).map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 32 * 1024];
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let digest = hex::encode(hasher.finalize());
-        std::fs::rename(&tmp_path, &staged_path)
+            })?;
+        writer
+            .flush()
             .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        let digest = hex::encode(writer.hasher.finalize());
+        let temp = writer.inner;
+        temp.as_file()
+            .sync_all()
+            .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        reject_symlink_path(&staged_path).map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        temp.persist(&staged_path)
+            .map_err(|e| ServerDownloadErr::Failed(e.error.to_string()))?;
         Ok((written, digest))
     })();
 
@@ -869,12 +906,8 @@ pub(crate) fn run_browser_download_url_to_server(
             .to_string(),
             is_error: false,
         },
-        Err(ServerDownloadErr::Cancelled) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            ToolRun::Cancelled { entered: true }
-        }
+        Err(ServerDownloadErr::Cancelled) => ToolRun::Cancelled { entered: true },
         Err(ServerDownloadErr::Failed(server_err)) => {
-            let _ = std::fs::remove_file(&tmp_path);
             // 2. Fallback to the selected logged-in browser bridge if connected.
             let Some(bt) = browser else {
                 return ToolRun::Finished {
@@ -950,7 +983,7 @@ pub(crate) fn run_browser_download_url_to_server(
                         }
                     };
                     let digest = hex::encode(Sha256::digest(&decoded));
-                    if let Err(e) = std::fs::write(&staged_path, &decoded) {
+                    if let Err(e) = write_private_bytes_atomic(&staged_path, &decoded) {
                         return ToolRun::Finished {
                             output: format!("failed writing staged download: {e}"),
                             is_error: true,
@@ -2346,7 +2379,7 @@ impl BrowserTools {
 mod tests {
     use super::*;
     use crate::engine::{ports::ToolPort, tools::ProductionToolPort, types::ToolCall};
-    use std::{fs, thread, time::Instant};
+    use std::{fs, io::Read as _, thread, time::Instant};
 
     #[test]
     fn reads_candidate_records_from_the_authorized_browser_document() {
@@ -3516,5 +3549,364 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(unix)]
+    fn w32_run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_browser_preview_and_settings_reject_symlink_fifo_and_oversize() {
+        use std::os::unix::fs::symlink;
+        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let cancel = CancelToken::new();
+        let cfg = WebToolConfig::default();
+
+        match run_browser_preview_page(
+            &ws,
+            &cfg,
+            &json!({"path": "missing.html"}),
+            &cancel,
+            |_, _| {},
+        ) {
+            ToolRun::Finished {
+                is_error: true,
+                output,
+            } => {
+                assert!(
+                    output.contains("browser_preview_page file not found"),
+                    "{output}"
+                );
+            }
+            other => panic!("expected not found, got {other:?}"),
+        }
+
+        let pipe_html = ws.join("pipe.html");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pipe_html)
+            .status()
+            .unwrap()
+            .success());
+        let ws_bg = ws.clone();
+        let pipe_res = w32_run_nonblocking(&pipe_html, "browser_preview_page fifo", move || {
+            run_browser_preview_page(
+                &ws_bg,
+                &WebToolConfig::default(),
+                &json!({"path": "pipe.html"}),
+                &CancelToken::new(),
+                |_, _| {},
+            )
+        });
+        match pipe_res {
+            ToolRun::Finished {
+                is_error: true,
+                output,
+            } => {
+                assert!(output.contains("failed reading"), "{output}");
+            }
+            other => panic!("expected read error for FIFO html, got {other:?}"),
+        }
+
+        let big_html = ws.join("big.html");
+        fs::File::create(&big_html)
+            .unwrap()
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        match run_browser_preview_page(&ws, &cfg, &json!({"path": "big.html"}), &cancel, |_, _| {})
+        {
+            ToolRun::Finished {
+                is_error: true,
+                output,
+            } => {
+                assert!(output.contains("exceeds maximum size"), "{output}");
+            }
+            other => panic!("expected oversize html error, got {other:?}"),
+        }
+
+        let settings_real = dir.path().join("settings-real.json");
+        fs::write(
+            &settings_real,
+            r#"{"search":{"fetch_skip_domains":["blocked.example"]}}"#,
+        )
+        .unwrap();
+        let settings_link = dir.path().join("settings-link.json");
+        symlink(&settings_real, &settings_link).unwrap();
+        let settings_fifo = dir.path().join("settings.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&settings_fifo)
+            .status()
+            .unwrap()
+            .success());
+        let settings_big = dir.path().join("settings-big.json");
+        let prefix = br#"{"search":{"fetch_skip_domains":["blocked.example"]}"#;
+        let mut big_json = Vec::with_capacity(MAX_FRAME_BODY_BYTES + 1);
+        big_json.extend_from_slice(prefix);
+        big_json.resize(MAX_FRAME_BODY_BYTES, b' ');
+        big_json.push(b'}');
+        fs::write(&settings_big, &big_json).unwrap();
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel("test");
+        let url_args = json!({"url": "https://blocked.example/file.bin"});
+        let real_cfg = WebToolConfig {
+            fetch_quality_settings: Some(settings_real),
+            ..WebToolConfig::default()
+        };
+        assert!(matches!(
+            run_browser_preview_page(&ws, &real_cfg, &url_args, &cancelled, |_, _| {}),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        assert!(matches!(
+            run_browser_download_url_to_server(&ws, 7, &real_cfg, None, &url_args, &cancelled),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+
+        for (label, path) in [("symlink", settings_link), ("oversize", settings_big)] {
+            let c = WebToolConfig {
+                fetch_quality_settings: Some(path),
+                ..WebToolConfig::default()
+            };
+            assert!(
+                matches!(
+                    run_browser_preview_page(&ws, &c, &url_args, &cancelled, |_, _| {}),
+                    ToolRun::Cancelled { entered: true }
+                ),
+                "preview must ignore {label} settings"
+            );
+            assert!(
+                matches!(
+                    run_browser_download_url_to_server(&ws, 7, &c, None, &url_args, &cancelled),
+                    ToolRun::Cancelled { entered: true }
+                ),
+                "download must ignore {label} settings"
+            );
+        }
+
+        for mode in ["preview", "download"] {
+            let ws_bg = ws.clone();
+            let fifo_bg = settings_fifo.clone();
+            let args_bg = url_args.clone();
+            let res = w32_run_nonblocking(&settings_fifo, mode, move || {
+                let c = WebToolConfig {
+                    fetch_quality_settings: Some(fifo_bg),
+                    ..WebToolConfig::default()
+                };
+                let tok = CancelToken::new();
+                tok.cancel("test");
+                if mode == "preview" {
+                    run_browser_preview_page(&ws_bg, &c, &args_bg, &tok, |_, _| {})
+                } else {
+                    run_browser_download_url_to_server(&ws_bg, 7, &c, None, &args_bg, &tok)
+                }
+            });
+            assert!(
+                matches!(res, ToolRun::Cancelled { entered: true }),
+                "{mode}: {res:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_browser_download_stages_atomically_hashes_and_refuses_symlinks() {
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let payload = b"hello browser download";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+
+        let spawn_once = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 2048];
+                    let _ = s.read(&mut req);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(payload);
+                    let _ = s.flush();
+                }
+            });
+            (addr, handle)
+        };
+
+        let cancel = CancelToken::new();
+        let cfg = WebToolConfig {
+            allow_private_ips: true,
+            ..WebToolConfig::default()
+        };
+
+        let (addr1, srv1) = spawn_once();
+        let ok_url = format!("http://{addr1}/ok.bin");
+        let res = run_browser_download_url_to_server(
+            &ws,
+            7,
+            &cfg,
+            None,
+            &json!({"url": ok_url}),
+            &cancel,
+        );
+        let _ = srv1.join();
+        let ToolRun::Finished {
+            is_error: false,
+            output,
+        } = res
+        else {
+            panic!("expected successful download, got {res:?}");
+        };
+        let doc: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(doc["bytes"], payload.len());
+        assert_eq!(doc["sha256"], expected_sha);
+        let staged_ok = std::path::PathBuf::from(doc["path"].as_str().unwrap());
+        assert_eq!(fs::read(&staged_ok).unwrap(), payload);
+        assert_eq!(
+            fs::metadata(&staged_ok).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let (addr2, srv2) = spawn_once();
+        let link_url = format!("http://{addr2}/link.bin");
+        let link_hash = hex::encode(Sha256::digest(link_url.as_bytes()));
+        let staging_dir = ws.join(".tofu-staging");
+        let victim = dir.path().join("victim.bin");
+        fs::write(&victim, b"keep").unwrap();
+        let staged_link = staging_dir.join(format!("{}-link.bin", &link_hash[..12]));
+        symlink(&victim, &staged_link).unwrap();
+        let res = run_browser_download_url_to_server(
+            &ws,
+            7,
+            &cfg,
+            None,
+            &json!({"url": link_url}),
+            &cancel,
+        );
+        let _ = TcpStream::connect(addr2);
+        let _ = srv2.join();
+        assert!(
+            matches!(res, ToolRun::Finished { is_error: true, .. }),
+            "{res:?}"
+        );
+        assert!(fs::symlink_metadata(&staged_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+
+        // Fallback path uses write_private_bytes_atomic (refuses symlink, sets 0o600).
+        let fb_link_url = "http://127.0.0.1:1/fb-link.bin";
+        let fb_hash = hex::encode(Sha256::digest(fb_link_url.as_bytes()));
+        let victim2 = dir.path().join("victim2.bin");
+        fs::write(&victim2, b"keep2").unwrap();
+        let fb_staged_link = staging_dir.join(format!("{}-fb-link.bin", &fb_hash[..12]));
+        symlink(&victim2, &fb_staged_link).unwrap();
+
+        let bridge = BrowserBridge::new(ws.clone());
+        let b_bg = Arc::clone(&bridge);
+        let ext = thread::spawn(move || {
+            let mut poll = json!({"clientId":"dl","profile":"work","protocolVersion":2,
+                "capabilities":["read","downloads"],"results":[]});
+            for _ in 0..2 {
+                let Ok(resp) = b_bg.poll(7, &poll) else {
+                    break;
+                };
+                let Some(cmd) = resp["commands"].as_array().and_then(|a| a.first()) else {
+                    break;
+                };
+                poll["results"] =
+                    json!([{"id": cmd["id"], "error": null, "result": {"dataBase64": "YWJj"}}]);
+            }
+            let _ = b_bg.poll(7, &poll);
+        });
+        let ready = Instant::now() + Duration::from_secs(5);
+        while bridge.select_device(7, Some("dl")).is_err() {
+            assert!(Instant::now() < ready, "fixture browser did not register");
+            thread::yield_now();
+        }
+        let bt = BrowserTools::for_turn(&bridge, &json!({})).unwrap();
+        let deny_cfg = WebToolConfig {
+            allow_private_ips: false,
+            ..WebToolConfig::default()
+        };
+
+        let fb_err = run_browser_download_url_to_server(
+            &ws,
+            7,
+            &deny_cfg,
+            Some(&bt),
+            &json!({"url": fb_link_url}),
+            &cancel,
+        );
+        let fb_ok = run_browser_download_url_to_server(
+            &ws,
+            7,
+            &deny_cfg,
+            Some(&bt),
+            &json!({"url": "http://127.0.0.1:1/fb-ok.bin"}),
+            &cancel,
+        );
+        bridge.close();
+        let _ = ext.join();
+
+        assert!(
+            matches!(fb_err, ToolRun::Finished { is_error: true, .. }),
+            "{fb_err:?}"
+        );
+        assert!(fs::symlink_metadata(&fb_staged_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim2).unwrap(), b"keep2");
+        let ToolRun::Finished {
+            is_error: false,
+            output,
+        } = fb_ok
+        else {
+            panic!("expected fallback download ok, got {fb_ok:?}");
+        };
+        let doc: Value = serde_json::from_str(&output).unwrap();
+        let fb_ok_path = std::path::PathBuf::from(doc["path"].as_str().unwrap());
+        assert_eq!(fs::read(&fb_ok_path).unwrap(), b"abc");
+        assert_eq!(
+            fs::metadata(&fb_ok_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let tmps: Vec<_> = fs::read_dir(&staging_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover temps: {tmps:?}");
     }
 }

@@ -9,7 +9,7 @@
 //! - Uses constant-time digest comparison via `subtle::ConstantTimeEq`.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -17,8 +17,10 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tar::{Archive, EntryType};
+use tempfile::NamedTempFile;
 
 use super::manifest::{ArchiveCompression, ReleaseError};
+use crate::json_store::{open_regular_nofollow, sync_parent_dir};
 
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// Upper safety ceiling for one extracted release tree (4 GiB).
@@ -26,7 +28,7 @@ pub const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Compute lowercase hex SHA-256 and exact byte length of a file incrementally.
 pub fn sha256_file_with_len(path: &Path) -> Result<(String, u64), ReleaseError> {
-    let mut file = File::open(path)
+    let mut file = open_regular_nofollow(path)
         .map_err(|err| ReleaseError::Io(format!("open {}: {err}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK_BYTES];
@@ -85,7 +87,7 @@ pub fn extract_tar_archive(
             )));
         }
     }
-    let file = File::open(archive_path)
+    let file = open_regular_nofollow(archive_path)
         .map_err(|err| ReleaseError::Io(format!("open {}: {err}", archive_path.display())))?;
     match compression {
         ArchiveCompression::Zstd => {
@@ -713,6 +715,37 @@ fn create_symlink(target: &Path, dest: &Path) -> Result<(), ReleaseError> {
     }
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn reject_symlink_dest(path: &Path) -> Result<(), ReleaseError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ReleaseError::Io(format!(
+            "refusing to replace symlink {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ReleaseError::Io(format!("stat {}: {err}", path.display()))),
+    }
+}
+
 /// Helper to create a `.tar.zst` or `.tar.gz` archive from a directory tree.
 /// Used by test fixtures and release packaging utilities.
 pub fn pack_directory_tar(
@@ -720,13 +753,26 @@ pub fn pack_directory_tar(
     dest_archive: &Path,
     compression: ArchiveCompression,
 ) -> Result<(String, u64), ReleaseError> {
-    if let Some(parent) = dest_archive.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| ReleaseError::Io(format!("mkdir {}: {err}", parent.display())))?;
+    if matches!(compression, ArchiveCompression::Zip) {
+        return Err(ReleaseError::Archive(
+            "zip packing is unsupported here".into(),
+        ));
     }
-    let out = File::create(dest_archive)
-        .map_err(|err| ReleaseError::Io(format!("create {}: {err}", dest_archive.display())))?;
-    match compression {
+    reject_symlink_dest(dest_archive)?;
+    let parent = dest_archive
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|err| ReleaseError::Io(format!("mkdir {}: {err}", parent.display())))?;
+    let temp = NamedTempFile::new_in(parent)
+        .map_err(|err| ReleaseError::Io(format!("create temp in {}: {err}", parent.display())))?;
+    let out = HashingWriter {
+        inner: temp,
+        hasher: Sha256::new(),
+        bytes: 0,
+    };
+    let mut writer = match compression {
         ArchiveCompression::Zstd => {
             let encoder = zstd::stream::write::Encoder::new(out, 3)
                 .map_err(|err| ReleaseError::Archive(format!("zstd encoder init: {err}")))?;
@@ -738,7 +784,7 @@ pub fn pack_directory_tar(
                 .map_err(|err| ReleaseError::Archive(format!("finish tar: {err}")))?;
             encoder
                 .finish()
-                .map_err(|err| ReleaseError::Archive(format!("finish zstd: {err}")))?;
+                .map_err(|err| ReleaseError::Archive(format!("finish zstd: {err}")))?
         }
         ArchiveCompression::Gzip => {
             let encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
@@ -750,15 +796,30 @@ pub fn pack_directory_tar(
                 .map_err(|err| ReleaseError::Archive(format!("finish tar: {err}")))?;
             encoder
                 .finish()
-                .map_err(|err| ReleaseError::Archive(format!("finish gzip: {err}")))?;
+                .map_err(|err| ReleaseError::Archive(format!("finish gzip: {err}")))?
         }
         ArchiveCompression::Zip => {
             return Err(ReleaseError::Archive(
                 "zip packing is unsupported here".into(),
             ));
         }
-    }
-    sha256_file_with_len(dest_archive)
+    };
+    writer
+        .flush()
+        .map_err(|err| ReleaseError::Io(format!("flush {}: {err}", dest_archive.display())))?;
+    let digest = hex::encode(writer.hasher.finalize());
+    let len = writer.bytes;
+    let temp = writer.inner;
+    temp.as_file()
+        .sync_all()
+        .map_err(|err| ReleaseError::Io(format!("fsync {}: {err}", dest_archive.display())))?;
+    reject_symlink_dest(dest_archive)?;
+    temp.persist(dest_archive).map_err(|err| {
+        ReleaseError::Io(format!("persist {}: {}", dest_archive.display(), err.error))
+    })?;
+    sync_parent_dir(parent)
+        .map_err(|err| ReleaseError::Io(format!("fsync dir {}: {err}", parent.display())))?;
+    Ok((digest, len))
 }
 
 fn append_dir_sorted<W: Write>(
@@ -1109,5 +1170,84 @@ mod tests {
             extract_tar_archive(&archive, ArchiveCompression::Gzip, &dest),
             Err(ReleaseError::Archive(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_archive_rejects_symlinks_fifos_and_hashes_stream_on_pack() {
+        use crate::json_store::{test_make_fifo, test_run_nonblocking};
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("VERSION"), b"1.2.3\n").unwrap();
+        fs::write(src.join("payload.bin"), vec![0x5au8; 64 * 1024]).unwrap();
+
+        for (ext, comp) in [
+            ("tar.zst", ArchiveCompression::Zstd),
+            ("tar.gz", ArchiveCompression::Gzip),
+        ] {
+            let out_dir = tmp.path().join(format!("pack-{ext}"));
+            let archive = out_dir.join(format!("release.{ext}"));
+            let (sha, len) = pack_directory_tar(&src, &archive, comp).unwrap();
+            let raw = fs::read(&archive).unwrap();
+            assert_eq!(len, raw.len() as u64);
+            assert_eq!(sha, tofu_bytes_util::sha256_hex(&raw));
+            assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+
+            let victim = out_dir.join("victim.bin");
+            fs::write(&victim, b"keep").unwrap();
+            let dest_link = out_dir.join(format!("link.{ext}"));
+            symlink(&victim, &dest_link).unwrap();
+            assert!(
+                matches!(
+                    pack_directory_tar(&src, &dest_link, comp),
+                    Err(ReleaseError::Io(_))
+                ),
+                "pack must refuse symlink dest for {ext}"
+            );
+            assert!(fs::symlink_metadata(&dest_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&victim).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 3);
+        }
+
+        let zip_dir = tmp.path().join("pack-zip");
+        fs::create_dir(&zip_dir).unwrap();
+        assert!(matches!(
+            pack_directory_tar(&src, &zip_dir.join("x.zip"), ArchiveCompression::Zip),
+            Err(ReleaseError::Archive(_))
+        ));
+        assert_eq!(fs::read_dir(&zip_dir).unwrap().count(), 0);
+
+        let real_gz = tmp.path().join("pack-tar.gz/release.tar.gz");
+        let link_gz = tmp.path().join("input-link.tar.gz");
+        symlink(&real_gz, &link_gz).unwrap();
+        assert!(matches!(
+            sha256_file_with_len(&link_gz),
+            Err(ReleaseError::Io(_))
+        ));
+        assert!(matches!(
+            extract_tar_archive(&link_gz, ArchiveCompression::Gzip, &tmp.path().join("ext1")),
+            Err(ReleaseError::Io(_))
+        ));
+
+        let fifo = tmp.path().join("input.fifo");
+        test_make_fifo(&fifo);
+        let fifo_hash = fifo.clone();
+        let hash_res = test_run_nonblocking(&fifo, "sha256_file_with_len", move || {
+            sha256_file_with_len(&fifo_hash)
+        });
+        assert!(matches!(hash_res, Err(ReleaseError::Io(_))));
+
+        let fifo_ext = fifo.clone();
+        let ext_dir = tmp.path().join("ext2");
+        let ext_res = test_run_nonblocking(&fifo, "extract_tar_archive", move || {
+            extract_tar_archive(&fifo_ext, ArchiveCompression::Gzip, &ext_dir)
+        });
+        assert!(matches!(ext_res, Err(ReleaseError::Io(_))));
     }
 }

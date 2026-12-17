@@ -29,6 +29,10 @@ frequencies and postings. The first query with text terms loads and validates
 them against that table. A failed scan leaves the table available for reuse
 and the next text query retries the load.
 
+Cached BM25 checks the namespace and metadata filter once per candidate,
+even when a rejected document matches many query terms. Its position table
+records rejections alongside accepted positions for this query only.
+
 ## Why KV-Backed?
 
 Every index structure — BM25 postings, corpus stats, document metadata, and every HNSW vector and neighbor list — lives strictly inside ordered key-value pairs behind the minimal [`KvRead`] and [`KvWrite`] traits.

@@ -108,6 +108,11 @@
     const parsed = new DOMParser().parseFromString(shellHtml, 'text/html');
     parsed.querySelectorAll('script').forEach(s => s.remove());
     document.body.replaceChildren(...parsed.body.childNodes);
+    // Settings ships as an inert template. Mount it before walking panel placeholders.
+    if (scene === 'settings' || scene === 'settings-subpanels') {
+      const template = document.getElementById('settingsModalTemplate');
+      if (template instanceof HTMLTemplateElement) template.replaceWith(template.content);
+    }
     document.body.dataset.workspace = 'chat';
     if (window.innerWidth <= 768) {
       document.getElementById('sidebar')?.classList.add('collapsed');

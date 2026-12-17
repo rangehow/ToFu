@@ -113,6 +113,7 @@ fn sqlite_bootstraps_only_the_configured_owners_first_personal_admin_key() {
     assert!(command(&owner, BOOTSTRAP, "bootstrap-second", next.clone()).is_null());
     for (client, field, value) in [
         (&other, "owner_user_id", json!(1)),
+        (&owner, "user_id", json!(2)),
         (&owner, "tenant_id", json!("foreign")),
         (&owner, "account_user_id", json!("delegated")),
         (&owner, "scopes", json!(["admin", "agents:bridge"])),

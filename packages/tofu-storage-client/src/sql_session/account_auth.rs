@@ -432,6 +432,7 @@ fn evaluate_owned_credential_for_owner(
         // create-if-empty operation. In particular it cannot bind an account.
         let fields = [
             "owner_user_id",
+            "user_id",
             "tenant_id",
             "credential_id",
             "name",
@@ -445,6 +446,9 @@ fn evaluate_owned_credential_for_owner(
         ];
         let personal_bootstrap = payload.get("owner_user_id").and_then(Value::as_u64)
             == Some(owner)
+            && payload
+                .get("user_id")
+                .is_none_or(|id| id.as_u64() == Some(owner))
             && payload.get("tenant_id").and_then(Value::as_str) == Some("")
             && payload.get("scopes") == Some(&json!(["admin"]))
             && payload.get("metadata") == Some(&json!({"origin": "bootstrap_personal_key"}))

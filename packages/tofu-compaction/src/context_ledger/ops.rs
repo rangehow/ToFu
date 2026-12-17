@@ -1327,6 +1327,40 @@ struct ActiveSpans {
     groups: Vec<TurnGroupSummary>,
 }
 
+impl ActiveSpans {
+    fn covered_metas(&self, (start, end): (SeqNo, SeqNo)) -> &[SpanMeta] {
+        let first = self.metas.partition_point(|span| span.seq_no < start);
+        let past = self.metas.partition_point(|span| span.seq_no <= end);
+        &self.metas[first..past]
+    }
+
+    /// Deterministic synthesis consumes only L1 text, calls and role metadata.
+    /// Scan the gaps between previews so even legacy spans without a metadata
+    /// row remain in sequence and every required raw read keeps its byte bound.
+    fn fallback_spans(
+        &self,
+        store: &mut impl LedgerStore,
+        owner: &LedgerOwner,
+        range: (SeqNo, SeqNo),
+    ) -> io::Result<Vec<SpanRecord>> {
+        let metas = self.covered_metas(range);
+        let mut spans = Vec::with_capacity(metas.len());
+        let (mut next, end) = range;
+        for meta in metas.iter().filter(|meta| meta.l1_preview.is_some()) {
+            if next < meta.seq_no {
+                spans.extend(read_spans_range(store, owner, next, meta.seq_no - 1)?);
+            }
+            spans.push(meta.to_inline_span_record(owner));
+            if meta.seq_no == end {
+                return Ok(spans);
+            }
+            next = meta.seq_no + 1;
+        }
+        spans.extend(read_spans_range(store, owner, next, end)?);
+        Ok(spans)
+    }
+}
+
 fn read_active_spans(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
@@ -1825,10 +1859,8 @@ fn store_episode(
     let value =
         serde_json::to_value(episode).map_err(|_| invalid_data("episode cannot be encoded"))?;
     write_doc(store, EPISODE_NAMESPACE, &logical, &value, at_ms)?;
-    let (start, end) = episode.covered_seq_range;
-    let first = active.metas.partition_point(|span| span.seq_no < start);
-    let past = active.metas.partition_point(|span| span.seq_no <= end);
-    mirror_episode_archive(store, owner, episode, &active.metas[first..past], at_ms)
+    let covered = active.covered_metas(episode.covered_seq_range);
+    mirror_episode_archive(store, owner, episode, covered, at_ms)
 }
 
 fn store_era(
@@ -2069,7 +2101,7 @@ fn apply_sync_fallbacks(
             .latest_episode_id
             .saturating_sub(episode_ranges.len() as u64 - 1);
         for (offset, (start_seq, end_seq)) in episode_ranges.iter().enumerate() {
-            let spans = read_spans_range(store, owner, *start_seq, *end_seq)?;
+            let spans = active.fallback_spans(store, owner, (*start_seq, *end_seq))?;
             if spans.is_empty() {
                 continue;
             }
@@ -2731,12 +2763,8 @@ impl LedgerOp {
                 }
                 let episode_id = meta.latest_episode_id.saturating_add(1);
                 let episode = if request.fallback_deterministic {
-                    let spans = read_spans_range(
-                        store,
-                        &request.owner,
-                        request.covered_seq_range.0,
-                        request.covered_seq_range.1,
-                    )?;
+                    let spans =
+                        active.fallback_spans(store, &request.owner, request.covered_seq_range)?;
                     if spans.is_empty() {
                         return Err(invalid_input("covered_seq_range"));
                     }
@@ -3715,12 +3743,104 @@ mod tests {
                     .as_str()
                     .unwrap();
                 assert!(thread.contains("error: round 2") && thread.contains("exit 101"));
+                assert_eq!(
+                    store.span_bytes_read, 0,
+                    "seal already has both L1 previews"
+                );
             }
         }
         assert_eq!(
             (store.meta_range_scans, store.meta_bytes_read),
             (2, 2 * active_bytes)
         );
+    }
+
+    #[test]
+    fn emergency_seal_matches_raw_episode_without_loading_the_tool_log() {
+        let mut store = CountingByteStore::default();
+        let append = |budget, spans| {
+            let payload = json!({
+                "conversation_id": "emergency", "owner_user_id": 7,
+                "b_hist_tokens": budget, "spans": spans
+            });
+            parse("turn.ledger.append_group", payload.as_object().unwrap(), 7)
+                .unwrap()
+                .unwrap()
+        };
+        let seed = append(
+            120_000,
+            json!([
+                {"role": "user", "content_text": "Check the failing build"},
+                {"role": "assistant", "tool_calls": [{"id": "a", "name": "run_command",
+                    "arguments_json": r#"{"command":"cargo check"}"#}]},
+                {"role": "tool_result", "tool_call_id": "a", "tool_name": "run_command",
+                 "is_error": true, "content_text": format!("error: missing src/lib.rs\n{}\nexit 101", ".".repeat(1 << 20))}
+            ]),
+        );
+        seed.execute_on(&mut store).unwrap();
+        let LedgerOp::AppendGroup(request) = seed else {
+            unreachable!()
+        };
+        let owner = request.owner;
+        let raw = scan_spans_range(&mut store, &owner, 1, 3).unwrap();
+        let expected = synthesize_deterministic_episode(1, owner.frame_id, (1, 3), &raw);
+        assert!(expected.objective_narrative.contains("cargo check"));
+        assert!(expected.unresolved_threads[0].contains("exit 101"));
+        assert!(store.span_bytes_read > 1 << 20);
+        store.span_bytes_read = 0;
+
+        // Short, irreducible spans push the previous group over the hard watermark.
+        let latest = vec![json!({"role": "assistant", "content_text": "界".repeat(650)}); 4];
+        let result = append(4096, Value::Array(latest))
+            .execute_on(&mut store)
+            .unwrap();
+        assert_eq!(result["sync_fallback_episode_ranges"], json!([[1, 3]]));
+        assert_eq!(read_episode(&mut store, &owner, 1).unwrap(), Some(expected));
+        assert_eq!(store.span_bytes_read, 0);
+    }
+
+    #[test]
+    fn fallback_spans_scan_only_gaps_and_propagate_required_row_errors() {
+        let mut store = CountingByteStore::default();
+        let payload = json!({
+            "conversation_id": "mixed-seal", "owner_user_id": 7, "b_hist_tokens": 120_000,
+            "spans": [
+                {"role": "user", "content_text": "Check status"},
+                {"role": "assistant", "tool_calls": [{"id": "a", "name": "git_status"}]},
+                {"role": "tool_result", "tool_call_id": "a", "tool_name": "git_status",
+                 "content_text": "modified src/main.rs\n".repeat(1024)},
+                {"role": "assistant", "content_text": "One modified file"}
+            ]
+        });
+        let payload = payload.as_object().unwrap();
+        parse("turn.ledger.append_group", payload, 7)
+            .unwrap()
+            .unwrap()
+            .execute_on(&mut store)
+            .unwrap();
+        let owner = owner_from_payload(payload, 7).unwrap();
+        let meta = load_meta(&mut store, &owner).unwrap();
+        let mut active = read_active_spans(&mut store, &owner, &meta).unwrap();
+        // A legacy raw-only span and an absent preview share the first scan.
+        // The final span needs a second scan after the inline tool receipt.
+        active.metas.remove(0);
+        active.metas[0].l1_preview = None;
+        active.metas[2].l1_preview = None;
+        let spans = active.fallback_spans(&mut store, &owner, (1, 4)).unwrap();
+        assert_eq!(store.span_range_scans, 2);
+        assert_eq!(spans[0].content_text, "Check status");
+        assert_eq!(spans[1].tool_calls[0].name, "git_status");
+        assert!(spans[2].content_text.is_empty() && spans[2].l1_stub_text.contains("src/main.rs"));
+        assert_eq!(spans[3].content_text, "One modified file");
+
+        let key = span_key(&owner.conversation_id, owner.frame_id, 4).unwrap();
+        store
+            .write_doc(SPAN_NAMESPACE, &key, &json!({}), 2)
+            .unwrap();
+        let err = active
+            .fallback_spans(&mut store, &owner, (1, 4))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

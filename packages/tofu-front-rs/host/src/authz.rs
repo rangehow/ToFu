@@ -5,7 +5,7 @@
 //! operation and evaluates its `public` / `required_scopes` metadata against
 //! the resolved [`AuthContext`](crate::auth::AuthContext).
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, ADMIN_SCOPE};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use tofu_api_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
@@ -36,7 +36,12 @@ pub fn decide_for_operation(operation: &Operation, context: Option<&AuthContext>
     let Some(context) = context else {
         return AuthDecision::Unauthorized;
     };
-    let required = operation.required_scopes.unwrap_or(&[]);
+    let required = match operation.required_scopes {
+        Some(scopes) if !scopes.is_empty() => scopes,
+        // Fail closed: any non-public operation without explicit non-empty
+        // required_scopes demands `admin` rather than admitting empty-scope tokens.
+        _ => &[ADMIN_SCOPE],
+    };
     for scope in required {
         if !context.has_scope(scope) {
             return AuthDecision::Forbidden {
@@ -63,6 +68,13 @@ pub fn operation_for(method: &str, path: &str) -> Option<&'static Operation> {
     } else {
         None
     }
+}
+
+/// Find the registered WebSocket `GET` operation for one exact path so
+/// upgrade doors share the same single-authority operation/scope gate.
+pub fn websocket_operation_for(path: &str) -> Option<&'static Operation> {
+    tofu_api_contracts::generated_api_v1::operation("GET", path)
+        .filter(|operation| operation.transport == Transport::Websocket)
 }
 
 /// Whether `path` matches any published HTTP operation regardless of method
@@ -692,10 +704,28 @@ mod tests {
         assert_eq!(
             scoped_routes,
             [
+                ("DELETE", "/api/browser/file-transfers/<transfer_id>", true),
                 ("GET", "/api/browser/ws", true),
                 ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
+                (
+                    "POST",
+                    "/api/browser/file-transfers/<transfer_id>/complete",
+                    true,
+                ),
+                (
+                    "POST",
+                    "/api/browser/file-transfers/<transfer_id>/start",
+                    true,
+                ),
+                ("POST", "/api/browser/poll", true),
+                ("POST", "/api/desktop/poll", true),
                 ("POST", "/api/desktop/public-page", true),
                 ("POST", "/api/desktop/tcp-forward", true),
+                (
+                    "PUT",
+                    "/api/browser/file-transfers/<transfer_id>/chunks/<int:sequence>",
+                    true,
+                ),
                 ("PUT", "/api/desktop/workspace-stream/<transfer_id>", true),
             ]
         );
@@ -725,5 +755,142 @@ mod tests {
                 missing_scope: "usage".to_string()
             }
         );
+    }
+
+    #[test]
+    fn decide_for_operation_fails_closed_when_required_scopes_missing_or_empty() {
+        let base = Operation {
+            method: "GET",
+            path: Some("/synthetic/private"),
+            rule: "/synthetic/private",
+            operation_id: Some("synthetic"),
+            transport: Transport::Http,
+            response_contract: Some("tofu.api/v4"),
+            raw_success: false,
+            scope: Some(""),
+            public: Some(false),
+            required_scopes: None,
+            bridge: false,
+            documented: true,
+            owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
+            handler: "synthetic",
+        };
+        let variants = [
+            base,
+            Operation {
+                required_scopes: Some(&[]),
+                ..base
+            },
+            Operation {
+                public: None,
+                required_scopes: None,
+                ..base
+            },
+        ];
+        for op in variants {
+            assert_eq!(decide_for_operation(&op, None), AuthDecision::Unauthorized);
+            for scopes in [&[][..], &["chat"][..], &["usage"][..], &["mobile:apk"][..]] {
+                assert_eq!(
+                    decide_for_operation(&op, Some(&context(scopes))),
+                    AuthDecision::Forbidden {
+                        missing_scope: "admin".to_string()
+                    },
+                    "expected fail-closed admin requirement for scopes={scopes:?}"
+                );
+            }
+            assert_eq!(
+                decide_for_operation(&op, Some(&context(&["admin"]))),
+                AuthDecision::Allow
+            );
+            assert_eq!(
+                decide_for_operation(&op, Some(&local_admin_context())),
+                AuthDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn default_deny_and_mobile_apk_scope_boundary() {
+        let restricted = [
+            ("POST", "/api/v4/credentials/x/reveal"),
+            ("POST", "/api/v4/mcp/servers"),
+            ("GET", "/api/v4/skills/s/env"),
+            ("POST", "/api/v4/auth-sources"),
+            ("GET", "/api/v4/conversations/search"),
+            ("POST", "/api/v4/media/generations"),
+            ("POST", "/api/v4/desktop/token"),
+            ("PUT", "/api/v4/browser/access"),
+            ("POST", "/api/v4/dispatch/key-override"),
+            ("POST", "/api/v4/private-hosts"),
+        ];
+        for (label, scopes) in [
+            ("empty", &[][..]),
+            ("mobile:apk", &["mobile:apk"][..]),
+            ("usage", &["usage"][..]),
+        ] {
+            let ctx = context(scopes);
+            for (method, path) in restricted {
+                assert!(
+                    matches!(
+                        decide(method, path, Some(&ctx)),
+                        AuthDecision::Forbidden { .. }
+                    ),
+                    "{label} must be forbidden on {method} {path}, got {:?}",
+                    decide(method, path, Some(&ctx))
+                );
+            }
+        }
+
+        let apk_ctx = context(&["mobile:apk"]);
+        assert_eq!(
+            decide("GET", "/api/v4/mobile/android/apk", Some(&apk_ctx)),
+            AuthDecision::Allow
+        );
+        assert_eq!(
+            decide("GET", "/api/v4/mobile/android/link", Some(&apk_ctx)),
+            AuthDecision::Forbidden {
+                missing_scope: "admin".to_string()
+            }
+        );
+        assert_eq!(
+            decide(
+                "GET",
+                "/api/v4/mobile/android/link",
+                Some(&context(&["chat", "conversations", "capabilities"]))
+            ),
+            AuthDecision::Forbidden {
+                missing_scope: "admin".to_string()
+            }
+        );
+        assert_eq!(
+            decide(
+                "GET",
+                "/api/v4/mobile/android/link",
+                Some(&context(&["admin"]))
+            ),
+            AuthDecision::Allow
+        );
+        assert_eq!(
+            decide(
+                "GET",
+                "/api/v4/mobile/android/apk",
+                Some(&context(&["admin"]))
+            ),
+            AuthDecision::Allow
+        );
+        for op in OPERATIONS {
+            if op.public == Some(true) || op.transport != Transport::Http || op.path.is_none() {
+                continue;
+            }
+            let expected_allow = op.method == "GET" && op.rule == "/api/v4/mobile/android/apk";
+            let decision = decide_for_operation(op, Some(&apk_ctx));
+            assert_eq!(
+                decision == AuthDecision::Allow,
+                expected_allow,
+                "mobile:apk decision mismatch on {} {}: {decision:?}",
+                op.method,
+                op.rule
+            );
+        }
     }
 }

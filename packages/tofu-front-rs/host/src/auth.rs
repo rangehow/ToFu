@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 
 pub const PERSONAL_USER_ID: i64 = 1;
 pub const ADMIN_SCOPE: &str = "admin";
+/// Narrow download-only scope granted to temporary QR tokens embedded in
+/// `GET /api/v4/mobile/android/link`. Admits only `GET /api/v4/mobile/android/apk`.
+pub const MOBILE_APK_SCOPE: &str = "mobile:apk";
 /// Audit identity for the packaged app's in-process desktop node. It has no
 /// credential row; only the desktop poll boundary accepts its process token.
 pub const PROCESS_AGENT_KEY_ID: &str = "process:desktop-agent";
@@ -51,6 +54,7 @@ pub const ALL_SCOPES: &[&str] = &[
     "skills:install",
     "conversation.execute",
     "usage",
+    MOBILE_APK_SCOPE,
     ADMIN_SCOPE,
 ];
 
@@ -343,6 +347,7 @@ mod tests {
         let scopes = normalise_scopes(&[
             json!(" chat "),
             json!("agents:bridge"),
+            json!("mobile:apk"),
             json!("unknown"),
             json!(""),
             json!(1),
@@ -353,6 +358,7 @@ mod tests {
             BTreeSet::from([
                 "chat".to_string(),
                 "agents:bridge".to_string(),
+                "mobile:apk".to_string(),
                 "admin".to_string(),
             ])
         );

@@ -1180,6 +1180,10 @@ impl MockValidator {
                 tenant_id: None,
             },
         );
+        let mut other_admin = tokens["tofu_admin_root"].clone();
+        other_admin.owner_user_id = Some(2);
+        other_admin.account_user_id = "usr_2".to_owned();
+        tokens.insert("tofu_admin_other".to_owned(), other_admin);
         Arc::new(Self { tokens })
     }
 }
@@ -1400,8 +1404,22 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     let del2 = send_req(server.addr, "DELETE", "/api/v4/webhooks/sub_a", auth1, b"").await;
     assert_eq!(del2.status, 404);
 
-    // Browser access GET + PUT native (non-grant) + ETag 304.
-    let ba_get = send_req(server.addr, "GET", "/api/v4/browser/access", auth1, b"").await;
+    // Browser access GET + PUT native (non-grant) + ETag 304 (admin-only).
+    let admin1 = &[
+        ("Authorization", "Bearer tofu_admin_root"),
+        ("Content-Type", "application/json"),
+    ];
+    let admin2 = &[
+        ("Authorization", "Bearer tofu_admin_other"),
+        ("Content-Type", "application/json"),
+    ];
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/browser/access", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let ba_get = send_req(server.addr, "GET", "/api/v4/browser/access", admin1, b"").await;
     assert_eq!(ba_get.status, 200);
     let etag = ba_get.headers.get("etag").cloned().unwrap();
     let ba_304 = send_req(
@@ -1409,7 +1427,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         "GET",
         "/api/v4/browser/access",
         &[
-            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Authorization", "Bearer tofu_admin_root"),
             ("If-None-Match", &etag),
         ],
         b"",
@@ -1421,7 +1439,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "PUT",
         "/api/v4/browser/access",
-        auth1,
+        admin1,
         br#"{"readDeniedDomains":["blocked.example.com"]}"#,
     )
     .await;
@@ -1431,14 +1449,27 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         json!(["blocked.example.com"])
     );
 
-    // OAuth egress-agent GET + POST native (offline non-empty -> 400, empty clears -> 200).
-    let oa_get = send_req(server.addr, "GET", "/api/v4/oauth/egress-agent", auth1, b"").await;
+    // OAuth egress-agent GET + POST native (admin-only; offline non-empty -> 400, empty clears -> 200).
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/oauth/egress-agent", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let oa_get = send_req(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/egress-agent",
+        admin1,
+        b"",
+    )
+    .await;
     assert_eq!(oa_get.status, 200);
     let oa_offline = send_req(
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        auth1,
+        admin1,
         br#"{"agent_id":"node-1"}"#,
     )
     .await;
@@ -1447,7 +1478,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        auth1,
+        admin1,
         br#"{"agent_id":""}"#,
     )
     .await;
@@ -1460,7 +1491,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "PUT",
         "/api/v4/browser/access",
-        auth2,
+        admin2,
         grant_request,
     )
     .await;
@@ -1469,7 +1500,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "PUT",
         "/api/v4/browser/access",
-        auth1,
+        admin1,
         br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"stale-profile"}}"#,
     )
     .await;
@@ -1478,7 +1509,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "PUT",
         "/api/v4/browser/access",
-        auth1,
+        admin1,
         grant_request,
     )
     .await;
@@ -1488,9 +1519,9 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     assert_eq!(grant["domain"], "example.com");
     assert_eq!(grant["client_id"], "client-1");
     assert_eq!(grant["profile"], "test-profile");
-    let persisted = send_req(server.addr, "GET", "/api/v4/browser/access", auth1, b"").await;
+    let persisted = send_req(server.addr, "GET", "/api/v4/browser/access", admin1, b"").await;
     assert_eq!(persisted.json()["data"]["write_grants"][0], *grant);
-    let isolated = send_req(server.addr, "GET", "/api/v4/browser/access", auth2, b"").await;
+    let isolated = send_req(server.addr, "GET", "/api/v4/browser/access", admin2, b"").await;
     assert_eq!(isolated.json()["data"]["write_grants"], json!([]));
 }
 
@@ -1641,15 +1672,25 @@ async fn mobile_and_config_surface_routes_handle_natively() {
         ("Content-Type", "application/json"),
     ];
 
-    let android = send_req(server.addr, "GET", "/api/v4/mobile/android", auth1, b"").await;
+    let admin = &[
+        ("Authorization", "Bearer tofu_admin_root"),
+        ("Content-Type", "application/json"),
+    ];
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/mobile/android", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let android = send_req(server.addr, "GET", "/api/v4/mobile/android", admin, b"").await;
     assert_eq!(android.status, 200);
-    let connect = send_req(server.addr, "GET", "/api/v4/mobile/connect", auth1, b"").await;
+    let connect = send_req(server.addr, "GET", "/api/v4/mobile/connect", admin, b"").await;
     assert_eq!(connect.status, 200);
     let post_rep = send_req(
         server.addr,
         "POST",
         "/api/v4/mobile/client-report",
-        auth1,
+        admin,
         br#"{"note":"Android diagnostic","app":{"version":"1.2.3"}}"#,
     )
     .await;
@@ -1658,20 +1699,22 @@ async fn mobile_and_config_surface_routes_handle_natively() {
         server.addr,
         "GET",
         "/api/v4/mobile/client-report",
-        auth1,
+        admin,
         b"",
     )
     .await;
     assert_eq!(get_rep.status, 200);
 
-    let ph = send_req(server.addr, "GET", "/api/v4/private-hosts", auth1, b"").await;
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/private-hosts", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let ph = send_req(server.addr, "GET", "/api/v4/private-hosts", admin, b"").await;
     assert_eq!(ph.status, 200);
     let audio = send_req(server.addr, "GET", "/api/v4/audio/capabilities", auth1, b"").await;
     assert_eq!(audio.status, 200);
-    let admin = &[
-        ("Authorization", "Bearer tofu_admin_root"),
-        ("Content-Type", "application/json"),
-    ];
     let db_pref_denied = send_req(
         server.addr,
         "POST",
@@ -1804,15 +1847,25 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     )
     .unwrap();
 
+    let admin = &[
+        ("Authorization", "Bearer tofu_admin_root"),
+        ("Content-Type", "application/json"),
+    ];
     let sk_list = send_req(server.addr, "GET", "/api/v4/skills", auth1, b"").await;
     assert_eq!(sk_list.status, 200);
-    let sk_cat = send_req(server.addr, "GET", "/api/v4/skills/catalog", auth1, b"").await;
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/skills/catalog", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let sk_cat = send_req(server.addr, "GET", "/api/v4/skills/catalog", admin, b"").await;
     assert_eq!(sk_cat.status, 200);
     let sk_files = send_req(
         server.addr,
         "GET",
         "/api/v4/skills/demo-skill/files",
-        auth1,
+        admin,
         b"",
     )
     .await;
@@ -1821,7 +1874,7 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
         server.addr,
         "POST",
         "/api/v4/skills/demo-skill/toggle",
-        auth1,
+        admin,
         br#"{"enabled":false}"#,
     )
     .await;
@@ -1830,7 +1883,7 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
         server.addr,
         "GET",
         "/api/v4/skills/demo-skill/env",
-        auth1,
+        admin,
         b"",
     )
     .await;
@@ -1839,7 +1892,7 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
         server.addr,
         "DELETE",
         "/api/v4/skills/demo-skill",
-        auth1,
+        admin,
         b"",
     )
     .await;
@@ -1985,14 +2038,32 @@ async fn billing_knowledge_devices_channels_and_myday_expansions() {
     .await;
     assert_eq!(ks_del.status, 200);
 
-    // Desktop build + token + client-diag + channels outbox discard + myday requests.
-    let build = send_req(server.addr, "GET", "/api/v4/desktop/build", auth1, b"").await;
+    // Desktop build + token (admin-only) + client-diag + channels outbox discard + myday requests.
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/desktop/build", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let build = send_req(server.addr, "GET", "/api/v4/desktop/build", admin, b"").await;
     assert_eq!(build.status, 200);
+    assert_eq!(
+        send_req(
+            server.addr,
+            "POST",
+            "/api/v4/desktop/token",
+            auth1,
+            br#"{"name":"My Laptop"}"#,
+        )
+        .await
+        .status,
+        403
+    );
     let tok = send_req(
         server.addr,
         "POST",
         "/api/v4/desktop/token",
-        auth1,
+        admin,
         br#"{"name":"My Laptop"}"#,
     )
     .await;

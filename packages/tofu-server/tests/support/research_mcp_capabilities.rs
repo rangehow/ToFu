@@ -73,7 +73,7 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         authority.seed("credential.create", json!({
             "credential_id":key, "owner_user_id":owner, "tenant_id":tenant,
             "name":key, "prefix":key, "secret_hash":format!("{:x}", Sha256::digest(token.as_bytes())),
-            "scopes":["usage"], "rate_limit_rpm":0, "rate_limit_tpd":0, "created_at":1,
+            "scopes":["admin"], "rate_limit_rpm":0, "rate_limit_tpd":0, "created_at":1,
         }), key);
     }
     let connection = json!({

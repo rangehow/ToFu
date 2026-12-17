@@ -370,3 +370,25 @@ fn turn_projection_whitelist_matches_openapi_schema() {
     assert!(!is_valid_projection_key("input_actor"));
     assert!(!is_valid_projection_key("_requeuedFromSteer"));
 }
+
+#[test]
+fn every_non_public_operation_declares_non_empty_required_scopes() {
+    let mut unscoped = Vec::new();
+    for operation in OPERATIONS {
+        if operation.public == Some(true) {
+            continue;
+        }
+        let empty = operation
+            .required_scopes
+            .is_none_or(|scopes| scopes.is_empty());
+        if empty {
+            unscoped.push(format!("{} {}", operation.method, operation.rule));
+        }
+    }
+    assert!(
+        unscoped.is_empty(),
+        "found {} non-public operation(s) with missing or empty required_scopes:\n{}",
+        unscoped.len(),
+        unscoped.join("\n")
+    );
+}

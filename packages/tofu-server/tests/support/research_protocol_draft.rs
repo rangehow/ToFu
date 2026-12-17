@@ -145,7 +145,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             "scopes": match endpoint {
                 PaidEndpoint::AgentText | PaidEndpoint::AgentTools { .. } => json!(["agents:run", "tasks"]),
                 PaidEndpoint::DirectChat => json!(["chat"]),
-                PaidEndpoint::ResearchProtocolDraft => json!(["research"]),
+                PaidEndpoint::ResearchProtocolDraft => json!(["tasks", "conversations"]),
             },
             "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
         }),

@@ -1,6 +1,6 @@
 //! Project workspace, Git landing/lanes, consultation, and file routes.
 
-use super::{v4, Access::Authenticated, Access::Require, Owner, RouteRegistration};
+use super::{v4, Access::Require, Owner, RouteRegistration};
 
 const PROJECTS: Owner = owner!("routes/projects");
 const PROJECTS_BRAIN: Owner = owner!("routes/projects/brain");
@@ -16,59 +16,59 @@ const PROJECTS_MEMORY: Owner = owner!("routes/projects/memory");
 const PROJECT_WORKSPACE: Owner = owner!("routes/project_workspace");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    v4("DELETE", "/api/v4/project", Authenticated)
+    v4("DELETE", "/api/v4/project", Require(&["chat"]))
         .operation("api_v1_project_v4_project_clear_4_delete")
         .describe(&["project"], "Clear the active project")
         .handler(PROJECTS, "project_clear"),
-    v4("GET", "/api/v4/project/board", Authenticated)
+    v4("GET", "/api/v4/project/board", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_board_17_get")
         .describe(&["project"], "Read automatic project work items")
         .handler(PROJECTS_BRAIN, "project_brain_board"),
-    v4("GET", "/api/v4/project/brain/checkers", Authenticated)
+    v4("GET", "/api/v4/project/brain/checkers", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_checkers_27_get")
         .describe(&["project"], "List versioned project checker definitions")
         .handler(PROJECTS_BRAIN, "project_brain_checkers"),
-    v4("POST", "/api/v4/project/brain/checkers/register", Authenticated)
+    v4("POST", "/api/v4/project/brain/checkers/register", Require(&["chat"]))
         .operation("api_v1_project_brain_v4_project_brain_checker_register_28_post")
         .describe(&["project"], "Register an immutable checker version")
         .handler(PROJECTS_BRAIN, "project_brain_checker_register"),
-    v4("POST", "/api/v4/project/brain/checkers/run", Authenticated)
+    v4("POST", "/api/v4/project/brain/checkers/run", Require(&["chat"]))
         .operation("api_v1_project_brain_v4_project_brain_checker_run_29_post")
         .describe(&["project"], "Run one registered checker version")
         .handler(PROJECTS_BRAIN, "project_brain_checker_run"),
-    v4("GET", "/api/v4/project/brain/status", Authenticated)
+    v4("GET", "/api/v4/project/brain/status", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_status_21_get")
         .describe(&["project"], "Read derived Project Brain status")
         .handler(PROJECTS_BRAIN, "project_brain_status"),
-    v4("GET", "/api/v4/project/brain/summary", Authenticated)
+    v4("GET", "/api/v4/project/brain/summary", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_summary_22_get")
         .describe(&["project"], "Read compact Project Brain projection summary")
         .handler(PROJECTS_BRAIN, "project_brain_summary"),
-    v4("GET", "/api/v4/project/brain/watch", Authenticated)
+    v4("GET", "/api/v4/project/brain/watch", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_watch_23_get")
         .describe(&["project"], "Read project Watch items")
         .handler(PROJECTS_BRAIN, "project_brain_watch"),
-    v4("POST", "/api/v4/project/brain/watch/add", Authenticated)
+    v4("POST", "/api/v4/project/brain/watch/add", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_watch_add_24_post")
         .describe(&["project"], "Add a human-maintained Watch item")
         .handler(PROJECTS_BRAIN, "project_brain_watch_add"),
-    v4("POST", "/api/v4/project/brain/watch/delete", Authenticated)
+    v4("POST", "/api/v4/project/brain/watch/delete", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_watch_delete_26_post")
         .describe(&["project"], "Delete a human-maintained Watch item")
         .handler(PROJECTS_BRAIN, "project_brain_watch_delete"),
-    v4("POST", "/api/v4/project/brain/watch/update", Authenticated)
+    v4("POST", "/api/v4/project/brain/watch/update", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_watch_update_25_post")
         .describe(&["project"], "Update a human-maintained Watch item")
         .handler(PROJECTS_BRAIN, "project_brain_watch_update"),
-    v4("POST", "/api/v4/project/browse", Authenticated)
+    v4("POST", "/api/v4/project/browse", Require(&["chat"]))
         .operation("api_v1_project_v4_project_browse_5_post")
         .describe(&["project"], "List a directory")
         .handler(PROJECTS, "project_browse"),
-    v4("GET", "/api/v4/project/charter", Authenticated)
+    v4("GET", "/api/v4/project/charter", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_charter_20_get")
         .describe(&["project"], "Read executable checker-backed Charter")
         .handler(PROJECTS_BRAIN, "project_brain_charter"),
-    v4("POST", "/api/v4/project/charter/decision/promote", Authenticated)
+    v4("POST", "/api/v4/project/charter/decision/promote", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_decision_promote_30_post")
         .describe(&["project"], "Promote an assistant conclusion with a checker")
         .handler(PROJECTS_BRAIN, "project_brain_decision_promote"),
@@ -228,107 +228,107 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_project_brain_v4_project_coordination_summary_get")
         .describe(&["project"], "Read batched owner-scoped coordination overview across Router, Watchdog, and all projects")
         .handler(PROJECTS_COORDINATION_SUMMARY, "project_coordination_summary"),
-    v4("GET", "/api/v4/project/feed", Authenticated)
+    v4("GET", "/api/v4/project/feed", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_brain_feed_19_get")
         .describe(&["project"], "Read important project narrative events")
         .handler(PROJECTS_BRAIN, "project_brain_feed"),
-    v4("POST", "/api/v4/project/git-root-hint", Authenticated)
+    v4("POST", "/api/v4/project/git-root-hint", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_git_root_hint_2_post")
         .describe(&["project"], "Nearest enclosing git root for a directory")
         .handler(PROJECTS, "project_git_root_hint"),
-    v4("POST", "/api/v4/project/gitignore/accept", Authenticated)
+    v4("POST", "/api/v4/project/gitignore/accept", Require(&["chat"]))
         .operation("api_v1_project_v4_project_gitignore_accept_16_post")
         .describe(&["project"], "Append directories to the project .gitignore")
         .handler(PROJECTS, "project_gitignore_accept"),
-    v4("POST", "/api/v4/project/gitignore/dismiss", Authenticated)
+    v4("POST", "/api/v4/project/gitignore/dismiss", Require(&["chat"]))
         .operation("api_v1_project_v4_project_gitignore_dismiss_17_post")
         .describe(&["project"], "Drop dirs from the suggestion registry")
         .handler(PROJECTS, "project_gitignore_dismiss"),
-    v4("GET", "/api/v4/project/gitignore/suggestions", Authenticated)
+    v4("GET", "/api/v4/project/gitignore/suggestions", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_gitignore_suggestions_15_get")
         .describe(&["project"], "List pending .gitignore suggestions")
         .handler(PROJECTS, "project_gitignore_suggestions"),
-    v4("POST", "/api/v4/project/integration/checkpoint", Authenticated)
+    v4("POST", "/api/v4/project/integration/checkpoint", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_checkpoint_route_3_post")
         .describe(&["project"], "Capture a writer checkpoint without staging its index")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_checkpoint_route"),
-    v4("POST", "/api/v4/project/integration/create", Authenticated)
+    v4("POST", "/api/v4/project/integration/create", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_create_route_1_post")
         .describe(&["project"], "Create a managed writer worktree")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_create_route"),
-    v4("POST", "/api/v4/project/integration/discard", Authenticated)
+    v4("POST", "/api/v4/project/integration/discard", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_discard_route_6_post")
         .describe(&["project"], "Discard an integration workspace without deleting its refs")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_discard_route"),
-    v4("POST", "/api/v4/project/integration/promote", Authenticated)
+    v4("POST", "/api/v4/project/integration/promote", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_promote_route_7_post")
         .describe(&["project"], "Promote candidate to the known-good stable ref")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_promote_route"),
-    v4("POST", "/api/v4/project/integration/prune", Authenticated)
+    v4("POST", "/api/v4/project/integration/prune", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_prune_route_9_post")
         .describe(&["project"], "Prune stale Git worktree metadata")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_prune_route"),
-    v4("POST", "/api/v4/project/integration/reconcile-head", Authenticated)
+    v4("POST", "/api/v4/project/integration/reconcile-head", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_reconcile_head_route_8_post")
         .describe(&["project"], "Reconcile committed canonical HEAD into candidate")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_reconcile_head_route"),
-    v4("POST", "/api/v4/project/integration/register", Authenticated)
+    v4("POST", "/api/v4/project/integration/register", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_register_route_2_post")
         .describe(&["project"], "Register an existing writer worktree")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_register_route"),
-    v4("POST", "/api/v4/project/integration/retry", Authenticated)
+    v4("POST", "/api/v4/project/integration/retry", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_retry_route_5_post")
         .describe(&["project"], "Retry an existing quarantined checkpoint")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_retry_route"),
-    v4("GET", "/api/v4/project/integration/status", Authenticated)
+    v4("GET", "/api/v4/project/integration/status", Require(&["conversations"]))
         .operation("api_v1_integration_v4_integration_status_route_0_get")
         .describe(&["project"], "Deterministic integration pipeline status")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_status_route"),
-    v4("POST", "/api/v4/project/integration/submit", Authenticated)
+    v4("POST", "/api/v4/project/integration/submit", Require(&["chat"]))
         .operation("api_v1_integration_v4_integration_submit_route_4_post")
         .describe(&["project"], "Checkpoint and enqueue a writer workspace")
         .handler(PROJECT_WORKSPACE_INTEGRATION, "integration_submit_route"),
-    v4("GET", "/api/v4/project/memory", Authenticated)
+    v4("GET", "/api/v4/project/memory", Require(&["agents:memory"]))
         .operation("api_v4_project_memory_get")
         .describe(&["project"], "Read portable repo-native project memory snapshot (.tofu/memory/)")
         .handler(PROJECTS_MEMORY, "handle_project_memory_get"),
-    v4("POST", "/api/v4/project/memory", Authenticated)
+    v4("POST", "/api/v4/project/memory", Require(&["agents:memory"]))
         .operation("api_v4_project_memory_post")
         .describe(&["project"], "Mutate portable repo-native project memory (create, update, supersede, confirm, delete, restore, purge, state, rule, git_mode, init_agents_link)")
         .handler(PROJECTS_MEMORY, "handle_project_memory_mutate"),
-    v4("GET", "/api/v4/project/memory/export", Authenticated)
+    v4("GET", "/api/v4/project/memory/export", Require(&["agents:memory"]))
         .operation("api_v4_project_memory_export_get")
         .describe(&["project"], "Export portable project memory archive bundle")
         .handler(PROJECTS_MEMORY, "handle_project_memory_export"),
-    v4("POST", "/api/v4/project/memory/import", Authenticated)
+    v4("POST", "/api/v4/project/memory/import", Require(&["agents:memory"]))
         .operation("api_v4_project_memory_import_post")
         .describe(&["project"], "Import portable project memory archive bundle")
         .handler(PROJECTS_MEMORY, "handle_project_memory_import"),
-    v4("POST", "/api/v4/project/memory/sync", Authenticated)
+    v4("POST", "/api/v4/project/memory/sync", Require(&["agents:memory"]))
         .operation("api_v4_project_memory_sync_post")
         .describe(&["project"], "Sync online Coordinator ledger compaction archives and rules into .tofu/memory/")
         .handler(PROJECTS_MEMORY, "handle_project_memory_sync"),
-    v4("POST", "/api/v4/project/mkdir", Authenticated)
+    v4("POST", "/api/v4/project/mkdir", Require(&["chat"]))
         .operation("api_v1_project_v4_project_mkdir_6_post")
         .describe(&["project"], "Create a new folder")
         .handler(PROJECTS, "project_mkdir"),
-    v4("PUT", "/api/v4/project/paths", Authenticated)
+    v4("PUT", "/api/v4/project/paths", Require(&["chat"]))
         .operation("api_v1_project_v4_project_paths_1_put")
         .describe(&["project"], "Atomically set primary + extra project paths")
         .handler(PROJECTS, "project_paths"),
-    v4("DELETE", "/api/v4/project/recent", Authenticated)
+    v4("DELETE", "/api/v4/project/recent", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_recent_8_delete")
         .describe(&["project"], "Recent project paths CRUD")
         .handler(PROJECTS, "project_recent"),
-    v4("GET", "/api/v4/project/recent", Authenticated)
+    v4("GET", "/api/v4/project/recent", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_recent_8_get")
         .describe(&["project"], "Recent project paths CRUD")
         .handler(PROJECTS, "project_recent"),
-    v4("POST", "/api/v4/project/recent", Authenticated)
+    v4("POST", "/api/v4/project/recent", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_recent_8_post")
         .describe(&["project"], "Recent project paths CRUD")
         .handler(PROJECTS, "project_recent"),
-    v4("POST", "/api/v4/project/recent/relink", Authenticated)
+    v4("POST", "/api/v4/project/recent/relink", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_recent_relink_9_post")
         .describe(&["project"], "Re-key a renamed/moved project to its new path")
         .handler(PROJECTS, "project_recent_relink"),
@@ -336,19 +336,19 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_project_v4_project_redo_13_post")
         .describe(&["project"], "Re-apply a previously-undone round")
         .handler(PROJECT_WORKSPACE, "handle"),
-    v4("POST", "/api/v4/project/rescan", Authenticated)
+    v4("POST", "/api/v4/project/rescan", Require(&["chat"]))
         .operation("api_v1_project_v4_project_rescan_14_post")
         .describe(&["project"], "Re-scan the active project (refresh file index + stats)")
         .handler(PROJECTS, "project_rescan"),
-    v4("POST", "/api/v4/project/rmdir", Authenticated)
+    v4("POST", "/api/v4/project/rmdir", Require(&["chat"]))
         .operation("api_v1_project_v4_project_rmdir_7_post")
         .describe(&["project"], "Delete a folder (moved to a recoverable trash bin)")
         .handler(PROJECTS, "project_rmdir"),
-    v4("POST", "/api/v4/project/set", Authenticated)
+    v4("POST", "/api/v4/project/set", Require(&["chat"]))
         .operation("api_v1_project_v4_project_set_0_post")
         .describe(&["project"], "Set the primary project root")
         .handler(PROJECTS, "project_set"),
-    v4("GET", "/api/v4/project/status", Authenticated)
+    v4("GET", "/api/v4/project/status", Require(&["conversations"]))
         .operation("api_v1_project_v4_project_status_3_get")
         .describe(&["project"], "Active project state")
         .handler(PROJECTS, "project_status"),
@@ -356,19 +356,19 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_project_v4_project_undo_11_post")
         .describe(&["project"], "Undo file modifications")
         .handler(PROJECT_WORKSPACE, "handle"),
-    v4("POST", "/api/v4/project/upload", Authenticated)
+    v4("POST", "/api/v4/project/upload", Require(&["chat"]))
         .operation("api_v1_project_v4_project_upload_19_post")
         .describe(&["project"], "Save a dropped file into a project folder (binary-safe)")
         .handler(PROJECTS, "project_upload"),
-    v4("POST", "/api/v4/project/upload-archive", Authenticated)
+    v4("POST", "/api/v4/project/upload-archive", Require(&["chat"]))
         .operation("api_v1_project_v4_project_upload_archive_20_post")
         .describe(&["project"], "Extract a dropped .zip/.tar.gz project archive into a folder")
         .handler(PROJECTS, "project_upload_archive"),
-    v4("POST", "/api/v4/project/write", Authenticated)
+    v4("POST", "/api/v4/project/write", Require(&["chat"]))
         .operation("api_v1_project_v4_project_write_18_post")
         .describe(&["project"], "Write content to a project file")
         .handler(PROJECTS, "project_write"),
-    v4("POST", "/api/v4/project/write-approval", Authenticated)
+    v4("POST", "/api/v4/project/write-approval", Require(&["chat"]))
         .operation("api_v1_project_v4_project_write_approval_10_post")
         .describe(&["project"], "Resolve a pending write-approval prompt")
         .handler(PROJECTS, "project_write_approval"),

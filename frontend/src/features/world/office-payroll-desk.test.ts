@@ -383,12 +383,16 @@ describe('living office payroll, command desk & docked session parity', () => {
     expect(dockSpy).toHaveBeenLastCalledWith('chat');
   });
 
-  it('opens Company Payroll Ledger via floor board or HUD, navigates dates, and launches staff chat', () => {
+  it('opens Company Payroll Ledger via floor board or HUD, navigates dates, and launches staff chat', async () => {
     openTarget({ kind: 'facility', facility: 'payroll' });
     paint();
     expect(dockSpy).toHaveBeenLastCalledWith('payroll');
-    const drawer = root.querySelector<HTMLElement>('.w-drawer')!;
-    expect(drawer.hidden).toBe(false);
+    const drawer = await vi.waitFor(() => {
+      const node = root.querySelector<HTMLElement>('.w-drawer');
+      expect(node?.hidden).toBe(false);
+      expect(node?.querySelector('[data-payroll-step="-1"]')).not.toBeNull();
+      return node!;
+    });
     expect(drawer.textContent).toContain('¥16.70');
     expect(drawer.textContent).toContain('¥2.88');
     expect(drawer.textContent).toContain('claude-sonnet-4');
@@ -406,14 +410,18 @@ describe('living office payroll, command desk & docked session parity', () => {
     expect(openDockedSpy).toHaveBeenCalledWith('conv-personal-1', null);
   });
 
-  it('opens Owner Command Desk for All Sessions, search, New Chat, Harness swarms, and Files', () => {
+  it('opens Owner Command Desk for All Sessions, search, New Chat, Harness swarms, and Files', async () => {
     // Open via Owner's Desk facility
     openTarget({ kind: 'facility', facility: 'owner-desk' });
     paint();
     expect(dockSpy).toHaveBeenLastCalledWith('desk');
     expect(readConversationsSpy).toHaveBeenCalled();
 
-    const search = root.querySelector<HTMLInputElement>('.w-desk-search-input')!;
+    const search = await vi.waitFor(() => {
+      const input = root.querySelector<HTMLInputElement>('.w-desk-search-input');
+      expect(input).not.toBeNull();
+      return input!;
+    });
     search.value = 'morning';
     search.dispatchEvent(new Event('input'));
     const rows = [...root.querySelectorAll<HTMLButtonElement>('.w-session-btn')];

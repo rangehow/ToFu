@@ -31,7 +31,9 @@ import { formatWageCny } from './payroll';
 import { renderText } from './text';
 import { worldTheme } from './skin';
 import { portraitStyle } from './sprites';
-import { createProjectPaperShowcase, type ProjectPaperShowcaseHandle } from '../paper/project-paper-showcase';
+import type { ProjectPaperShowcaseHandle } from '../paper/project-paper-showcase';
+
+let createPaperShowcase: typeof import('../paper/project-paper-showcase').createProjectPaperShowcase | undefined;
 
 export interface PanelPorts {
   close(): void;
@@ -284,12 +286,22 @@ export function createPanel(ports: PanelPorts) {
   let tasksOpen = false;
   let boardActionPending = false;
   let paperShowcase: ProjectPaperShowcaseHandle | null = null;
+  let paperShowcaseAnchor: Comment | null = null;
+  let paperShowcaseGen = 0;
+  let paperShowcaseLoadingPath = '';
+  function clearPaperShowcase() {
+    paperShowcaseGen++;
+    paperShowcaseLoadingPath = '';
+    paperShowcase?.destroy();
+    paperShowcase = null;
+    paperShowcaseAnchor?.remove();
+    paperShowcaseAnchor = null;
+  }
   function resetPerson() {
     resultOpen = false;
     tasksOpen = false;
     boardActionPending = false;
-    paperShowcase?.destroy();
-    paperShowcase = null;
+    clearPaperShowcase();
     for (const mount of answers.values()) mount.dispose();
     answers.clear();
     answeredHere.clear();
@@ -967,10 +979,42 @@ export function createPanel(ports: PanelPorts) {
       ? (brief.board?.projectPath || (brief.person.team && brief.person.team !== 'router' && brief.person.team !== 'watchdog' ? brief.person.team : ''))
       : '';
     if (projectPath) {
-      if (!paperShowcase) paperShowcase = createProjectPaperShowcase({ projectPath, variant: 'world' });
-      else paperShowcase.setProjectPath(projectPath);
-      body.append(paperShowcase.el);
-    } else if (paperShowcase) { paperShowcase.destroy(); paperShowcase = null; }
+      if (paperShowcase) {
+        paperShowcase.setProjectPath(projectPath);
+        body.append(paperShowcase.el);
+      } else if (createPaperShowcase) {
+        paperShowcase = createPaperShowcase({ projectPath, variant: 'world' });
+        body.append(paperShowcase.el);
+      } else {
+        const anchor = document.createComment('paper-showcase');
+        paperShowcaseAnchor = anchor;
+        body.append(anchor);
+        if (paperShowcaseLoadingPath !== projectPath) {
+          const ticket = ++paperShowcaseGen;
+          const owner = personId;
+          paperShowcaseLoadingPath = projectPath;
+          void import('../paper/project-paper-showcase').then(({ createProjectPaperShowcase }) => {
+            createPaperShowcase = createProjectPaperShowcase;
+            if (ticket === paperShowcaseGen) paperShowcaseLoadingPath = '';
+            if (ticket !== paperShowcaseGen || personId !== owner || customKind !== null || currentViewMode !== 'brief') return;
+            if (!paperShowcaseAnchor || paperShowcaseAnchor.parentNode !== body) return;
+            const handle = createProjectPaperShowcase({ projectPath, variant: 'world' });
+            paperShowcase = handle;
+            paperShowcaseAnchor.replaceWith(handle.el);
+            paperShowcaseAnchor = null;
+          }).catch(error => {
+            if (ticket === paperShowcaseGen) {
+              paperShowcaseLoadingPath = '';
+              paperShowcaseAnchor?.remove();
+              paperShowcaseAnchor = null;
+            }
+            console.warn('[WorldPanel] paper showcase unavailable', error);
+          });
+        }
+      }
+    } else {
+      clearPaperShowcase();
+    }
     payrollAndHarness(body, brief, identity);
     if (person.role === 'worker') workerNow(body, brief);
     else leadNow(body, brief, now);
@@ -998,6 +1042,7 @@ export function createPanel(ports: PanelPorts) {
     personId = '';
     customKind = spec.kind;
     lastRender = null;
+    clearPaperShowcase();
     head.dataset.person = spec.id;
     head.dataset.mode = spec.kind;
     head.hidden = false;

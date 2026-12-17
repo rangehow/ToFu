@@ -208,6 +208,128 @@ impl Drop for TempProfileDir {
     }
 }
 
+/// RAII owner for a spawned Chromium process (matching `pdf_print::OwnedChild`).
+///
+/// Terminates the owned Unix process group (when `owns_process_group` is set)
+/// before killing and reaping the leader so renderer/GPU/utility descendants
+/// cannot outlive setup failure or `shutdown()` when running without a PID
+/// namespace, or hold stdout open across `reader.join()`.
+struct OwnedChild {
+    child: Child,
+    #[cfg(unix)]
+    owns_process_group: bool,
+}
+
+impl OwnedChild {
+    #[cfg(unix)]
+    fn new(child: Child, owns_process_group: bool) -> Self {
+        Self {
+            child,
+            owns_process_group,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.owns_process_group {
+            kill_process_group_if_owned(self.child.id());
+        }
+        // Kill and wait on the leader process. Inside a Linux PID namespace
+        // (`--pid --fork --kill-child`), killing PID 1's parent `unshare`
+        // immediately terminates and reaps Chromium plus all descendants.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(any(unix, test))]
+fn should_signal_process_group(pid: u32, self_pid: u32, caller_pgid: Option<u32>) -> bool {
+    // Reject 0 (caller's own group), 1 (`-1` broadcasts to every reachable
+    // process), values outside `pid_t`, our own PID, and our own process group.
+    pid > 1
+        && pid <= i32::MAX as u32
+        && pid != self_pid
+        && matches!(caller_pgid, Some(pgid) if pgid != pid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
+    // `/proc/<pid>/stat` is `pid (comm) state ppid pgrp ...`; `comm` may contain
+    // spaces or parentheses, so anchor on the final `)`.
+    let after_comm = stat.rfind(')')?.checked_add(1)?;
+    stat.get(after_comm..)?
+        .split_whitespace()
+        .nth(2)?
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_group_id() -> Option<u32> {
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    parse_proc_stat_pgid(&stat)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn current_process_group_id() -> Option<u32> {
+    let output = Command::new("ps")
+        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(unix)]
+fn unix_kill_program() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group_if_owned(pid: u32) {
+    if !should_signal_process_group(pid, std::process::id(), current_process_group_id()) {
+        return;
+    }
+    // `tofu-browser` forbids `unsafe` and carries no `rustix`/`libc` dep;
+    // invoke `kill -s KILL -- -<pid>` (the `--` prevents procps `kill` from
+    // misparsing `-<pid>` as an option/signal).
+    let _ = Command::new(unix_kill_program())
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Full-duplex CDP client talking to one Headless Chromium process over pipes.
 pub struct CdpPipeClient {
     pid: u32,
@@ -215,7 +337,7 @@ pub struct CdpPipeClient {
     closed: AtomicBool,
     write_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<CallWake>>>>,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<OwnedChild>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -227,16 +349,20 @@ impl CdpPipeClient {
         on_event: Arc<dyn Fn(CdpEvent) + Send + Sync>,
         on_disconnect: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        let mut child = spawn_headless_chromium(executable, profile_dir)?;
+        let child = spawn_headless_chromium(executable, profile_dir)?;
+        Self::spawn_with_child(child, on_event, on_disconnect)
+    }
+
+    fn spawn_with_child(
+        mut child: OwnedChild,
+        on_event: Arc<dyn Fn(CdpEvent) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
+        let stdin = child.child_mut().stdin.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "missing Chromium stdin pipe")
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
+        let stdout = child.child_mut().stdout.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "missing Chromium stdout pipe")
         })?;
 
@@ -315,7 +441,7 @@ impl CdpPipeClient {
             })?;
 
         let pending_writer = Arc::clone(&pending);
-        let writer = thread::Builder::new()
+        let writer = match thread::Builder::new()
             .name("tofu-cdp-writer".into())
             .spawn(move || {
                 let mut pipe = stdin;
@@ -333,7 +459,15 @@ impl CdpPipeClient {
                         break;
                     }
                 }
-            })?;
+            }) {
+            Ok(writer) => writer,
+            Err(err) => {
+                drop(write_tx);
+                drop(child);
+                let _ = reader.join();
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             pid,
@@ -508,13 +642,9 @@ impl CdpPipeClient {
             let _ = tx.try_send(CallWake::Reply(Err(CdpError::Disconnected)));
         }
 
-        // Kill and wait on the child process. Inside a Linux PID namespace
-        // (`--pid --fork --kill-child`), killing PID 1 immediately terminates
-        // and reaps Chromium plus all renderer/GPU/utility descendants.
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Terminate the owned process group (on Unix) and kill/reap the leader
+        // before joining threads so no descendant holds stdout open.
+        drop(self.child.lock().unwrap_or_else(|e| e.into_inner()).take());
 
         if let Some(handle) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
@@ -593,8 +723,24 @@ fn apply_safe_env(command: &mut Command, profile_dir: &Path) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn unprivileged_userns_clone_allowed(value: &str) -> bool {
+    value.trim() != "0"
+}
+
 #[cfg(target_os = "linux")]
 fn linux_pid_ns_command(executable: &Path, profile_dir: &Path) -> io::Result<Command> {
+    let userns_clone = match fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
+        Ok(value) => unprivileged_userns_clone_allowed(&value),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
+    if !userns_clone {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unprivileged user namespaces disabled",
+        ));
+    }
     let apparmor =
         match fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
             Ok(value) => value.trim() == "1",
@@ -635,6 +781,10 @@ fn linux_pid_ns_command(executable: &Path, profile_dir: &Path) -> io::Result<Com
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     Ok(command)
 }
 
@@ -652,20 +802,33 @@ fn direct_pipe_command(executable: &Path, profile_dir: &Path) -> Command {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command
 }
 
-fn spawn_headless_chromium(executable: &Path, profile_dir: &Path) -> io::Result<Child> {
+fn spawn_headless_chromium(executable: &Path, profile_dir: &Path) -> io::Result<OwnedChild> {
     let canonical = executable.canonicalize()?;
     #[cfg(target_os = "linux")]
     {
         if let Ok(mut cmd) = linux_pid_ns_command(&canonical, profile_dir) {
             if let Ok(child) = cmd.spawn() {
-                return Ok(child);
+                return Ok(OwnedChild::new(child, true));
             }
         }
     }
-    direct_pipe_command(&canonical, profile_dir).spawn()
+    let child = direct_pipe_command(&canonical, profile_dir).spawn()?;
+    #[cfg(unix)]
+    {
+        Ok(OwnedChild::new(child, true))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(OwnedChild::new(child))
+    }
 }
 
 #[cfg(test)]
@@ -710,5 +873,234 @@ mod tests {
             dir.path().to_path_buf()
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn unprivileged_userns_clone_predicate_rejects_zero() {
+        assert!(!unprivileged_userns_clone_allowed("0"));
+        assert!(!unprivileged_userns_clone_allowed("0\n"));
+        assert!(!unprivileged_userns_clone_allowed("  0  "));
+        assert!(unprivileged_userns_clone_allowed("1"));
+        assert!(unprivileged_userns_clone_allowed("1\n"));
+        assert!(unprivileged_userns_clone_allowed(""));
+    }
+
+    #[test]
+    fn process_group_signal_guard_rejects_unsafe_and_caller_pgids() {
+        assert!(!should_signal_process_group(0, 100, Some(50)));
+        assert!(!should_signal_process_group(1, 100, Some(50)));
+        assert!(!should_signal_process_group(u32::MAX, 100, Some(50)));
+        assert!(!should_signal_process_group(100, 100, Some(50)));
+        assert!(!should_signal_process_group(50, 100, Some(50)));
+        assert!(!should_signal_process_group(200, 100, None));
+        assert!(should_signal_process_group(200, 100, Some(50)));
+    }
+
+    #[test]
+    fn parse_proc_stat_pgid_handles_spaces_and_parens_in_comm() {
+        let stat = "1234 (chrome (gpu) 1) S 1000 4242 1000 0 -1 4194304";
+        assert_eq!(parse_proc_stat_pgid(stat), Some(4242));
+        assert_eq!(parse_proc_stat_pgid("malformed"), None);
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return false;
+            }
+        }
+        Command::new(unix_kill_program())
+            .args(["-s", "0", "--", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script = dir.join(name);
+        let content = format!("#!/bin/sh\n{body}\n");
+        // Write and chmod via a short-lived shell so this multithreaded test
+        // binary never holds the executable open for writing (`ETXTBSY`).
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                script.to_str().expect("utf8 script path"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn script writer");
+        child
+            .stdin
+            .take()
+            .expect("writer stdin")
+            .write_all(content.as_bytes())
+            .expect("write script");
+        assert!(child.wait().expect("wait writer").success());
+        script
+    }
+
+    #[cfg(unix)]
+    struct TestPidCleanup(Option<u32>);
+
+    #[cfg(unix)]
+    impl Drop for TestPidCleanup {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                let _ = Command::new(unix_kill_program())
+                    .args(["-s", "KILL", "--", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_pipe_shutdown_kills_grandchild_holding_stdout_without_hanging_reader() {
+        let profile = TempProfileDir::create(7).unwrap();
+        let grandchild_file = profile.path().join("grandchild.pid");
+        // Keep fd 4 (the CDP stdout pipe) open in the sleeping grandchild, emit
+        // a NUL-delimited ready event, reply to Browser.close (id=1), then sleep.
+        let script = write_test_script(
+            profile.path(),
+            "fake-chromium.sh",
+            &format!(
+                r#"sleep 60 <&3 4>&4 &
+echo $! > "{}"
+printf '{{"method":"Test.ready","params":{{}}}}\0' >&4
+dd bs=1 count=1 <&3 >/dev/null 2>&1 || true
+printf '{{"id":1,"result":{{}}}}\0' >&4
+exec sleep 60"#,
+                grandchild_file.display()
+            ),
+        );
+
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let ready_tx = Mutex::new(Some(ready_tx));
+        let on_event = Arc::new(move |ev: CdpEvent| {
+            if ev.method == "Test.ready" {
+                if let Some(tx) = ready_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let on_disconnect = Arc::new(|| {});
+
+        let raw_child = direct_pipe_command(&script, profile.path())
+            .spawn()
+            .expect("spawn direct_pipe_command");
+        let client = Arc::new(
+            CdpPipeClient::spawn_with_child(
+                OwnedChild::new(raw_child, true),
+                on_event,
+                on_disconnect,
+            )
+            .expect("create CdpPipeClient"),
+        );
+        let leader_pid = client.pid();
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("fake chromium should emit Test.ready");
+        let grandchild_pid: u32 = fs::read_to_string(&grandchild_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        let _cleanup_leader = TestPidCleanup(Some(leader_pid));
+        let _cleanup_grandchild = TestPidCleanup(Some(grandchild_pid));
+        assert!(unix_pid_alive(grandchild_pid));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let client_for_shutdown = Arc::clone(&client);
+        let shutdown_thread = thread::spawn(move || {
+            client_for_shutdown.shutdown();
+            let _ = done_tx.send(());
+        });
+
+        let finished = done_rx.recv_timeout(Duration::from_secs(5));
+        assert!(
+            finished.is_ok(),
+            "CdpPipeClient::shutdown hung in reader.join() while grandchild held fd 4 open"
+        );
+        shutdown_thread.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (unix_pid_alive(leader_pid) || unix_pid_alive(grandchild_pid))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !unix_pid_alive(leader_pid),
+            "leader pid {leader_pid} must be terminated"
+        );
+        assert!(
+            !unix_pid_alive(grandchild_pid),
+            "grandchild pid {grandchild_pid} must be terminated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_child_setup_error_kills_and_reaps_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let profile = TempProfileDir::create(8).unwrap();
+        let grandchild_file = profile.path().join("gc.pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exec sleep 60",
+                grandchild_file.display()
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+        let raw_child = cmd.spawn().expect("spawn test child");
+        let leader_pid = raw_child.id();
+        let _cleanup_leader = TestPidCleanup(Some(leader_pid));
+        let wait_file = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: u32 = loop {
+            if let Ok(raw) = fs::read_to_string(&grandchild_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < wait_file);
+            thread::sleep(Duration::from_millis(10));
+        };
+        let _cleanup_gc = TestPidCleanup(Some(grandchild_pid));
+
+        let res = CdpPipeClient::spawn_with_child(
+            OwnedChild::new(raw_child, true),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        );
+        assert!(res.is_err(), "missing stdin pipe must return Err");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (unix_pid_alive(leader_pid) || unix_pid_alive(grandchild_pid))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!unix_pid_alive(leader_pid));
+        assert!(!unix_pid_alive(grandchild_pid));
     }
 }

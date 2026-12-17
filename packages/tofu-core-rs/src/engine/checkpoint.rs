@@ -230,7 +230,7 @@ pub struct CheckpointInput<'a, M = Message> {
 /// Turn's text lanes (`ensure_ascii=False`).
 pub fn resume_execution_digest(content: &str, thinking: &str) -> String {
     let lanes = json!({"content": content, "thinking": thinking});
-    hex::encode(&Sha256::digest(compact_string(&lanes).as_bytes()))
+    hex::encode(Sha256::digest(compact_string(&lanes).as_bytes()))
 }
 
 /// The api-form JSON of one message (the shape the archive stores).
@@ -776,7 +776,7 @@ mod tests {
     /// sorted compact JSON with `ensure_ascii=False`.
     #[test]
     fn the_execution_digest_matches_python_canonical_json() {
-        let expected = hex::encode(&Sha256::digest(
+        let expected = hex::encode(Sha256::digest(
             "{\"content\":\"é\\n\",\"thinking\":\"t\"}".as_bytes(),
         ));
         assert_eq!(resume_execution_digest("é\n", "t"), expected);

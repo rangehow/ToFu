@@ -10,7 +10,7 @@
 use super::audit::audit_citations;
 use super::contract::{limit, validate};
 use super::process::{run_command, Bounds};
-use super::sources::{hex, SourceSnapshot};
+use super::sources::SourceSnapshot;
 use super::toolchain::prepare_toolchain;
 use super::{check_cancelled, realpath, Cancel, Fault, Outcome};
 use regex::Regex;
@@ -280,7 +280,7 @@ pub(crate) fn artifact_metadata(path: &Path) -> Outcome<Value> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(json!({"name": name, "sha256": hex(&digest.finalize()), "size_bytes": info.len()}))
+    Ok(json!({"name": name, "sha256": hex::encode(digest.finalize()), "size_bytes": info.len()}))
 }
 
 /// The envelope check of `pdf_validation.validate_pdf`.

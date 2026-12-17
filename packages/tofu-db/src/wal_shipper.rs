@@ -498,7 +498,7 @@ pub fn ship_incremental_wal(
         Some(wm) => (wm.base_sequence, wm.base_hash_hex.clone()),
         None => (
             state.checkpoint_sequence,
-            hex::encode(&state.checkpoint_hash),
+            hex::encode(state.checkpoint_hash),
         ),
     };
     let next_wm = WalShipWatermark {
@@ -507,7 +507,7 @@ pub fn ship_incremental_wal(
         base_sequence,
         base_hash_hex,
         last_shipped_sequence: to_sequence,
-        last_shipped_hash_hex: hex::encode(&expected_prev_hash),
+        last_shipped_hash_hex: hex::encode(expected_prev_hash),
         total_chunks,
         total_records,
         total_segments,
@@ -603,7 +603,7 @@ pub fn verify_wal_replica(replica_dir: &Path) -> io::Result<WalReplicaVerificati
         verified_chunks += 1;
     }
 
-    let tip_hash_hex = hex::encode(&expected_hash);
+    let tip_hash_hex = hex::encode(expected_hash);
     if expected_seq != wm.last_shipped_sequence || tip_hash_hex != wm.last_shipped_hash_hex {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

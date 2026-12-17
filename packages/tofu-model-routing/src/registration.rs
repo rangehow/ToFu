@@ -1332,10 +1332,7 @@ mod tests {
         let media = BTreeMap::new();
         let dialects = BTreeSet::new();
         for probe in probes {
-            let expected = pricing_ids.contains(probe)
-                || pricing_ids
-                    .iter()
-                    .any(|id| id.to_ascii_lowercase() == probe.to_ascii_lowercase());
+            let expected = pricing_ids.iter().any(|id| id.eq_ignore_ascii_case(probe));
             assert_eq!(
                 pricing_ids_contains_case_insensitive(&lower_set, probe),
                 expected,

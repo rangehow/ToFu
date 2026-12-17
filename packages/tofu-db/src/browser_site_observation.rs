@@ -158,7 +158,7 @@ fn materialize(
         transaction,
         &key,
         LOGICAL_NAMESPACE,
-        &hex::encode(&digest),
+        &hex::encode(digest),
     )?
     else {
         return Ok(None);
@@ -501,7 +501,7 @@ fn delete_indexed_document(
         transaction,
         document_key,
         LOGICAL_NAMESPACE,
-        &hex::encode(&digest),
+        &hex::encode(digest),
         None,
     )?;
     if deleted != br#"{"deleted":true}"# {
@@ -717,7 +717,7 @@ pub(crate) fn record(
         .map(|document| number(document, "last_observed_at_ms"))
         .transpose()?;
     let key = document_key(transaction, &digest)?;
-    let logical_key = hex::encode(&digest);
+    let logical_key = hex::encode(digest);
     let value_json = serde_json::to_vec(&Value::Object(next.clone()))
         .map_err(|_| invalid_input("browser observation cannot be encoded"))?;
     if value_json.len() > MAX_BROWSER_SITE_OBSERVATION_STORED_BYTES {

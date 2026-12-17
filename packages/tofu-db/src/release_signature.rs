@@ -182,8 +182,8 @@ impl ReleaseKeyPair {
         }
         let document = serde_json::json!({
             "format": "tofu-db.release-signing-secret.v1",
-            "public": hex::encode(&self.signing.verifying_key().to_bytes()),
-            "secret": hex::encode(&self.signing.to_bytes()),
+            "public": hex::encode(self.signing.verifying_key().to_bytes()),
+            "secret": hex::encode(self.signing.to_bytes()),
         });
         write_private_file(path, serde_json::to_string_pretty(&document)?.as_bytes())
     }
@@ -193,8 +193,8 @@ impl ReleaseKeyPair {
     pub fn save_public(&self, path: &Path) -> io::Result<()> {
         let document = serde_json::json!({
             "format": "tofu-db.release-signing-public.v1",
-            "public": hex::encode(&self.signing.verifying_key().to_bytes()),
-            "key_id": hex::encode(&key_identity(&self.signing.verifying_key().to_bytes())),
+            "public": hex::encode(self.signing.verifying_key().to_bytes()),
+            "key_id": hex::encode(key_identity(&self.signing.verifying_key().to_bytes())),
         });
         fs::write(path, serde_json::to_string_pretty(&document)?.as_bytes())
     }
@@ -298,7 +298,7 @@ pub fn write_signature(
 ) -> io::Result<()> {
     let document = serde_json::json!({
         "format": "tofu-db.release-signature.v1",
-        "key_id": hex::encode(&key_identity(public_bytes)),
+        "key_id": hex::encode(key_identity(public_bytes)),
         "signature": hex::encode(signature),
     });
     fs::write(path, serde_json::to_string_pretty(&document)?.as_bytes())
@@ -332,9 +332,9 @@ impl ReleaseVerification {
     pub fn format_line(&self) -> String {
         format!(
             "format=tofu-db.release-certification.v1 key_id={} manifest_sha256={} binary_sha256={} verdict=verified",
-            hex::encode(&self.key_id),
-            hex::encode(&self.manifest_sha256),
-            hex::encode(&self.binary_sha256),
+            hex::encode(self.key_id),
+            hex::encode(self.manifest_sha256),
+            hex::encode(self.binary_sha256),
         )
     }
 }
@@ -451,7 +451,7 @@ mod tests {
             let manifest = format!(
                 "# tofu-db 0.2.0 release checksums\n{}  tofu-db-0.2.0.tar.gz\n{}  tofu-db-0.2.0/tofu-db (stripped, packaged)\n",
                 "aa".repeat(32),
-                hex::encode(&digest),
+                hex::encode(digest),
             );
             fs::write(&manifest_path, &manifest).unwrap();
             let signature = key.sign(manifest.as_bytes());
@@ -520,8 +520,8 @@ mod tests {
         let two = ReleaseKeyPair::generate();
         let document = serde_json::json!({
             "format": "tofu-db.release-signing-secret.v1",
-            "public": hex::encode(&two.verifying_key_bytes()),
-            "secret": hex::encode(&one.signing.to_bytes()),
+            "public": hex::encode(two.verifying_key_bytes()),
+            "secret": hex::encode(one.signing.to_bytes()),
         });
         let path = root.join("secret.json");
         fs::write(&path, serde_json::to_string(&document).unwrap()).unwrap();

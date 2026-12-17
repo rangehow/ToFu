@@ -1,0 +1,50 @@
+name: Android test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android-apk.yml'
+  pull_request:
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Test and build the isolated debug application
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+      - name: Check APK signature and debug application ID
+        run: |
+          set -euo pipefail
+          tools="$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          cd app/build/outputs/apk/debug
+          "$tools/apksigner" verify app-debug.apk
+          "$tools/aapt" dump badging app-debug.apk > badging.txt
+          grep -F "package: name='com.tofu.client.debug'" badging.txt
+          grep -Fx 'application-debuggable' badging.txt
+          sha256sum app-debug.apk > app-debug.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tofu-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk*
+          if-no-files-found: error

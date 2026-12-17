@@ -33768,8 +33768,9 @@ paths:
         required: false
         schema:
           type: string
-          enum: [windows, macos, linux]
-        description: Select a target desktop OS independently of the browser and its architecture.
+          enum: [windows, macos, linux, all]
+        description: Select a target desktop OS independently of the browser. Use all for one
+          catalog of available platforms and architectures, ignoring arch.
       - name: arch
         in: query
         required: false

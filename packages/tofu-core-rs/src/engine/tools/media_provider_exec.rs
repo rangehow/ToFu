@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -49,6 +50,8 @@ const TASK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const VIDEO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const AUDIO_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
+// mirrors packages/tofu-front-rs/host/src/routes/media_generations.rs:92
+const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -65,11 +68,100 @@ fn data_dir_from_config_dir(config_dir: &Path) -> PathBuf {
     }
 }
 
+pub(super) fn ensure_regular_file_nofollow(
+    path: &Path,
+    label: &str,
+) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{label} not found: {}", path.display())
+        } else {
+            format!("failed to read {label} '{}': {e}", path.display())
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(meta)
+}
+
+pub(super) fn open_regular_file_nofollow(
+    path: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    ensure_regular_file_nofollow(path, label)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return format!("{label} must not be a symlink: {}", path.display());
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{label} not found: {}", path.display())
+        } else {
+            format!("failed to read {label} '{}': {e}", path.display())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect {label} '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok((file, meta))
+}
+
 fn file_to_data_uri(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path)
+    file_to_data_uri_with_limit(path, MAX_MEDIA_ASSET_BYTES)
+}
+
+fn file_to_data_uri_with_limit(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let (file, meta) = open_regular_file_nofollow(path, "media input")?;
+    let limit = max_bytes as u64;
+    if meta.len() > limit {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes (got {} bytes)",
+            path.display(),
+            max_bytes,
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read media input '{}': {e}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
     let (mime, _) = sniff_media_mime_ext(&bytes, MediaModality::Image, None);
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+fn resolve_media_input_uri(raw: &str) -> Result<String, String> {
+    if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") {
+        Ok(raw.to_owned())
+    } else {
+        file_to_data_uri(Path::new(raw))
+    }
 }
 
 fn cfg_for_media(base: &WebToolConfig, timeout_s: u64, max_bytes: usize) -> WebToolConfig {
@@ -573,11 +665,7 @@ fn generate_single_modality_sync(
     if let Some(refs) = args.get("reference_images").and_then(Value::as_array) {
         for r in refs {
             if let Some(raw) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if raw.starts_with("data:") || raw.starts_with("http") {
-                    ref_uris.push(raw.to_owned());
-                } else {
-                    ref_uris.push(file_to_data_uri(Path::new(raw))?);
-                }
+                ref_uris.push(resolve_media_input_uri(raw)?);
             }
         }
     }
@@ -587,8 +675,7 @@ fn generate_single_modality_sync(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) if raw.starts_with("data:") || raw.starts_with("http") => Some(raw.to_owned()),
-        Some(raw) => Some(file_to_data_uri(Path::new(raw))?),
+        Some(raw) => Some(resolve_media_input_uri(raw)?),
         None => None,
     };
     let last_frame_uri = match args
@@ -597,8 +684,7 @@ fn generate_single_modality_sync(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) if raw.starts_with("data:") || raw.starts_with("http") => Some(raw.to_owned()),
-        Some(raw) => Some(file_to_data_uri(Path::new(raw))?),
+        Some(raw) => Some(resolve_media_input_uri(raw)?),
         None => None,
     };
 
@@ -1126,6 +1212,67 @@ mod tests {
         assert_eq!(
             data_dir_from_config_dir(Path::new("/tmp/tofu_data")),
             PathBuf::from("/tmp/tofu_data")
+        );
+    }
+
+    #[test]
+    fn resolve_media_input_uri_treats_http_prefix_without_scheme_as_local_path() {
+        assert_eq!(
+            resolve_media_input_uri("http://example.com/a.png").unwrap(),
+            "http://example.com/a.png"
+        );
+        assert_eq!(
+            resolve_media_input_uri("https://example.com/a.png").unwrap(),
+            "https://example.com/a.png"
+        );
+        assert_eq!(
+            resolve_media_input_uri("data:image/png;base64,AA==").unwrap(),
+            "data:image/png;base64,AA=="
+        );
+        assert!(
+            resolve_media_input_uri("httpfoo.png").is_err(),
+            "httpfoo.png must be resolved as a local path, not treated as an HTTP URL"
+        );
+        assert!(
+            resolve_media_input_uri("httpsbar.png").is_err(),
+            "httpsbar.png must be resolved as a local path, not treated as an HTTPS URL"
+        );
+    }
+
+    #[test]
+    fn file_to_data_uri_rejects_symlink_directory_and_oversized_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let regular = tmp.path().join("ok.png");
+        std::fs::write(&regular, b"\x89PNG\r\n\x1a\n12345678").unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+
+        assert!(file_to_data_uri(&regular).unwrap().starts_with("data:"));
+        assert!(file_to_data_uri(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.png");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            let err = file_to_data_uri(&link).expect_err("symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+
+        let err =
+            file_to_data_uri_with_limit(&regular, 8).expect_err("oversized file must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+
+        let sparse = tmp.path().join("sparse.png");
+        let sparse_file = std::fs::File::create(&sparse).unwrap();
+        sparse_file
+            .set_len((MAX_MEDIA_ASSET_BYTES + 1) as u64)
+            .unwrap();
+        drop(sparse_file);
+        let sparse_err = file_to_data_uri(&sparse)
+            .expect_err("file above MAX_MEDIA_ASSET_BYTES must be rejected");
+        assert!(
+            sparse_err.contains("exceeds"),
+            "unexpected sparse error: {sparse_err}"
         );
     }
 }

@@ -426,7 +426,11 @@ fn diagnostics_from_lines<'a>(lines: impl Iterator<Item = &'a str>, max_bytes: u
             return true;
         }
         if last_written != 0 && number > last_written + 1 {
-            out.push_str("  ...\n");
+            let gap = "  ...\n";
+            if max_bytes.saturating_sub(out.len()) <= gap.len() {
+                return false;
+            }
+            out.push_str(gap);
         }
         last_written = number;
         let formatted = format!("L{number}: {}\n", utf8_prefix_by_bytes(line, 240));
@@ -734,6 +738,23 @@ mod tests {
         let expected = format!("L1: {header}\nL2: Trace");
         assert_eq!(diagnostics_from_lines(lines, expected.len()), expected);
         assert_eq!(visited, 2);
+    }
+
+    #[test]
+    fn diagnostics_count_gap_markers_against_the_byte_budget() {
+        let log = "error\n二\nthree\nfour\nskipped\ncontext\nfatal";
+        let first = "L1: error\nL2: 二\nL3: three\nL4: four\n";
+        let complete = format!("{first}  ...\nL6: context\nL7: fatal");
+        for budget in 0..=complete.len() {
+            let window = extract_error_diagnostics_window(log, budget);
+            assert!(window.len() <= budget, "{budget} bytes: {window:?}");
+            assert!(complete.starts_with(&window));
+            assert!(!window.ends_with("..."));
+        }
+        assert_eq!(
+            extract_error_diagnostics_window(log, complete.len()),
+            complete
+        );
     }
 
     #[test]

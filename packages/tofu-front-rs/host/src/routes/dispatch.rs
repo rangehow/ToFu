@@ -306,34 +306,8 @@ pub(crate) async fn handle(
             request_id,
         )),
         "/api/v4/dispatch/model-health" => {
-            let now_ms = (now_seconds() * 1000.0) as i64;
-            let owner_u64 = u64::try_from(owner_user_id).unwrap_or(0);
-            let ledger_key =
-                tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(owner_u64);
-            let ledger = routes
-                .query(
-                    "record.get",
-                    Map::from_iter([
-                        (
-                            "namespace".to_owned(),
-                            Value::String(
-                                tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned(),
-                            ),
-                        ),
-                        ("key".to_owned(), Value::String(ledger_key)),
-                        ("user_id".to_owned(), Value::from(owner_user_id)),
-                    ]),
-                )
-                .await
-                .ok()
-                .filter(|row| !row.is_null())
-                .and_then(|row| {
-                    serde_json::from_value::<tofu_resource_fabric::supply::SupplyHealthLedger>(
-                        row["value"].clone(),
-                    )
-                    .ok()
-                })
-                .unwrap_or_default();
+            let now_ms = super::now_millis();
+            let ledger = super::load_owner_supply_health(routes, owner_user_id).await;
             let mut providers = Map::new();
             for (supply_id, rec) in &ledger.entries {
                 let provider_key = if let Some(rest) = supply_id.strip_prefix("cred:") {

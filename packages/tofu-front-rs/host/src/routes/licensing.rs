@@ -781,8 +781,13 @@ async fn handle_ledger(
         return v4_unauthorized(method, path, request_id);
     };
     let owner = owner_id.to_string();
+    let tenant = tenant_id_str(principal);
     let store = std::sync::Arc::clone(routes.license_store());
-    let res = crate::spawn_blocking(move || store.ledger_summary(&owner)).await;
+    let res = crate::spawn_blocking(move || {
+        let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
+        store.ledger_summary(&owner, tenant_opt)
+    })
+    .await;
     match res {
         Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
@@ -1827,5 +1832,177 @@ mod tests {
         assert_eq!(read_json(after_rev).await["data"]["status"], "revoked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ledger_and_admin_mint_routes_isolate_tenants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = now_seconds().max(0.0) as u64;
+        let issuer = Arc::new(LicenseStore::new(dir.path(), vec![]));
+        let key = issuer.init_issuer_key(false, now).expect("init issuer");
+        let issuer_routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir.path())
+            .with_license_store(issuer);
+        let store = Arc::new(LicenseStore::new(dir.path(), vec![key.public_key_b64]));
+        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir.path())
+            .with_license_store(store);
+
+        let personal = owner_ctx(1);
+        let mut tenant_a = owner_ctx(1);
+        tenant_a.tenant_id = Some("tenant-a".to_owned());
+        let mut tenant_b = owner_ctx(1);
+        tenant_b.tenant_id = Some("tenant-b".to_owned());
+
+        let export_resp = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/export-gate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "kind": "paper_pdf",
+                        "title": "Tenant A Only"
+                    }))
+                    .expect("json"),
+                ),
+                Some(&tenant_a),
+                "req-export-a",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(export_resp.status(), StatusCode::OK);
+
+        let ledger_a = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/ledger",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&tenant_a),
+                "req-ledger-a",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(read_json(ledger_a).await["data"]["total_exports"], 1);
+
+        let ledger_b = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/ledger",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&tenant_b),
+                "req-ledger-b",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(read_json(ledger_b).await["data"]["total_exports"], 0);
+
+        let ledger_p = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/licensing/ledger",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&personal),
+                "req-ledger-p",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(read_json(ledger_p).await["data"]["total_exports"], 0);
+
+        let mint_resp = issuer_routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/mint",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "tier": "pro",
+                        "owner_prefix": "1",
+                        "tenant_id": "tenant-a",
+                        "days": 30
+                    }))
+                    .expect("json"),
+                ),
+                Some(&personal),
+                "req-mint-tenant-a",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(mint_resp.status(), StatusCode::OK);
+        let mint_json = read_json(mint_resp).await;
+        assert_eq!(mint_json["data"]["minted"][0]["tenant_id"], "tenant-a");
+        let token = mint_json["data"]["minted"][0]["token"]
+            .as_str()
+            .expect("token");
+
+        let act_a = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/activate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&json!({"token": token})).expect("json")),
+                Some(&tenant_a),
+                "req-act-a",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(act_a.status(), StatusCode::OK);
+
+        let act_b = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/activate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&json!({"token": token})).expect("json")),
+                Some(&tenant_b),
+                "req-act-b",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(act_b.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let act_p = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/activate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&json!({"token": token})).expect("json")),
+                Some(&personal),
+                "req-act-p",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(act_p.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let bad_mint = issuer_routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/mint",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "tier": "pro",
+                        "tenant_id": "bad\ntenant"
+                    }))
+                    .expect("json"),
+                ),
+                Some(&personal),
+                "req-mint-bad",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(bad_mint.status(), StatusCode::BAD_REQUEST);
     }
 }

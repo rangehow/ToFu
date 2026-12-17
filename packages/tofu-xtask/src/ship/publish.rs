@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -648,6 +650,338 @@ pub(super) fn prune_stale_frontend_assets(root: &Path) -> FrontendAssetPruneRepo
     report
 }
 
+pub(super) const FRONTEND_REL_PATH: &str = "static/vite";
+pub(super) const PREV_FRONTEND_SNAPSHOT_NAME: &str = "prev-frontend";
+pub(super) const RELEASE_FRONTEND_DIR_NAME: &str = "frontend";
+
+pub(super) fn frontend_snapshot_path(scratch: &Path) -> PathBuf {
+    scratch.join(PREV_FRONTEND_SNAPSHOT_NAME)
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(path)
+                    .map_err(|e| format!("remove dir {}: {e}", path.display()))?;
+            } else {
+                fs::remove_file(path)
+                    .map_err(|e| format!("remove file {}: {e}", path.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("stat {}: {err}", path.display())),
+    }
+}
+
+fn is_too_many_links(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(31) // EMLINK
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn copy_tree_recursive<F>(
+    src: &Path,
+    dst: &Path,
+    link_file: &mut F,
+    try_hardlink: &mut bool,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let src_meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(format!("refusing to copy symlink {}", src.display()));
+    }
+    if !src_meta.is_dir() {
+        return Err(format!("expected directory at {}", src.display()));
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("read entry in {}: {e}", src.display()))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!("refusing to copy symlink {}", src_path.display()));
+        }
+        if ft.is_dir() {
+            copy_tree_recursive(&src_path, &dst_path, link_file, try_hardlink)?;
+        } else if ft.is_file() {
+            if *try_hardlink {
+                match link_file(&src_path, &dst_path) {
+                    Ok(()) => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported
+                        ) =>
+                    {
+                        *try_hardlink = false;
+                    }
+                    Err(err) if is_too_many_links(&err) => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "hardlink {} -> {}: {err}",
+                            src_path.display(),
+                            dst_path.display()
+                        ));
+                    }
+                }
+            }
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!("copy {} -> {}: {e}", src_path.display(), dst_path.display())
+            })?;
+        } else {
+            return Err(format!(
+                "refusing to copy non-regular file {}",
+                src_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively copy `src` into `dst` using `link_file` first, falling back to
+/// `fs::copy` on cross-device (`EXDEV`), unsupported, or per-file `EMLINK`
+/// failures. Symlinks and non-regular entries are refused fail-closed.
+pub(super) fn copy_tree_hardlink_or_copy_with<F>(
+    src: &Path,
+    dst: &Path,
+    mut link_file: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let mut try_hardlink = true;
+    copy_tree_recursive(src, dst, &mut link_file, &mut try_hardlink)
+}
+
+pub(super) fn copy_tree_hardlink_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_tree_hardlink_or_copy_with(src, dst, |from, to| fs::hard_link(from, to))
+}
+
+fn format_sibling_name(name: &OsStr, suffix: &str, pid: u32) -> OsString {
+    let mut out = OsString::from(".");
+    out.push(name);
+    out.push(format!("-{suffix}-{pid}"));
+    out
+}
+
+/// Atomically replace `dst` with a hardlink-or-copy staging copy of `src` via
+/// sibling rename swap (`.<name>-restore-<pid>` / `.<name>-old-<pid>`). Rolls
+/// back the swap if installing staging into `dst` fails and cleans up temp
+/// directories so no stray entries remain under `dst`'s parent.
+pub(super) fn replace_dir_atomically_with_rename<F>(
+    src: &Path,
+    dst: &Path,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let src_meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(format!("refusing to copy symlink {}", src.display()));
+    }
+    if !src_meta.is_dir() {
+        return Err(format!("expected directory at {}", src.display()));
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("target {} has no parent directory", dst.display()))?;
+    let name = dst
+        .file_name()
+        .ok_or_else(|| format!("target {} has no file name", dst.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+
+    let pid = std::process::id();
+    let staging = parent.join(format_sibling_name(name, "restore", pid));
+    let backup = parent.join(format_sibling_name(name, "old", pid));
+    remove_path_if_exists(&staging)?;
+    remove_path_if_exists(&backup)?;
+
+    if let Err(err) = copy_tree_hardlink_or_copy(src, &staging) {
+        let _ = remove_path_if_exists(&staging);
+        return Err(err);
+    }
+
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let _ = remove_path_if_exists(&staging);
+                return Err(format!("refusing to replace symlink {}", dst.display()));
+            }
+            if !meta.is_dir() {
+                let _ = remove_path_if_exists(&staging);
+                return Err(format!(
+                    "refusing to replace non-directory {}",
+                    dst.display()
+                ));
+            }
+            if let Err(err) = rename_fn(dst, &backup) {
+                let _ = remove_path_if_exists(&staging);
+                return Err(format!(
+                    "move existing {} -> {}: {err}",
+                    dst.display(),
+                    backup.display()
+                ));
+            }
+            if let Err(err) = rename_fn(&staging, dst) {
+                let rollback_note = match rename_fn(&backup, dst) {
+                    Ok(()) => String::new(),
+                    Err(rb) => format!(
+                        " (rollback {} -> {} also failed: {rb})",
+                        backup.display(),
+                        dst.display()
+                    ),
+                };
+                let _ = remove_path_if_exists(&staging);
+                return Err(format!(
+                    "install {} -> {}: {err}{rollback_note}",
+                    staging.display(),
+                    dst.display()
+                ));
+            }
+            if let Err(err) = fs::remove_dir_all(&backup) {
+                eprintln!(
+                    "[ship] warning: failed to remove swapped backup {}: {err}",
+                    backup.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Err(rename_err) = rename_fn(&staging, dst) {
+                let _ = remove_path_if_exists(&staging);
+                return Err(format!(
+                    "install {} -> {}: {rename_err}",
+                    staging.display(),
+                    dst.display()
+                ));
+            }
+        }
+        Err(err) => {
+            let _ = remove_path_if_exists(&staging);
+            return Err(format!("stat {}: {err}", dst.display()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn replace_dir_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    replace_dir_atomically_with_rename(src, dst, |from, to| fs::rename(from, to))
+}
+
+/// Snapshot `root/static/vite` into `scratch/prev-frontend` before a frontend
+/// build overwrites it. Returns `Ok(None)` when `static/vite` is absent.
+pub(super) fn snapshot_frontend_bundle(
+    root: &Path,
+    scratch: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let vite_dir = root.join(FRONTEND_REL_PATH);
+    match fs::symlink_metadata(&vite_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to snapshot symlink {}",
+                    vite_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "expected directory at {} before snapshotting",
+                    vite_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("stat {}: {err}", vite_dir.display())),
+    }
+    let snapshot = frontend_snapshot_path(scratch);
+    remove_path_if_exists(&snapshot)?;
+    if let Err(err) = copy_tree_hardlink_or_copy(&vite_dir, &snapshot) {
+        let _ = remove_path_if_exists(&snapshot);
+        return Err(err);
+    }
+    Ok(Some(snapshot))
+}
+
+pub(super) fn restore_frontend_snapshot(root: &Path, snapshot: &Path) -> Result<(), String> {
+    replace_dir_atomically(snapshot, &root.join(FRONTEND_REL_PATH))
+}
+
+/// Archive a hardlinked copy of `root/static/vite` into
+/// `release_dir/frontend` so later rollbacks can restore the exact bundle
+/// attested by that slot even across crashes or non-frontend deploys.
+pub(super) fn archive_release_frontend(root: &Path, release_dir: &Path) -> Result<(), String> {
+    replace_dir_atomically(
+        &root.join(FRONTEND_REL_PATH),
+        &release_dir.join(RELEASE_FRONTEND_DIR_NAME),
+    )
+}
+
+/// Restores `root/static/vite` from `scratch/prev-frontend` on drop unless
+/// explicitly disarmed after the caller succeeds. Removes the snapshot after a
+/// successful restore.
+pub(super) struct FrontendSnapshotGuard {
+    root: PathBuf,
+    snapshot_dir: Option<PathBuf>,
+}
+
+impl FrontendSnapshotGuard {
+    pub(super) fn capture(root: &Path, scratch: &Path) -> Result<Self, String> {
+        let snapshot_dir = snapshot_frontend_bundle(root, scratch)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            snapshot_dir,
+        })
+    }
+
+    /// Disarm without deleting `scratch/prev-frontend` so a downstream
+    /// post-restart rollback can still fall back to it for pre-fix slots.
+    pub(super) fn disarm(&mut self) {
+        self.snapshot_dir = None;
+    }
+
+    /// Disarm and delete `scratch/prev-frontend` once the frontend refresh has
+    /// been committed and no fallback is needed.
+    pub(super) fn commit_and_cleanup(&mut self) {
+        if let Some(dir) = self.snapshot_dir.take() {
+            let _ = remove_path_if_exists(&dir);
+        }
+    }
+}
+
+impl Drop for FrontendSnapshotGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.snapshot_dir.take() {
+            match restore_frontend_snapshot(&self.root, &dir) {
+                Ok(()) => {
+                    let _ = remove_path_if_exists(&dir);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[ship] error: failed to restore {} from {}: {err}",
+                        self.root.join(FRONTEND_REL_PATH).display(),
+                        dir.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct ActivatedRelease {
     pub(super) release_dir: PathBuf,
     pub(super) release_dir_s: String,
@@ -661,6 +995,56 @@ pub(super) struct ActivatedRelease {
     pub(super) fe_build_ms: u64,
 }
 
+type FrontendBuildFn = Box<dyn FnOnce(&Path, &Path, bool) -> Result<u64, String> + Send>;
+type RustBuildFn = Box<dyn FnOnce(&Path, &[String], &Path) -> Result<u64, String>>;
+type ReadHeadFn = Box<dyn FnOnce(&Path) -> Result<String, String>>;
+type MeasureFrontendFn = Box<dyn FnOnce(&Path) -> Result<Value, String>>;
+type VerifyBytesFn =
+    Box<dyn FnOnce(&Path, &Path, &str, &Value, &Path) -> Result<ByteBindingProof, String>>;
+type PollDigestFn = Box<dyn FnOnce(&str, &str, Option<&str>) -> Result<(u32, String), String>>;
+
+pub(super) struct PublishHooks {
+    pub(super) build_frontend: FrontendBuildFn,
+    pub(super) build_rust: RustBuildFn,
+    pub(super) read_head: ReadHeadFn,
+    pub(super) measure_frontend: MeasureFrontendFn,
+    pub(super) verify_bytes: VerifyBytesFn,
+    pub(super) poll_digest: PollDigestFn,
+}
+
+impl Default for PublishHooks {
+    fn default() -> Self {
+        Self {
+            build_frontend: Box::new(build_frontend_bundle),
+            build_rust: Box::new(run_cargo_build),
+            read_head: Box::new(git_head),
+            measure_frontend: Box::new(measure_frontend_bundle),
+            verify_bytes: Box::new(verify_release_bytes),
+            poll_digest: Box::new(poll_live_digest),
+        }
+    }
+}
+
+fn run_cargo_build(root: &Path, cargo_args: &[String], scratch: &Path) -> Result<u64, String> {
+    let rs_start = Instant::now();
+    let rs_out = Command::new("cargo")
+        .args(cargo_args)
+        .current_dir(root)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("TMPDIR", scratch)
+        .output()
+        .map_err(|e| format!("spawn cargo build: {e}"))?;
+    let elapsed_ms = rs_start.elapsed().as_millis() as u64;
+    if !rs_out.status.success() {
+        return Err(format!(
+            "cargo build failed:\n{}",
+            tail_lines(&String::from_utf8_lossy(&rs_out.stderr), 30)
+        ));
+    }
+    Ok(elapsed_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_and_activate_release(
     root: &Path,
     plan: &ShipPlan,
@@ -674,8 +1058,56 @@ pub(super) fn build_and_activate_release(
     manager_script: &Path,
     json_output: bool,
 ) -> Result<ActivatedRelease, String> {
+    build_and_activate_release_with(
+        root,
+        plan,
+        head_at_start,
+        server_url,
+        supervisor_url,
+        scratch,
+        receipt_script,
+        release_script,
+        restart_script,
+        manager_script,
+        json_output,
+        PublishHooks::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_and_activate_release_with(
+    root: &Path,
+    plan: &ShipPlan,
+    head_at_start: &str,
+    server_url: &str,
+    supervisor_url: &str,
+    scratch: &Path,
+    receipt_script: &Path,
+    release_script: &Path,
+    restart_script: &Path,
+    manager_script: &Path,
+    json_output: bool,
+    hooks: PublishHooks,
+) -> Result<ActivatedRelease, String> {
+    let PublishHooks {
+        build_frontend,
+        build_rust,
+        read_head,
+        measure_frontend,
+        verify_bytes,
+        poll_digest,
+    } = hooks;
     let mut rust_build_ms = 0u64;
     let mut fe_build_ms = 0u64;
+
+    // Snapshot `static/vite` before invoking the frontend build so any failure
+    // (cargo build, HEAD drift, byte-binding verification, release publish, or
+    // restart) restores the previous bundle atomically and cleans up the copy.
+    let mut fe_snapshot = if plan.build.frontend {
+        Some(FrontendSnapshotGuard::capture(root, scratch)?)
+    } else {
+        None
+    };
 
     // ── Incremental or Full Rust (+ optional Frontend) Ship ─────────────────
     let cargo_args = plan.build.cargo_build_args();
@@ -688,54 +1120,28 @@ pub(super) fn build_and_activate_release(
         }
         let root_fe = root.to_path_buf();
         let scratch_fe = scratch.to_path_buf();
-        let fe_handle =
-            thread::spawn(move || build_frontend_bundle(&root_fe, &scratch_fe, json_output));
-        let rs_start = Instant::now();
-        let rs_out = Command::new("cargo")
-            .args(&cargo_args)
-            .current_dir(root)
-            .env("CARGO_INCREMENTAL", "0")
-            .env("TMPDIR", scratch)
-            .output()
-            .map_err(|e| format!("spawn cargo build: {e}"))?;
-        rust_build_ms = rs_start.elapsed().as_millis() as u64;
+        let fe_handle = thread::spawn(move || build_frontend(&root_fe, &scratch_fe, json_output));
+        let rs_res = build_rust(root, &cargo_args, scratch);
+        // Always join the frontend thread before propagating a Rust build error
+        // so `fe_snapshot`'s restore cannot race a still-running Vite build.
         let fe_res = fe_handle
             .join()
             .map_err(|_| "frontend build thread panicked".to_owned())?;
-        if !rs_out.status.success() {
-            return Err(format!(
-                "cargo build failed:\n{}",
-                tail_lines(&String::from_utf8_lossy(&rs_out.stderr), 30)
-            ));
-        }
+        rust_build_ms = rs_res?;
         fe_build_ms = fe_res?;
     } else {
         if plan.build.frontend {
-            fe_build_ms = build_frontend_bundle(root, scratch, json_output)?;
+            fe_build_ms = build_frontend(root, scratch, json_output)?;
         }
         if plan.build.any_rust() {
             if !json_output {
                 eprintln!("[ship] cargo {}", cargo_args.join(" "));
             }
-            let rs_start = Instant::now();
-            let rs_out = Command::new("cargo")
-                .args(&cargo_args)
-                .current_dir(root)
-                .env("CARGO_INCREMENTAL", "0")
-                .env("TMPDIR", scratch)
-                .output()
-                .map_err(|e| format!("spawn cargo build: {e}"))?;
-            rust_build_ms = rs_start.elapsed().as_millis() as u64;
-            if !rs_out.status.success() {
-                return Err(format!(
-                    "cargo build failed:\n{}",
-                    tail_lines(&String::from_utf8_lossy(&rs_out.stderr), 30)
-                ));
-            }
+            rust_build_ms = build_rust(root, &cargo_args, scratch)?;
         }
     }
 
-    let head_at_finish = git_head(root)?;
+    let head_at_finish = read_head(root)?;
     if head_at_finish != head_at_start {
         return Err(format!(
             "HEAD moved during build ({} -> {}); re-run `make ship` so published bytes match one clean tree",
@@ -744,7 +1150,7 @@ pub(super) fn build_and_activate_release(
         ));
     }
 
-    let frontend_info = measure_frontend_bundle(root)?;
+    let frontend_info = measure_frontend(root)?;
     let expected_manifest_sha = frontend_info
         .get("manifestSha256")
         .and_then(Value::as_str)
@@ -875,7 +1281,7 @@ pub(super) fn build_and_activate_release(
             short_hash(head_at_start)
         );
     }
-    let binding = verify_release_bytes(root, &verify_script, head_at_start, &verify_plan, scratch)?;
+    let binding = verify_bytes(root, &verify_script, head_at_start, &verify_plan, scratch)?;
     let file_artifacts: Vec<(&str, &Path, &str, u64)> = role_paths
         .iter()
         .zip(digests.iter())
@@ -915,6 +1321,7 @@ pub(super) fn build_and_activate_release(
 
     let release_dir = fs::canonicalize(root.join("data/releases/current"))
         .map_err(|e| format!("resolve published release slot: {e}"))?;
+    archive_release_frontend(root, &release_dir)?;
     let release_dir_s = release_dir.to_string_lossy().into_owned();
     let prov_str = provenance_json.to_string();
     run_script_checked(
@@ -1085,7 +1492,7 @@ pub(super) fn build_and_activate_release(
     }
 
     // Wait for live digest proof (and a fresh bootId whenever a restart was requested).
-    let (live_pid, live_boot_id) = poll_live_digest(
+    let (live_pid, live_boot_id) = poll_digest(
         server_url,
         &expected_server_sha,
         if already_serving {
@@ -1112,6 +1519,9 @@ pub(super) fn build_and_activate_release(
     let tofu_db_sha = project_status(root, supervisor_url)
         .and_then(|status| running_storage_sha(&status, live_pid, &expected_server_sha))
         .unwrap_or_default();
+    if let Some(guard) = fe_snapshot.as_mut() {
+        guard.disarm();
+    }
     Ok(ActivatedRelease {
         release_dir,
         release_dir_s,

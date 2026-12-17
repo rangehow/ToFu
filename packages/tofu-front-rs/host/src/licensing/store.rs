@@ -187,10 +187,12 @@ impl LicenseStore {
     pub(crate) fn read_cached_ledger(
         &self,
         owner: &str,
+        tenant_id: Option<&str>,
         stamp: FileStamp,
     ) -> Option<DeliverableLedgerSummary> {
+        let key = Self::owner_cache_key(owner, normalize_tenant(tenant_id));
         let guard = self.ledger_cache.read().ok()?;
-        let entry = guard.get(owner)?;
+        let entry = guard.get(&key)?;
         if entry.stamp == stamp {
             let mut summary = entry.summary.clone();
             summary.cache_hit = true;
@@ -202,11 +204,13 @@ impl LicenseStore {
     pub(crate) fn write_cached_ledger(
         &self,
         owner: &str,
+        tenant_id: Option<&str>,
         stamp: FileStamp,
         summary: DeliverableLedgerSummary,
     ) {
+        let key = Self::owner_cache_key(owner, normalize_tenant(tenant_id));
         if let Ok(mut guard) = self.ledger_cache.write() {
-            guard.insert(owner.to_owned(), CachedLedger { stamp, summary });
+            guard.insert(key, CachedLedger { stamp, summary });
         }
     }
 
@@ -244,7 +248,27 @@ impl LicenseStore {
         }
     }
 
-    fn owner_cache_key(owner_user_id: &str, normalized_tenant: Option<&str>) -> String {
+    pub(super) fn scoped_owner_file(
+        &self,
+        bucket: &str,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+        ext: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let trimmed = validate_owner_id(owner_user_id)?;
+        let file_name = format!("{trimmed}.{ext}");
+        match normalize_tenant(tenant_id) {
+            Some(tenant) => Ok(self
+                .root_dir
+                .join("tenants")
+                .join(tofu_bytes_util::sha256_hex_str(tenant))
+                .join(bucket)
+                .join(file_name)),
+            None => Ok(self.root_dir.join(bucket).join(file_name)),
+        }
+    }
+
+    pub(super) fn owner_cache_key(owner_user_id: &str, normalized_tenant: Option<&str>) -> String {
         format!("{owner_user_id}::{}", normalized_tenant.unwrap_or(""))
     }
 
@@ -826,6 +850,7 @@ mod tests {
                     payment_source: Default::default(),
                     tier: CommercialTier::Pro,
                     owner_prefix: "test_pro".to_owned(),
+                    tenant_id: None,
                     display_name: None,
                     billing_email: None,
                     seats: Some(1),

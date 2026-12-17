@@ -96,6 +96,7 @@ fn verified_request(reply: &Value, sku: &str, number: &str) -> Result<AdminMintR
     Ok(AdminMintRequest {
         tier: CommercialTier::Pro,
         owner_prefix: "pro_earlybird".to_owned(),
+        tenant_id: None,
         display_name: None,
         billing_email: None,
         seats: Some(1),

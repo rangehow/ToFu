@@ -86,11 +86,20 @@ pub(super) async fn handle(
                 let config = routes.config_dir();
                 let execution = routes.task_execution().cloned();
                 let desktop = routes.desktop_commands.clone();
+                let route_health = Arc::clone(&routes.route_health);
                 crate::spawn_task(async move {
                     // Join separately so a worker panic also releases this flight.
                     let worker_key = key.clone();
                     let outcome = crate::spawn_task(async move {
-                        run(&store, &config, &worker_key, execution, desktop).await
+                        run(
+                            &store,
+                            &config,
+                            &worker_key,
+                            execution,
+                            desktop,
+                            route_health,
+                        )
+                        .await
                     })
                     .await
                     .unwrap_or(Err(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR)));
@@ -138,6 +147,7 @@ async fn run(
     (owner, tenant, goal_id): &Key,
     execution: Option<SharedTaskExecutionPort>,
     desktop: Arc<DesktopCommands>,
+    route_health: crate::routes::SharedOwnerRouteHealth,
 ) -> Completion {
     let (goal, _) = get_goal_row(store, *owner, goal_id).await?;
     let workers = if let Some(link) = goal.get("link").filter(|link| !link.is_null()) {
@@ -158,8 +168,15 @@ async fn run(
     let messages = messages
         .as_array()
         .ok_or(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let selection =
-        authorized_text_target(store, config, *owner, tenant, execution.is_some()).await?;
+    let selection = authorized_text_target_with_health(
+        store,
+        config,
+        *owner,
+        tenant,
+        execution.is_some(),
+        Some(&route_health),
+    )
+    .await?;
     let content = match selection {
         TextTarget::Regular(target, endpoint, outputs) => {
             execute_regular_text(
@@ -224,12 +241,26 @@ enum TextTarget {
     Codex(codex::Route),
 }
 
+// Retained for `codex_tests.rs`, whose mock `ApiStoragePort` does not serve
+// `record.get` and calls the 5-argument helper directly without `NativeRoutes`.
+#[cfg(test)]
 async fn authorized_text_target(
     store: &RouteStore,
     config: &std::path::Path,
     owner: i64,
     tenant: &str,
     resolver_present: bool,
+) -> Result<TextTarget, Failure> {
+    authorized_text_target_with_health(store, config, owner, tenant, resolver_present, None).await
+}
+
+async fn authorized_text_target_with_health(
+    store: &RouteStore,
+    config: &std::path::Path,
+    owner: i64,
+    tenant: &str,
+    resolver_present: bool,
+    route_health: Option<&crate::routes::SharedOwnerRouteHealth>,
 ) -> Result<TextTarget, Failure> {
     use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
     use tofu_model_routing::native_route::{
@@ -251,6 +282,7 @@ async fn authorized_text_target(
         .ok_or_else(|| unavailable.clone())?;
     let authority = CompiledAuthority::from_normalized(row["document"].take())
         .map_err(|_| unavailable.clone())?;
+    let now = now_seconds();
     let options = CompileOptions {
         required_capabilities: vec!["text".into()],
         required_protocols: ["openai", "anthropic", "local", "openai_responses"]
@@ -259,7 +291,8 @@ async fn authorized_text_target(
             .collect(),
         required_context: 1,
         price_currency: "USD".into(),
-        now: now_seconds(),
+        now,
+        health_now: Some(now),
         ..CompileOptions::default()
     };
     let supported = capability_routes_for_authority(
@@ -271,6 +304,13 @@ async fn authorized_text_target(
     .map_err(|_| unavailable.clone())?;
     let mut stopped = false;
     let snapshot = read_key_health(config).await?;
+    let mut health = if supported.is_empty() {
+        crate::routes::new_route_health_table()
+    } else if let Some(shared) = route_health {
+        crate::routes::route_health_for_owner_from_store(store, shared, owner, tenant).await
+    } else {
+        crate::routes::new_route_health_table()
+    };
     for choice in supported {
         let Some(provider_id) = choice["provider_id"].as_str() else {
             continue;
@@ -286,7 +326,7 @@ async fn authorized_text_target(
             }),
             preferred_provider_id: provider_id.into(),
         };
-        let compiled = compile_candidates(&authority, &selection, &options, None)
+        let compiled = compile_candidates(&authority, &selection, &options, Some(&mut health))
             .map_err(|_| unavailable.clone())?;
         for candidate in compiled.candidates {
             let candidate = candidate.to_json();
@@ -525,12 +565,13 @@ pub(crate) async fn resolve_authorized_text_target(
     tenant: &str,
 ) -> Result<AuthorizedTextTarget, StatusCode> {
     let config = routes.config_dir();
-    let target = authorized_text_target(
+    let target = authorized_text_target_with_health(
         routes.route_store(),
         &config,
         owner,
         tenant,
         routes.task_execution().is_some(),
+        Some(&routes.route_health),
     )
     .await
     .map_err(|failure| match failure {

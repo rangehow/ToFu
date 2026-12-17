@@ -18,6 +18,11 @@ reads `cargo metadata` and rejects normal-dependency cycles, a normal
 leaf layers. CI runs the unified workspace in parallel buckets; the split is
 the workflow, not a second crate list.
 
+Test executables launched outside Cargo can inherit the runner's package name
+or no name at all. The parallel runner joins artifact IDs to the existing Cargo
+metadata and sets `CARGO_PKG_NAME` alongside `CARGO_MANIFEST_DIR` for each test
+process. Nested directories such as `host` cannot identify the owning crate.
+
 All Rust `Makefile` and CI test suites run via `tofu-xtask test-parallel`,
 which streams library unit tests onto worker threads as soon as Cargo links
 them, streams integration/bin test executables as soon as their owning crate's

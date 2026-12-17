@@ -13,10 +13,14 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+use crate::json_store::read_regular_nofollow_to_string_bounded;
 
 use super::proxy_control;
 
@@ -488,15 +492,12 @@ fn extract_discovered_config_paths(discovered: &Value) -> Vec<String> {
     out
 }
 
-fn discover_endpoints_from_proc_configs() -> Vec<ControllerEndpoint> {
-    let Ok(Some(discovered)) =
-        proxy_control::dispatch("http_transport.discover_mihomo_configs", &json!({}))
-    else {
-        return Vec::new();
-    };
+fn endpoints_from_discovered_configs(discovered: &Value) -> Vec<ControllerEndpoint> {
     let mut out = Vec::new();
-    for config_path in extract_discovered_config_paths(&discovered) {
-        if let Ok(yaml) = std::fs::read_to_string(&config_path) {
+    for config_path in extract_discovered_config_paths(discovered) {
+        if let Ok(yaml) =
+            read_regular_nofollow_to_string_bounded(Path::new(&config_path), MAX_FRAME_BODY_BYTES)
+        {
             let (ctrl, secret) = parse_controller_from_yaml_text(&yaml);
             if let Some(addr) = ctrl {
                 if let Ok(ep) = ControllerEndpoint::parse_loopback(&addr, secret) {
@@ -506,6 +507,15 @@ fn discover_endpoints_from_proc_configs() -> Vec<ControllerEndpoint> {
         }
     }
     out
+}
+
+fn discover_endpoints_from_proc_configs() -> Vec<ControllerEndpoint> {
+    let Ok(Some(discovered)) =
+        proxy_control::dispatch("http_transport.discover_mihomo_configs", &json!({}))
+    else {
+        return Vec::new();
+    };
+    endpoints_from_discovered_configs(&discovered)
 }
 
 /// Discover a live loopback Mihomo / Clash Verge / sing-box REST controller.
@@ -829,7 +839,9 @@ fn build_egress_listener_url(
     let mut auth = endpoint
         .config_path
         .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| {
+            read_regular_nofollow_to_string_bounded(Path::new(p), MAX_FRAME_BODY_BYTES).ok()
+        })
         .map(|raw| parse_authentication_from_yaml_text(&raw))
         .unwrap_or_default();
     if auth.is_empty() {
@@ -880,8 +892,9 @@ fn build_egress_reload_payload(
     let egress_port = u64::from(endpoint.egress_port);
     let default_url = format!("http://127.0.0.1:{egress_port}");
     if let Some(ref config_path) = endpoint.config_path {
-        let raw_yaml = std::fs::read_to_string(config_path)
-            .map_err(|e| format!("failed reading mihomo config {config_path}: {e}"))?;
+        let raw_yaml =
+            read_regular_nofollow_to_string_bounded(Path::new(config_path), MAX_FRAME_BODY_BYTES)
+                .map_err(|e| format!("failed reading mihomo config {config_path}: {e}"))?;
         let mut auth = parse_authentication_from_yaml_text(&raw_yaml);
         if auth.is_empty() {
             if let Some(arr) = runtime_cfg.get("authentication").and_then(Value::as_array) {
@@ -2445,6 +2458,86 @@ mode: rule
             "https://u:p@[::1:443/bad",
         ] {
             assert_eq!(origin_probe_url(bad), None, "input={bad}");
+        }
+    }
+
+    #[test]
+    fn config_reads_reject_oversized_symlink_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml =
+            "external-controller: 127.0.0.1:19090\nsecret: tok\nauthentication:\n  - \"tofu:pw\"\n";
+        let valid_cfg = dir.path().join("config.yaml");
+        std::fs::write(&valid_cfg, yaml).unwrap();
+
+        let big_cfg = dir.path().join("big.yaml");
+        let mut padded = format!("{yaml}#").into_bytes();
+        padded.resize(MAX_FRAME_BODY_BYTES + 1, b'x');
+        std::fs::write(&big_cfg, &padded).unwrap();
+
+        let discovered_big = json!({ "configs": [big_cfg.to_string_lossy()] });
+        assert!(endpoints_from_discovered_configs(&discovered_big).is_empty());
+
+        let base_ep = ControllerEndpoint::parse_loopback("127.0.0.1:19090", None)
+            .unwrap()
+            .with_egress_port(17899);
+        let big_ep = base_ep
+            .clone()
+            .with_config_path(big_cfg.to_string_lossy().into_owned());
+        assert_eq!(
+            build_egress_listener_url(&big_ep, &json!({}), "Proxy"),
+            "http://127.0.0.1:17899"
+        );
+        assert!(build_egress_reload_payload(&big_ep, &json!({}), "Proxy").is_err());
+
+        // Valid regular file still works across all three paths.
+        let discovered_ok = json!({ "configs": [valid_cfg.to_string_lossy()] });
+        assert_eq!(endpoints_from_discovered_configs(&discovered_ok).len(), 1);
+        let ok_ep = base_ep
+            .clone()
+            .with_config_path(valid_cfg.to_string_lossy().into_owned());
+        assert!(build_egress_listener_url(&ok_ep, &json!({}), "Proxy").contains("tofu:pw@"));
+        assert!(build_egress_reload_payload(&ok_ep, &json!({}), "Proxy").is_ok());
+
+        #[cfg(unix)]
+        {
+            let link_cfg = dir.path().join("link.yaml");
+            std::os::unix::fs::symlink(&valid_cfg, &link_cfg).unwrap();
+            let discovered_link = json!({ "configs": [link_cfg.to_string_lossy()] });
+            assert!(endpoints_from_discovered_configs(&discovered_link).is_empty());
+            let link_ep = base_ep
+                .clone()
+                .with_config_path(link_cfg.to_string_lossy().into_owned());
+            assert_eq!(
+                build_egress_listener_url(&link_ep, &json!({}), "Proxy"),
+                "http://127.0.0.1:17899"
+            );
+            assert!(build_egress_reload_payload(&link_ep, &json!({}), "Proxy").is_err());
+
+            let fifo_cfg = dir.path().join("pipe.yaml");
+            crate::json_store::test_make_fifo(&fifo_cfg);
+            let fifo_str = fifo_cfg.to_string_lossy().into_owned();
+            let discovered_fifo = json!({ "configs": [&fifo_str] });
+            assert!(crate::json_store::test_run_nonblocking(
+                &fifo_cfg,
+                "endpoints_from_discovered_configs",
+                move || endpoints_from_discovered_configs(&discovered_fifo),
+            )
+            .is_empty());
+            let fifo_ep_a = base_ep.clone().with_config_path(fifo_str.clone());
+            assert_eq!(
+                crate::json_store::test_run_nonblocking(
+                    &fifo_cfg,
+                    "build_egress_listener_url",
+                    move || build_egress_listener_url(&fifo_ep_a, &json!({}), "Proxy"),
+                ),
+                "http://127.0.0.1:17899"
+            );
+            let fifo_ep_b = base_ep.with_config_path(fifo_str);
+            assert!(crate::json_store::test_run_nonblocking(
+                &fifo_cfg,
+                "build_egress_reload_payload",
+                move || build_egress_reload_payload(&fifo_ep_b, &json!({}), "Proxy").is_err(),
+            ));
         }
     }
 }

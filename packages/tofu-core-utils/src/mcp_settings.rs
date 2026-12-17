@@ -8,7 +8,9 @@ use serde_json::{json, Map, Value};
 use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::Path;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpSettingsError {
@@ -83,10 +85,19 @@ impl<'a> McpSettingsFile<'a> {
             let file = File::open(path).map_err(io_open_error)?;
             (lock, file)
         };
-        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        let metadata = file.metadata().map_err(|_| McpSettingsError::Unavailable)?;
+        let limit = MAX_FRAME_BODY_BYTES as u64;
+        if !metadata.is_file() || metadata.len() > limit {
             return Err(McpSettingsError::Unavailable);
         }
-        let rows = serde_json::from_reader(file).map_err(|_| McpSettingsError::Unavailable)?;
+        let mut buf = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|_| McpSettingsError::Unavailable)?;
+        if buf.len() > MAX_FRAME_BODY_BYTES {
+            return Err(McpSettingsError::Unavailable);
+        }
+        let rows = serde_json::from_slice(&buf).map_err(|_| McpSettingsError::Unavailable)?;
         Ok(Self {
             path,
             rows,
@@ -340,5 +351,35 @@ mod tests {
         McpSettingsFile::remove_offline(&missing_path, "srv").unwrap();
         McpSettingsFile::remove_offline(&path, "other").unwrap();
         assert_eq!(McpSettingsFile::open(&path).unwrap().server("other"), None);
+    }
+
+    #[test]
+    fn open_rejects_oversized_file_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let mut exact = br#"{"srv":{"enabled":true}}"#.to_vec();
+        exact.resize(MAX_FRAME_BODY_BYTES, b' ');
+        fs::write(&path, &exact).unwrap();
+        assert!(McpSettingsFile::open(&path).is_ok());
+
+        exact.push(b' ');
+        fs::write(&path, &exact).unwrap();
+        assert!(matches!(
+            McpSettingsFile::open(&path),
+            Err(McpSettingsError::Unavailable)
+        ));
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            crate::json_store::test_make_fifo(&path);
+            let path_clone = path.clone();
+            let result = crate::json_store::test_run_nonblocking(
+                &path,
+                "McpSettingsFile::open",
+                move || McpSettingsFile::open(&path_clone).err(),
+            );
+            assert_eq!(result, Some(McpSettingsError::Unavailable));
+        }
     }
 }

@@ -1,13 +1,14 @@
 //! Provider identity validation, registry conflict/version resolution, digests, and catalog building.
 
 use std::collections::HashSet;
-use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
+use crate::json_store::open_regular_nofollow;
 
 use super::contracts::{is_valid_digest, is_valid_identifier, is_valid_version};
 
@@ -21,13 +22,16 @@ pub fn implementation_digest(payload: &Value) -> CoreUtilsResult<Value> {
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| CoreUtilsError::type_error("path must be a string"))?;
-    let bytes = fs::read(path).map_err(|err| match err.kind() {
+    let map_io = |err: std::io::Error| match err.kind() {
         ErrorKind::NotFound => CoreUtilsError::file_not_found(format!("{path}: {err}")),
         ErrorKind::PermissionDenied => CoreUtilsError::permission_error(format!("{path}: {err}")),
         ErrorKind::IsADirectory => CoreUtilsError::is_a_directory(format!("{path}: {err}")),
         _ => CoreUtilsError::os_error(format!("{path}: {err}")),
-    })?;
-    Ok(Value::String(hex::encode(Sha256::digest(&bytes))))
+    };
+    let mut file = open_regular_nofollow(Path::new(path)).map_err(map_io)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(map_io)?;
+    Ok(Value::String(hex::encode(hasher.finalize())))
 }
 
 fn check_provider_identity_fields(
@@ -344,4 +348,48 @@ pub fn registry_catalog(payload: &Value) -> CoreUtilsResult<Value> {
         "contractVersion": "tofu.experiment-plugin-catalog/v1",
         "plugins": plugins,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implementation_digest_streams_regular_file_and_rejects_non_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("provider.bin");
+        let data = vec![0x5au8; 200 * 1024];
+        std::fs::write(&file, &data).unwrap();
+        let expected = hex::encode(Sha256::digest(&data));
+        let got = implementation_digest(&json!({"path": file.to_str().unwrap()})).unwrap();
+        assert_eq!(got, Value::String(expected));
+
+        let missing_err =
+            implementation_digest(&json!({"path": dir.path().join("absent").to_str().unwrap()}))
+                .unwrap_err();
+        assert_eq!(missing_err.error_type, "FileNotFoundError");
+
+        let dir_err =
+            implementation_digest(&json!({"path": dir.path().to_str().unwrap()})).unwrap_err();
+        assert_eq!(dir_err.error_type, "IsADirectoryError");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let link_err =
+                implementation_digest(&json!({"path": link.to_str().unwrap()})).unwrap_err();
+            assert_ne!(link_err.error_type, "FileNotFoundError");
+
+            let fifo = dir.path().join("pipe.bin");
+            crate::json_store::test_make_fifo(&fifo);
+            let fifo_str = fifo.to_str().unwrap().to_owned();
+            let fifo_err = crate::json_store::test_run_nonblocking(
+                &fifo,
+                "implementation_digest",
+                move || implementation_digest(&json!({"path": fifo_str})).unwrap_err(),
+            );
+            assert_ne!(fifo_err.error_type, "FileNotFoundError");
+        }
+    }
 }

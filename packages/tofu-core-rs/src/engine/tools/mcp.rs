@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 use crate::engine::cancel::CancelToken;
 use crate::engine::ports::{
@@ -146,8 +147,20 @@ fn read_saved_server_rows(launch: &NativeNetworkLaunch) -> Option<serde_json::Ma
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     match options.open(path) {
-        Ok(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()) => {
-            serde_json::from_reader(file).ok()
+        Ok(file) => {
+            let meta = file.metadata().ok()?;
+            let limit = MAX_FRAME_BODY_BYTES as u64;
+            if !meta.is_file() || meta.len() > limit {
+                return None;
+            }
+            let mut buf = Vec::new();
+            file.take(limit.saturating_add(1))
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() > MAX_FRAME_BODY_BYTES {
+                return None;
+            }
+            serde_json::from_slice(&buf).ok()
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(serde_json::Map::new()),
         _ => None,
@@ -3450,6 +3463,43 @@ done
         assert!(
             closed_ok.is_ok(),
             "McpHostClient::close hung while stdin mutex was held"
+        );
+    }
+}
+
+#[cfg(test)]
+mod w30_saved_server_rows_tests {
+    use super::*;
+
+    #[test]
+    fn w30_read_saved_server_rows_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let servers_dir = dir.path().join("mcp_servers");
+        std::fs::create_dir_all(&servers_dir).unwrap();
+        let launch = NativeNetworkLaunch {
+            owner: 7,
+            config_dir: dir.path().to_path_buf(),
+            storage_config: None,
+        };
+        assert_eq!(
+            read_saved_server_rows(&launch),
+            Some(serde_json::Map::new())
+        );
+
+        let path = servers_dir.join("7.json");
+        std::fs::write(&path, r#"{"demo":{"enabled":true}}"#).unwrap();
+        let rows = read_saved_server_rows(&launch).expect("valid JSON rows should load");
+        assert!(rows.contains_key("demo"));
+
+        // Valid JSON padded past MAX_FRAME_BODY_BYTES must be rejected.
+        let max_bytes = MAX_FRAME_BODY_BYTES;
+        let mut oversized = vec![b' '; max_bytes + 1];
+        oversized[0] = b'{';
+        oversized[max_bytes] = b'}';
+        std::fs::write(&path, &oversized).unwrap();
+        assert!(
+            read_saved_server_rows(&launch).is_none(),
+            "saved server rows exceeding MAX_FRAME_BODY_BYTES must be rejected"
         );
     }
 }

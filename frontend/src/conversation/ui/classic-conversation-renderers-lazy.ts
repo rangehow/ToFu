@@ -1,8 +1,8 @@
 /**
  * Startup-slim conversation block renderer facade for the live browser shell.
- * Keeps core first-paint block renderers (text, thinking, context, chrome,
- * change receipts, compaction) synchronous while dynamically loading secondary
- * block families (tool/program, activity, system notes, media/image-gen,
+ * Keeps core first-paint block renderers (text, thinking, context, chrome)
+ * synchronous while dynamically loading secondary block families (tool/program,
+ * activity, system notes, change receipts, compaction, media/image-gen,
  * workflow/queue, plan blocks, coordinator report, machine brief) on first use.
  *
  * `classic-conversation-renderers.ts` stays 100% synchronous for direct unit
@@ -16,7 +16,6 @@ import {
   renderContextBlock,
   renderContextRail,
 } from './renderers/context-blocks';
-import { renderCompactionBlock } from './renderers/compaction-block';
 import {
   renderTextBlock,
   disposeRichMarkdown,
@@ -25,11 +24,6 @@ import {
   renderThinkingBlock,
   renderLiveStatusBlock,
 } from './renderers/text-blocks';
-import {
-  renderFileChangesBlock,
-  renderProvenanceBlock,
-  renderRolledBackBlock,
-} from './renderers/change-receipt-blocks';
 import {
   renderClassicTurnAvatar,
   renderTurnHeader,
@@ -46,6 +40,8 @@ type WorkflowBlocksModule = typeof import('./renderers/workflow-blocks');
 type PlanBlocksModule = typeof import('./renderers/plan-blocks');
 type CoordinatorReportModule = typeof import('./renderers/coordinator-report-block');
 type MachineBriefModule = typeof import('./renderers/machine-brief-block');
+type CompactionBlockModule = typeof import('./renderers/compaction-block');
+type ChangeReceiptBlocksModule = typeof import('./renderers/change-receipt-blocks');
 
 function createLazyLoader<T>(load: () => Promise<T>) {
   let loaded: T | null = null;
@@ -79,6 +75,8 @@ const workflowBlocksLoader = createLazyLoader<WorkflowBlocksModule>(() => import
 const planBlocksLoader = createLazyLoader<PlanBlocksModule>(() => import('./renderers/plan-blocks'));
 const coordinatorReportLoader = createLazyLoader<CoordinatorReportModule>(() => import('./renderers/coordinator-report-block'));
 const machineBriefLoader = createLazyLoader<MachineBriefModule>(() => import('./renderers/machine-brief-block'));
+const compactionBlockLoader = createLazyLoader<CompactionBlockModule>(() => import('./renderers/compaction-block'));
+const changeReceiptBlocksLoader = createLazyLoader<ChangeReceiptBlocksModule>(() => import('./renderers/change-receipt-blocks'));
 
 export function createLazyClassicConversationRenderers(
   ports: ClassicConversationRendererPorts,
@@ -158,17 +156,17 @@ export function createLazyClassicConversationRenderers(
       } else if (block.kind === 'system-note-group') {
         runLazy(node, systemNoteBlocksLoader, (mod) => mod.renderSystemNoteGroupBlock(node, block, ports));
       } else if (block.kind === 'file-changes') {
-        renderFileChangesBlock(node, block, context.turn, ports);
+        runLazy(node, changeReceiptBlocksLoader, (mod) => mod.renderFileChangesBlock(node, block, context.turn, ports));
       } else if (block.kind === 'provenance') {
-        renderProvenanceBlock(node, block, context.turn, ports);
+        runLazy(node, changeReceiptBlocksLoader, (mod) => mod.renderProvenanceBlock(node, block, context.turn, ports));
       } else if (block.kind === 'origin') {
         renderOriginBlock(node, block, ports);
       } else if (block.kind === 'context') {
         renderContextBlock(node, block, ports);
       } else if (block.kind === 'compaction') {
-        renderCompactionBlock(node, block, ports);
+        runLazy(node, compactionBlockLoader, (mod) => mod.renderCompactionBlock(node, block, ports));
       } else if (block.kind === 'rolled-back') {
-        renderRolledBackBlock(node, block, ports);
+        runLazy(node, changeReceiptBlocksLoader, (mod) => mod.renderRolledBackBlock(node, block, ports));
       } else if (block.kind === 'image-generation') {
         runLazy(node, mediaBlocksLoader, (mod) => mod.renderImageGenerationBlock(node, block, ports));
       } else if (block.kind === 'proposed-plan') {

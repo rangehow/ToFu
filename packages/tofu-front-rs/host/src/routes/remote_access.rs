@@ -1915,20 +1915,28 @@ async fn write_private_runtime_file(
     prefix: &str,
     content: &[u8],
 ) -> Result<PathBuf, String> {
-    let dir = data_dir.join("runtime").join("remote-access");
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| format!("Failed to prepare remote-access runtime dir: {e}"))?;
-    let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()));
-    let path = dir.join(format!("{prefix}-{suffix}"));
-    tokio::fs::write(&path, content)
-        .await
-        .map_err(|e| format!("Failed to write tunnel runtime file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await;
-    }
+    write_private_runtime_file_with_suffix(data_dir, prefix, content, random_hex(8)).await
+}
+
+async fn write_private_runtime_file_with_suffix(
+    data_dir: &Path,
+    prefix: &str,
+    content: &[u8],
+    suffix: Result<String, String>,
+) -> Result<PathBuf, String> {
+    let suffix = suffix.map_err(|e| format!("Failed to generate tunnel runtime filename: {e}"))?;
+    let path = data_dir
+        .join("runtime")
+        .join("remote-access")
+        .join(format!("{prefix}-{suffix}"));
+    let bytes = content.to_vec();
+    let target = path.clone();
+    crate::spawn_blocking(move || {
+        tofu_core_utils::json_store::write_private_bytes_atomic(&target, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Failed to write tunnel runtime file: {e}"))?
+    .map_err(|e| format!("Failed to write tunnel runtime file: {e}"))?;
     Ok(path)
 }
 
@@ -4181,5 +4189,60 @@ mod tests {
             "orphans remained after cancel: {:?}",
             alive_pids()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_private_runtime_file_sets_owner_only_dir_and_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_private_runtime_file(tmp.path(), "cf-token", b"secret-token")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret-token");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_private_runtime_file_fails_closed_on_rng_error_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let err = write_private_runtime_file_with_suffix(
+            tmp.path(),
+            "cf-token",
+            b"secret-token",
+            Err("CSPRNG read failed".to_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("CSPRNG"), "unexpected error: {err}");
+        assert!(!tmp.path().join("runtime").exists());
+
+        let runtime_dir = tmp.path().join("runtime").join("remote-access");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        symlink(&victim, runtime_dir.join("cf-token-fixed")).unwrap();
+        assert!(write_private_runtime_file_with_suffix(
+            tmp.path(),
+            "cf-token",
+            b"overwrite",
+            Ok("fixed".to_owned()),
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 }

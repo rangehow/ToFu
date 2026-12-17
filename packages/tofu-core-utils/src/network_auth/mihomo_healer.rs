@@ -358,10 +358,11 @@ impl LoopbackControllerClient {
         test_url: &str,
         timeout_ms: u64,
     ) -> Option<u64> {
+        let probe_url = origin_probe_url(test_url)?;
         let path = format!(
             "/proxies/{}/delay?url={}&timeout={timeout_ms}",
             encode_path_segment(proxy_name),
-            encode_query_value(test_url),
+            encode_query_value(&probe_url),
         );
         let (status, val) = self.request("GET", &path, None).ok()?;
         if !(200..300).contains(&status) {
@@ -411,6 +412,22 @@ impl LoopbackControllerClient {
             .map_err(|e| format!("serialize mihomo config failed: {e}"))?;
         self.put_configs_yaml_in_memory(&payload)
     }
+}
+
+/// Reduce a delay-probe target URL to `scheme://host[:port]/` for `http` and
+/// `https` only, stripping userinfo, path, query, and fragment so controller
+/// `/delay` probes never leak credentials or request paths.
+pub fn origin_probe_url(test_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(test_url.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}/"),
+        None => format!("{scheme}://{host}/"),
+    })
 }
 
 /// Extract simple `external-controller:` and `secret:` scalar lines from a
@@ -2315,5 +2332,119 @@ mode: rule
         assert!(st.selections_log.is_empty());
         drop(active_listener);
         std::fs::remove_dir_all(cfg_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn probe_proxy_delay_strips_userinfo_path_query_and_fragment() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed)
+                && std::time::Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) > 0 {
+                            let target = req_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or_default()
+                                .to_owned();
+                            seen_bg.lock().unwrap().push(target);
+                        }
+                        let body = r#"{"delay":42}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ep = ControllerEndpoint::parse_loopback(&format!("127.0.0.1:{port}"), None).unwrap();
+        let client = LoopbackControllerClient::new(ep);
+
+        let delay = client.probe_proxy_delay(
+            "node-1",
+            "https://alice:TOPSECRET@api.example.com:8443/v1/private?key=QUERYSECRET#FRAGSECRET",
+            500,
+        );
+        assert_eq!(delay, Some(42));
+        assert_eq!(
+            client.probe_proxy_delay("node-1", "ftp://alice:SECRET@files.example.com/a", 500),
+            None
+        );
+        assert_eq!(
+            client.probe_proxy_delay("node-1", "https://alice:SECRET@[::1:8443/bad", 500),
+            None
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        srv.join().unwrap();
+        let requests = seen.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only http/https URLs may be probed: {requests:?}"
+        );
+        let req = &requests[0];
+        assert!(
+            req.starts_with(&format!(
+                "/proxies/node-1/delay?url={}&timeout=500",
+                encode_query_value("https://api.example.com:8443/")
+            )),
+            "expected origin-only probe URL, got: {req}"
+        );
+        for leaked in ["alice", "TOPSECRET", "private", "QUERYSECRET", "FRAGSECRET"] {
+            assert!(!req.contains(leaked), "probe leaked {leaked} in {req}");
+        }
+    }
+
+    #[test]
+    fn origin_probe_url_strips_sensitive_components_and_rejects_non_http() {
+        assert_eq!(
+            origin_probe_url("https://u:p@api.example.com:8443/v1?k=v#frag").as_deref(),
+            Some("https://api.example.com:8443/")
+        );
+        assert_eq!(
+            origin_probe_url("https://u:p@api.example.com:443/v1").as_deref(),
+            Some("https://api.example.com/")
+        );
+        assert_eq!(
+            origin_probe_url("  HTTP://Example.COM:80/secret  ").as_deref(),
+            Some("http://example.com/")
+        );
+        assert_eq!(
+            origin_probe_url("http://[::1]:8080/a/b?x=1").as_deref(),
+            Some("http://[::1]:8080/")
+        );
+        for bad in [
+            "",
+            "   ",
+            "not-a-url",
+            "ftp://example.com/file",
+            "socks5://u:p@proxy.example:1080",
+            "ws://example.com/socket",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "https://u:p@[::1:443/bad",
+        ] {
+            assert_eq!(origin_probe_url(bad), None, "input={bad}");
+        }
     }
 }

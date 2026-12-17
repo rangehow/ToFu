@@ -265,28 +265,22 @@ async fn write_oauth_config_file(
     routes: &NativeRoutes,
     config: &OAuthClientConfig,
 ) -> Result<(), &'static str> {
-    let dir = routes.config_dir();
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|_| "Could not create Tofu config directory for Colab OAuth.")?;
+    write_oauth_config_to_dir(routes.config_dir(), config).await
+}
+
+async fn write_oauth_config_to_dir(
+    dir: std::path::PathBuf,
+    config: &OAuthClientConfig,
+) -> Result<(), &'static str> {
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|_| "Could not serialize Colab OAuth configuration.")?;
-    let suffix = random_hex(8).map_err(|_| "Could not generate temp filename.")?;
-    let tmp = dir.join(format!("colab-oauth.{suffix}.tmp"));
     let target = dir.join("colab-oauth.json");
-    tokio::fs::write(&tmp, &bytes)
-        .await
-        .map_err(|_| "Could not write Colab OAuth configuration file.")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
-    }
-    if tokio::fs::rename(&tmp, &target).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err("Could not save Colab OAuth configuration file.");
-    }
-    Ok(())
+    crate::spawn_blocking(move || {
+        tofu_core_utils::json_store::write_private_bytes_atomic(&target, &bytes)
+    })
+    .await
+    .map_err(|_| "Could not save Colab OAuth configuration file.")?
+    .map_err(|_| "Could not save Colab OAuth configuration file.")
 }
 
 async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &str) -> Vec<Value> {
@@ -1126,4 +1120,42 @@ pub(super) async fn hub_summary(
         transport_available: routes.colab_transport.is_some(),
         ready_allocations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_oauth_config_is_owner_only_and_refuses_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let cfg = OAuthClientConfig {
+            client_id: "cid".to_owned(),
+            client_secret: "csec".to_owned(),
+            redirect_uri: "http://localhost:8000/cb".to_owned(),
+        };
+        write_oauth_config_to_dir(cfg_dir.clone(), &cfg)
+            .await
+            .unwrap();
+        let target = cfg_dir.join("colab-oauth.json");
+        assert_eq!(
+            std::fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let victim = tmp.path().join("victim.json");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link_dir = tmp.path().join("link-cfg");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        symlink(&victim, link_dir.join("colab-oauth.json")).unwrap();
+        assert!(write_oauth_config_to_dir(link_dir, &cfg).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
 }

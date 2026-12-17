@@ -49,6 +49,7 @@ const CHANNEL: &str = "motion";
 
 #[path = "motion_film_owner.rs"]
 mod film_owner;
+pub(crate) use film_owner::SOURCE_BYTES;
 
 pub(crate) struct MotionSubtitles {
     data_dir: PathBuf,
@@ -275,11 +276,12 @@ impl MotionSubtitles {
             if !std::fs::symlink_metadata(workdir).ok()?.is_dir() {
                 return None;
             }
-            let manifest = workdir.join("job.json");
-            if !std::fs::symlink_metadata(&manifest).ok()?.is_file() {
-                return None;
-            }
-            let saved: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+            let bytes = crate::slide_page_inventory::read_regular_nofollow_bounded(
+                &workdir.join("job.json"),
+                film_owner::SOURCE_BYTES,
+            )
+            .ok()?;
+            let saved: Value = serde_json::from_slice(&bytes).ok()?;
             (saved["tenant_id"].as_u64() == Some(tenant_id)).then_some(())
         });
         remembered.ok_or_else(|| TaskExecutionFailure::not_found(parent))
@@ -658,16 +660,7 @@ impl SubtitleTaskPort for MotionSubtitles {
                 let runtime = async_runtime
                     .as_ref()
                     .ok_or_else(|| io::Error::other("motion asset client unavailable"))?;
-                let (frame_w, frame_h) = std::fs::read(workdir.join("job.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .map(|m| {
-                        (
-                            m["width"].as_i64().unwrap_or(0),
-                            m["height"].as_i64().unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((0, 0));
+                let (frame_w, frame_h) = manifest_frame_size(&workdir);
                 let media = block_on_provider(
                     runtime,
                     worker_task,
@@ -795,15 +788,34 @@ fn evict_expired(tasks: &mut HashMap<String, Worker>) {
     });
 }
 
+fn manifest_frame_size(workdir: &std::path::Path) -> (i64, i64) {
+    if !std::fs::symlink_metadata(workdir).is_ok_and(|metadata| metadata.is_dir()) {
+        return (0, 0);
+    }
+    crate::slide_page_inventory::read_regular_nofollow_bounded(
+        &workdir.join("job.json"),
+        film_owner::SOURCE_BYTES,
+    )
+    .ok()
+    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    .map(|m| {
+        (
+            m["width"].as_i64().unwrap_or(0),
+            m["height"].as_i64().unwrap_or(0),
+        )
+    })
+    .unwrap_or((0, 0))
+}
+
 fn initial_is_unfinished(workdir: &std::path::Path) -> bool {
-    let manifest = workdir.join("job.json");
-    std::fs::symlink_metadata(&manifest).is_ok_and(|metadata| metadata.is_file())
-        && std::fs::read(manifest)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|manifest| {
-                matches!(manifest["state"].as_str(), Some("queued" | "running"))
-            })
+    std::fs::symlink_metadata(workdir).is_ok_and(|metadata| metadata.is_dir())
+        && crate::slide_page_inventory::read_regular_nofollow_bounded(
+            &workdir.join("job.json"),
+            film_owner::SOURCE_BYTES,
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|manifest| matches!(manifest["state"].as_str(), Some("queued" | "running")))
 }
 
 fn unavailable() -> TaskExecutionFailure {
@@ -892,7 +904,7 @@ fn author_scene(
 
 fn absolute_binary(path: Option<PathBuf>) -> Option<PathBuf> {
     let path = path?.canonicalize().ok()?;
-    let metadata = std::fs::metadata(&path).ok()?;
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -970,5 +982,53 @@ mod tests {
         );
         assert!(matches!(*lock(&task.phase), Phase::DurablePending));
         assert!(!task.stop());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initial_manifest_helpers_reject_symlinks_and_oversized_files() {
+        use crate::execution_host::NativeEngineConfig;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_dir = root.path().join("real-initial");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(
+            real_dir.join("job.json"),
+            r#"{"state":"running","tenant_id":17}"#,
+        )
+        .unwrap();
+        let link_dir = root.path().join("link-initial");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert!(!initial_is_unfinished(&link_dir));
+
+        let huge_dir = root.path().join("huge-initial");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        let mut padded = br#"{"state":"running","tenant_id":17}"#.to_vec();
+        padded.resize((film_owner::SOURCE_BYTES as usize) + 1, b' ');
+        std::fs::write(huge_dir.join("job.json"), &padded).unwrap();
+        assert!(!initial_is_unfinished(&huge_dir));
+
+        let mut runtime = MotionSubtitles::new(
+            root.path().to_path_buf(),
+            Arc::new(PushHub::new()),
+            Arc::new(NativeEnginePortsFactory::new(NativeEngineConfig::default())),
+            None,
+        );
+        runtime.selected_tenant = Some(17);
+        let parent = format!("{INITIAL_TASK_PREFIX}abc123");
+        assert!(runtime
+            .check_parent_scope(7, &parent, "17", &huge_dir)
+            .is_err());
+
+        let sized_dir = root.path().join("sized");
+        std::fs::create_dir_all(&sized_dir).unwrap();
+        let real_sized = root.path().join("real-sized.json");
+        std::fs::write(&real_sized, r#"{"width":1080,"height":1920}"#).unwrap();
+        symlink(&real_sized, sized_dir.join("job.json")).unwrap();
+        assert_eq!(manifest_frame_size(&sized_dir), (0, 0));
+        std::fs::remove_file(sized_dir.join("job.json")).unwrap();
+        std::fs::copy(&real_sized, sized_dir.join("job.json")).unwrap();
+        assert_eq!(manifest_frame_size(&sized_dir), (1080, 1920));
     }
 }

@@ -21,10 +21,13 @@ use tofu_media_studio::slides::{
     ooxml::{atomic_write_bytes, parse_zip_directory},
     patch::apply_ops,
     pptd::validate_deck,
-    pptx_qa::inspect_pptx_package,
+    pptx_qa::{inspect_pptx_package, MAX_PACKAGE_BYTES},
 };
 
-use crate::slide_page_inventory::{owned_deck, render_editor_html, rendered_page, DeckSnapshot};
+use crate::motion_subtitles::SOURCE_BYTES;
+use crate::slide_page_inventory::{
+    owned_deck, read_regular_nofollow_bounded, render_editor_html, rendered_page, DeckSnapshot,
+};
 
 const MAX_DECK_VERSIONS: usize = 12;
 
@@ -126,18 +129,21 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
             &change["changes"],
         ));
     };
-    if output.is_file() {
-        let source = fs::read(&output)?;
-        let entries = parse_zip_directory(&source).map_err(|_| io::ErrorKind::InvalidData)?;
-        if entries
-            .iter()
-            .any(|entry| entry.name.starts_with("ppt/fonts/"))
-        {
-            return Ok(rejected(
-                "this edit needs embedded font export",
-                &change["changes"],
-            ));
+    match read_regular_nofollow_bounded(&output, MAX_PACKAGE_BYTES) {
+        Ok(source) => {
+            let entries = parse_zip_directory(&source).map_err(|_| io::ErrorKind::InvalidData)?;
+            if entries
+                .iter()
+                .any(|entry| entry.name.starts_with("ppt/fonts/"))
+            {
+                return Ok(rejected(
+                    "this edit needs embedded font export",
+                    &change["changes"],
+                ));
+            }
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let Some(chromium) = managed_chromium(&request.project_root) else {
         return Ok(rejected(
@@ -219,10 +225,13 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
 }
 
 fn owned_job(path: &Path, owner_user_id: i64) -> io::Result<Vec<u8>> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let bytes = fs::read(path)?;
+    let bytes = read_regular_nofollow_bounded(path, SOURCE_BYTES).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            io::Error::new(io::ErrorKind::PermissionDenied, error)
+        } else {
+            error
+        }
+    })?;
     let job: Value = serde_json::from_slice(&bytes)?;
     if job_owner(job.get("user_id")) != owner_user_id || job["state"] == "running" {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -249,8 +258,13 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn publication_permissions(path: &Path) -> io::Result<Option<Permissions>> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Some(metadata.permissions())),
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(metadata.permissions()))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             #[cfg(unix)]
             {
@@ -266,9 +280,13 @@ fn publication_permissions(path: &Path) -> io::Result<Option<Permissions>> {
 }
 
 fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
+    let source_meta = fs::symlink_metadata(source)?;
+    if !source_meta.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     #[cfg(unix)]
     {
-        let permissions = fs::metadata(source)?.permissions();
+        let permissions = source_meta.permissions();
         fs::DirBuilder::new()
             .mode(permissions.mode() & 0o7777)
             .create(dest)?;
@@ -285,19 +303,47 @@ fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
         if kind.is_dir() {
             clone_deck(&item.path(), &path)?;
         } else if kind.is_file() {
-            #[cfg(unix)]
-            fs::hard_link(item.path(), path)?;
-            #[cfg(not(unix))]
-            {
-                if fs::hard_link(item.path(), &path).is_err() {
-                    fs::copy(item.path(), &path)?;
-                }
-            }
+            hard_link_regular(&item.path(), &path)?;
         } else {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
     Ok(())
+}
+
+fn hard_link_regular(source: &Path, dest: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(source)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(source, dest)?;
+        verify_linked_regular(dest)
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::hard_link(source, dest).is_ok() {
+            return verify_linked_regular(dest);
+        }
+        let bytes = read_regular_nofollow_bounded(source, MAX_PACKAGE_BYTES)?;
+        fs::write(dest, bytes)
+    }
+}
+
+fn verify_linked_regular(dest: &Path) -> io::Result<()> {
+    // POSIX `linkat` without `AT_SYMLINK_FOLLOW` can still hard-link a raced-in symlink;
+    // verify the linked inode's immutable type and remove it immediately on mismatch.
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => {
+            let _ = fs::remove_file(dest);
+            Err(io::ErrorKind::InvalidData.into())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(dest);
+            Err(error)
+        }
+    }
 }
 
 fn sync_directories(root: &Path) -> io::Result<()> {
@@ -335,11 +381,16 @@ fn editable_pptx(deck: &Path) -> io::Result<Option<PathBuf>> {
 
 fn snapshot_deck(deck: &Path, sources: &[PathBuf], page: u32) -> io::Result<()> {
     let versions = deck.join(".versions");
+    match fs::symlink_metadata(&versions) {
+        Ok(meta) if !meta.is_dir() => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let index = versions.join("versions.json");
-    let mut entries: Vec<Value> = if index.is_file() {
-        serde_json::from_slice(&fs::read(&index)?)?
-    } else {
-        Vec::new()
+    let mut entries: Vec<Value> = match read_regular_nofollow_bounded(&index, SOURCE_BYTES) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
     };
     let greatest = entries
         .iter()
@@ -357,7 +408,7 @@ fn snapshot_deck(deck: &Path, sources: &[PathBuf], page: u32) -> io::Result<()> 
             .map_err(|_| io::ErrorKind::InvalidData)?;
         let copy = snapshot.join(relative);
         fs::create_dir_all(copy.parent().ok_or(io::ErrorKind::InvalidData)?)?;
-        fs::hard_link(source, &copy)?;
+        hard_link_regular(source, &copy)?;
         files.push(path_text(relative)?);
     }
     let now = SystemTime::now()
@@ -723,5 +774,87 @@ mod tests {
         assert!(versions_dir
             .join(format!("{}/deck.pptd", MAX_DECK_VERSIONS + 2))
             .is_file());
+    }
+
+    #[test]
+    fn slide_page_patch_rejects_root_symlinks_and_oversized_reads() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_dir = root.path().join("real-deck");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("deck.pptd");
+        fs::write(&real_file, "version: v2\n").unwrap();
+
+        let dir_link = root.path().join("deck-link");
+        symlink(&real_dir, &dir_link).unwrap();
+        let err = clone_deck(&dir_link, &root.path().join("cloned-link"))
+            .expect_err("symlinked clone_deck root refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let file_link = root.path().join("file-link");
+        symlink(&real_file, &file_link).unwrap();
+        let err = publication_permissions(&file_link)
+            .expect_err("symlinked publication_permissions refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let linked_dest = root.path().join("linked-symlink");
+        assert_eq!(
+            hard_link_regular(&file_link, &linked_dest)
+                .expect_err("hard_link_regular refuses symlink")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(fs::symlink_metadata(&linked_dest).is_err());
+
+        symlink(&real_file, &linked_dest).unwrap();
+        assert_eq!(
+            verify_linked_regular(&linked_dest)
+                .expect_err("verify_linked_regular removes raced symlink")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(fs::symlink_metadata(&linked_dest).is_err());
+
+        let versions_dir = real_dir.join(".versions");
+        fs::create_dir_all(&versions_dir).unwrap();
+        let outside_index = root.path().join("versions-target.json");
+        fs::write(&outside_index, "[]").unwrap();
+        symlink(&outside_index, versions_dir.join("versions.json")).unwrap();
+        let err = snapshot_deck(&real_dir, &[real_file.clone()], 1)
+            .expect_err("symlinked versions.json refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let huge_job = root.path().join("huge-job.json");
+        let mut job_file = File::create(&huge_job).unwrap();
+        let prefix = br#"{"user_id":7,"state":"succeeded"}"#;
+        job_file.write_all(prefix).unwrap();
+        job_file
+            .write_all(&vec![b' '; (SOURCE_BYTES as usize) + 1 - prefix.len()])
+            .unwrap();
+        let err = owned_job(&huge_job, 7).expect_err("oversized job.json refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let isolated_project = root.path().join("no-browser");
+        fs::create_dir_all(&isolated_project).unwrap();
+        let workdir = build_valid_deck(root.path(), 7, "succeeded");
+        let huge_pptx = workdir.join("deck/deck.pptx");
+        File::create(&huge_pptx)
+            .unwrap()
+            .set_len(MAX_PACKAGE_BYTES + 1)
+            .unwrap();
+        let err = apply(patch_request(
+            workdir,
+            isolated_project,
+            7,
+            1,
+            json!([{"op": "set_text", "target": "heading", "text": "Updated"}]),
+        ))
+        .expect_err("oversized deck.pptx refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("byte limit"),
+            "unexpected error: {err}"
+        );
     }
 }

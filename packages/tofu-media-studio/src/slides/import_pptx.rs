@@ -58,8 +58,8 @@ struct PptxPackage {
 
 impl PptxPackage {
     fn open(path: &str) -> Result<Self, String> {
-        let archive_bytes =
-            std::fs::read(path).map_err(|e| format!("cannot read PPTX {path}: {e}"))?;
+        let archive_bytes = super::pptx_qa::read_package_bytes(path)
+            .map_err(|e| format!("cannot read PPTX {path}: {e}"))?;
         let entries = parse_zip_directory(&archive_bytes)?;
         let mut entries_by_name = HashMap::with_capacity(entries.len());
         let mut ordered_names = Vec::with_capacity(entries.len());
@@ -1323,5 +1323,50 @@ mod tests {
             let slide = parse_xml_strict(xml.as_bytes()).unwrap();
             assert_eq!(slide_background_color(&slide), None, "{fill}");
         }
+    }
+
+    #[test]
+    fn open_pptx_package_rejects_oversized_sparse_directory_and_symlink() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-import-pptx-bounds-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let huge = dir.join("huge.pptx");
+        let file = std::fs::File::create(&huge).expect("create sparse");
+        file.set_len(super::super::pptx_qa::MAX_PACKAGE_BYTES + 1)
+            .expect("set_len");
+        let err = PptxPackage::open(huge.to_str().expect("utf8"))
+            .err()
+            .expect("oversized pptx rejected");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        let subdir = dir.join("dir.pptx");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        let err = PptxPackage::open(subdir.to_str().expect("utf8"))
+            .err()
+            .expect("directory pptx rejected");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+
+        #[cfg(unix)]
+        {
+            let real = dir.join("real.pptx");
+            std::fs::write(&real, b"not-a-zip").expect("write real");
+            let link = dir.join("link.pptx");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let err = PptxPackage::open(link.to_str().expect("utf8"))
+                .err()
+                .expect("symlink pptx rejected");
+            assert!(err.contains("symbolic link"), "unexpected error: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

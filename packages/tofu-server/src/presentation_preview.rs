@@ -79,12 +79,12 @@ fn dimension(value: &Value) -> io::Result<u32> {
 }
 
 pub(crate) fn embedded_image(deck_root: &str, source: &Value) -> io::Result<String> {
-    let path = pptd::safe_rel(deck_root, source).map_err(|_| io::ErrorKind::InvalidData)?;
-    if !Path::new(&path).is_file() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let bytes = fs::read(&path)?;
-    let mime = match Path::new(&path)
+    let path = crate::slide_page_inventory::safe_rel_nofollow(Path::new(deck_root), source)?;
+    let bytes = crate::slide_page_inventory::read_regular_nofollow_bounded(
+        &path,
+        tofu_media_studio::slides::pptx_qa::MAX_PART_BYTES,
+    )?;
+    let mime = match path
         .extension()
         .and_then(|name| name.to_str())
         .map(str::to_ascii_lowercase)
@@ -101,4 +101,45 @@ pub(crate) fn embedded_image(deck_root: &str, source: &Value) -> io::Result<Stri
         _ => "application/octet-stream",
     };
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tofu_media_studio::slides::pptx_qa::MAX_PART_BYTES;
+
+    #[test]
+    fn embedded_image_rejects_in_deck_symlink_directory_and_oversized_sparse_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let deck = root.path().canonicalize().expect("canon").join("deck");
+        fs::create_dir_all(deck.join("media/sub")).expect("mkdir");
+        let deck_str = deck.to_str().expect("utf8");
+
+        let real = deck.join("media/real.png");
+        fs::write(&real, b"\x89PNG").expect("write png");
+        let encoded = embedded_image(deck_str, &json!("media/real.png")).expect("regular image");
+        assert!(encoded.starts_with("data:image/png;base64,"));
+
+        let link = deck.join("media/link.png");
+        symlink(&real, &link).expect("symlink");
+        let err = embedded_image(deck_str, &json!("media/link.png"))
+            .expect_err("in-deck symlink image refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let err =
+            embedded_image(deck_str, &json!("media/sub")).expect_err("directory image refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let huge = deck.join("media/huge.png");
+        let file = fs::File::create(&huge).expect("create sparse");
+        file.set_len(MAX_PART_BYTES + 1).expect("set_len");
+        let err = embedded_image(deck_str, &json!("media/huge.png"))
+            .expect_err("oversized image refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("byte limit"),
+            "unexpected error: {err}"
+        );
+    }
 }

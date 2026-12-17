@@ -614,15 +614,26 @@ pub(in super::super) fn compile_hybrid_index_search(
     };
     let query = match payload.get("query").or_else(|| payload.get("text")) {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.chars().count() <= 4096 => {
+        Some(Value::String(s)) => {
             let trimmed = s.trim();
+            if trimmed.chars().count()
+                > tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS
+            {
+                return Err(SemanticExecutionError::InvalidPayloadFence(
+                    "hybrid_index.search query exceeds character bound".to_owned(),
+                ));
+            }
             if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_owned())
             }
         }
-        _ => return Err(SemanticExecutionError::InvalidPayload),
+        _ => {
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "hybrid_index.search query must be a string".to_owned(),
+            ));
+        }
     };
     let embedding = match payload.get("embedding") {
         None | Some(Value::Null) => None,
@@ -742,4 +753,90 @@ pub(in super::super) fn compile_hybrid_index_search(
         },
         command_effects: None,
     })
+}
+
+#[cfg(test)]
+mod hybrid_index_tests {
+    use super::super::super::SemanticExecutionError;
+    use super::compile_hybrid_index_search;
+    use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use crate::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+    use crate::semantic::{admit_request, AuthenticatedScope};
+    use crate::transaction_ir::TransactionIrStep;
+    use serde_json::json;
+    use tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS;
+
+    fn compile_payload(
+        payload: serde_json::Value,
+    ) -> Result<Option<String>, SemanticExecutionError> {
+        let request = Request {
+            correlation_id: [1u8; 16],
+            deadline_unix_ms: 200_000,
+            owner_id: 9,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: "hybrid_index.search".to_owned(),
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let admitted = admit_request(
+            &request,
+            NegotiatedProtocol {
+                protocol_version: PROTOCOL_VERSION,
+                schema_id: STORAGE_SCHEMA_VERSION,
+            },
+            AuthenticatedScope {
+                owner_id: 9,
+                tenant_id: Some(7),
+            },
+            100_000,
+        )
+        .unwrap();
+        let ir = compile_hybrid_index_search(admitted, 100_000)?;
+        match &ir.steps[0] {
+            TransactionIrStep::HybridIndexSearch { request, .. } => Ok(request.query.clone()),
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+
+    fn compile_query(query: &str) -> Result<Option<String>, SemanticExecutionError> {
+        compile_payload(json!({ "query": query }))
+    }
+
+    #[test]
+    fn hybrid_index_compile_validates_query_bound_after_trim() {
+        let padded_4097 = format!(" {} ", "a".repeat(HYBRID_INDEX_MAX_QUERY_CHARS - 1));
+        assert_eq!(
+            padded_4097.chars().count(),
+            HYBRID_INDEX_MAX_QUERY_CHARS + 1
+        );
+        assert_eq!(
+            compile_query(&padded_4097).unwrap().as_deref(),
+            Some("a".repeat(HYBRID_INDEX_MAX_QUERY_CHARS - 1).as_str())
+        );
+
+        let exact_padded = format!("  {}  ", "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+        assert_eq!(
+            compile_query(&exact_padded).unwrap().as_deref(),
+            Some("中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS).as_str())
+        );
+
+        assert_eq!(compile_query("   \n\t  ").unwrap(), None);
+        assert_eq!(
+            compile_query(&" ".repeat(HYBRID_INDEX_MAX_QUERY_CHARS + 10)).unwrap(),
+            None
+        );
+
+        let too_long = format!("  {}  ", "a".repeat(HYBRID_INDEX_MAX_QUERY_CHARS + 1));
+        assert!(matches!(
+            compile_query(&too_long),
+            Err(SemanticExecutionError::InvalidPayloadFence(ref reason))
+                if reason.contains("query")
+        ));
+        assert!(matches!(
+            compile_payload(json!({ "query": 123 })),
+            Err(SemanticExecutionError::InvalidPayloadFence(ref reason))
+                if reason.contains("query")
+        ));
+    }
 }

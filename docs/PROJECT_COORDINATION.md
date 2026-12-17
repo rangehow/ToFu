@@ -163,6 +163,11 @@ clears the previous rows, counts and cursor together so a failed search cannot
 page through unrelated results. A board refresh keeps the current results
 visible on failure. Retry rereads the loaded pages in place.
 
+On a board refresh, the drawer preserves the screen position of a visible
+task that stayed in its group. It prefers the focused task, then the first
+visible one, using the scroll position when the read finishes. At the top,
+new work stays visible unless a task control has keyboard focus.
+
 The task history drawer reconciles keyed rows on each server read. Scrolling
 within the same window skips row work. Overlapping windows keep shared rows
 untouched so focus and text selection survive. Detaching every row on a jump

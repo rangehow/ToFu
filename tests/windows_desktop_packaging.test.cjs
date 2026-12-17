@@ -394,6 +394,19 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
     assert.equal(meta.sha256, sha256File(setup));
     assert.equal(meta.size, fs.statSync(setup).size);
     assert.equal(fs.readFileSync(setup + ".sha256", "utf8").trim(), meta.sha256 + "  " + meta.filename);
+    // A Linux cross build must package the validated PE payload as an EXE, too.
+    const cross = path.join(work, "cross shims");
+    fs.mkdirSync(cross);
+    fs.writeFileSync(path.join(cross, "uname"), '#!/bin/sh\nif [ "$1" = -m ]; then echo x86_64; else echo Linux; fi\n', { mode: 0o755 });
+    fs.copyFileSync(path.join(shimDir, "cygpath"), path.join(cross, "winepath"));
+    fs.writeFileSync(path.join(cross, "wine"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+    const crossOut = path.join(work, "cross output");
+    execFileSync("bash", [...setupArgs.slice(0, -1), crossOut], {
+      env: { ...options.env, PATH: cross + ":" + options.env.PATH },
+    });
+    const crossSetup = path.join(crossOut, meta.filename);
+    assert.equal(sha256File(crossSetup), meta.sha256);
+    assert.equal(JSON.parse(fs.readFileSync(crossSetup + ".attestation.json", "utf8")).os, "windows");
     fs.writeFileSync(path.join(shimDir, "ISCC.exe"), "#!/usr/bin/env bash\nexit 1\n");
     assert.notEqual(spawnSync("bash", setupArgs, options).status, 0);
     assert.ok(!fs.existsSync(setup + ".attestation.json"));

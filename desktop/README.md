@@ -147,6 +147,22 @@ Use Windows Installed apps to uninstall. The uninstaller leaves user data
 and logs in place. The EXE is unsigned and Windows may show a publisher warning.
 
 The build runs `ISCC.exe` from the PATH or the standard Inno Setup 6 directory.
+On an x86-64 Linux host with MinGW-w64, the Rust Windows GNU target and
+Wine with WoW64, install Inno Setup into the Wine prefix. Put the directory
+containing `ISCC.exe` on PATH and run in a graphical session or under Xvfb.
+
+```bash
+cargo build --locked --release --target x86_64-pc-windows-gnu \
+  --bin tofu --bin tofu-server --bin tofu-manager --bin tofu-db --bin tofu-node \
+  --bin tofu-fabric --bin tofu-sql-authority --bin tofu-overleaf-mcp
+npm run build:frontend
+bash scripts/build_desktop_bundle.sh --skip-build --bin-dir target/x86_64-pc-windows-gnu/release
+```
+
+An EXE-only binary directory selects Windows packaging. The staging check
+rejects PE payloads that do not match the host CPU. Native Windows CI
+exercises installation, upgrade and removal on Windows itself.
+
 For a portable archive, run `scripts/build_desktop_bundle.sh --portable-zip`
 in Git Bash with PowerShell and .NET ZipFile. Extract the whole archive
 before opening `Tofu.exe`. Settings offers the installer only.

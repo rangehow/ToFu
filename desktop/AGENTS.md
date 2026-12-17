@@ -35,8 +35,9 @@ cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.
   --lib routes::devices::poll::tests::process_agent_polls_without_a_registry_record
 ```
 
-Windows ships a per-user EXE built by Inno Setup 6 from the staged native
-payload. Keep `desktop/windows/Tofu.iss`, the default EXE build, its attestation,
+Windows ships a per-user EXE built by Inno Setup from the staged native
+payload. Git Bash and Linux cross builds under Wine use the same script.
+Keep `desktop/windows/Tofu.iss`, the default EXE build, its attestation,
 the authenticated download checks and the Windows install/upgrade/uninstall
 job in sync. Preserve user data on removal. The opt-in `--portable-zip` path
 uses PowerShell and .NET ZipFile. Both use the same validated staging tree.

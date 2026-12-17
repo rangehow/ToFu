@@ -157,7 +157,16 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             policy_and_abi::BROWSER_COMMAND_TIMEOUTS_CONTRACT,
         )?)?;
 
+    let offers = read(root, "contracts/commercial_offers_v1.json")?;
+    serde_json::from_str::<serde_json::Value>(&offers).map_err(|error| error.to_string())?;
     let mut outputs = vec![
+        Output::borrowed(
+            "site/offers.generated.js",
+            format!(
+                "// Generated from contracts/commercial_offers_v1.json by make contracts.\nconst offers = {};\n",
+                offers.trim()
+            ),
+        ),
         // API v1
         Output::borrowed(api_v1::CONTRACT, api_v1::render_yaml(&api_paths)?),
         Output::borrowed(

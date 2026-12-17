@@ -14,6 +14,8 @@ pub struct MemoryStore {
     pub snapshot_writes: Mutex<usize>,
     pub writer: Mutex<Option<Value>>,
     pub writer_dead: AtomicBool,
+    #[cfg(test)]
+    pub before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Store for MemoryStore {
     fn writer_process(&self) -> Option<Value> {
@@ -41,6 +43,13 @@ impl Store for MemoryStore {
         header: &Value,
         snapshot: SnapshotWrite<'_>,
     ) -> Result<u64, Error> {
+        #[cfg(test)]
+        {
+            let callback = self.before_commit.lock().unwrap().take();
+            if let Some(call) = callback {
+                call();
+            }
+        }
         let mut record = self.record.lock().unwrap();
         if self.fail_before.swap(false, Ordering::AcqRel) {
             return Err(Error::Storage);

@@ -8,7 +8,7 @@
  */
 import { t } from '../../i18n';
 import { createButton, createDrawer, toast } from '../../ui';
-import { clockTime, el } from '../../features/devices/dom';
+import { clockTime, el, usageMeter } from '../../features/devices/dom';
 import { CLOUD_DRIVE_SUBTYPES, type HubResourceItem } from '../../features/devices/hub-model';
 import { categoryLabel, statusLabel, supplyTierLabel } from './view';
 
@@ -220,15 +220,7 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
     }
     for (const m of barMetrics) {
       const pct = Math.round((m.ratio ?? 0) * 100);
-      const block = el('div', 'rh-meter-block');
-      const head = el('div', 'rh-meter-block__head');
-      head.append(el('span', '', m.label), el('strong', '', m.value));
-      const track = el('div', 'rh-meter');
-      const fill = el('div', pct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill');
-      fill.style.width = `${pct}%`;
-      track.append(fill);
-      block.append(head, track);
-      metricsSec.append(block);
+      metricsSec.append(usageMeter(m.label, m.value, pct));
     }
     body.append(metricsSec);
   }

@@ -1300,7 +1300,7 @@ fn execute_conversation_attempt(
             return;
         }
     };
-    if ctx.shutdown.load(Ordering::SeqCst) {
+    if ctx.shutdown.load(Ordering::SeqCst) && !ctx.registry.is_quiescing() {
         cancel.cancel("server_shutdown");
     }
     let deadline_watch = deadline.as_ref().and_then(|deadline| deadline.arm(&cancel));
@@ -3011,6 +3011,12 @@ fn execute_conversation_attempt(
             | super::super::tools::SessionRole::ProjectCoordinatorL1
             | super::super::tools::SessionRole::GlobalRouterL0
     );
+    let turn_memory_enabled = super::super::tools::surface::bool_toggle(
+        &attempt_config,
+        "memoryEnabled",
+        "memory_enabled",
+        true,
+    ) && session_role != super::super::tools::SessionRole::Watchdog;
 
     // The ledger is an append-only transcript: it cannot rewind to an edited
     // submitted Turn or clobber checkpoint-adopted guidance/tool rounds.
@@ -3060,10 +3066,10 @@ fn execute_conversation_attempt(
                 let handle = ctx
                     .shared_compaction_pool()
                     .scoped_handle(summarizer, None, ledger_cfg);
-                if require_action_on_open_work
-                    && has_project_workspace
-                    && workspace_preview.is_dir()
-                {
+                let allow_project_memory = require_action_on_open_work
+                    || (session_role == super::super::tools::SessionRole::Unspecified
+                        && turn_memory_enabled);
+                if allow_project_memory && has_project_workspace && workspace_preview.is_dir() {
                     handle.with_project_memory(workspace_preview.clone())
                 } else {
                     handle
@@ -3092,12 +3098,6 @@ fn execute_conversation_attempt(
     };
 
     let turn_tool_profile = super::super::tools::surface::ToolProfile::from_config(&attempt_config);
-    let turn_memory_enabled = super::super::tools::surface::bool_toggle(
-        &attempt_config,
-        "memoryEnabled",
-        "memory_enabled",
-        true,
-    ) && session_role != super::super::tools::SessionRole::Watchdog;
     let mut runtime_hooks: Vec<Arc<dyn super::super::ports::HarnessHook>> = Vec::new();
     if let Some(ref hook) = turn_shadow_checkpoint_hook {
         runtime_hooks.push(Arc::clone(hook) as Arc<dyn super::super::ports::HarnessHook>);
@@ -3117,6 +3117,14 @@ fn execute_conversation_attempt(
 
     let healthy_providers_probe = |candidate_model: &str| -> Vec<String> {
         provider.healthy_providers_for_model(candidate_model)
+    };
+    let quiesce_registry = Arc::clone(&ctx.registry);
+    let is_quiescing_probe = move || quiesce_registry.is_quiescing();
+    let boundary_registry = Arc::clone(&ctx.registry);
+    let boundary_task_id = task_id.to_owned();
+    let boundary_attempt_id = attempt_id.to_owned();
+    let on_resumable_boundary = move || {
+        let _ = boundary_registry.mark_resumable_boundary(&boundary_task_id, &boundary_attempt_id);
     };
     let runtime_opts = RuntimeOptions {
         context_budget,
@@ -3139,15 +3147,22 @@ fn execute_conversation_attempt(
         model_capabilities: route_context.model_capabilities,
         healthy_providers_for_model: Some(&healthy_providers_probe),
         hooks: runtime_hooks,
+        resumed_committed_thinking: String::new(),
+        is_quiescing: Some(&is_quiescing_probe),
+        on_resumable_boundary: Some(&on_resumable_boundary),
     };
 
     let pause_cancel = cancel.clone();
+    let pause_registry = Arc::clone(&ctx.registry);
     let pause = move |seconds: f64| {
-        if seconds <= 0.0 || pause_cancel.is_cancelled() {
+        if seconds <= 0.0 || pause_cancel.is_cancelled() || pause_registry.is_quiescing() {
             return;
         }
         let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
-        while std::time::Instant::now() < deadline && !pause_cancel.is_cancelled() {
+        while std::time::Instant::now() < deadline
+            && !pause_cancel.is_cancelled()
+            && !pause_registry.is_quiescing()
+        {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             thread::sleep(remaining.min(Duration::from_millis(50)));
         }
@@ -3274,6 +3289,11 @@ fn execute_conversation_attempt(
                                             cold_resume: true,
                                         },
                                     ),
+                                    resumed_committed_thinking: if attended_checkpoint {
+                                        String::new()
+                                    } else {
+                                        adopted.committed_thinking.clone()
+                                    },
                                     ..runtime_opts
                                 };
                                 distill_start_non_system =
@@ -6340,6 +6360,7 @@ mod settlement_and_queue_tests {
                 outbox_hits.fetch_add(1, Ordering::SeqCst);
             })),
             shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_cancel: CancelToken::new(),
         }
     }
 
@@ -8292,6 +8313,43 @@ mod settlement_and_queue_tests {
         );
         assert!(root.join(".tofu/memory/lessons").is_dir());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_shutdown_cancel_propagates_and_unregisters_on_drop() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let root = std::env::temp_dir().join(format!(
+            "tofu-shutdown-cancel-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, SECRET, 1, Some(1))).unwrap(),
+        );
+        let ctx = test_serve_context(
+            client,
+            root.clone(),
+            1,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (live_cancel, _live_guard) = ctx.linked_shutdown_cancel();
+        let (dropped_cancel, dropped_guard) = ctx.linked_shutdown_cancel();
+        drop(dropped_guard);
+
+        assert!(!live_cancel.is_cancelled());
+        ctx.shutdown_cancel.cancel("server_shutdown");
+        assert!(live_cancel.is_cancelled());
+        assert_eq!(live_cancel.reason().as_deref(), Some("server_shutdown"));
+        assert!(
+            !dropped_cancel.is_cancelled(),
+            "dropped CancelGuard must unregister cleanly from shutdown_cancel"
+        );
+        // Late-linked token fires immediately if shutdown already happened.
+        let (late_cancel, _late_guard) = ctx.linked_shutdown_cancel();
+        assert!(late_cancel.is_cancelled());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

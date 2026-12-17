@@ -63,7 +63,6 @@ import './settings/core-panel';
 import './settings/tools-inventory';
 import './settings/developer-integrations';
 import './settings/knowledge-tab';
-import { installSettingsTabFilter } from './settings/tab-filter';
 import '../runtime/settings-presenters.generated.js';
 
 const settingsApiRoot = getRuntimeService('Api');
@@ -73,8 +72,6 @@ attachLazyEndpoints(settingsApiRoot, 'mcp', createMcpEndpoints);
 attachLazyEndpoints(settingsApiRoot, 'keys', createKeysEndpoints);
 attachLazyEndpoints(settingsApiRoot, 'webhooks', createWebhooksEndpoints);
 attachLazyEndpoints(settingsApiRoot, 'databasePanel', createDatabasePanelEndpoints);
-
-installSettingsTabFilter(document);
 
 const settingsCompatibility = featureRegistry;
 setRuntimeService('modelPricePresentation', modelPricePresentation);

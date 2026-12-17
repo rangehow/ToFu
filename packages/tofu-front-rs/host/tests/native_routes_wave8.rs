@@ -2412,7 +2412,8 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
     assert_eq!(gen_resp["data"]["status"], "generating");
     assert_eq!(gen_resp["data"]["progress"]["stage"], "starting");
 
-    // 3c. Desktop build start returns 202 Accepted with queued linux full build descriptor.
+    // 3c. Desktop build start returns 501 Not Implemented when no in-process builder exists
+    // and leaves GET /api/v4/desktop/build idle (no phantom queued record).
     let (status, _, build_resp) = call_json(
         Method::POST,
         "/api/v4/desktop/build",
@@ -2420,12 +2421,22 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
         "cond-build",
     )
     .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "desktop build: {build_resp}");
-    assert_eq!(build_resp["meta"]["requestId"], "cond-build");
-    assert_eq!(build_resp["data"]["state"], "queued");
-    assert_eq!(build_resp["data"]["os"], "linux");
-    assert_eq!(build_resp["data"]["kind"], "full");
-    assert_eq!(build_resp["data"]["reason"], "api");
+    assert_eq!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "desktop build: {build_resp}"
+    );
+    assert_eq!(build_resp["requestId"], "cond-build");
+    assert_eq!(build_resp["code"], "desktop_builder_unavailable");
+    assert_eq!(build_resp["state"], "unavailable");
+    assert_eq!(build_resp["os"], "linux");
+    assert_eq!(build_resp["kind"], "full");
+    assert_eq!(build_resp["execution_mode"], "external_workflow");
+    assert_eq!(build_resp["in_process_builder"], false);
+    let (get_status, _, build_get) =
+        call_json(Method::GET, "/api/v4/desktop/build", b"", "cond-build-get").await;
+    assert_eq!(get_status, StatusCode::OK, "desktop build get: {build_get}");
+    assert_eq!(build_get["data"]["linux"]["state"], "idle");
 
     // 3d. OpenRouter pricing without disk cache returns 200 OK with explicit status="unavailable".
     let (status, _, pricing_resp) = call_json(

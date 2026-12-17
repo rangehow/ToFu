@@ -8,7 +8,7 @@
  */
 import { t } from '../../i18n';
 import { createAlert, createButton, createChoice, createDialog, createDisclosureSummary, createDrawer, createField, toast } from '../../ui';
-import { el, fullTime } from './dom';
+import { el, fullTime, usageMeter } from './dom';
 import { ageLabel, defaultKindLabel, routeLabel, tierLongLabel } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
 import {
@@ -209,22 +209,9 @@ export function openDeviceDrawer(
       const total = node.storage.disk_total_gib;
       const free = node.storage.disk_free_gib;
       const usedPct = Math.round(Math.max(0, Math.min(100, ((total - free) / total) * 100)));
-      const meter = el('div', 'rh-meter-block');
-      const head = el('div', 'rh-meter-block__head');
-      head.append(
-        el('span', '', t('devicesPage.drawer.diskCapacity')),
-        el('strong', '', `${formatGib(free)} / ${formatGib(total)}`),
-      );
-      const track = el('div', 'rh-meter');
-      track.setAttribute('role', 'progressbar');
-      track.setAttribute('aria-valuenow', String(usedPct));
-      track.setAttribute('aria-valuemin', '0');
-      track.setAttribute('aria-valuemax', '100');
-      const fill = el('div', usedPct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill');
-      fill.style.width = `${usedPct}%`;
-      track.append(fill);
-      meter.append(head, track);
-      section.append(meter);
+      section.append(usageMeter(
+        t('devicesPage.drawer.diskCapacity'), `${formatGib(free)} / ${formatGib(total)}`, usedPct,
+      ));
     }
 
     if (hasRuntimes && node?.runtimes) {

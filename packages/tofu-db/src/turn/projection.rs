@@ -10,6 +10,8 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
+use tofu_contracts::turn_steer::{ORIGIN_FORWARDED_FIELDS, VALID_ORIGIN_FIELDS as ORIGIN_FIELDS};
+
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::entity::EntityKey;
@@ -1582,20 +1584,7 @@ const VALID_INITIATORS: &[&str] = &[
     "swarm",
     "channel",
 ];
-const ORIGIN_FIELDS: &[&str] = &[
-    "blockId",
-    "initiator",
-    "sourceConversationId",
-    "peerHuman",
-    "brain",
-    "autopilotRunId",
-    "boardTaskId",
-    "scheduledTaskId",
-    "channel",
-    "forwardedFrom",
-];
 const ORIGIN_CHANNEL_FIELDS: &[&str] = &["channel", "thread", "eventIds", "title"];
-const ORIGIN_FORWARDED_FIELDS: &[&str] = &["conversationId", "turnId", "instructionId"];
 const ORIGIN_BRAIN_FIELDS: &[&str] = &[
     "epicId",
     "epicTitle",
@@ -1669,7 +1658,7 @@ fn visible_origin_legacy_initiator(message: &Map<String, Value>) -> String {
 /// projection origin block is synthesized from the legacy message flags so a
 /// visible phase surfaces its true initiator on both authorities.
 pub(super) fn normalize_visible_origin(message: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let mut origin = copy_named_fields(message.get("origin"), ORIGIN_FIELDS);
+    let mut origin = copy_named_fields(message.get("origin"), &ORIGIN_FIELDS);
     let mut brain = copy_named_fields(origin.get("brain"), ORIGIN_BRAIN_FIELDS);
     let legacy_brain = copy_named_fields(message.get("_brainEpic"), ORIGIN_BRAIN_FIELDS);
     brain.extend(legacy_brain);
@@ -1706,7 +1695,7 @@ pub(super) fn normalize_visible_origin(message: &Map<String, Value>) -> Option<M
     // verifies a kept pointer before it grants any authority.
     let forwarded = copy_named_fields(
         origin.remove("forwardedFrom").as_ref(),
-        ORIGIN_FORWARDED_FIELDS,
+        &ORIGIN_FORWARDED_FIELDS,
     );
     if forwarded
         .values()
@@ -2236,6 +2225,42 @@ mod tests {
             Some(&json!({
                 "blockId": "origin",
                 "initiator": "operator"
+            }))
+        );
+    }
+
+    #[test]
+    fn normalize_visible_origin_preserves_all_canonical_forwarded_fields() {
+        let message: Map<String, Value> = serde_json::from_value(json!({
+            "origin": {
+                "blockId": "origin",
+                "initiator": "human",
+                "sourceTurnId": "leaked",
+                "forwardedFrom": {
+                    "conversationId": "conv-1",
+                    "turnId": "turn-1",
+                    "steerId": "steer-1",
+                    "instructionId": "inst-1",
+                    "questionId": "q-1",
+                    "question": "Run checks?",
+                    "excerpt": "abc123",
+                    "undeclared": "drop"
+                }
+            }
+        }))
+        .unwrap();
+        let origin = normalize_visible_origin(&message).expect("normalized origin");
+        assert!(!origin.contains_key("sourceTurnId"));
+        assert_eq!(
+            origin.get("forwardedFrom"),
+            Some(&json!({
+                "conversationId": "conv-1",
+                "turnId": "turn-1",
+                "steerId": "steer-1",
+                "instructionId": "inst-1",
+                "questionId": "q-1",
+                "question": "Run checks?",
+                "excerpt": "abc123"
             }))
         );
     }

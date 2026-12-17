@@ -6,7 +6,7 @@
 import { escapeHtmlText as escape } from '../../../html-safety';
 import { disclosureToggleHtml } from '../../presentation/disclosure-toggle';
 
-import type { ToolChip, ToolDebugField } from './contracts';
+import type { ToolChip, ToolDebugField, ToolPresenterContext } from './contracts';
 
 export { escape };
 
@@ -108,4 +108,18 @@ export function debugHtml(label: string, fields: readonly ToolDebugField[], rawL
   return rows || rawHtml
     ? `<details class="ptool-coord-debug">${toggleHtml(label)}${rows}${rawHtml}</details>`
     : '';
+}
+
+/**
+ * Model-authored free text under the conversation's translation setting: the
+ * translation when there is one, the original behind a toggle. `inline` keeps
+ * short text (check evidence) as escaped text instead of Markdown.
+ */
+export function proseHtml(context: ToolPresenterContext, source: string, inline = false): string {
+  if (!source) return '';
+  const { shown, original, pending } = context.freeText(source);
+  const render = (value: string): string => (inline ? escape(value)
+    : `<div class="ptool-coord-prose md-content">${context.markdown(value)}</div>`);
+  return translatedTextHtml(render(shown), original ? render(original) : '',
+    { original: context.t('toolCard.original'), translating: context.t('toolCard.translating') }, pending);
 }

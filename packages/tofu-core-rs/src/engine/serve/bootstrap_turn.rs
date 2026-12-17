@@ -37,14 +37,34 @@ pub(super) struct ServeContext {
     pub(super) wake_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) channel_outbox_wake: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub(super) shutdown: Arc<AtomicBool>,
+    pub(super) shutdown_cancel: CancelToken,
 }
 
 impl ServeContext {
+    /// Create a job-scoped [`CancelToken`] linked to `self.shutdown_cancel` via
+    /// a [`super::super::cancel::CancelGuard`] so shutdown immediately cancels
+    /// unregistered specialized jobs without retaining hooks after exit.
+    pub(super) fn linked_shutdown_cancel(
+        &self,
+    ) -> (CancelToken, super::super::cancel::CancelGuard) {
+        let cancel = CancelToken::new();
+        let child = cancel.clone();
+        let parent = self.shutdown_cancel.clone();
+        let guard = self.shutdown_cancel.on_cancel(move || {
+            let reason = parent
+                .reason()
+                .unwrap_or_else(|| "server_shutdown".to_owned());
+            child.cancel(&reason);
+        });
+        (cancel, guard)
+    }
+
     pub(super) fn shared_compaction_pool(&self) -> &Arc<ResidentCompactionWorker> {
         self.compaction_pool.get_or_init(|| {
-            ResidentCompactionWorker::new_shared(Arc::new(ClientCompactionStorage::new(
-                Arc::clone(&self.client),
-            )))
+            ResidentCompactionWorker::new_shared_with_cancel(
+                Arc::new(ClientCompactionStorage::new(Arc::clone(&self.client))),
+                self.shutdown_cancel.clone(),
+            )
         })
     }
 
@@ -98,6 +118,7 @@ impl ServeContext {
             provider.lineage.clone(),
             provider.working_dir.clone(),
             trace_id.to_owned(),
+            self.shutdown_cancel.clone(),
         )))
     }
 }
@@ -115,6 +136,7 @@ struct LazyCompactionSummarizer {
     lineage: String,
     working_dir: String,
     trace_id: String,
+    cancel: CancelToken,
     inner: std::sync::OnceLock<Option<Arc<dyn CompactionSummarizer>>>,
 }
 
@@ -133,6 +155,7 @@ impl LazyCompactionSummarizer {
         lineage: String,
         working_dir: String,
         trace_id: String,
+        cancel: CancelToken,
     ) -> Self {
         Self {
             client,
@@ -147,11 +170,15 @@ impl LazyCompactionSummarizer {
             lineage,
             working_dir,
             trace_id,
+            cancel,
             inner: std::sync::OnceLock::new(),
         }
     }
 
     fn resolve(&self) -> Option<&Arc<dyn CompactionSummarizer>> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
         self.inner
             .get_or_init(|| {
                 let tenant = self
@@ -234,6 +261,7 @@ impl LazyCompactionSummarizer {
                 let usage_conv = self.lineage.clone();
                 let usage_task = self.trace_id.clone();
                 let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+                    .with_cancel(self.cancel.clone())
                     .with_usage_hook(Arc::new(move |used_model, usage| {
                         let counts = super::super::cost::extract_usage_counts(usage);
                         let cost_usd =
@@ -1145,12 +1173,11 @@ pub(super) fn build_provider_with_routing_store(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(model)
                     .to_owned();
-                let canonical_creator = primary_lookup.creator_id.clone().or_else(|| {
-                    resolved_list
-                        .first()
-                        .map(|r| r.creator_id.clone())
-                        .filter(|s| !s.is_empty())
-                });
+                let canonical_creator = resolved_list
+                    .first()
+                    .map(|r| r.creator_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| primary_lookup.creator_id.clone().filter(|s| !s.is_empty()));
                 let sibling_lookup = RouteLookup {
                     offering_id: None,
                     deployment_id: None,

@@ -44,7 +44,7 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     browserEnabled: false, desktopEnabled: false, memoryEnabled: false,
     schedulerEnabled: false, autopilotEnabled: false, activeFlow: '',
     imageGenEnabled: false, imageGenMode: false, humanGuidanceEnabled: false,
-    disabledTools: [], autoTranslate: false};
+    disabledTools: [], toolProfile: 'full', autoTranslate: false};
   const ctx = {console, Promise, setTimeout: (fn, delay) => timers.push({fn, delay}), Date,
     ...settings, _igSelectedModel: '', _igSelectedProviderId: '', _igSelectedCount: 1,
     _igSelectedAspect: '1:1', _igSelectedResolution: '1K',

@@ -6,6 +6,9 @@
 //! token. SQLite serializes claims through its one writer.
 
 mod process;
+mod publication;
+
+pub(super) use publication::{starts_tool_effect, AfterCancel, Publication};
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -143,7 +146,7 @@ fn live_claim(row: Option<&Row>, worker_id: &str, fence: i64, epoch: &str, now: 
         && col_str(row, "claim_owner")? == worker_id
         && col_int(row, "fencing_token")? == fence
         && col_str(row, "lease_authority_epoch")? == epoch
-        && (col_int(row, "lease_deadline_ms")? > now || process_claim_protected(&col_str(row, "claim_owner")?)))
+        && (col_int(row, "lease_deadline_ms")? > now || process_claim_protected(worker_id)))
 }
 
 /// `_job_document`.

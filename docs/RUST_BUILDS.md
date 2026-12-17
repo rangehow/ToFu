@@ -37,6 +37,12 @@ the caller's real-disk `$TMPDIR` (because native fastpath rejects `tmpfs` by
 design) and keeping `native_routes_wave5` off `/dev/*` when falling back to
 `/dev/shm`.
 
+The runner closes the queue on every producer exit, including errors while
+reading Cargo output. An invocation panic returns its worker allocation and
+records a failure under the test label. The thread scope joins all workers
+before comparing the outcome count with the number of scheduled invocations.
+Missing outcomes fail the run.
+
 For change-scoped behavioral verification, run `make test-behavior`
 (`tofu-xtask test-behavior [--base <ref>] [--files a,b] [--plan] [--json]
 [--include-dependents|--direct-only] [-- <libtest args>]`, owned by
@@ -46,6 +52,18 @@ such as `packages/<crate>/tests/<target>.rs`), contract rules, frontend surface
 rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
 track concurrently across available cores.
+
+For crate source changes the default plan tests the owner and its direct
+normal, build, and development dependents. `--direct-only` selects the
+owner alone. With `--include-dependents`, or by default for changes to the
+`tofu-contracts` crate, the planner follows normal and build dependencies
+transitively and adds the direct test consumers of each affected crate.
+Development dependencies end a path because Cargo does not export them to
+downstream crates. For example, a `tofu-db` source change selects the
+`tofu-server` and `tofu-engine-e2e` tests while the ship planner follows
+only normal and build edges. Changes under a crate's `tests/` stay within
+the owning crate. A known integration test target runs individually, and
+shared fixtures select the owner's suite.
 
 For automated agent live verification and zero-friction local shipping, use
 `make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship/`):
@@ -97,6 +115,10 @@ For automated agent live verification and zero-friction local shipping, use
        binary digest. Missing evidence leaves the live digest empty. Hashing
        the build path alone cannot identify a running service.
      - **Active-at-HEAD literal verification** (`scripts/release_build_verify.cjs`):
+       Cargo compiles package-root `examples/` and `benches/` as separate
+       targets. Their strings cannot establish the identity of a shipped
+       binary. The verifier excludes those package-relative paths and still
+       checks runtime modules with the same names under `src/`.
        `deriveRoleLiterals` confirms that every literal derived from ancestor
        commits still appears in active compiled source at the target `revision`
        (never failing on code deleted or moved under `#[cfg(test)]` in later
@@ -107,6 +129,7 @@ For automated agent live verification and zero-friction local shipping, use
        + probes (supporting query parameters containing `=` in `METHOD:PATH?k=v:STATUS[=JSON_PATH:VALUE]` via `packages/tofu-xtask/src/ship/probe.rs`) + verify commands with automatic rollback on failure, prunes stale unreferenced hashed bundles under `static/vite/assets/` while keeping both `manifest.json` and `previous-manifest.json` for the zero-downtime rolling window (`packages/tofu-xtask/src/ship/publish.rs`, fail-closed on corrupt/missing manifests), and emits a
        machine-readable verdict. `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) reports read-only `gitWorktrees` and `frontendAssets` hygiene diagnostics without blocking health checks.
      - **Deduplicated streaming binary hashing & fast `tofu-xtask` dispatch**: `packages/tofu-xtask/src/ship/inspect.rs` (`hash_files_dedup`) streams release binaries through a 64 KiB buffer, deduplicates hardlinked aliases (`tofu-engine` -> `tofu-server`) by `(dev, ino)`, and hashes distinct binaries concurrently via `std::thread::scope`, reusing those digests across `build_verify_plan_json` and `build_provenance_json_with_digests` (`packages/tofu-xtask/src/ship/publish.rs`); `scripts/release_build_verify.cjs` uses a per-invocation `(dev, ino)` single-read buffer cache across `measureArtifacts`, `verifyArtifacts`, and `coverage`; and `Makefile` (`XTASK_RUN`) executes `target/debug/tofu-xtask` directly when executable and newer than its exact workspace dependency closure (`Cargo.toml`, `Cargo.lock`, `packages/tofu-xtask`, `packages/tofu-api-contracts`, `packages/tofu-bytes-util`), falling back fail-closed to `cargo run`.
+     - **Single-flight cross-process lock** (`packages/tofu-xtask/src/ship/deploy.rs`): non-`--plan` `make ship` runs acquire an exclusive RAII advisory lock (`ShipLockGuard`, `std::fs::File::try_lock`/`lock`) on `data/.ship.lock` before reading `HEAD`, inspecting live state, or computing the ship plan, and hold it strictly outside Cargo, `supervisor.sh`, and manager locks through publish, restart, smoke/probes, rollback, and receipt updates (emitting one stderr diagnostic while contended, writing JSON holder metadata, and never unlinking the file on drop so waiters stay on one inode). `make ship-plan` (`--plan`) skips the lock, and `make verify-live` stays isolated in its own ephemeral data directory.
 - **Alternatives considered**: Adding more flags and heuristics to the 6,600+ lines
   of Bash deploy scripts (compounds shell quoting fragility and cannot share the
   Cargo package graph); disabling frontend bundle attestation on `/api/health`

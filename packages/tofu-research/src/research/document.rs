@@ -6,6 +6,7 @@
 
 use regex::Regex;
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
@@ -669,7 +670,7 @@ fn rounded_eq(val: f64, needle: f64, factor: f64) -> bool {
     val.is_finite() && ((val * factor).round() / factor - needle).abs() < 1e-9
 }
 
-fn number_matches(needle: &str, haystack_numbers: &[String], derived: &[f64]) -> bool {
+fn number_matches(needle: &str, sources: &NumberSources<'_>) -> bool {
     // Exact, rounded-source at written precision (0.8734 -> 0.873),
     // fraction<->percent restatement (0.87 <-> 87%), magnitude scaling (128 <-> 128000 / 131072),
     // or structurally derived scientific statistic (column/row delta, ratio, % retention, complement, mean).
@@ -679,25 +680,35 @@ fn number_matches(needle: &str, haystack_numbers: &[String], derived: &[f64]) ->
     let decimals = needle.split('.').nth(1).map_or(0, |frac| frac.len());
     let factor = 10f64.powi(decimals as i32);
 
-    let direct = haystack_numbers.iter().any(|candidate| {
-        let Ok(c) = candidate.parse::<f64>() else {
-            return false;
-        };
-        if (c - n).abs() < 1e-9 {
-            return true;
-        }
-        rounded_eq(c, n, factor)
-            || rounded_eq(c * 100.0, n, factor)
-            || rounded_eq(c / 100.0, n, factor)
-            || rounded_eq(c / 1000.0, n, factor)
-            || rounded_eq(c * 1000.0, n, factor)
-            || rounded_eq(c / 1024.0, n, factor)
-            || rounded_eq(c * 1024.0, n, factor)
-    });
+    let direct = sources
+        .direct
+        .get_or_init(|| {
+            sources
+                .texts
+                .iter()
+                .flat_map(|s| numbers_in(s, true))
+                .filter_map(|n| n.parse::<f64>().ok())
+                .collect()
+        })
+        .iter()
+        .any(|&c| {
+            if (c - n).abs() < 1e-9 {
+                return true;
+            }
+            rounded_eq(c, n, factor)
+                || rounded_eq(c * 100.0, n, factor)
+                || rounded_eq(c / 100.0, n, factor)
+                || rounded_eq(c / 1000.0, n, factor)
+                || rounded_eq(c * 1000.0, n, factor)
+                || rounded_eq(c / 1024.0, n, factor)
+                || rounded_eq(c * 1024.0, n, factor)
+        });
     if direct {
         return true;
     }
-    derived
+    sources
+        .derived
+        .get_or_init(|| extract_structured_derived_numbers(&sources.texts))
         .iter()
         .any(|&d| (d - n).abs() < 1e-9 || rounded_eq(d, n, factor))
 }
@@ -711,7 +722,7 @@ fn number_matches(needle: &str, haystack_numbers: &[String], derived: &[f64]) ->
 ///
 /// Preserves full hallucination detection: arbitrary fabricated metrics not derivable from
 /// structured evidence groups are still rejected.
-fn extract_structured_derived_numbers(sources: &[String]) -> Vec<f64> {
+fn extract_structured_derived_numbers(sources: &[&str]) -> Vec<f64> {
     static RE_KV: OnceLock<Regex> = OnceLock::new();
     static RE_K_NUM: OnceLock<Regex> = OnceLock::new();
     static RE_FIRST_NUM: OnceLock<Regex> = OnceLock::new();
@@ -1455,13 +1466,116 @@ pub fn extract_bib_years_corpus(bib_text: &str) -> String {
 /// and pure algebraic math exponents/constants `0`/`1`/`2`) must trace to `sources`.
 /// Returns unsourced empirical numerals.
 pub fn unsourced_numbers(text: &str, sources: &[String]) -> Vec<String> {
-    let corpus: Vec<String> = sources.iter().flat_map(|s| numbers_in(s, true)).collect();
-    let derived = extract_structured_derived_numbers(sources);
-    let content = latex_content_view(text);
-    numbers_in(&content, false)
-        .into_iter()
-        .filter(|n| !number_matches(n, &corpus, &derived))
-        .collect()
+    NumberSources::new(sources.iter().map(String::as_str).collect())
+        .unsourced(text, &HashSet::new())
+}
+
+/// Parsed once per stage and scope. Direct matches never materialize the
+/// pairwise table of possible derived statistics.
+#[derive(Default)]
+struct NumberSources<'a> {
+    texts: Vec<&'a str>,
+    direct: OnceCell<Vec<f64>>,
+    derived: OnceCell<Vec<f64>>,
+}
+
+impl<'a> NumberSources<'a> {
+    fn new(texts: Vec<&'a str>) -> Self {
+        Self {
+            texts,
+            ..Self::default()
+        }
+    }
+
+    fn unsourced(&self, text: &str, years: &HashSet<String>) -> Vec<String> {
+        numbers_in(&latex_content_view(text), false)
+            .into_iter()
+            .filter(|n| !years.contains(n) && !number_matches(n, self))
+            .collect()
+    }
+}
+
+/// The author, reviser and final verifier use the same evidence selection.
+/// Exact bibliography years can be cited but cannot seed derived statistics.
+pub struct ManuscriptEvidence<'a> {
+    headline: SectionEvidence<'a>,
+    literature: SectionEvidence<'a>,
+    empirical: SectionEvidence<'a>,
+}
+
+pub struct SectionEvidence<'a> {
+    pub facts: Vec<&'a str>,
+    results: NumberSources<'a>,
+    years: HashSet<String>,
+    linked_tokens: Option<HashSet<&'a str>>,
+}
+
+impl SectionEvidence<'_> {
+    pub fn unsourced(&self, latex: &str) -> Vec<String> {
+        if let Some(tokens) = &self.linked_tokens {
+            let text = latex_content_view(latex).replace("\\%", "%");
+            return claim_numerals(&text)
+                .filter(|n| !tokens.contains(n) && !self.years.contains(*n))
+                .map(str::to_owned)
+                .collect();
+        }
+        self.results.unsourced(latex, &self.years)
+    }
+}
+
+impl<'a> ManuscriptEvidence<'a> {
+    pub fn new(facts: &'a Value, claims: &'a Value, results: &'a str, bib: &str) -> Self {
+        let years: HashSet<_> = extract_bib_years_corpus(bib)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let mut measured = Vec::new();
+        let mut prior = Vec::new();
+        for fact in facts.as_array().into_iter().flatten() {
+            if let Some(text) = nonblank(fact, "text") {
+                match fact["source"].as_str() {
+                    Some("results") => measured.push(text),
+                    Some("survey") => prior.push(text),
+                    _ => {}
+                }
+            }
+        }
+        let linked: Vec<_> = claims
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| nonblank(row, "evidence"))
+            .collect();
+        let tokens = linked.iter().flat_map(|s| claim_numerals(s)).collect();
+        Self {
+            headline: SectionEvidence {
+                facts: linked,
+                results: NumberSources::default(),
+                years: years.clone(),
+                linked_tokens: Some(tokens),
+            },
+            literature: SectionEvidence {
+                results: NumberSources::new(prior.clone()),
+                facts: prior,
+                years: years.clone(),
+                linked_tokens: None,
+            },
+            empirical: SectionEvidence {
+                facts: measured,
+                results: NumberSources::new(vec![results]),
+                years,
+                linked_tokens: None,
+            },
+        }
+    }
+
+    pub fn section(&self, id: &str) -> &SectionEvidence<'a> {
+        match id {
+            "abstract" | "conclusion" => &self.headline,
+            "related_work" => &self.literature,
+            _ => &self.empirical,
+        }
+    }
 }
 
 /// Citation keys referenced by \cite{...} (andnatbib \citep/\citet variants).
@@ -1516,6 +1630,73 @@ pub fn bib_keys(bib: &str) -> HashSet<String> {
     keys
 }
 
+pub struct OpeningFigure {
+    pub tex: String,
+    pub caption: String,
+    pub wide: bool,
+}
+
+/// Resolve the same visual at outline and render time. In particular, a
+/// malformed diagram must never leave a dangling label in the draft prompt.
+pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFigure>, String> {
+    use super::figures;
+    let spec = &outline["figure1_spec"];
+    if spec.is_null() {
+        return nonblank(outline, "opening_rationale")
+            .map(|_| None)
+            .ok_or_else(|| {
+                "Supply an opening visual or explain the text-first opening".to_string()
+            });
+    }
+    let caption =
+        nonblank(outline, "figure1_caption").ok_or("The opening visual needs a caption")?;
+    // Put adjacent array elements on separate lines so their separator is
+    // never consumed as a thousands separator by the prose number scanner.
+    let missing = unsourced_numbers(
+        &format!("{spec:#}\n{caption}"),
+        &[brief["sources_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()],
+    );
+    if !missing.is_empty() {
+        return Err(format!(
+            "Unsourced numbers in opening visual or caption: {missing:?}"
+        ));
+    }
+    let (tex, wide) = match spec["kind"].as_str() {
+        Some("paradigm_contrast" | "contrast") => {
+            let parsed = serde_json::from_value(spec.clone())
+                .map_err(|e| format!("Opening contrast: {e}"))?;
+            (figures::render_opening_contrast(&parsed)?, false)
+        }
+        Some("bar") => {
+            let chart: figures::BarChartSpec = serde_json::from_value(spec.clone())
+                .map_err(|e| format!("Opening bar chart: {e}"))?;
+            if chart.ylabel.trim().is_empty()
+                || chart.categories.is_empty()
+                || chart.series.is_empty()
+                || chart.categories.iter().any(|s| s.trim().is_empty())
+                || chart
+                    .series
+                    .iter()
+                    .any(|s| s.name.trim().is_empty() || s.values.len() != chart.categories.len())
+            {
+                return Err(
+                    "Opening bar chart needs named categories, axis and complete series".into(),
+                );
+            }
+            (figures::render_bar_chart_tex(&chart), true)
+        }
+        _ => return Err("Use paradigm_contrast, bar or an explicit text-first opening".into()),
+    };
+    Ok(Some(OpeningFigure {
+        tex,
+        caption: figures::tex_escape_math_aware(caption),
+        wide,
+    }))
+}
+
 /// Outline gate: required sections present in order, distinct takeaways.
 pub fn outline_errors(outline: &Value) -> Vec<String> {
     let mut errors = Vec::new();
@@ -1536,7 +1717,11 @@ pub fn outline_errors(outline: &Value) -> Vec<String> {
         }
     }
     let mut takeaways: HashSet<String> = HashSet::new();
+    let mut seen_ids = HashSet::new();
     for (index, section) in sections.iter().enumerate() {
+        if ids[index].trim().is_empty() || !seen_ids.insert(&ids[index]) {
+            errors.push(format!("section {index} needs a unique identifier"));
+        }
         let takeaway = section["takeaway"].as_str().unwrap_or("").trim();
         if takeaway.is_empty() {
             errors.push(format!("section {} has no reader takeaway", ids[index]));
@@ -1550,20 +1735,128 @@ pub fn outline_errors(outline: &Value) -> Vec<String> {
 /// Evidence and claims are plain text. Match numeral tokens including signs,
 /// scales and percent units exactly. LaTeX layout exemptions, rounding and
 /// inferred statistics belong only to the subsequent typesetting gate.
-fn claim_numerals(text: &str) -> impl Iterator<Item = &str> {
+fn claim_numeral_pattern() -> &'static Regex {
     static NUMERAL: OnceLock<Regex> = OnceLock::new();
-    NUMERAL
-        .get_or_init(|| {
-            Regex::new(
+    NUMERAL.get_or_init(|| {
+        Regex::new(
         r"[+−-]?(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+−-]?[0-9]+)?(?:[kKMB]|%|％)?"
     ).expect("static scientific numeral pattern")
-        })
-        .find_iter(text)
-        .map(|m| m.as_str())
+    })
+}
+
+fn claim_numerals(text: &str) -> impl Iterator<Item = &str> {
+    claim_numeral_pattern().find_iter(text).map(|m| m.as_str())
+}
+
+/// A number elsewhere in the same source cannot legitimize slicing off a
+/// sign, decimal, exponent or unit here. Check every possible occurrence,
+/// including overlapping ones, against the original UTF-8 byte offsets.
+fn complete_quote(source: &str, text: &str, numbers: &[std::ops::Range<usize>]) -> bool {
+    let boundary = |pos| {
+        numbers
+            .get(numbers.partition_point(|n| n.end <= pos))
+            .is_none_or(|n| n.start >= pos)
+    };
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find(text) {
+        let start = offset + found;
+        if boundary(start) && boundary(start + text.len()) {
+            return true;
+        }
+        offset = start + text.chars().next().expect("nonempty quote").len_utf8();
+    }
+    false
 }
 
 fn nonblank<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
     row[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Reconstruct identities from the retrieval snapshot, never the model.
+/// A title-only hit can stay unknown. A survey quote must identify its work.
+pub fn ground_positions(neighbors: &[Value], survey: &str, reply: &Value) -> Value {
+    let mut errors = Vec::new();
+    let mut positions = BTreeMap::new();
+    let index = |value: &Value| value.as_u64().and_then(|i| usize::try_from(i).ok());
+    for row in reply["positions"].as_array().into_iter().flatten() {
+        let Some(i) = index(&row["neighbor"]).filter(|&i| i < neighbors.len()) else {
+            errors.push("position needs a valid zero-based neighbor index".into());
+            continue;
+        };
+        let paper = &neighbors[i];
+        if positions.contains_key(&i) {
+            errors.push(format!("duplicate neighbor {i}"));
+            continue;
+        }
+        let mut position = json!({"neighbor":i, "title":paper["title"],
+            "arxiv_id":paper["arxiv_id"],"bib_key":paper["bib_key"],"delta_clear":false});
+        let quote = nonblank(row, "quote");
+        if let Some(quote) = quote {
+            let mut content = quote.to_owned();
+            for key in ["title", "arxiv_id", "bib_key"] {
+                if let Some(id) = nonblank(paper, key) {
+                    content = content.replace(id, "");
+                }
+            }
+            if !content.contains(char::is_alphanumeric) {
+                errors.push(format!("neighbor {i} needs evidence beyond its identity"));
+                continue;
+            }
+            let source = if nonblank(paper, "summary").is_some_and(|s| s.contains(quote)) {
+                "summary"
+            } else if survey.contains(quote)
+                && ["arxiv_id", "bib_key", "title"]
+                    .iter()
+                    .filter_map(|k| nonblank(paper, k))
+                    .any(|id| {
+                        quote.match_indices(id).any(|(offset, _)| {
+                            let boundary = |c: char| c.is_alphanumeric() || c == '_';
+                            !quote[..offset].ends_with(boundary)
+                                && !quote[offset + id.len()..].starts_with(boundary)
+                        })
+                    })
+            {
+                "survey"
+            } else {
+                errors.push(format!("neighbor {i} needs a literal summary quote or a survey span identifying that work"));
+                continue;
+            };
+            position["source"] = json!(source);
+            position["quote"] = json!(quote);
+            for field in ["they_do", "shared_assumption", "we_add"] {
+                position[field] = json!(nonblank(row, field));
+            }
+        }
+        match row["delta_clear"].as_bool() {
+            Some(true)
+                if quote.is_some()
+                    && ["they_do", "shared_assumption", "we_add"]
+                        .iter()
+                        .all(|key| nonblank(row, key).is_some())
+                    && position["they_do"] != position["we_add"] =>
+            {
+                position["delta_clear"] = json!(true);
+            }
+            Some(false) => (),
+            _ => errors.push(format!(
+                "neighbor {i} needs an evidenced comparison or delta_clear=false"
+            )),
+        }
+        positions.insert(i, position);
+    }
+    for i in 0..neighbors.len() {
+        if !positions.contains_key(&i) {
+            errors.push(format!("missing neighbor {i}"));
+        }
+    }
+    let closest = index(&reply["closest"]);
+    if !closest
+        .and_then(|i| positions.get(&i))
+        .is_some_and(|p| p["delta_clear"] == true)
+    {
+        errors.push("no grounded mechanism difference for the closest neighbor".into());
+    }
+    json!({"positions":positions.into_values().collect::<Vec<_>>(),"closest":closest,"errors":errors})
 }
 
 /// Only literal source spans enter the dossier. A bibliography is metadata.
@@ -1579,9 +1872,17 @@ pub fn dossier_errors(
         errors.push("dossier has no facts".to_string());
     }
     let mut ids = HashSet::new();
-    let numerals: BTreeMap<_, HashSet<_>> = sources
+    let numerals: BTreeMap<_, Vec<_>> = sources
         .iter()
-        .map(|(name, text)| (name.as_str(), claim_numerals(text).collect()))
+        .map(|(name, text)| {
+            (
+                name.as_str(),
+                claim_numeral_pattern()
+                    .find_iter(text)
+                    .map(|m| m.range())
+                    .collect(),
+            )
+        })
         .collect();
     for (index, fact) in rows.iter().enumerate() {
         if !nonblank(fact, "id").is_some_and(|id| ids.insert(id)) {
@@ -1596,7 +1897,7 @@ pub fn dossier_errors(
             || !sources.get(source).is_some_and(|s| s.contains(text))
         {
             errors.push(format!("fact {index} must quote a contiguous span of results or survey from its named source"));
-        } else if claim_numerals(text).any(|n| !numerals[source].contains(n)) {
+        } else if !complete_quote(&sources[source], text, &numerals[source]) {
             errors.push(format!(
                 "fact {index} has a partial number or unit in {source}"
             ));
@@ -1608,6 +1909,76 @@ pub fn dossier_errors(
 /// Bind only to previously checked dossier results. Keep proposed experiments
 /// distinct so that future work never becomes input to the findings table.
 pub fn ground_claims(facts: &Value, claims: &Value) -> Value {
+    review_claims(facts, claims).audit
+}
+
+/// Replay the same verdict over the persisted table before publishing it.
+/// Even an otherwise valid result must not conceal an incomplete experiment.
+pub fn evidence_matches(facts: &Value, evidence: &Value) -> bool {
+    let Some(requests) = evidence["experiment_requests"].as_array() else {
+        return false;
+    };
+    let Some(mut rows) = evidence["claims"].as_array().cloned() else {
+        return false;
+    };
+    rows.extend(requests.iter().map(|r| {
+        json!({
+            "claim":r["claim"], "strength":"none", "experiment":r
+        })
+    }));
+    let replay = ground_claims(facts, &Value::Array(rows));
+    replay["errors"] == json!([]) && &replay == evidence
+}
+
+/// Only failed link or experiment fields can be replaced. Ratings, prose
+/// and row identities remain frozen even if the writer returns a new table.
+pub struct ClaimReview<'a> {
+    facts: &'a Value,
+    original: &'a Value,
+    pub audit: Value,
+    repairs: BTreeMap<usize, &'static str>,
+}
+
+impl ClaimReview<'_> {
+    pub fn repair_requests(&self) -> Vec<Value> {
+        self.repairs
+            .iter()
+            .map(|(&index, field)| {
+                json!({
+                    "row":index, "field":field, "claim":self.original[index]["claim"]
+                })
+            })
+            .collect()
+    }
+
+    pub fn apply_repairs(&self, patches: &Value) -> Value {
+        let mut updated = self.original.clone();
+        let mut seen = HashSet::new();
+        for patch in patches.as_array().into_iter().flatten() {
+            let Some(index) = patch["row"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
+                return self.audit.clone();
+            };
+            let Some(&field) = self.repairs.get(&index) else {
+                return self.audit.clone();
+            };
+            if !seen.insert(index)
+                || !patch
+                    .as_object()
+                    .is_some_and(|o| o.len() == 2 && o.contains_key(field))
+            {
+                return self.audit.clone();
+            }
+            updated[index][field] = patch[field].clone();
+        }
+        if seen.is_empty() {
+            return self.audit.clone();
+        }
+        ground_claims(self.facts, &updated)
+    }
+}
+
+pub fn review_claims<'a>(facts: &'a Value, claims: &'a Value) -> ClaimReview<'a> {
+    let mut repairs = BTreeMap::new();
     let mut results = BTreeMap::new();
     let mut errors = Vec::new();
     let mut findings = Vec::new();
@@ -1641,12 +2012,14 @@ pub fn ground_claims(facts: &Value, claims: &Value) -> Value {
                         .collect()
                 });
                 let Some(spans) = spans.filter(|v| !v.is_empty()) else {
+                    repairs.insert(index, "fact_ids");
                     errors.push(format!("row {index} needs distinct fact_ids from results"));
                     continue;
                 };
                 let evidence = spans.join("\n");
                 let tokens: HashSet<_> = claim_numerals(&evidence).collect();
                 if let Some(n) = claim_numerals(claim).find(|n| !tokens.contains(n)) {
+                    repairs.insert(index, "fact_ids");
                     errors.push(format!("row {index} number {n} absent from linked results"));
                     continue;
                 }
@@ -1661,6 +2034,7 @@ pub fn ground_claims(facts: &Value, claims: &Value) -> Value {
                 ) {
                     requests.push(json!({"claim":claim,"comparison":comparison,"metric":metric,"falsifier":falsifier}));
                 } else {
+                    repairs.insert(index, "experiment");
                     errors.push(format!(
                         "row {index} needs an experiment with comparison, metric and falsifier"
                     ));
@@ -1672,7 +2046,12 @@ pub fn ground_claims(facts: &Value, claims: &Value) -> Value {
     if findings.is_empty() {
         errors.push("no supported result, including negative or null findings".to_owned());
     }
-    json!({"claims":findings,"experiment_requests":requests,"errors":errors})
+    ClaimReview {
+        facts,
+        original: claims,
+        repairs,
+        audit: json!({"claims":findings,"experiment_requests":requests,"errors":errors}),
+    }
 }
 
 /// Lexicographic badness for monotonic revision:
@@ -1723,6 +2102,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_UNDEF_CITE: OnceLock<Regex> = OnceLock::new();
     static RE_BIB_ERR: OnceLock<Regex> = OnceLock::new();
     static RE_BODY_END: OnceLock<Regex> = OnceLock::new();
+    static RE_OVERVIEW: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_FLOAT_LARGE: OnceLock<Regex> = OnceLock::new();
     static RE_DUP_LABEL: OnceLock<Regex> = OnceLock::new();
     static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
@@ -1877,6 +2257,16 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
 
     let body_pages =
         aux_text.and_then(|aux| re_body.captures(aux).and_then(|c| c[1].parse::<u64>().ok()));
+    let overview_page = aux_text.and_then(|aux| {
+        RE_OVERVIEW
+            .get_or_init(|| Regex::new(r"(?m)^\\newlabel\{fig:overview\}\{\{[^}]*\}\{(\d+)\}").ok())
+            .as_ref()?
+            .captures(aux)?
+            .get(1)?
+            .as_str()
+            .parse::<u64>()
+            .ok()
+    });
 
     let clean = overfull.is_empty()
         && float_too_large.is_empty()
@@ -1901,6 +2291,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         "undefined_citations": undef_cites,
         "bibtex_errors": bib_errors,
         "body_pages": body_pages,
+        "overview_page": overview_page,
     })
 }
 
@@ -1978,6 +2369,70 @@ pub fn parse_xy_csv(text: &str) -> Vec<(String, f64, f64)> {
 mod tests {
     use super::*;
     #[test]
+    fn opening_visual_checks_adjacent_array_measurements_individually() {
+        let mut plan = json!({"figure1_spec":{"kind":"bar","categories":["A","B"],
+            "series":[{"name":"Model","values":[71.5,83.9]}],"ylabel":"Accuracy (%)",
+            "title":"Performance (%)"},"figure1_caption":"Paired measurements."});
+        let brief = json!({"sources_text":"A scored 71.5% and B scored 83.9%."});
+        assert!(opening_figure(&plan, &brief).unwrap().unwrap().wide);
+        plan["figure1_spec"]["series"][0]["values"][1] = json!(92.7);
+        assert!(opening_figure(&plan, &brief)
+            .err()
+            .unwrap()
+            .contains("92.7"));
+    }
+
+    #[test]
+    fn novelty_requires_a_grounded_difference_from_the_actual_closest_neighbor() {
+        let neighbors = vec![
+            json!({"title":"Cache","summary":"Evict by recency."}),
+            json!({"title":"Pool","bib_key":"pool24"}),
+        ];
+        let survey = "pool24 pools tokens before retrieval.";
+        let mut reply = json!({"closest":0, "positions":[
+            {"neighbor":0,"quote":"Evict by recency.","they_do":"recency eviction","we_add":"merge by key","shared_assumption":"finite cache","delta_clear":true},
+            {"neighbor":1,"quote":survey,"they_do":"pool first","we_add":"merge on demand","shared_assumption":"bounded storage","delta_clear":true}
+        ]});
+        let audit = ground_positions(&neighbors, survey, &reply);
+        assert_eq!(audit["errors"], json!([]));
+        assert_eq!(audit["positions"][0]["title"], "Cache");
+        assert_eq!(audit["positions"][1]["source"], "survey");
+        for bad in [
+            json!({"delta_clear":true}),
+            json!({"closest":1,"positions":[]}),
+        ] {
+            assert_ne!(
+                ground_positions(&neighbors, survey, &bad)["errors"],
+                json!([])
+            );
+        }
+        for (key, value) in [
+            ("neighbor", json!(1)),
+            ("quote", json!(survey)),
+            ("delta_clear", json!(false)),
+            ("we_add", json!("")),
+        ] {
+            let mut bad = reply.clone();
+            bad["positions"][0][key] = value;
+            assert_ne!(
+                ground_positions(&neighbors, survey, &bad)["errors"],
+                json!([]),
+                "{key}"
+            );
+        }
+        reply["positions"][1]["quote"] = json!("pool24");
+        assert_ne!(
+            ground_positions(&neighbors, survey, &reply)["errors"],
+            json!([])
+        );
+        reply["positions"][1]["quote"] = json!("pools tokens");
+        assert_ne!(
+            ground_positions(&neighbors, survey, &reply)["errors"],
+            json!([])
+        );
+    }
+
+    #[test]
     fn evidence_uses_only_linked_results_and_routes_gaps_to_experiments() {
         let facts = json!([
             {"id":"main","source":"results","text":"Held-out accuracy fell from 86.71 to 81.32."},
@@ -2005,6 +2460,109 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn section_provenance_skips_pairwise_math_until_a_derived_value_is_needed() {
+        let facts = json!([{"source":"results","text":"Effect −8.36%."}]);
+        let claims = json!([{"evidence":"Effect −8.36%."}]);
+        let sources = ManuscriptEvidence::new(
+            &facts,
+            &claims,
+            "accuracy=82.10\naccuracy=71.40",
+            "year={2024}",
+        );
+        let results = sources.section("experiments");
+        assert!(results
+            .unsourced(r"Compared with 2024 work, we reach 82.10\%.")
+            .is_empty());
+        assert!(results.results.derived.get().is_none());
+        assert!(results.unsourced("The gap is 10.70.").is_empty());
+        assert!(results.results.derived.get().is_some());
+        let headline = sources.section("abstract");
+        assert!(headline.unsourced(r"Effect −8.36\%.").is_empty());
+        for bad in [r"Effect 8.36\%.", r"Effect −8.36.", r"Effect 20.24\%."] {
+            assert!(!headline.unsourced(bad).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn evidence_repairs_only_fill_rejected_fields_and_preserve_null_results_and_gaps() {
+        let facts = json!([{"id":"r","source":"results","text":"No gain at 72%."}]);
+        let rows = json!([
+            {"claim":"No gain at 72%.","strength":"strong","fact_ids":["r"]},
+            {"claim":"Works on unseen languages","strength":"none",
+                "experiment":{"comparison":"matched baseline","metric":"accuracy","falsifier":"no gain"}},
+            {"claim":"Accuracy was 72%.","strength":"moderate","fact_ids":["missing"]},
+            {"claim":"Robust to noise","strength":"weak"}
+        ]);
+        let review = review_claims(&facts, &rows);
+        assert_eq!(review.repairs.len(), 2);
+        let fix = json!({"row":2,"fact_ids":["r"]});
+        let plan = json!({"row":3,"experiment":{"comparison":"clean vs noisy","metric":"recall","falsifier":"lower recall"}});
+        let repaired = review.apply_repairs(&json!([plan, fix]));
+        assert_eq!(repaired["errors"], json!([]));
+        assert_eq!(repaired["claims"][0]["claim"], rows[0]["claim"]);
+        assert_eq!(repaired["claims"][1]["strength"], "moderate");
+        assert_eq!(
+            repaired["experiment_requests"][0]["claim"],
+            rows[1]["claim"]
+        );
+        assert_eq!(
+            repaired["experiment_requests"][1]["claim"],
+            rows[3]["claim"]
+        );
+        for bad in [
+            json!([]),
+            json!([fix, fix]),
+            json!([fix,{"row":3,"fact_ids":["r"]}]),
+            json!([fix,plan,{"row":0,"fact_ids":[]}]),
+            json!([plan,{"row":2,"fact_ids":["r"],"strength":"strong"}]),
+            json!([plan,{"row":2,"fact_ids":["r"],"claim":"Huge gain."}]),
+        ] {
+            let refused = review.apply_repairs(&bad);
+            assert_ne!(refused["errors"], json!([]), "{bad}");
+            assert_eq!(refused["claims"][0]["claim"], rows[0]["claim"]);
+            assert_eq!(refused["experiment_requests"][0]["claim"], rows[1]["claim"]);
+        }
+        let gaps = json!([rows[1]]);
+        let only_gaps = review_claims(&facts, &gaps);
+        assert!(only_gaps.repairs.is_empty());
+        assert_ne!(only_gaps.audit["errors"], json!([]));
+    }
+
+    #[test]
+    fn dossier_quotes_must_preserve_the_local_sign_precision_and_unit() {
+        let sources = std::collections::HashMap::from([(
+            "results".into(),
+            "Control 12. Measured 12.38%. Delta −12.38%. N=12,500. Shift 12e-3. Run 12K. Other 12.38% and 12.38 units.".into(),
+        )]);
+        let check = |text: &str| {
+            dossier_errors(
+                &json!([{"id":"x","source":"results","text":text}]),
+                &sources,
+            )
+        };
+        for partial in [
+            "Measured 12",
+            "Measured 12.38",
+            "12.38%. N",
+            "N=12",
+            "Shift 12",
+            "Run 12",
+        ] {
+            assert!(!check(partial).is_empty(), "{partial}");
+        }
+        for complete in [
+            "Measured 12.38%",
+            "−12.38%. N=12,500",
+            "12.38%",
+            "12.38",
+            "Shift 12e-3",
+            "Run 12K",
+        ] {
+            assert!(check(complete).is_empty(), "{complete}");
+        }
     }
 
     #[test]
@@ -2109,7 +2667,7 @@ Latency is 12.3 ms.
                    )\n\
                    LaTeX Warning: Reference `fig:missing' on page 3 undefined.\n\
                    Package natbib Warning: Citation `ghost2025' on page 4 undefined.\n)";
-        let aux = "\\newlabel{tofu-pipeline-body-end}{{5}{9}{Conclusion}{section.5}{}}\n";
+        let aux = "\\newlabel{tofu-pipeline-body-end}{{5}{9}{Conclusion}{section.5}{}}\n\\newlabel{fig:overview}{{1}{2}{A}{figure.1}{}}";
         let parsed = parse_compile_logs(log, Some(aux), None);
         assert_eq!(parsed["clean"], false);
         assert_eq!(parsed["overfull_count"], 1);
@@ -2117,6 +2675,8 @@ Latency is 12.3 ms.
         assert_eq!(parsed["undefined_references"], json!(["fig:missing"]));
         assert_eq!(parsed["undefined_citations"], json!(["ghost2025"]));
         assert_eq!(parsed["body_pages"], 9);
+        assert_eq!(parsed["overview_page"], 2);
+        assert!(parse_compile_logs("", None, None)["overview_page"].is_null());
     }
 
     #[test]

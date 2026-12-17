@@ -598,54 +598,418 @@ pub(super) async fn sync_local_cli_catalog_into_authority(
     }
 }
 
+// Evict-only retention bound for local CLI catalog sync skip-cache (AGENTS.md Principle 3).
+const CLI_CATALOG_SYNC_CACHE_CAP: usize = 128;
+
+type CliCatalogSyncSlotKey = (usize, PathBuf, i64, String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliCatalogSyncStamp {
+    owner_id: i64,
+    tenant_id: String,
+    opencode_cache_stamp: Option<super::model_routing::FileStamp>,
+    antigravity_cache_stamp: Option<super::model_routing::FileStamp>,
+    opencode_cli_present: bool,
+    antigravity_verified: bool,
+    last_seen_revision: Option<i64>,
+    inputs_key: super::model_routing::ProjectionInputsKey,
+    routing_epoch: u64,
+}
+
+struct CachedCliCatalogSyncEntry {
+    store: std::sync::Weak<dyn crate::routes::ApiStoragePort>,
+    store_ptr: usize,
+    stamp: CliCatalogSyncStamp,
+    access_seq: u64,
+}
+
+fn cli_catalog_sync_cache(
+) -> &'static Mutex<std::collections::HashMap<CliCatalogSyncSlotKey, CachedCliCatalogSyncEntry>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<CliCatalogSyncSlotKey, CachedCliCatalogSyncEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_cli_sync_access_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn test_cli_sync_runs() -> &'static Mutex<std::collections::HashMap<CliCatalogSyncSlotKey, u64>> {
+    static RUNS: std::sync::OnceLock<Mutex<std::collections::HashMap<CliCatalogSyncSlotKey, u64>>> =
+        std::sync::OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn cli_catalog_sync_run_count(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant_id: &str,
+) -> u64 {
+    let (store_ptr, _) = super::model_routing::store_identity(routes);
+    test_cli_sync_runs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(store_ptr, routes.data_dir(), owner_id, tenant_id.to_owned()))
+        .copied()
+        .unwrap_or(0)
+}
+
+enum CliCatalogSyncStep {
+    Unchanged,
+    Committed,
+    NormalizeFailed,
+    CommitFailed,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_one_cached_local_cli_catalog(
+    routes: &NativeRoutes,
+    owner: i64,
+    stored_row: &mut Value,
+    cached_norm: &mut Option<(i64, Value)>,
+    inputs: &Arc<super::model_routing::ProjectionInputs>,
+    runtime: &str,
+    subscription: &str,
+    label: &str,
+    brand: &str,
+    models: &[Value],
+) -> CliCatalogSyncStep {
+    let (revision, current_doc) = if stored_row.is_null() {
+        (0, super::model_routing::empty_model_routing_document(0))
+    } else {
+        let Some((rev, doc)) = super::model_routing::validate_stored_document(stored_row) else {
+            return CliCatalogSyncStep::NormalizeFailed;
+        };
+        (rev, Value::Object(doc.clone()))
+    };
+    let input = tofu_model_routing::cli_catalog::CliCatalogInput {
+        runtime: runtime.to_owned(),
+        subscription: subscription.to_owned(),
+        label: label.to_owned(),
+        brand: brand.to_owned(),
+        models: cli_models_from_values(models),
+    };
+    let reused_norm = cached_norm
+        .as_ref()
+        .filter(|(rev, _)| *rev == revision)
+        .map(|(_, doc)| doc.clone());
+    let inputs_ref = Arc::clone(inputs);
+    let Ok(reconcile_outcome) = crate::spawn_blocking(move || {
+        let current_norm = match reused_norm {
+            Some(norm) => norm,
+            None => tofu_model_routing::domain::normalize_document(
+                &current_doc,
+                Some(revision),
+                &inputs_ref.defaults,
+                &[],
+            )
+            .ok()?,
+        };
+        let reconciled =
+            tofu_model_routing::cli_catalog::reconcile_local_cli_catalog(&current_norm, &input);
+        let candidate_norm = tofu_model_routing::domain::normalize_document(
+            &reconciled,
+            Some(revision),
+            &inputs_ref.defaults,
+            &[],
+        )
+        .ok()?;
+        if candidate_norm == current_norm {
+            Some((false, current_norm))
+        } else {
+            Some((true, candidate_norm))
+        }
+    })
+    .await
+    else {
+        return CliCatalogSyncStep::NormalizeFailed;
+    };
+    let Some((changed, normalized)) = reconcile_outcome else {
+        return CliCatalogSyncStep::NormalizeFailed;
+    };
+    if !changed {
+        *cached_norm = Some((revision, normalized));
+        return CliCatalogSyncStep::Unchanged;
+    }
+    let Some(next_revision) = revision.checked_add(1) else {
+        return CliCatalogSyncStep::NormalizeFailed;
+    };
+    let mut to_commit = normalized;
+    if let Some(obj) = to_commit.as_object_mut() {
+        obj.insert("revision".into(), json!(next_revision));
+    }
+    let committed_doc = to_commit.clone();
+    let mut boundary = super::model_routing::model_routing_boundary(owner, "");
+    boundary.insert("expected_revision".into(), json!(revision));
+    boundary.insert("updated_at".into(), json!(now_seconds() as u64));
+    boundary.insert("document".into(), to_commit);
+    let suffix = random_hex(16).unwrap_or_else(|_| subscription.to_owned());
+    if routes
+        .command(
+            "model_routing.commit",
+            boundary,
+            Some(format!("local_cli.sync.{subscription}:{suffix}")),
+        )
+        .await
+        .is_ok()
+    {
+        routes.notify_model_routing_changed(owner);
+        *cached_norm = Some((next_revision, committed_doc.clone()));
+        *stored_row = json!({
+            "revision": next_revision,
+            "document": committed_doc,
+        });
+        CliCatalogSyncStep::Committed
+    } else {
+        CliCatalogSyncStep::CommitFailed
+    }
+}
+
 /// Lazily reconcile already-cached disk CLI catalogs (`opencode_u1.json` and
 /// `antigravity_u1.json`) into the owner's `model-routing/v2` authority without
 /// ever spawning a CLI subprocess on read endpoints.
+///
+/// Reuses the caller's fetched `stored_row` (avoiding extra `model_routing.get`
+/// queries) and caches completion strictly by `(owner_id, tenant_id,
+/// opencode_cache_stamp, antigravity_cache_stamp, last_seen_revision, ...)`
+/// so unchanged reads skip disk reads, JSON parsing, and normalization.
 pub(super) async fn sync_cached_local_cli_catalogs(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
-) {
+    mut stored_row: Value,
+) -> Value {
     let Some(ctx) =
         principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))
     else {
-        return;
+        return stored_row;
     };
     let Some(owner) = ctx.owner_user_id else {
-        return;
+        return stored_row;
     };
-    if tofu_oauth::opencode::find_cli().is_some() {
-        let models = read_cached_opencode_models(&routes.data_dir()).await;
-        if !models.is_empty() {
-            sync_local_cli_catalog_into_authority(
-                routes,
-                owner,
-                "opencode_acp",
-                "opencode",
-                "OpenCode (CLI)",
-                "opencode",
-                &models,
-            )
-            .await;
-        }
+    let data_dir = routes.data_dir();
+    let opencode_cache_stamp = super::model_routing::file_stamp(&opencode_cache_path(&data_dir));
+    let antigravity_cache_stamp =
+        super::model_routing::file_stamp(&antigravity_cache_path(&data_dir));
+    if opencode_cache_stamp.is_none() && antigravity_cache_stamp.is_none() {
+        return stored_row;
     }
-    let boundary = super::model_routing::model_routing_boundary(owner, "");
-    if let Ok(routing) = routes.query("model_routing.get", boundary).await {
-        if tofu_oauth::antigravity::verified_account(&routing).is_some() {
-            let models = read_cached_antigravity_models(&routes.data_dir()).await;
-            if !models.is_empty() {
-                sync_local_cli_catalog_into_authority(
-                    routes,
-                    owner,
-                    "acp",
-                    "antigravity",
-                    "Antigravity (CLI)",
-                    "antigravity",
-                    &models,
-                )
-                .await;
+    let last_seen_revision = if stored_row.is_null() {
+        None
+    } else {
+        let Some((rev, _)) = super::model_routing::validate_stored_document(&stored_row) else {
+            return stored_row;
+        };
+        Some(rev)
+    };
+    let opencode_cli_present =
+        opencode_cache_stamp.is_some() && tofu_oauth::opencode::find_cli().is_some();
+    let antigravity_verified = antigravity_cache_stamp.is_some()
+        && tofu_oauth::antigravity::verified_account(&stored_row).is_some();
+    if !opencode_cli_present && !antigravity_verified {
+        return stored_row;
+    }
+
+    let tenant_id = tenant_id_str(principal);
+    let project_root = routes.project_root();
+    let inputs_key = super::model_routing::projection_inputs_key(&project_root);
+    let routing_epoch = super::model_routing::model_routing_epoch(owner);
+    let (store_ptr, store_weak) = super::model_routing::store_identity(routes);
+    let slot_key = (store_ptr, data_dir.clone(), owner, tenant_id.clone());
+    let probe_stamp = CliCatalogSyncStamp {
+        owner_id: owner,
+        tenant_id: tenant_id.clone(),
+        opencode_cache_stamp,
+        antigravity_cache_stamp,
+        opencode_cli_present,
+        antigravity_verified,
+        last_seen_revision,
+        inputs_key: inputs_key.clone(),
+        routing_epoch,
+    };
+    {
+        let mut guard = cli_catalog_sync_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&slot_key) {
+            if super::model_routing::same_store(routes, &entry.store, entry.store_ptr)
+                && entry.stamp == probe_stamp
+            {
+                entry.access_seq = next_cli_sync_access_seq();
+                return stored_row;
             }
         }
     }
+
+    #[cfg(test)]
+    {
+        let mut runs = test_cli_sync_runs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *runs.entry(slot_key.clone()).or_insert(0) += 1;
+    }
+
+    let mut cached_norm: Option<(i64, Value)> = None;
+    let mut cached_inputs: Option<Arc<super::model_routing::ProjectionInputs>> = None;
+    let mut actual_inputs_key = inputs_key;
+    let mut effective_epoch = routing_epoch;
+    let mut sync_ok = true;
+
+    if opencode_cli_present {
+        let models = read_cached_opencode_models(&data_dir).await;
+        if !models.is_empty() {
+            let root_clone = project_root.clone();
+            match crate::spawn_blocking(move || {
+                super::model_routing::projection_inputs_cached_at(&root_clone)
+            })
+            .await
+            {
+                Ok((loaded_key, loaded_inputs)) => {
+                    actual_inputs_key = loaded_key;
+                    let step = sync_one_cached_local_cli_catalog(
+                        routes,
+                        owner,
+                        &mut stored_row,
+                        &mut cached_norm,
+                        &loaded_inputs,
+                        "opencode_acp",
+                        "opencode",
+                        "OpenCode (CLI)",
+                        "opencode",
+                        &models,
+                    )
+                    .await;
+                    cached_inputs = Some(loaded_inputs);
+                    match step {
+                        CliCatalogSyncStep::Unchanged => {}
+                        CliCatalogSyncStep::Committed => {
+                            effective_epoch = super::model_routing::model_routing_epoch(owner);
+                        }
+                        CliCatalogSyncStep::NormalizeFailed => {
+                            sync_ok = false;
+                        }
+                        CliCatalogSyncStep::CommitFailed => {
+                            sync_ok = false;
+                            let boundary = super::model_routing::model_routing_boundary(owner, "");
+                            if let Ok(fresh) = routes.query("model_routing.get", boundary).await {
+                                stored_row = fresh;
+                            }
+                        }
+                    }
+                }
+                Err(_) => sync_ok = false,
+            }
+        }
+    }
+
+    let mut final_antigravity_verified = antigravity_verified;
+    if sync_ok && antigravity_cache_stamp.is_some() {
+        final_antigravity_verified =
+            tofu_oauth::antigravity::verified_account(&stored_row).is_some();
+        if final_antigravity_verified {
+            let models = read_cached_antigravity_models(&data_dir).await;
+            if !models.is_empty() {
+                let inputs_res = match cached_inputs {
+                    Some(existing) => Ok(existing),
+                    None => {
+                        let root_clone = project_root.clone();
+                        crate::spawn_blocking(move || {
+                            super::model_routing::projection_inputs_cached_at(&root_clone)
+                        })
+                        .await
+                        .map(|(loaded_key, loaded_inputs)| {
+                            actual_inputs_key = loaded_key;
+                            loaded_inputs
+                        })
+                    }
+                };
+                match inputs_res {
+                    Ok(loaded_inputs) => {
+                        let step = sync_one_cached_local_cli_catalog(
+                            routes,
+                            owner,
+                            &mut stored_row,
+                            &mut cached_norm,
+                            &loaded_inputs,
+                            "acp",
+                            "antigravity",
+                            "Antigravity (CLI)",
+                            "antigravity",
+                            &models,
+                        )
+                        .await;
+                        match step {
+                            CliCatalogSyncStep::Unchanged => {}
+                            CliCatalogSyncStep::Committed => {
+                                effective_epoch = super::model_routing::model_routing_epoch(owner);
+                            }
+                            CliCatalogSyncStep::NormalizeFailed => {
+                                sync_ok = false;
+                            }
+                            CliCatalogSyncStep::CommitFailed => {
+                                sync_ok = false;
+                                let boundary =
+                                    super::model_routing::model_routing_boundary(owner, "");
+                                if let Ok(fresh) = routes.query("model_routing.get", boundary).await
+                                {
+                                    stored_row = fresh;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => sync_ok = false,
+                }
+            }
+        }
+    }
+
+    if sync_ok {
+        let final_revision = if stored_row.is_null() {
+            Some(None)
+        } else {
+            super::model_routing::validate_stored_document(&stored_row).map(|(rev, _)| Some(rev))
+        };
+        if let Some(final_rev) = final_revision {
+            let mut guard = cli_catalog_sync_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.contains_key(&slot_key) && guard.len() >= CLI_CATALOG_SYNC_CACHE_CAP {
+                guard.retain(|_, entry| entry.store.strong_count() > 0);
+                if guard.len() >= CLI_CATALOG_SYNC_CACHE_CAP {
+                    if let Some(evict_key) = guard
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.access_seq)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&evict_key);
+                    }
+                }
+            }
+            guard.insert(
+                slot_key,
+                CachedCliCatalogSyncEntry {
+                    store: store_weak,
+                    store_ptr,
+                    stamp: CliCatalogSyncStamp {
+                        owner_id: owner,
+                        tenant_id,
+                        opencode_cache_stamp,
+                        antigravity_cache_stamp,
+                        opencode_cli_present,
+                        antigravity_verified: final_antigravity_verified,
+                        last_seen_revision: final_rev,
+                        inputs_key: actual_inputs_key,
+                        routing_epoch: effective_epoch,
+                    },
+                    access_seq: next_cli_sync_access_seq(),
+                },
+            );
+        }
+    }
+    stored_row
 }
 
 fn query_wants_refresh(query: Option<&str>) -> bool {

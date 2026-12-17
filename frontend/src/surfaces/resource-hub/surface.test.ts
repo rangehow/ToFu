@@ -707,7 +707,7 @@ describe('resource-hub surface', () => {
         folder_id: 'root',
         query: '',
         files: [
-          { id: 'doc-1', name: 'Research Plan', mime_type: 'application/vnd.google-apps.document', is_folder: false },
+          { id: 'doc-1', name: 'Research Plan', mime_type: 'application/vnd.google-apps.document', is_folder: false, size_bytes: 0 },
         ],
       })),
       gdriveReadFile: vi.fn(async () => ({
@@ -724,11 +724,17 @@ describe('resource-hub surface', () => {
       await vi.waitFor(() => {
         expect(document.querySelector('.rh-gdrive__list')).not.toBeNull();
       });
+      expect(document.querySelector('.rh-meter')?.getAttribute('aria-valuenow')).toBe('5');
+      expect(document.querySelector('.rh-gdrive__row')?.textContent).toContain('0 B');
       const previewBtn = document.querySelector<HTMLButtonElement>('.rh-gdrive__row button')!;
       previewBtn.click();
       await vi.waitFor(() => {
         const pre = document.querySelector<HTMLElement>('.rh-gdrive__preview-code');
         expect(pre?.textContent).toContain('Ready to go.');
+      });
+      document.querySelector<HTMLButtonElement>('.rh-gdrive__preview-head button')!.click();
+      await vi.waitFor(() => {
+        expect(document.querySelector('.rh-gdrive__preview')).toBeNull();
       });
     } finally {
       close();

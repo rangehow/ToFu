@@ -23,22 +23,24 @@ use crate::storage_auth::ProtectedHosts;
 use crate::BoxBody;
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tofu_resource_fabric::remote_access::{
     build_frpc_toml, classify_tunnel_logs, extract_host, extract_tailscale_auth_url,
-    extract_trycloudflare_url, is_quick_tunnel_rate_limited, normalize_public_url, scrub_log_line,
-    validate_hostname, BinaryStatus, CloudflareProtocol, RemoteAccessConfig, TailscaleProbe,
-    TunnelProvider, TunnelRuntimeSnapshot, TunnelState, CONFIG_NAMESPACE,
-    ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED, MOBILE_TOKEN_PREFIX, QUICK_TUNNEL_RATE_LIMITED_DETAIL,
-    SECRET_PURPOSE, TAILSCALE_DOWNLOAD_ANDROID_URL, TAILSCALE_DOWNLOAD_IOS_URL,
-    TAILSCALE_DOWNLOAD_UNIVERSAL_URL,
+    extract_tailscale_serve_enable_url, extract_trycloudflare_url, is_quick_tunnel_rate_limited,
+    normalize_public_url, scrub_log_line, validate_hostname, BinaryStatus, CloudflareProtocol,
+    RemoteAccessConfig, TailscaleProbe, TunnelProvider, TunnelRuntimeSnapshot, TunnelState,
+    CONFIG_NAMESPACE, ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED, ERROR_CODE_TAILSCALE_SERVE_FAILED,
+    ERROR_CODE_TAILSCALE_SERVE_NOT_ENABLED, MOBILE_TOKEN_PREFIX, QUICK_TUNNEL_RATE_LIMITED_DETAIL,
+    QUICK_TUNNEL_RATE_LIMITED_DIRECT_TIMEOUT_DETAIL, SECRET_PURPOSE,
+    TAILSCALE_DOWNLOAD_ANDROID_URL, TAILSCALE_DOWNLOAD_IOS_URL, TAILSCALE_DOWNLOAD_UNIVERSAL_URL,
 };
 pub use tofu_resource_fabric::remote_access::{
     cloudflared_release_download, frpc_release_asset_suffix, tailscale_static_arch,
@@ -87,6 +89,56 @@ const MOBILE_LINK_FIELDS: &[&str] = &["label", "ttl_days", "url"];
 
 const TAILSCALE_AUTH_WAIT_SECS: u64 = 12;
 
+/// Exact-invalidation single-entry cache for a non-secret QR PNG data URI.
+/// Replaced immediately whenever the exact payload string changes (zero TTL or
+/// debounce hyperparameters, never held across encoding or `.await`).
+struct CachedQrSlot {
+    inner: std::sync::Mutex<Option<(String, Option<String>)>>,
+}
+
+impl CachedQrSlot {
+    const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn get_or_encode(&self, payload: &str) -> Option<String> {
+        self.get_or_encode_with(payload, qr_png_data_uri)
+    }
+
+    fn get_or_encode_with<F>(&self, payload: &str, encode: F) -> Option<String>
+    where
+        F: FnOnce(&str) -> Option<String>,
+    {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_payload, cached_qr)) = guard.as_ref() {
+                if cached_payload == payload {
+                    return cached_qr.clone();
+                }
+            }
+        }
+        let encoded = encode(payload);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((payload.to_owned(), encoded.clone()));
+        encoded
+    }
+}
+
+static TAILSCALE_APP_QRS: OnceLock<Value> = OnceLock::new();
+static CONNECT_WEB_QR_CACHE: CachedQrSlot = CachedQrSlot::new();
+static CONNECT_APP_QR_CACHE: CachedQrSlot = CachedQrSlot::new();
+static LAN_WEB_QR_CACHE: CachedQrSlot = CachedQrSlot::new();
+static LAN_APP_QR_CACHE: CachedQrSlot = CachedQrSlot::new();
+static TAILSCALE_AUTH_QR_CACHE: CachedQrSlot = CachedQrSlot::new();
+
 /// Host-provided async installer for `cloudflared` (legacy single-binary hook).
 pub type CloudflaredInstaller =
     dyn Fn(u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync;
@@ -105,8 +157,11 @@ struct ManagedChild {
 
 impl ManagedChild {
     async fn stop(mut self) {
+        let current_id = tokio::task::try_id();
         for task in self.reader_tasks {
-            task.abort();
+            if current_id.is_none() || Some(task.id()) != current_id {
+                task.abort();
+            }
         }
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
@@ -126,6 +181,25 @@ struct SupervisorInner {
     generation: u64,
 }
 
+impl SupervisorInner {
+    fn push_log_raw(&mut self, raw: &str) {
+        let line = scrub_log_line(raw);
+        if line.is_empty() {
+            return;
+        }
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
+    }
+
+    fn snapshot_with_logs(&self) -> TunnelRuntimeSnapshot {
+        let mut snap = self.snapshot.clone();
+        snap.recent_logs = self.logs.iter().cloned().collect();
+        snap
+    }
+}
+
 impl Default for SupervisorInner {
     fn default() -> Self {
         Self {
@@ -142,9 +216,17 @@ impl Default for SupervisorInner {
 
 /// Process-local supervisor for the active public tunnel child process and its
 /// integration with [`ProtectedHosts`].
+///
+/// Lock ordering: `lifecycle_lock` -> `serve_lock` -> `inner`.
+/// `inner` is never held across `.await`, and `lifecycle_epoch` is bumped
+/// before awaiting `lifecycle_lock` so a concurrent `stop` or superseding
+/// `start` wakes and cancels an in-flight startup wait immediately.
 pub struct RemoteAccessSupervisor {
     local_port: AtomicU16,
     protected_hosts: ProtectedHosts,
+    lifecycle_lock: Mutex<()>,
+    lifecycle_epoch: AtomicU64,
+    serve_lock: Mutex<()>,
     inner: Arc<Mutex<SupervisorInner>>,
     url_ready: Arc<Notify>,
 }
@@ -154,8 +236,40 @@ impl RemoteAccessSupervisor {
         Self {
             local_port: AtomicU16::new(local_port),
             protected_hosts,
+            lifecycle_lock: Mutex::new(()),
+            lifecycle_epoch: AtomicU64::new(0),
+            serve_lock: Mutex::new(()),
             inner: Arc::new(Mutex::new(SupervisorInner::default())),
             url_ready: Arc::new(Notify::new()),
+        }
+    }
+
+    fn lifecycle_superseded(&self, epoch: u64) -> bool {
+        self.lifecycle_epoch.load(Ordering::SeqCst) != epoch
+    }
+
+    async fn wait_for_ready_or_cancel(&self, epoch: u64, duration: Duration) -> bool {
+        let notified = self.url_ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.lifecycle_superseded(epoch) {
+            return true;
+        }
+        if !duration.is_zero() {
+            let _ = tokio::time::timeout(duration, notified).await;
+        }
+        self.lifecycle_superseded(epoch)
+    }
+
+    async fn wait_cancelled(&self, epoch: u64) {
+        loop {
+            let notified = self.url_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lifecycle_superseded(epoch) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -183,6 +297,23 @@ impl RemoteAccessSupervisor {
     }
 
     pub async fn snapshot_for_data_dir(&self, data_dir: Option<&Path>) -> TunnelRuntimeSnapshot {
+        self.snapshot_with_tailscale_probe(data_dir, false, |dir, port| async move {
+            probe_tailscale(&dir, port).await
+        })
+        .await
+        .0
+    }
+
+    async fn snapshot_with_tailscale_probe<F, Fut>(
+        &self,
+        data_dir: Option<&Path>,
+        always_probe: bool,
+        probe_fn: F,
+    ) -> (TunnelRuntimeSnapshot, Option<TailscaleProbe>)
+    where
+        F: FnOnce(PathBuf, u16) -> Fut,
+        Fut: Future<Output = TailscaleProbe>,
+    {
         let local_port = self.local_port();
         let (exited_child, exited_daemon, tailscale_check) = {
             let mut guard = self.inner.lock().await;
@@ -247,7 +378,10 @@ impl RemoteAccessSupervisor {
                 None => None,
             };
 
-            let check_ts = if is_tailscale_auth {
+            let child_failed = exited
+                .as_ref()
+                .is_some_and(|(_, reason, _)| reason.is_some());
+            let check_ts = if is_tailscale_auth && !child_failed && daemon_exited.is_none() {
                 Some((
                     gen,
                     guard.tailscale_socket.clone(),
@@ -288,6 +422,7 @@ impl RemoteAccessSupervisor {
                             guard.snapshot.last_error = Some(reason);
                         }
                     }
+                    guard.snapshot.serve_enable_url = None;
                     guard.snapshot.public_url = None;
                     guard.snapshot.public_host = None;
                     self.protected_hosts.replace_single(None);
@@ -311,6 +446,7 @@ impl RemoteAccessSupervisor {
                 if guard.snapshot.last_error.is_none() {
                     guard.snapshot.last_error = Some(reason);
                 }
+                guard.snapshot.serve_enable_url = None;
                 guard.snapshot.public_url = None;
                 guard.snapshot.public_host = None;
                 guard.snapshot.auth_url = None;
@@ -319,50 +455,163 @@ impl RemoteAccessSupervisor {
             }
         }
 
-        if let (Some((gen, sock_opt, serve_done)), Some(dir)) = (tailscale_check, data_dir) {
-            let probe = probe_tailscale(dir, local_port).await;
-            if probe.running {
-                if let Some(url) = probe.suggested_url.clone() {
-                    if probe.managed_userspace && !serve_done {
-                        if let Some(ts_bin) = find_binary(dir, "tailscale") {
-                            let sock = sock_opt.unwrap_or_else(|| tailscale_socket_path(dir));
-                            let serve_log =
-                                configure_userspace_tailscale_serve(&ts_bin, &sock, local_port)
-                                    .await;
-                            if let Some(msg) = serve_log {
-                                Self::push_log(&self.inner, gen, &msg).await;
-                            }
-                        }
-                    }
-                    let host = extract_host(&url);
-                    let mut guard = self.inner.lock().await;
-                    if guard.generation == gen {
-                        self.register_tailscale_protected_hosts(&probe, host.as_deref());
-                        guard.tailscale_serve_configured = true;
-                        guard.snapshot.state = TunnelState::Running;
-                        guard.snapshot.public_url = Some(url);
-                        guard.snapshot.public_host = host;
-                        guard.snapshot.auth_url = None;
-                        guard.snapshot.auth_qr = None;
-                        guard.snapshot.last_error = None;
-                        guard.snapshot.last_error_code = None;
+        let mut cached_probe = None;
+        if let Some(dir) = data_dir {
+            if tailscale_check.is_some() || always_probe {
+                let mut probe = probe_fn(dir.to_path_buf(), local_port).await;
+                if let Some((gen, sock_opt, serve_done)) = tailscale_check {
+                    let stopped_managed = self
+                        .reconcile_tailscale_probe(
+                            gen,
+                            dir,
+                            sock_opt.as_deref(),
+                            serve_done,
+                            local_port,
+                            None,
+                            &probe,
+                            false,
+                        )
+                        .await;
+                    if stopped_managed {
+                        probe.running = false;
+                        probe.suggested_url = None;
                     }
                 }
-            } else if let Some(auth_url) = probe.auth_url {
-                let qr = qr_png_data_uri(&auth_url);
-                let mut guard = self.inner.lock().await;
-                if guard.generation == gen && guard.snapshot.state != TunnelState::Running {
-                    guard.snapshot.state = TunnelState::NeedsAuth;
-                    guard.snapshot.auth_url = Some(auth_url);
-                    guard.snapshot.auth_qr = qr;
-                }
+                cached_probe = Some(probe);
             }
         }
 
-        let guard = self.inner.lock().await;
-        let mut snap = guard.snapshot.clone();
-        snap.recent_logs = guard.logs.iter().cloned().collect();
-        snap
+        let snap = self.inner.lock().await.snapshot_with_logs();
+        (snap, cached_probe)
+    }
+
+    /// Reconcile a freshly probed Tailscale state for `gen`, running
+    /// `tailscale serve --bg --tcp=<port>` for managed userspace sessions before
+    /// marking the supervisor `Running`. Returns `true` if a managed userspace
+    /// daemon was stopped because `tailscale serve` failed.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_tailscale_probe(
+        &self,
+        gen: u64,
+        data_dir: &Path,
+        sock_opt: Option<&Path>,
+        serve_done: bool,
+        local_port: u16,
+        custom_public_url: Option<String>,
+        probe: &TailscaleProbe,
+        blocking_serve_lock: bool,
+    ) -> bool {
+        if probe.running {
+            let Some(url) = custom_public_url.or_else(|| probe.suggested_url.clone()) else {
+                return false;
+            };
+            let mut serve_log = None;
+            let mut serve_configured = serve_done;
+            if probe.managed_userspace && !serve_done {
+                let _serve_guard = if blocking_serve_lock {
+                    self.serve_lock.lock().await
+                } else {
+                    match self.serve_lock.try_lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return false,
+                    }
+                };
+                {
+                    let guard = self.inner.lock().await;
+                    if guard.generation != gen
+                        || guard.tailscale_serve_configured
+                        || !matches!(
+                            guard.snapshot.state,
+                            TunnelState::Starting | TunnelState::NeedsAuth
+                        )
+                    {
+                        return false;
+                    }
+                }
+                let sock = sock_opt
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| tailscale_socket_path(data_dir));
+                let serve_result = match find_binary(data_dir, "tailscale") {
+                    Some(ts_bin) => {
+                        configure_userspace_tailscale_serve(&ts_bin, &sock, local_port).await
+                    }
+                    None => Err(TailscaleServeError {
+                        code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
+                        detail: format!(
+                            "Tailscale CLI binary was not found to forward port {local_port} in userspace mode."
+                        ),
+                        log_line: "[tofu] Tailscale CLI binary not found for userspace serve."
+                            .to_owned(),
+                        enable_url: None,
+                    }),
+                };
+                match serve_result {
+                    Ok(msg) => {
+                        serve_log = Some(msg);
+                        serve_configured = true;
+                    }
+                    Err(serve_err) => {
+                        let applied = {
+                            let mut guard = self.inner.lock().await;
+                            if guard.generation == gen {
+                                guard.push_log_raw(&serve_err.log_line);
+                                guard.tailscale_serve_configured = false;
+                                guard.snapshot.state = TunnelState::Error;
+                                guard.snapshot.public_url = None;
+                                guard.snapshot.public_host = None;
+                                guard.snapshot.auth_url = None;
+                                guard.snapshot.auth_qr = None;
+                                guard.snapshot.last_error = Some(serve_err.detail);
+                                guard.snapshot.last_error_code = Some(serve_err.code.to_owned());
+                                guard.snapshot.serve_enable_url = serve_err.enable_url;
+                                self.protected_hosts.replace_single(None);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if applied {
+                            self.terminate_tailscale_children_for_generation(gen).await;
+                        }
+                        return applied;
+                    }
+                }
+            }
+            let host = extract_host(&url);
+            let mut guard = self.inner.lock().await;
+            if guard.generation == gen {
+                if let Some(msg) = serve_log {
+                    guard.push_log_raw(&msg);
+                }
+                self.register_tailscale_protected_hosts(probe, host.as_deref());
+                if probe.managed_userspace {
+                    guard.tailscale_serve_configured = serve_configured;
+                }
+                guard.snapshot.state = TunnelState::Running;
+                guard.snapshot.public_url = Some(url);
+                guard.snapshot.public_host = host;
+                guard.snapshot.auth_url = None;
+                guard.snapshot.auth_qr = None;
+                guard.snapshot.last_error = None;
+                guard.snapshot.last_error_code = None;
+                guard.snapshot.serve_enable_url = None;
+            }
+        } else if let Some(ref auth_url) = probe.auth_url {
+            let qr = TAILSCALE_AUTH_QR_CACHE.get_or_encode(auth_url);
+            let mut guard = self.inner.lock().await;
+            if guard.generation == gen
+                && !matches!(
+                    guard.snapshot.state,
+                    TunnelState::Running | TunnelState::Error | TunnelState::Stopped
+                )
+            {
+                guard.snapshot.state = TunnelState::NeedsAuth;
+                guard.snapshot.auth_url = Some(auth_url.clone());
+                guard.snapshot.auth_qr = qr;
+                guard.snapshot.serve_enable_url = None;
+            }
+        }
+        false
     }
 
     fn register_tailscale_protected_hosts(
@@ -379,20 +628,54 @@ impl RemoteAccessSupervisor {
         }
     }
 
-    /// Terminate the active child process (if any) without clearing the current
-    /// error snapshot or diagnostic logs (used when stopping a 429-failed child
-    /// so `cloudflared` cannot continue internal retry loops).
-    async fn terminate_managed_child_preserve_state(&self) {
+    /// Terminate the active child process for `generation` (if it still matches)
+    /// without clearing the current error snapshot or diagnostic logs.
+    async fn terminate_managed_child_for_generation(&self, generation: u64) {
         let old = {
             let mut guard = self.inner.lock().await;
-            guard.managed.take()
+            if guard.generation == generation {
+                guard.managed.take()
+            } else {
+                None
+            }
         };
         if let Some(child) = old {
             child.stop().await;
         }
     }
 
+    async fn terminate_tailscale_children_for_generation(&self, generation: u64) {
+        let (old_child, old_daemon, old_sock) = {
+            let mut guard = self.inner.lock().await;
+            if guard.generation == generation {
+                (
+                    guard.managed.take(),
+                    guard.tailscale_daemon.take(),
+                    guard.tailscale_socket.take(),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
+        if let Some(child) = old_child {
+            child.stop().await;
+        }
+        if let Some(daemon) = old_daemon {
+            daemon.stop().await;
+        }
+        if let Some(sock) = old_sock {
+            let _ = tokio::fs::remove_file(sock).await;
+        }
+    }
+
     pub async fn stop(&self) -> TunnelRuntimeSnapshot {
+        self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+        self.url_ready.notify_waiters();
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_locked().await
+    }
+
+    async fn stop_locked(&self) -> TunnelRuntimeSnapshot {
         let (old_child, old_daemon, old_sock) = {
             let mut guard = self.inner.lock().await;
             guard.generation = guard.generation.saturating_add(1);
@@ -404,6 +687,7 @@ impl RemoteAccessSupervisor {
             guard.snapshot.auth_qr = None;
             guard.snapshot.last_error = None;
             guard.snapshot.last_error_code = None;
+            guard.snapshot.serve_enable_url = None;
             guard.snapshot.egress_mode = None;
             guard.tailscale_serve_configured = false;
             self.protected_hosts.replace_single(None);
@@ -413,6 +697,7 @@ impl RemoteAccessSupervisor {
                 guard.tailscale_socket.take(),
             )
         };
+        self.url_ready.notify_waiters();
         if let Some(child) = old_child {
             child.stop().await;
         }
@@ -422,9 +707,10 @@ impl RemoteAccessSupervisor {
         if let Some(sock) = old_sock {
             let _ = tokio::fs::remove_file(sock).await;
         }
-        self.snapshot().await
+        self.inner.lock().await.snapshot_with_logs()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_quick_tunnel_attempt(
         &self,
         bin: &Path,
@@ -433,7 +719,12 @@ impl RemoteAccessSupervisor {
         proxy_url: Option<&str>,
         egress_mode: &'static str,
         prior_logs: Vec<String>,
-    ) -> Result<TunnelRuntimeSnapshot, (StatusCode, &'static str, String)> {
+        my_epoch: u64,
+        wait_duration: Duration,
+    ) -> Result<(TunnelRuntimeSnapshot, u64), (StatusCode, &'static str, String)> {
+        if self.lifecycle_superseded(my_epoch) {
+            return Ok((self.stop_locked().await, 0));
+        }
         let mut cmd = Command::new(bin);
         cmd.args([
             "tunnel",
@@ -479,6 +770,7 @@ impl RemoteAccessSupervisor {
                 auth_qr: None,
                 last_error: None,
                 last_error_code: None,
+                serve_enable_url: None,
                 egress_mode: Some(egress_mode.to_owned()),
                 recent_logs: Vec::new(),
             };
@@ -513,29 +805,54 @@ impl RemoteAccessSupervisor {
                             if let Some(url) = url_opt {
                                 let host = extract_host(&url);
                                 let mut guard = inner.lock().await;
-                                if guard.generation == generation {
+                                if guard.generation == generation
+                                    && !matches!(
+                                        guard.snapshot.state,
+                                        TunnelState::Error | TunnelState::Stopped
+                                    )
+                                {
                                     protected.replace_single(host.as_deref());
                                     guard.snapshot.public_url = Some(url);
                                     guard.snapshot.public_host = host;
                                     guard.snapshot.state = TunnelState::Running;
                                     guard.snapshot.last_error = None;
                                     guard.snapshot.last_error_code = None;
+                                    guard.snapshot.serve_enable_url = None;
                                     ready.notify_waiters();
                                 }
                             } else if rate_limited {
-                                let mut guard = inner.lock().await;
-                                if guard.generation == generation
-                                    && guard.snapshot.state != TunnelState::Running
-                                {
-                                    protected.replace_single(None);
-                                    guard.snapshot.state = TunnelState::Error;
-                                    guard.snapshot.public_url = None;
-                                    guard.snapshot.public_host = None;
-                                    guard.snapshot.last_error_code =
-                                        Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED.to_owned());
-                                    guard.snapshot.last_error =
-                                        Some(QUICK_TUNNEL_RATE_LIMITED_DETAIL.to_owned());
+                                // Stop the matching generation's child immediately on any 429
+                                // (including late 429s emitted after the initial wait window)
+                                // so cloudflared cannot run internal retry loops.
+                                let (to_stop, updated) = {
+                                    let mut guard = inner.lock().await;
+                                    if guard.generation == generation
+                                        && guard.snapshot.state != TunnelState::Stopped
+                                    {
+                                        protected.replace_single(None);
+                                        guard.snapshot.state = TunnelState::Error;
+                                        guard.snapshot.public_url = None;
+                                        guard.snapshot.public_host = None;
+                                        guard.snapshot.last_error_code =
+                                            Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED.to_owned());
+                                        guard.snapshot.last_error =
+                                            Some(QUICK_TUNNEL_RATE_LIMITED_DETAIL.to_owned());
+                                        guard.snapshot.serve_enable_url = None;
+                                        let mut managed = guard.managed.take();
+                                        if let Some(ref mut m) = managed {
+                                            let _ = m.child.start_kill();
+                                        }
+                                        (managed, true)
+                                    } else {
+                                        (None, false)
+                                    }
+                                };
+                                if let Some(managed) = to_stop {
+                                    managed.stop().await;
+                                }
+                                if updated {
                                     ready.notify_waiters();
+                                    break;
                                 }
                             }
                         }
@@ -544,52 +861,175 @@ impl RemoteAccessSupervisor {
             }));
         }
 
-        {
+        let managed = ManagedChild {
+            child,
+            temp_files: Vec::new(),
+            reader_tasks,
+        };
+        let orphan = {
             let mut guard = self.inner.lock().await;
-            guard.managed = Some(ManagedChild {
-                child,
-                temp_files: Vec::new(),
-                reader_tasks,
-            });
+            if guard.generation == generation
+                && matches!(
+                    guard.snapshot.state,
+                    TunnelState::Starting | TunnelState::Running
+                )
+                && !self.lifecycle_superseded(my_epoch)
+            {
+                guard.managed = Some(managed);
+                None
+            } else {
+                Some(managed)
+            }
+        };
+        if let Some(managed) = orphan {
+            managed.stop().await;
         }
 
         // Wait briefly for the live trycloudflare.com URL or an early error (e.g. 429).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(QUICK_TUNNEL_WAIT_SECS);
+        let deadline = tokio::time::Instant::now() + wait_duration;
         loop {
+            let notified = self.url_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lifecycle_superseded(my_epoch) {
+                return Ok((self.stop_locked().await, generation));
+            }
             let snap = self.snapshot().await;
             if snap.state != TunnelState::Starting {
                 if snap.last_error_code.as_deref() == Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED) {
-                    // Kill the child immediately so cloudflared cannot run internal
-                    // 429 retry loops and worsen the IP rate limit.
-                    self.terminate_managed_child_preserve_state().await;
+                    self.terminate_managed_child_for_generation(generation)
+                        .await;
                 }
-                return Ok(snap);
+                return Ok((snap, generation));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Ok(snap);
+                return Ok((snap, generation));
             }
-            let _ = tokio::time::timeout(
-                remaining.min(Duration::from_millis(500)),
-                self.url_ready.notified(),
-            )
-            .await;
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(500)), notified).await;
         }
     }
 
-    async fn push_log(inner: &Arc<Mutex<SupervisorInner>>, generation: u64, raw: &str) {
-        let line = scrub_log_line(raw);
-        if line.is_empty() {
-            return;
+    #[allow(clippy::too_many_arguments)]
+    async fn start_quick_tunnel_with_wait(
+        &self,
+        bin: &Path,
+        local_port: u16,
+        protocol: CloudflareProtocol,
+        proxy_env: Option<&str>,
+        direct_mode: bool,
+        my_epoch: u64,
+        wait_duration: Duration,
+    ) -> Result<TunnelRuntimeSnapshot, (StatusCode, &'static str, String)> {
+        // Smart proxy handling (respecting docs/NETWORK.md: 1 attempt per distinct egress
+        // route, zero blind retry storms):
+        // - If `direct_mode` is enabled, connect directly with all proxy env vars stripped.
+        // - Otherwise, attempt through the configured/inherited outbound proxy first; if
+        //   the shared proxy exit IP triggers Cloudflare's HTTP 429 rate limit, try once
+        //   directly without proxy env. Stop immediately on any second failure or timeout.
+        let first_proxy = if direct_mode { None } else { proxy_env };
+        let first_egress = if first_proxy.is_some() {
+            "proxy"
+        } else {
+            "direct"
+        };
+        let (first_snap, _) = self
+            .spawn_quick_tunnel_attempt(
+                bin,
+                local_port,
+                protocol,
+                first_proxy,
+                first_egress,
+                Vec::new(),
+                my_epoch,
+                wait_duration,
+            )
+            .await?;
+
+        if self.lifecycle_superseded(my_epoch) {
+            return Ok(self.stop_locked().await);
         }
+
+        if first_proxy.is_some()
+            && first_snap.state == TunnelState::Error
+            && first_snap.last_error_code.as_deref() == Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED)
+        {
+            let mut prior_logs = first_snap.recent_logs;
+            prior_logs.push(
+                "[tofu] Outbound proxy IP hit Cloudflare 429; trying direct egress once without proxy."
+                    .to_owned(),
+            );
+            let _ = self.stop_locked().await;
+            if self.lifecycle_superseded(my_epoch) {
+                return Ok(self.inner.lock().await.snapshot_with_logs());
+            }
+            let (fallback_snap, fallback_gen) = self
+                .spawn_quick_tunnel_attempt(
+                    bin,
+                    local_port,
+                    protocol,
+                    None,
+                    "direct_fallback",
+                    prior_logs,
+                    my_epoch,
+                    wait_duration,
+                )
+                .await?;
+            if self.lifecycle_superseded(my_epoch) {
+                return Ok(self.stop_locked().await);
+            }
+            if fallback_snap.state != TunnelState::Running {
+                let to_stop = {
+                    let mut guard = self.inner.lock().await;
+                    if guard.generation != fallback_gen
+                        || matches!(
+                            guard.snapshot.state,
+                            TunnelState::Running | TunnelState::Stopped
+                        )
+                    {
+                        return Ok(guard.snapshot_with_logs());
+                    }
+                    let timed_out = guard.snapshot.state == TunnelState::Starting;
+                    self.protected_hosts.replace_single(None);
+                    guard.snapshot.state = TunnelState::Error;
+                    guard.snapshot.public_url = None;
+                    guard.snapshot.public_host = None;
+                    guard.snapshot.serve_enable_url = None;
+                    if timed_out {
+                        guard.snapshot.last_error_code =
+                            Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED.to_owned());
+                        guard.snapshot.last_error =
+                            Some(QUICK_TUNNEL_RATE_LIMITED_DIRECT_TIMEOUT_DETAIL.to_owned());
+                        guard.push_log_raw(
+                            "[tofu] Direct fallback timed out without connecting after proxy HTTP 429.",
+                        );
+                    } else if guard.snapshot.last_error_code.is_none() {
+                        // Preserve structured `quick_tunnel_rate_limited` root cause if the
+                        // direct fallback was blocked by a local firewall after proxy 429.
+                        guard.snapshot.last_error_code =
+                            Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED.to_owned());
+                        guard.snapshot.last_error =
+                            Some(QUICK_TUNNEL_RATE_LIMITED_DETAIL.to_owned());
+                    }
+                    guard.managed.take()
+                };
+                if let Some(child) = to_stop {
+                    child.stop().await;
+                }
+                return Ok(self.inner.lock().await.snapshot_with_logs());
+            }
+            return Ok(fallback_snap);
+        }
+
+        Ok(first_snap)
+    }
+
+    async fn push_log(inner: &Arc<Mutex<SupervisorInner>>, generation: u64, raw: &str) {
         let mut guard = inner.lock().await;
         if guard.generation != generation {
             return;
         }
-        if guard.logs.len() >= MAX_LOG_LINES {
-            guard.logs.pop_front();
-        }
-        guard.logs.push_back(line);
+        guard.push_log_raw(raw);
     }
 
     async fn start_with_config(
@@ -598,8 +1038,15 @@ impl RemoteAccessSupervisor {
         owner: i64,
         cfg: &RemoteAccessConfig,
     ) -> Result<TunnelRuntimeSnapshot, (StatusCode, &'static str, String)> {
+        let my_epoch = self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.url_ready.notify_waiters();
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.lifecycle_superseded(my_epoch) {
+            return Ok(self.snapshot_for_data_dir(None).await);
+        }
+
         // Stop any existing managed process first.
-        let _ = self.stop().await;
+        let _ = self.stop_locked().await;
 
         let local_port = self.local_port();
         let data_dir = routes.data_dir();
@@ -625,6 +1072,7 @@ impl RemoteAccessSupervisor {
                     auth_qr: None,
                     last_error: None,
                     last_error_code: None,
+                    serve_enable_url: None,
                     egress_mode: None,
                     recent_logs: Vec::new(),
                 };
@@ -632,12 +1080,20 @@ impl RemoteAccessSupervisor {
             }
             TunnelProvider::Tailscale => {
                 // 1. Reuse an already-running system (or managed) Tailscale session immediately.
-                let probe = probe_tailscale(&data_dir, local_port).await;
+                let probe_res = tokio::select! {
+                    p = probe_tailscale(&data_dir, local_port) => Some(p),
+                    _ = self.wait_cancelled(my_epoch) => None,
+                };
+                let Some(probe) = probe_res else {
+                    return Ok(self.stop_locked().await);
+                };
                 if probe.running {
-                    let url = cfg
+                    let custom_url = cfg
                         .custom_public_url
                         .as_deref()
-                        .and_then(|u| normalize_public_url(u).ok())
+                        .and_then(|u| normalize_public_url(u).ok());
+                    let url = custom_url
+                        .clone()
                         .or_else(|| probe.suggested_url.clone())
                         .ok_or_else(|| {
                             (
@@ -647,11 +1103,45 @@ impl RemoteAccessSupervisor {
                                     .to_owned(),
                             )
                         })?;
+                    if probe.managed_userspace {
+                        let generation = {
+                            let mut guard = self.inner.lock().await;
+                            guard.generation = guard.generation.saturating_add(1);
+                            guard.logs.clear();
+                            guard.tailscale_serve_configured = false;
+                            guard.snapshot = TunnelRuntimeSnapshot {
+                                state: TunnelState::Starting,
+                                provider: TunnelProvider::Tailscale,
+                                public_url: None,
+                                public_host: None,
+                                started_at_ms: Some(now_millis()),
+                                auth_url: None,
+                                auth_qr: None,
+                                last_error: None,
+                                last_error_code: None,
+                                serve_enable_url: None,
+                                egress_mode: Some("userspace".to_owned()),
+                                recent_logs: Vec::new(),
+                            };
+                            guard.generation
+                        };
+                        let _ = self
+                            .reconcile_tailscale_probe(
+                                generation, &data_dir, None, false, local_port, custom_url, &probe,
+                                true,
+                            )
+                            .await;
+                        if self.lifecycle_superseded(my_epoch) {
+                            return Ok(self.stop_locked().await);
+                        }
+                        return Ok(self.inner.lock().await.snapshot_with_logs());
+                    }
                     let host = extract_host(&url);
                     self.register_tailscale_protected_hosts(&probe, host.as_deref());
                     let mut guard = self.inner.lock().await;
                     guard.generation = guard.generation.saturating_add(1);
                     guard.logs.clear();
+                    guard.tailscale_serve_configured = false;
                     guard.snapshot = TunnelRuntimeSnapshot {
                         state: TunnelState::Running,
                         provider: TunnelProvider::Tailscale,
@@ -662,11 +1152,8 @@ impl RemoteAccessSupervisor {
                         auth_qr: None,
                         last_error: None,
                         last_error_code: None,
-                        egress_mode: Some(if probe.managed_userspace {
-                            "userspace".to_owned()
-                        } else {
-                            "system".to_owned()
-                        }),
+                        serve_enable_url: None,
+                        egress_mode: Some("system".to_owned()),
                         recent_logs: Vec::new(),
                     };
                     return Ok(guard.snapshot.clone());
@@ -699,6 +1186,9 @@ impl RemoteAccessSupervisor {
                         format!("Failed to prepare Tailscale state dir: {e}"),
                     )
                 })?;
+                if self.lifecycle_superseded(my_epoch) {
+                    return Ok(self.stop_locked().await);
+                }
                 let sock_path = tailscale_socket_path(&data_dir);
                 let _ = tokio::fs::remove_file(&sock_path).await;
 
@@ -740,6 +1230,7 @@ impl RemoteAccessSupervisor {
                         auth_qr: None,
                         last_error: None,
                         last_error_code: None,
+                        serve_enable_url: None,
                         egress_mode: Some("userspace".to_owned()),
                         recent_logs: Vec::new(),
                     };
@@ -786,10 +1277,17 @@ impl RemoteAccessSupervisor {
                 let sock_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                 let mut managed_probe = None;
                 while tokio::time::Instant::now() < sock_deadline {
-                    if let Some(p) =
-                        probe_tailscale_with_socket(&ts_bin, Some(&sock_path), local_port, true)
-                            .await
-                    {
+                    if self.lifecycle_superseded(my_epoch) {
+                        return Ok(self.stop_locked().await);
+                    }
+                    let probe_res = tokio::select! {
+                        p = probe_tailscale_with_socket(&ts_bin, Some(&sock_path), local_port, true) => Some(p),
+                        _ = self.wait_cancelled(my_epoch) => None,
+                    };
+                    let Some(probe_opt) = probe_res else {
+                        return Ok(self.stop_locked().await);
+                    };
+                    if let Some(p) = probe_opt {
                         managed_probe = Some(p);
                         break;
                     }
@@ -798,38 +1296,42 @@ impl RemoteAccessSupervisor {
                     if snap.state == TunnelState::Error {
                         return Ok(snap);
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if self
+                        .wait_for_ready_or_cancel(my_epoch, Duration::from_millis(150))
+                        .await
+                    {
+                        return Ok(self.stop_locked().await);
+                    }
+                }
+
+                if self.lifecycle_superseded(my_epoch) {
+                    return Ok(self.stop_locked().await);
                 }
 
                 // If managed tailscaled already holds a valid logged-in session, expose local port immediately!
                 if let Some(ref p) = managed_probe {
                     if p.running {
-                        if let Some(url) = cfg
+                        let custom_url = cfg
                             .custom_public_url
                             .as_deref()
-                            .and_then(|u| normalize_public_url(u).ok())
-                            .or_else(|| p.suggested_url.clone())
-                        {
-                            if let Some(msg) =
-                                configure_userspace_tailscale_serve(&ts_bin, &sock_path, local_port)
-                                    .await
-                            {
-                                Self::push_log(&self.inner, generation, &msg).await;
+                            .and_then(|u| normalize_public_url(u).ok());
+                        if custom_url.is_some() || p.suggested_url.is_some() {
+                            let _ = self
+                                .reconcile_tailscale_probe(
+                                    generation,
+                                    &data_dir,
+                                    Some(&sock_path),
+                                    false,
+                                    local_port,
+                                    custom_url,
+                                    p,
+                                    true,
+                                )
+                                .await;
+                            if self.lifecycle_superseded(my_epoch) {
+                                return Ok(self.stop_locked().await);
                             }
-                            let host = extract_host(&url);
-                            let mut guard = self.inner.lock().await;
-                            if guard.generation == generation {
-                                self.register_tailscale_protected_hosts(p, host.as_deref());
-                                guard.tailscale_serve_configured = true;
-                                guard.snapshot.state = TunnelState::Running;
-                                guard.snapshot.public_url = Some(url);
-                                guard.snapshot.public_host = host;
-                                guard.snapshot.auth_url = None;
-                                guard.snapshot.auth_qr = None;
-                                guard.snapshot.last_error = None;
-                                guard.snapshot.last_error_code = None;
-                            }
-                            return Ok(self.snapshot_for_data_dir(Some(&data_dir)).await);
+                            return Ok(self.inner.lock().await.snapshot_with_logs());
                         }
                     }
                 }
@@ -846,13 +1348,17 @@ impl RemoteAccessSupervisor {
                     .kill_on_drop(true);
                 apply_tunnel_proxy_env(&mut up_cmd, proxy_env.as_deref());
 
-                let mut up_child = up_cmd.spawn().map_err(|err| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "tunnel_spawn_failed",
-                        format!("Failed to run tailscale up: {err}"),
-                    )
-                })?;
+                let mut up_child = match up_cmd.spawn() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = self.stop_locked().await;
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "tunnel_spawn_failed",
+                            format!("Failed to run tailscale up: {err}"),
+                        ));
+                    }
+                };
                 let up_stderr = up_child.stderr.take();
                 let up_stdout = up_child.stdout.take();
 
@@ -882,16 +1388,22 @@ impl RemoteAccessSupervisor {
                                     let auth_url = extract_tailscale_auth_url(&line);
                                     Self::push_log(&inner, generation, &line).await;
                                     if let Some(url) = auth_url {
-                                        let qr = qr_png_data_uri(&url);
+                                        let qr = TAILSCALE_AUTH_QR_CACHE.get_or_encode(&url);
                                         let mut guard = inner.lock().await;
                                         if guard.generation == generation
-                                            && guard.snapshot.state != TunnelState::Running
+                                            && !matches!(
+                                                guard.snapshot.state,
+                                                TunnelState::Running
+                                                    | TunnelState::Error
+                                                    | TunnelState::Stopped
+                                            )
                                         {
                                             guard.snapshot.state = TunnelState::NeedsAuth;
                                             guard.snapshot.auth_url = Some(url);
                                             guard.snapshot.auth_qr = qr;
                                             guard.snapshot.last_error = None;
                                             guard.snapshot.last_error_code = None;
+                                            guard.snapshot.serve_enable_url = None;
                                             ready.notify_waiters();
                                         }
                                     }
@@ -914,7 +1426,16 @@ impl RemoteAccessSupervisor {
                 let deadline =
                     tokio::time::Instant::now() + Duration::from_secs(TAILSCALE_AUTH_WAIT_SECS);
                 loop {
+                    let notified = self.url_ready.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.lifecycle_superseded(my_epoch) {
+                        return Ok(self.stop_locked().await);
+                    }
                     let snap = self.snapshot_for_data_dir(Some(&data_dir)).await;
+                    if self.lifecycle_superseded(my_epoch) {
+                        return Ok(self.stop_locked().await);
+                    }
                     if snap.state != TunnelState::Starting {
                         return Ok(snap);
                     }
@@ -922,11 +1443,9 @@ impl RemoteAccessSupervisor {
                     if remaining.is_zero() {
                         return Ok(snap);
                     }
-                    let _ = tokio::time::timeout(
-                        remaining.min(Duration::from_millis(400)),
-                        self.url_ready.notified(),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(remaining.min(Duration::from_millis(400)), notified)
+                            .await;
                 }
             }
             TunnelProvider::CloudflareQuick => {
@@ -938,73 +1457,16 @@ impl RemoteAccessSupervisor {
                             .to_owned(),
                     )
                 })?;
-
-                // Smart proxy handling (respecting docs/NETWORK.md: 1 attempt per distinct egress
-                // route, zero blind retry storms):
-                // - If `direct_mode` is enabled, connect directly with all proxy env vars stripped.
-                // - Otherwise, attempt through the configured/inherited outbound proxy first; if
-                //   the shared proxy exit IP triggers Cloudflare's HTTP 429 rate limit, try once
-                //   directly without proxy env. Stop immediately on any second failure.
-                let first_proxy = if cfg.direct_mode {
-                    None
-                } else {
-                    proxy_env.as_deref()
-                };
-                let first_egress = if first_proxy.is_some() {
-                    "proxy"
-                } else {
-                    "direct"
-                };
-                let first_snap = self
-                    .spawn_quick_tunnel_attempt(
-                        &bin,
-                        local_port,
-                        cfg.cloudflare_protocol,
-                        first_proxy,
-                        first_egress,
-                        Vec::new(),
-                    )
-                    .await?;
-
-                if first_proxy.is_some()
-                    && first_snap.state == TunnelState::Error
-                    && first_snap.last_error_code.as_deref()
-                        == Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED)
-                {
-                    let mut prior_logs = first_snap.recent_logs;
-                    prior_logs.push(
-                        "[tofu] Outbound proxy IP hit Cloudflare 429; trying direct egress once without proxy."
-                            .to_owned(),
-                    );
-                    let _ = self.stop().await;
-                    let fallback_snap = self
-                        .spawn_quick_tunnel_attempt(
-                            &bin,
-                            local_port,
-                            cfg.cloudflare_protocol,
-                            None,
-                            "direct_fallback",
-                            prior_logs,
-                        )
-                        .await?;
-                    if fallback_snap.state == TunnelState::Error
-                        && fallback_snap.last_error_code.is_none()
-                    {
-                        // Preserve structured `quick_tunnel_rate_limited` root cause if the
-                        // direct fallback was blocked by a local firewall after proxy 429.
-                        let mut guard = self.inner.lock().await;
-                        guard.snapshot.last_error_code =
-                            Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED.to_owned());
-                        guard.snapshot.last_error =
-                            Some(QUICK_TUNNEL_RATE_LIMITED_DETAIL.to_owned());
-                        let mut snap = guard.snapshot.clone();
-                        snap.recent_logs = guard.logs.iter().cloned().collect();
-                        return Ok(snap);
-                    }
-                    return Ok(fallback_snap);
-                }
-
-                Ok(first_snap)
+                self.start_quick_tunnel_with_wait(
+                    &bin,
+                    local_port,
+                    cfg.cloudflare_protocol,
+                    proxy_env.as_deref(),
+                    cfg.direct_mode,
+                    my_epoch,
+                    Duration::from_secs(QUICK_TUNNEL_WAIT_SECS),
+                )
+                .await
             }
             TunnelProvider::CloudflareNamed => {
                 let bin = find_binary(&data_dir, "cloudflared").ok_or_else(|| {
@@ -1105,6 +1567,7 @@ impl RemoteAccessSupervisor {
                         auth_qr: None,
                         last_error: None,
                         last_error_code: None,
+                        serve_enable_url: None,
                         egress_mode: Some(if proxy_env.is_some() {
                             "proxy".to_owned()
                         } else {
@@ -1149,7 +1612,12 @@ impl RemoteAccessSupervisor {
                         reader_tasks,
                     });
                 }
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                if self
+                    .wait_for_ready_or_cancel(my_epoch, Duration::from_millis(600))
+                    .await
+                {
+                    return Ok(self.stop_locked().await);
+                }
                 Ok(self.snapshot().await)
             }
             TunnelProvider::Frp => {
@@ -1264,6 +1732,7 @@ impl RemoteAccessSupervisor {
                         auth_qr: None,
                         last_error: None,
                         last_error_code: None,
+                        serve_enable_url: None,
                         egress_mode: None,
                         recent_logs: Vec::new(),
                     };
@@ -1303,7 +1772,12 @@ impl RemoteAccessSupervisor {
                         reader_tasks,
                     });
                 }
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                if self
+                    .wait_for_ready_or_cancel(my_epoch, Duration::from_millis(600))
+                    .await
+                {
+                    return Ok(self.stop_locked().await);
+                }
                 Ok(self.snapshot().await)
             }
         }
@@ -1354,7 +1828,7 @@ fn effective_outbound_proxy(config_dir: &Path) -> Option<String> {
     resolve_outbound_proxy(config_dir).or_else(resolve_process_env_proxy)
 }
 
-fn detect_lan_connect(local_port: u16) -> Option<Value> {
+fn detect_lan_url(local_port: u16) -> Option<(String, String)> {
     let bind = std::env::var("TOFU_BIND_HOST")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1371,15 +1845,18 @@ fn detect_lan_connect(local_port: u16) -> Option<Value> {
     if ip.is_loopback() || ip.is_unspecified() {
         return None;
     }
-    let url = format!("http://{ip}:{local_port}");
-    let label = ip.to_string();
+    Some((format!("http://{ip}:{local_port}"), ip.to_string()))
+}
+
+fn detect_lan_connect(local_port: u16) -> Option<Value> {
+    let (url, label) = detect_lan_url(local_port)?;
     let deep_link = build_app_deep_link(&url, &label);
     Some(json!({
         "url": url,
         "ip": label,
         "deep_link": deep_link,
-        "web_qr": qr_png_data_uri(&url),
-        "app_qr": qr_png_data_uri(&deep_link),
+        "web_qr": LAN_WEB_QR_CACHE.get_or_encode(&url),
+        "app_qr": LAN_APP_QR_CACHE.get_or_encode(&deep_link),
     }))
 }
 
@@ -1455,25 +1932,45 @@ async fn write_private_runtime_file(
     Ok(path)
 }
 
-pub fn find_binary(data_dir: &Path, name: &str) -> Option<PathBuf> {
-    let candidates = [
-        Some(data_dir.join("bin").join(name)),
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin").join(name)),
-    ];
-    for path in candidates.into_iter().flatten() {
-        if path.is_file() {
-            return Some(path);
-        }
+pub fn find_binary_with_suffix<P, I>(
+    name: &str,
+    search_dirs: I,
+    exe_suffix: &str,
+) -> Option<PathBuf>
+where
+    P: AsRef<Path>,
+    I: IntoIterator<Item = P>,
+{
+    if name.trim().is_empty() {
+        return None;
     }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    let already_suffixed = !exe_suffix.is_empty()
+        && name
+            .get(name.len().saturating_sub(exe_suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(exe_suffix));
+    let candidate_name = if exe_suffix.is_empty() || already_suffixed {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("{name}{exe_suffix}"))
+    };
+    for dir in search_dirs {
+        let candidate = dir.as_ref().join(candidate_name.as_ref());
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
+}
+
+pub fn find_binary(data_dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut dirs = vec![data_dir.join("bin")];
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        dirs.push(PathBuf::from(home).join(".local").join("bin"));
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    find_binary_with_suffix(name, dirs, std::env::consts::EXE_SUFFIX)
 }
 
 fn binary_status(data_dir: &Path, name: &str, auto_install: bool) -> BinaryStatus {
@@ -1504,38 +2001,102 @@ fn tailscale_socket_path(data_dir: &Path) -> PathBuf {
     }
 }
 
+#[derive(Debug)]
+struct TailscaleServeError {
+    code: &'static str,
+    detail: String,
+    log_line: String,
+    enable_url: Option<String>,
+}
+
 async fn configure_userspace_tailscale_serve(
     ts_bin: &Path,
     socket: &Path,
     local_port: u16,
-) -> Option<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(ts_bin)
-            .arg(format!("--socket={}", socket.display()))
-            .args([
-                "serve",
-                "--bg",
-                &format!("--tcp={local_port}"),
-                &format!("tcp://127.0.0.1:{local_port}"),
-            ])
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await;
+) -> Result<String, TailscaleServeError> {
+    let mut cmd = Command::new(ts_bin);
+    cmd.arg(format!("--socket={}", socket.display()))
+        .args([
+            "serve",
+            "--bg",
+            &format!("--tcp={local_port}"),
+            &format!("tcp://127.0.0.1:{local_port}"),
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
     match out {
-        Ok(Ok(output)) if output.status.success() => Some(format!(
+        Ok(Ok(output)) if output.status.success() => Ok(format!(
             "[tofu] Tailscale userspace TCP forward ready on port {local_port}."
         )),
         Ok(Ok(output)) => {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            Some(format!(
-                "[tofu] Tailscale serve --tcp exited with {}: {err}",
-                output.status
-            ))
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let combined = match (stderr.is_empty(), stdout.is_empty()) {
+                (false, false) => format!("{stderr}\n{stdout}"),
+                (false, true) => stderr,
+                (true, false) => stdout,
+                (true, true) => String::new(),
+            };
+            let enable_url = extract_tailscale_serve_enable_url(&combined);
+            let lower = combined.to_ascii_lowercase();
+            let not_enabled =
+                enable_url.is_some() || (lower.contains("serve") && lower.contains("not enabled"));
+            let summary = scrub_log_line(&combined);
+            let (code, detail) = if not_enabled {
+                (
+                    ERROR_CODE_TAILSCALE_SERVE_NOT_ENABLED,
+                    format!(
+                        "Tailscale Serve is not enabled on your tailnet, so port {local_port} cannot be forwarded in userspace mode. Enable Serve in the Tailscale admin console and retry."
+                    ),
+                )
+            } else if !summary.is_empty() {
+                (
+                    ERROR_CODE_TAILSCALE_SERVE_FAILED,
+                    format!(
+                        "Tailscale serve failed to forward port {local_port} ({}): {summary}",
+                        output.status
+                    ),
+                )
+            } else {
+                (
+                    ERROR_CODE_TAILSCALE_SERVE_FAILED,
+                    format!(
+                        "Tailscale serve failed to forward port {local_port} ({}).",
+                        output.status
+                    ),
+                )
+            };
+            let log_line = if summary.is_empty() {
+                format!(
+                    "[tofu] Tailscale serve --tcp exited with {}.",
+                    output.status
+                )
+            } else {
+                format!(
+                    "[tofu] Tailscale serve --tcp exited with {}: {summary}",
+                    output.status
+                )
+            };
+            Err(TailscaleServeError {
+                code,
+                detail,
+                log_line,
+                enable_url,
+            })
         }
-        Ok(Err(err)) => Some(format!("[tofu] Tailscale serve spawn error: {err}")),
-        Err(_) => Some("[tofu] Tailscale serve timed out.".to_owned()),
+        Ok(Err(err)) => Err(TailscaleServeError {
+            code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
+            detail: format!("Failed to launch tailscale serve for port {local_port}: {err}"),
+            log_line: format!("[tofu] Tailscale serve spawn error: {err}"),
+            enable_url: None,
+        }),
+        Err(_) => Err(TailscaleServeError {
+            code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
+            detail: format!("Timed out waiting for tailscale serve to forward port {local_port}."),
+            log_line: "[tofu] Tailscale serve timed out.".to_owned(),
+            enable_url: None,
+        }),
     }
 }
 
@@ -1549,7 +2110,9 @@ async fn probe_tailscale_with_socket(
     if let Some(sock) = socket {
         cmd.arg(format!("--socket={}", sock.display()));
     }
-    cmd.args(["status", "--json"]).stdin(Stdio::null());
+    cmd.args(["status", "--json"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
     let output = tokio::time::timeout(
         Duration::from_secs(TAILSCALE_PROBE_TIMEOUT_SECS),
         cmd.output(),
@@ -1652,20 +2215,228 @@ async fn probe_tailscale(data_dir: &Path, local_port: u16) -> TailscaleProbe {
 }
 
 fn build_tailscale_app_qrs() -> Value {
+    TAILSCALE_APP_QRS
+        .get_or_init(|| {
+            json!({
+                "universal": {
+                    "url": TAILSCALE_DOWNLOAD_UNIVERSAL_URL,
+                    "qr": qr_png_data_uri(TAILSCALE_DOWNLOAD_UNIVERSAL_URL),
+                },
+                "ios": {
+                    "url": TAILSCALE_DOWNLOAD_IOS_URL,
+                    "qr": qr_png_data_uri(TAILSCALE_DOWNLOAD_IOS_URL),
+                },
+                "android": {
+                    "url": TAILSCALE_DOWNLOAD_ANDROID_URL,
+                    "qr": qr_png_data_uri(TAILSCALE_DOWNLOAD_ANDROID_URL),
+                },
+            })
+        })
+        .clone()
+}
+
+fn build_connect_payload(url: &str) -> Value {
+    let label = extract_host(url).unwrap_or_else(|| "Tofu".to_owned());
+    let deep_link = build_app_deep_link(url, &label);
     json!({
-        "universal": {
-            "url": TAILSCALE_DOWNLOAD_UNIVERSAL_URL,
-            "qr": qr_png_data_uri(TAILSCALE_DOWNLOAD_UNIVERSAL_URL),
-        },
-        "ios": {
-            "url": TAILSCALE_DOWNLOAD_IOS_URL,
-            "qr": qr_png_data_uri(TAILSCALE_DOWNLOAD_IOS_URL),
-        },
-        "android": {
-            "url": TAILSCALE_DOWNLOAD_ANDROID_URL,
-            "qr": qr_png_data_uri(TAILSCALE_DOWNLOAD_ANDROID_URL),
-        },
+        "url": url,
+        "name": label,
+        "deep_link": deep_link,
+        "app_qr": CONNECT_APP_QR_CACHE.get_or_encode(&deep_link),
+        "web_qr": CONNECT_WEB_QR_CACHE.get_or_encode(url),
     })
+}
+
+fn frp_derived_url(cfg: &RemoteAccessConfig) -> Option<String> {
+    if cfg.provider != TunnelProvider::Frp {
+        return None;
+    }
+    if let Some(domain) = cfg
+        .frp_custom_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(format!("https://{domain}"))
+    } else if let (Some(addr), Some(port)) = (cfg.frp_server_addr.as_deref(), cfg.frp_remote_port) {
+        Some(format!("http://{addr}:{port}"))
+    } else {
+        None
+    }
+}
+
+fn system_tailscale_fallback_url(
+    runtime: &TunnelRuntimeSnapshot,
+    tailscale: &TailscaleProbe,
+) -> Option<String> {
+    if !tailscale.running || tailscale.managed_userspace {
+        return None;
+    }
+    if runtime.provider == TunnelProvider::Tailscale && runtime.state == TunnelState::Error {
+        return None;
+    }
+    tailscale.suggested_url.clone()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct OriginKey {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn origin_key(raw: &str) -> Option<OriginKey> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    Some(OriginKey { scheme, host, port })
+}
+
+fn parse_authority_origin(scheme: &str, raw_authority: &str) -> Option<OriginKey> {
+    let trimmed = raw_authority.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | ',')
+        })
+    {
+        return None;
+    }
+    let authority: http::uri::Authority = trimmed.parse().ok()?;
+    origin_key(&format!("{scheme}://{authority}"))
+}
+
+fn insert_tailscale_allowed_origins(
+    allowed: &mut BTreeSet<OriginKey>,
+    local_port: u16,
+    runtime: &TunnelRuntimeSnapshot,
+    tailscale: &TailscaleProbe,
+) {
+    let userspace_running =
+        runtime.provider == TunnelProvider::Tailscale && runtime.state == TunnelState::Running;
+    if !tailscale.running || (tailscale.managed_userspace && !userspace_running) {
+        return;
+    }
+    if let Some(ref url) = tailscale.suggested_url {
+        if let Some(key) = origin_key(url) {
+            allowed.insert(key);
+        }
+    }
+    if let Some(ref dns) = tailscale.dns_name {
+        if let Some(key) = origin_key(&format!("http://{dns}:{local_port}")) {
+            allowed.insert(key);
+        }
+    }
+    if let Some(ref ip) = tailscale.tailscale_ip {
+        if let Some(key) = origin_key(&format!("http://{ip}:{local_port}")) {
+            allowed.insert(key);
+        }
+    }
+}
+
+fn collect_allowed_mobile_link_origins(
+    headers: &HeaderMap,
+    local_port: u16,
+    lan_url: Option<&str>,
+    runtime: &TunnelRuntimeSnapshot,
+    cfg: &RemoteAccessConfig,
+    canonical_public_url: Option<&str>,
+    tailscale: Option<&TailscaleProbe>,
+) -> BTreeSet<OriginKey> {
+    let mut allowed = BTreeSet::new();
+
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "http" | "https"))
+        .unwrap_or_else(|| "http".to_owned());
+    let forwarded_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(fh) = forwarded_host {
+        if let Some(key) = parse_authority_origin(&forwarded_proto, fh) {
+            allowed.insert(key);
+        }
+        if let Some(h) = host_header {
+            if let Some(key) = parse_authority_origin("http", h) {
+                allowed.insert(key);
+            }
+        }
+    } else if let Some(h) = host_header {
+        if let Some(key) = parse_authority_origin(&forwarded_proto, h) {
+            allowed.insert(key);
+        }
+    }
+
+    for loopback in [
+        format!("http://127.0.0.1:{local_port}"),
+        format!("http://localhost:{local_port}"),
+        format!("http://[::1]:{local_port}"),
+    ] {
+        if let Some(key) = origin_key(&loopback) {
+            allowed.insert(key);
+        }
+    }
+
+    if let Some(url) = lan_url {
+        if let Some(key) = origin_key(url) {
+            allowed.insert(key);
+        }
+    }
+
+    if runtime.state == TunnelState::Running {
+        if let Some(ref url) = runtime.public_url {
+            if let Some(key) = origin_key(url) {
+                allowed.insert(key);
+            }
+        }
+    }
+
+    if let Some(ref url) = cfg.custom_public_url {
+        if let Some(key) = origin_key(url) {
+            allowed.insert(key);
+        }
+    }
+    if let Some(url) = frp_derived_url(cfg) {
+        if let Some(key) = origin_key(&url) {
+            allowed.insert(key);
+        }
+    }
+    if let Some(url) = canonical_public_url {
+        if let Some(key) = origin_key(url) {
+            allowed.insert(key);
+        }
+    }
+
+    if let Some(ts) = tailscale {
+        insert_tailscale_allowed_origins(&mut allowed, local_port, runtime, ts);
+    }
+
+    allowed
+}
+
+fn is_mobile_link_url_allowed(candidate: &str, allowed: &BTreeSet<OriginKey>) -> bool {
+    origin_key(candidate).is_some_and(|key| allowed.contains(&key))
 }
 
 async fn load_config(
@@ -1775,14 +2546,23 @@ pub(crate) async fn hub_summary(
         .remote_access_supervisor()
         .map(|s| s.local_port())
         .unwrap_or(15000);
-    let runtime = match routes.remote_access_supervisor() {
-        Some(sup) => sup.snapshot_for_data_dir(Some(&data_dir)).await,
-        None => TunnelRuntimeSnapshot {
-            provider: cfg.provider,
-            ..Default::default()
-        },
+    let (runtime, tailscale) = match routes.remote_access_supervisor() {
+        Some(sup) => {
+            let (snap, probe) = sup
+                .snapshot_with_tailscale_probe(Some(&data_dir), true, |dir, port| async move {
+                    probe_tailscale(&dir, port).await
+                })
+                .await;
+            (snap, probe.unwrap_or_default())
+        }
+        None => (
+            TunnelRuntimeSnapshot {
+                provider: cfg.provider,
+                ..Default::default()
+            },
+            probe_tailscale(&data_dir, local_port).await,
+        ),
     };
-    let tailscale = probe_tailscale(&data_dir, local_port).await;
     let public_url = runtime
         .public_url
         .clone()
@@ -1793,7 +2573,7 @@ pub(crate) async fn hub_summary(
         })
         .or_else(|| {
             (cfg.provider == TunnelProvider::Tailscale)
-                .then(|| tailscale.suggested_url.clone())
+                .then(|| system_tailscale_fallback_url(&runtime, &tailscale))
                 .flatten()
         });
     let active = runtime.state == TunnelState::Running && public_url.is_some();
@@ -1898,14 +2678,23 @@ async fn serve(
             .remote_access_supervisor()
             .map(|s| s.local_port())
             .unwrap_or(15000);
-        let runtime = match routes.remote_access_supervisor() {
-            Some(sup) => sup.snapshot_for_data_dir(Some(&data_dir)).await,
-            None => TunnelRuntimeSnapshot {
-                provider: cfg.provider,
-                ..Default::default()
-            },
+        let (runtime, tailscale) = match routes.remote_access_supervisor() {
+            Some(sup) => {
+                let (snap, probe) = sup
+                    .snapshot_with_tailscale_probe(Some(&data_dir), true, |dir, port| async move {
+                        probe_tailscale(&dir, port).await
+                    })
+                    .await;
+                (snap, probe.unwrap_or_default())
+            }
+            None => (
+                TunnelRuntimeSnapshot {
+                    provider: cfg.provider,
+                    ..Default::default()
+                },
+                probe_tailscale(&data_dir, local_port).await,
+            ),
         };
-        let tailscale = probe_tailscale(&data_dir, local_port).await;
         let mobile_tokens = list_mobile_tokens(routes, owner, &tenant_id).await;
         let effective_url = runtime
             .public_url
@@ -1917,22 +2706,10 @@ async fn serve(
             })
             .or_else(|| {
                 (cfg.provider == TunnelProvider::Tailscale)
-                    .then(|| tailscale.suggested_url.clone())
+                    .then(|| system_tailscale_fallback_url(&runtime, &tailscale))
                     .flatten()
             });
-        let connect = effective_url.as_deref().map(|url| {
-            let label = extract_host(url).unwrap_or_else(|| "Tofu".to_owned());
-            let deep_link = build_app_deep_link(url, &label);
-            let app_qr = qr_png_data_uri(&deep_link);
-            let web_qr = qr_png_data_uri(url);
-            json!({
-                "url": url,
-                "name": label,
-                "deep_link": deep_link,
-                "app_qr": app_qr,
-                "web_qr": web_qr,
-            })
-        });
+        let connect = effective_url.as_deref().map(build_connect_payload);
         let has_unified_installer = routes.remote_access_installer().is_some();
         let has_cf_installer = has_unified_installer || routes.cloudflared_installer().is_some();
         let cloudflared_auto =
@@ -2317,17 +3094,7 @@ async fn serve(
         match sup.start_with_config(routes, owner, &cfg).await {
             Ok(runtime) => {
                 routes.notify_devices_changed(owner);
-                let connect = runtime.public_url.as_deref().map(|url| {
-                    let label = extract_host(url).unwrap_or_else(|| "Tofu".to_owned());
-                    let deep_link = build_app_deep_link(url, &label);
-                    json!({
-                        "url": url,
-                        "name": label,
-                        "deep_link": deep_link,
-                        "app_qr": qr_png_data_uri(&deep_link),
-                        "web_qr": qr_png_data_uri(url),
-                    })
-                });
+                let connect = runtime.public_url.as_deref().map(build_connect_payload);
                 return no_store_ok(
                     method,
                     StatusCode::OK,
@@ -2377,9 +3144,9 @@ async fn serve(
             Ok(v) => v,
             Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         };
-        let runtime_url = match routes.remote_access_supervisor() {
-            Some(sup) => sup.snapshot().await.public_url,
-            None => None,
+        let runtime = match routes.remote_access_supervisor() {
+            Some(sup) => sup.snapshot().await,
+            None => TunnelRuntimeSnapshot::default(),
         };
         let explicit_url = parsed
             .get("url")
@@ -2392,30 +3159,51 @@ async fn serve(
             .remote_access_supervisor()
             .map(|s| s.local_port())
             .unwrap_or(15000);
+        let canonical_public_url = std::env::var("TOFU_PUBLIC_URL")
+            .ok()
+            .and_then(|s| normalize_public_url(&s).ok());
+        let lan_url = detect_lan_url(local_port).map(|(url, _)| url);
         let target_url = match explicit_url {
-            Ok(Some(u)) => u,
+            Ok(Some(u)) => {
+                let mut allowed = collect_allowed_mobile_link_origins(
+                    headers,
+                    local_port,
+                    lan_url.as_deref(),
+                    &runtime,
+                    &cfg,
+                    canonical_public_url.as_deref(),
+                    None,
+                );
+                if !is_mobile_link_url_allowed(&u, &allowed) {
+                    let ts = probe_tailscale(&data_dir, local_port).await;
+                    insert_tailscale_allowed_origins(&mut allowed, local_port, &runtime, &ts);
+                }
+                if !is_mobile_link_url_allowed(&u, &allowed) {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "mobile_link_origin_not_allowed",
+                        "Mobile login URL origin must match this server, a detected LAN address, an active tunnel, or the configured public URL.",
+                        path,
+                        request_id,
+                    );
+                }
+                u
+            }
             Ok(None) => {
-                let frp_fallback = (cfg.provider == TunnelProvider::Frp).then(|| {
-                    if let Some(domain) = cfg
-                        .frp_custom_domain
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        Some(format!("https://{domain}"))
-                    } else if let (Some(addr), Some(port)) =
-                        (cfg.frp_server_addr.as_deref(), cfg.frp_remote_port)
-                    {
-                        Some(format!("http://{addr}:{port}"))
-                    } else {
-                        None
-                    }
-                });
+                let runtime_url = (runtime.state == TunnelState::Running)
+                    .then(|| runtime.public_url.clone())
+                    .flatten();
                 let candidate = match runtime_url
-                    .or(cfg.custom_public_url)
-                    .or_else(|| frp_fallback.flatten())
+                    .or_else(|| cfg.custom_public_url.clone())
+                    .or_else(|| frp_derived_url(&cfg))
+                    .or(canonical_public_url)
                 {
                     Some(u) => Some(u),
-                    None => probe_tailscale(&data_dir, local_port).await.suggested_url,
+                    None => {
+                        let ts = probe_tailscale(&data_dir, local_port).await;
+                        system_tailscale_fallback_url(&runtime, &ts)
+                    }
                 };
                 match candidate {
                     Some(u) => u,
@@ -2750,5 +3538,648 @@ mod tests {
 
         let stopped = sup.stop().await;
         assert_eq!(stopped.state, TunnelState::Stopped);
+    }
+
+    impl RemoteAccessSupervisor {
+        async fn start_quick_tunnel_for_test(
+            &self,
+            bin: &Path,
+            proxy_env: Option<&str>,
+            direct_mode: bool,
+            wait_duration: Duration,
+        ) -> Result<TunnelRuntimeSnapshot, (StatusCode, &'static str, String)> {
+            let my_epoch = self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            self.url_ready.notify_waiters();
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            if self.lifecycle_superseded(my_epoch) {
+                return Ok(self.snapshot_for_data_dir(None).await);
+            }
+            let _ = self.stop_locked().await;
+            self.start_quick_tunnel_with_wait(
+                bin,
+                self.local_port(),
+                CloudflareProtocol::Http2,
+                proxy_env,
+                direct_mode,
+                my_epoch,
+                wait_duration,
+            )
+            .await
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn admin_principal() -> AuthContext {
+        AuthContext {
+            key_id: "k_test".to_owned(),
+            name: "test-admin".to_owned(),
+            scopes: BTreeSet::from([ADMIN_SCOPE.to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tailscale_serve_failure_sets_error_and_extracts_enable_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        let flag_file = tmp.path().join("ts_authed");
+
+        let fake_tsd = data_dir.join("bin").join("tailscaled");
+        write_exec_script(
+            &fake_tsd,
+            "#!/bin/sh\nSOCK=\"\"\nfor arg in \"$@\"; do\n  case \"$arg\" in --socket=*) SOCK=\"${arg#--socket=}\" ;; esac\ndone\n[ -n \"$SOCK\" ] && touch \"$SOCK\"\nexec sleep 30\n",
+        );
+
+        let fake_ts = data_dir.join("bin").join("tailscale");
+        write_exec_script(
+            &fake_ts,
+            &format!(
+                "#!/bin/sh\nSOCK=\"\"\nCMD=\"\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --socket=*) SOCK=\"${{arg#--socket=}}\" ;;\n    status|up|serve) if [ -z \"$CMD\" ]; then CMD=\"$arg\"; fi ;;\n  esac\ndone\nif [ -z \"$SOCK\" ]; then exit 1; fi\ncase \"$CMD\" in\n  status)\n    if [ -f \"{flag}\" ]; then\n      echo '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"tofu-home.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.9.9\"]}}}}'\n    else\n      echo '{{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.tailscale.com/a/testqr77\"}}'\n    fi\n    ;;\n  up)\n    echo 'https://login.tailscale.com/a/testqr77' >&2\n    while [ ! -f \"{flag}\" ]; do sleep 0.02; done\n    exit 0\n    ;;\n  serve)\n    echo 'Serve is not enabled on your tailnet.' >&2\n    echo 'To enable, visit: https://login.tailscale.com/f/serve?node=nABC123' >&2\n    exit 1\n    ;;\nesac\n",
+                flag = flag_file.display(),
+            ),
+        );
+
+        let protected = ProtectedHosts::default();
+        let sup = Arc::new(RemoteAccessSupervisor::new(15000, protected.clone()));
+        let routes = NativeRoutes::with_store(Arc::new(NoopStore))
+            .with_data_dir(&data_dir)
+            .with_remote_access_supervisor(Arc::clone(&sup));
+        let cfg = RemoteAccessConfig {
+            provider: TunnelProvider::Tailscale,
+            ..Default::default()
+        };
+
+        let snap1 = sup.start_with_config(&routes, 1, &cfg).await.unwrap();
+        assert_eq!(snap1.state, TunnelState::NeedsAuth, "snap1={snap1:?}");
+
+        std::fs::write(&flag_file, b"ok").unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let snap2 = sup.snapshot_for_data_dir(Some(&data_dir)).await;
+        assert_eq!(snap2.state, TunnelState::Error, "snap2={snap2:?}");
+        assert_eq!(
+            snap2.last_error_code.as_deref(),
+            Some(ERROR_CODE_TAILSCALE_SERVE_NOT_ENABLED)
+        );
+        assert_eq!(
+            snap2.serve_enable_url.as_deref(),
+            Some("https://login.tailscale.com/f/serve?node=nABC123")
+        );
+        assert!(snap2.public_url.is_none());
+        assert!(!protected.contains("tofu-home.tailnet.ts.net"));
+        {
+            let guard = sup.inner.lock().await;
+            assert!(!guard.tailscale_serve_configured);
+            assert!(guard.tailscale_daemon.is_none());
+        }
+        // Managed userspace or errored Tailscale probe must never produce a fallback connect URL.
+        let running_userspace = TailscaleProbe {
+            installed: true,
+            daemon_installed: true,
+            running: true,
+            managed_userspace: true,
+            suggested_url: Some("http://tofu-home.tailnet.ts.net:15000".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_tailscale_fallback_url(&snap2, &running_userspace),
+            None
+        );
+        let running_system = TailscaleProbe {
+            managed_userspace: false,
+            ..running_userspace
+        };
+        assert_eq!(system_tailscale_fallback_url(&snap2, &running_system), None);
+
+        // Also verify direct already-logged-in startup fails truthfully with tailscale_serve_failed
+        // when `serve` exits non-zero without an enable URL.
+        write_exec_script(
+            &fake_ts,
+            "#!/bin/sh\nSOCK=\"\"\nCMD=\"\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --socket=*) SOCK=\"${arg#--socket=}\" ;;\n    status|serve) if [ -z \"$CMD\" ]; then CMD=\"$arg\"; fi ;;\n  esac\ndone\nif [ -z \"$SOCK\" ]; then exit 1; fi\nif [ \"$CMD\" = \"status\" ]; then\n  echo '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"tofu-home.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.9.9\"]}}'\n  exit 0\nfi\necho 'permission denied: ACL blocks serve' >&2\nexit 1\n",
+        );
+        let snap3 = sup.start_with_config(&routes, 1, &cfg).await.unwrap();
+        assert_eq!(snap3.state, TunnelState::Error, "snap3={snap3:?}");
+        assert_eq!(
+            snap3.last_error_code.as_deref(),
+            Some(ERROR_CODE_TAILSCALE_SERVE_FAILED)
+        );
+        assert!(snap3.serve_enable_url.is_none());
+        assert!(snap3.public_url.is_none());
+        assert!(!sup.inner.lock().await.tailscale_serve_configured);
+
+        let _ = sup.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quick_tunnel_proxy_429_direct_fallback_timeout_preserves_error_and_kills_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("fallback.pid");
+        let fake_cf = tmp.path().join("cloudflared");
+        write_exec_script(
+            &fake_cf,
+            &format!(
+                "#!/bin/sh\nif [ -n \"$HTTPS_PROXY\" ]; then\n  echo 'quick tunnel provisioning failed with status 429' >&2\n  exit 1\nfi\necho \"$$\" > \"{pid}\"\necho 'INF Requesting new quick Tunnel on trycloudflare.com...' >&2\nexec sleep 30\n",
+                pid = pid_file.display(),
+            ),
+        );
+
+        let sup = RemoteAccessSupervisor::new(15000, ProtectedHosts::default());
+        let snap = sup
+            .start_quick_tunnel_for_test(
+                &fake_cf,
+                Some("http://127.0.0.1:7890"),
+                false,
+                Duration::from_millis(180),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.state, TunnelState::Error, "snap={snap:?}");
+        assert_eq!(
+            snap.last_error_code.as_deref(),
+            Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED)
+        );
+        assert_eq!(snap.egress_mode.as_deref(), Some("direct_fallback"));
+        assert!(snap.public_url.is_none());
+        assert!(
+            snap.last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("timed out") && m.contains("Tailscale")),
+            "unexpected detail: {:?}",
+            snap.last_error
+        );
+        assert!(sup.inner.lock().await.managed.is_none());
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !pid_is_alive(pid),
+            "fallback child {pid} leaked after timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quick_tunnel_late_429_transitions_to_error_and_terminates_matching_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("late.pid");
+        let trigger_file = tmp.path().join("emit_429");
+        let fake_cf = tmp.path().join("cloudflared");
+        write_exec_script(
+            &fake_cf,
+            &format!(
+                "#!/bin/sh\necho \"$$\" > \"{pid}\"\necho 'INF Requesting new quick Tunnel on trycloudflare.com...' >&2\nwhile [ ! -f \"{trig}\" ]; do sleep 0.02; done\necho 'quick tunnel provisioning failed with status 429' >&2\nexec sleep 30\n",
+                pid = pid_file.display(),
+                trig = trigger_file.display(),
+            ),
+        );
+
+        let sup = RemoteAccessSupervisor::new(15000, ProtectedHosts::default());
+        let snap = sup
+            .start_quick_tunnel_for_test(&fake_cf, None, true, Duration::from_millis(120))
+            .await
+            .unwrap();
+        assert_eq!(snap.state, TunnelState::Starting, "snap={snap:?}");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            pid_is_alive(pid),
+            "child should still be alive before late 429"
+        );
+        let old_gen = sup.inner.lock().await.generation;
+
+        std::fs::write(&trigger_file, b"go").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut final_snap = sup.snapshot().await;
+        while tokio::time::Instant::now() < deadline && final_snap.state == TunnelState::Starting {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            final_snap = sup.snapshot().await;
+        }
+        assert_eq!(final_snap.state, TunnelState::Error, "final={final_snap:?}");
+        assert_eq!(
+            final_snap.last_error_code.as_deref(),
+            Some(ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED)
+        );
+        // Wait briefly for `ManagedChild::stop` inside the reader task to finish reaping.
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < reap_deadline && pid_is_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sup.inner.lock().await.managed.is_none());
+        assert!(
+            !pid_is_alive(pid),
+            "late-429 child {pid} was not terminated"
+        );
+
+        // Starting a newer tunnel and terminating the stale generation must leave the new child intact.
+        let pid2_file = tmp.path().join("new.pid");
+        let fake_cf_ok = tmp.path().join("cloudflared-ok");
+        write_exec_script(
+            &fake_cf_ok,
+            &format!(
+                "#!/bin/sh\necho \"$$\" > \"{pid}\"\necho 'INF |  https://fresh-99aa.trycloudflare.com  |' >&2\nexec sleep 30\n",
+                pid = pid2_file.display(),
+            ),
+        );
+        let snap2 = sup
+            .start_quick_tunnel_for_test(&fake_cf_ok, None, true, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(snap2.state, TunnelState::Running);
+        let pid2: u32 = std::fs::read_to_string(&pid2_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        sup.terminate_managed_child_for_generation(old_gen).await;
+        assert!(
+            pid_is_alive(pid2),
+            "newer tunnel child {pid2} must not be killed"
+        );
+        assert_eq!(sup.snapshot().await.state, TunnelState::Running);
+        let _ = sup.stop().await;
+    }
+
+    #[test]
+    fn find_binary_with_suffix_handles_windows_exe_and_unix_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir1 = tmp.path().join("d1");
+        let dir2 = tmp.path().join("d2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir1.join("cloudflared.exe"), b"").unwrap();
+        std::fs::write(dir1.join("tailscale.exe"), b"").unwrap();
+        std::fs::write(dir1.join("frpc"), b"").unwrap();
+        std::fs::write(dir1.join("UPPER.EXE"), b"").unwrap();
+        std::fs::write(dir2.join("cloudflared"), b"").unwrap();
+        std::fs::write(dir2.join("frpc.exe"), b"").unwrap();
+
+        let dirs = [dir1.as_path(), dir2.as_path()];
+        assert_eq!(
+            find_binary_with_suffix("cloudflared", dirs, ".exe"),
+            Some(dir1.join("cloudflared.exe"))
+        );
+        assert_eq!(
+            find_binary_with_suffix("cloudflared.exe", dirs, ".exe"),
+            Some(dir1.join("cloudflared.exe"))
+        );
+        assert_eq!(
+            find_binary_with_suffix("UPPER.EXE", dirs, ".exe"),
+            Some(dir1.join("UPPER.EXE"))
+        );
+        assert_eq!(
+            find_binary_with_suffix("frpc", dirs, ".exe"),
+            Some(dir2.join("frpc.exe"))
+        );
+        assert_eq!(
+            find_binary_with_suffix("cloudflared", dirs, ""),
+            Some(dir2.join("cloudflared"))
+        );
+        assert_eq!(
+            find_binary_with_suffix("frpc", dirs, ""),
+            Some(dir1.join("frpc"))
+        );
+        assert_eq!(find_binary_with_suffix("tailscale", dirs, ""), None);
+        assert_eq!(find_binary_with_suffix("", dirs, ".exe"), None);
+    }
+
+    #[test]
+    fn qr_cache_returns_identical_bytes_and_updates_on_url_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slot = CachedQrSlot::new();
+        let calls = AtomicUsize::new(0);
+        let encode = |payload: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            qr_png_data_uri(payload)
+        };
+
+        let url_a = "https://alpha.trycloudflare.com";
+        let url_b = "https://beta.trycloudflare.com";
+        let expected_a = qr_png_data_uri(url_a);
+        let expected_b = qr_png_data_uri(url_b);
+        assert!(expected_a.is_some());
+        assert_ne!(expected_a, expected_b);
+
+        assert_eq!(slot.get_or_encode_with(url_a, encode), expected_a);
+        assert_eq!(slot.get_or_encode_with(url_a, encode), expected_a);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(slot.get_or_encode_with(url_b, encode), expected_b);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(slot.get_or_encode_with(url_b, encode), expected_b);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let app_qrs = build_tailscale_app_qrs();
+        assert_eq!(app_qrs, build_tailscale_app_qrs());
+        assert_eq!(
+            app_qrs["universal"]["qr"].as_str(),
+            qr_png_data_uri(TAILSCALE_DOWNLOAD_UNIVERSAL_URL).as_deref()
+        );
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_probes_tailscale_at_most_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sup = RemoteAccessSupervisor::new(15000, ProtectedHosts::default());
+        {
+            let mut guard = sup.inner.lock().await;
+            guard.snapshot.provider = TunnelProvider::Tailscale;
+            guard.snapshot.state = TunnelState::NeedsAuth;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let (snap, probe) = sup
+            .snapshot_with_tailscale_probe(Some(tmp.path()), true, move |_dir, _port| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                TailscaleProbe {
+                    installed: true,
+                    daemon_installed: true,
+                    running: false,
+                    managed_userspace: true,
+                    auth_url: Some("https://login.tailscale.com/a/once123".to_owned()),
+                    ..Default::default()
+                }
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(snap.state, TunnelState::NeedsAuth);
+        assert_eq!(
+            probe.and_then(|p| p.auth_url).as_deref(),
+            Some("https://login.tailscale.com/a/once123")
+        );
+    }
+
+    #[tokio::test]
+    async fn mobile_link_validates_allowed_origins_and_sets_no_store() {
+        use http_body_util::BodyExt;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("panel.example.com"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let runtime = TunnelRuntimeSnapshot {
+            state: TunnelState::Running,
+            provider: TunnelProvider::CloudflareQuick,
+            public_url: Some("https://active-123.trycloudflare.com".to_owned()),
+            ..Default::default()
+        };
+        let cfg = RemoteAccessConfig {
+            provider: TunnelProvider::CloudflareNamed,
+            custom_public_url: Some("https://named.example.com".to_owned()),
+            ..Default::default()
+        };
+        let sys_ts = TailscaleProbe {
+            installed: true,
+            daemon_installed: true,
+            running: true,
+            managed_userspace: false,
+            dns_name: Some("my-mac.tailnet.ts.net".to_owned()),
+            tailscale_ip: Some("100.64.1.2".to_owned()),
+            suggested_url: Some("http://my-mac.tailnet.ts.net:15000".to_owned()),
+            ..Default::default()
+        };
+        let allowed = collect_allowed_mobile_link_origins(
+            &headers,
+            15000,
+            Some("http://192.168.1.42:15000"),
+            &runtime,
+            &cfg,
+            Some("https://canonical.example.com"),
+            Some(&sys_ts),
+        );
+
+        for ok in [
+            "https://panel.example.com",
+            "https://panel.example.com/proxy/15000",
+            "http://127.0.0.1:15000",
+            "http://localhost:15000",
+            "http://192.168.1.42:15000",
+            "https://active-123.trycloudflare.com",
+            "https://named.example.com",
+            "https://canonical.example.com",
+            "http://my-mac.tailnet.ts.net:15000",
+            "http://100.64.1.2:15000",
+        ] {
+            assert!(
+                is_mobile_link_url_allowed(ok, &allowed),
+                "expected allow: {ok}"
+            );
+        }
+        for bad in [
+            "https://evil.example.com",
+            "https://panel.example.com.evil.com",
+            "https://evil-123.trycloudflare.com",
+            "http://panel.example.com",
+            "http://127.0.0.1:9999",
+            "http://evil.tailnet.ts.net:15000",
+        ] {
+            assert!(
+                !is_mobile_link_url_allowed(bad, &allowed),
+                "expected reject: {bad}"
+            );
+        }
+
+        // Stopped/errored tunnel URL and unrunning userspace Tailscale must not be allowed.
+        let err_runtime = TunnelRuntimeSnapshot {
+            state: TunnelState::Error,
+            provider: TunnelProvider::Tailscale,
+            public_url: Some("https://stale.trycloudflare.com".to_owned()),
+            ..Default::default()
+        };
+        let userspace_ts = TailscaleProbe {
+            managed_userspace: true,
+            ..sys_ts
+        };
+        let strict_allowed = collect_allowed_mobile_link_origins(
+            &HeaderMap::new(),
+            15000,
+            None,
+            &err_runtime,
+            &RemoteAccessConfig::default(),
+            None,
+            Some(&userspace_ts),
+        );
+        assert!(!is_mobile_link_url_allowed(
+            "https://stale.trycloudflare.com",
+            &strict_allowed
+        ));
+        assert!(!is_mobile_link_url_allowed(
+            "http://my-mac.tailnet.ts.net:15000",
+            &strict_allowed
+        ));
+
+        // End-to-end handler check: rejects external origin with 400 and sets Cache-Control: no-store.
+        let tmp = tempfile::tempdir().unwrap();
+        let sup = Arc::new(RemoteAccessSupervisor::new(
+            15000,
+            ProtectedHosts::default(),
+        ));
+        let routes = NativeRoutes::with_store(Arc::new(NoopStore))
+            .with_data_dir(tmp.path())
+            .with_remote_access_supervisor(sup);
+        let admin = admin_principal();
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:15000"));
+        req_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        let rejected = handle(
+            &routes,
+            &Method::POST,
+            MOBILE_LINK_PATH,
+            &req_headers,
+            br#"{"url":"https://evil.example.com"}"#,
+            Some(&admin),
+            "req-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let rej_bytes = rejected.into_body().collect().await.unwrap().to_bytes();
+        let rej_text = String::from_utf8_lossy(&rej_bytes);
+        assert!(
+            rej_text.contains("mobile_link_origin_not_allowed"),
+            "unexpected body: {rej_text}"
+        );
+
+        let accepted = handle(
+            &routes,
+            &Method::POST,
+            MOBILE_LINK_PATH,
+            &req_headers,
+            br#"{"url":"http://127.0.0.1:15000","label":"Phone"}"#,
+            Some(&admin),
+            "req-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.status(), StatusCode::CREATED);
+        assert_eq!(
+            accepted
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            accepted
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_starts_serialize_without_overlap_or_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pids_dir = tmp.path().join("pids");
+        std::fs::create_dir_all(&pids_dir).unwrap();
+        let overlap_file = tmp.path().join("overlap");
+        let fake_cf = tmp.path().join("cloudflared");
+        write_exec_script(
+            &fake_cf,
+            &format!(
+                "#!/bin/sh\nfor f in \"{pids}\"/*; do\n  [ -e \"$f\" ] || continue\n  other=$(basename \"$f\")\n  if [ \"$other\" != \"$$\" ] && kill -0 \"$other\" 2>/dev/null; then\n    echo \"overlap $$ vs $other\" >> \"{overlap}\"\n  fi\ndone\ntouch \"{pids}/$$\"\nsleep 0.08\necho \"INF |  https://serial-$$.trycloudflare.com  |\" >&2\nexec sleep 30\n",
+                pids = pids_dir.display(),
+                overlap = overlap_file.display(),
+            ),
+        );
+
+        let sup = Arc::new(RemoteAccessSupervisor::new(
+            15000,
+            ProtectedHosts::default(),
+        ));
+        let (r1, r2, r3, r4) = tokio::join!(
+            sup.start_quick_tunnel_for_test(&fake_cf, None, true, Duration::from_secs(3)),
+            sup.start_quick_tunnel_for_test(&fake_cf, None, true, Duration::from_secs(3)),
+            sup.start_quick_tunnel_for_test(&fake_cf, None, true, Duration::from_secs(3)),
+            sup.start_quick_tunnel_for_test(&fake_cf, None, true, Duration::from_secs(3)),
+        );
+        let results = [r1.unwrap(), r2.unwrap(), r3.unwrap(), r4.unwrap()];
+        assert!(
+            results.iter().any(|s| s.state == TunnelState::Running),
+            "expected at least one running result: {results:?}"
+        );
+        assert!(
+            !overlap_file.exists(),
+            "detected overlapping spawns: {}",
+            std::fs::read_to_string(&overlap_file).unwrap_or_default()
+        );
+        assert_eq!(sup.snapshot().await.state, TunnelState::Running);
+
+        let alive_pids = || -> Vec<u32> {
+            std::fs::read_dir(&pids_dir)
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().to_string_lossy().parse::<u32>().ok())
+                .filter(|pid| pid_is_alive(*pid))
+                .collect()
+        };
+        assert_eq!(alive_pids().len(), 1, "expected exactly 1 live child");
+
+        let stopped = sup.stop().await;
+        assert_eq!(stopped.state, TunnelState::Stopped);
+        assert!(
+            alive_pids().is_empty(),
+            "orphans remained after stop: {:?}",
+            alive_pids()
+        );
+
+        // Concurrent stop cancels an in-flight slow start immediately without waiting out 10 s.
+        let slow_cf = tmp.path().join("cloudflared-slow");
+        write_exec_script(
+            &slow_cf,
+            &format!(
+                "#!/bin/sh\ntouch \"{pids}/$$\"\nexec sleep 30\n",
+                pids = pids_dir.display(),
+            ),
+        );
+        let started_at = tokio::time::Instant::now();
+        let sup_bg = Arc::clone(&sup);
+        let slow_path = slow_cf.clone();
+        let start_handle = tokio::spawn(async move {
+            sup_bg
+                .start_quick_tunnel_for_test(&slow_path, None, true, Duration::from_secs(10))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stop_snap = sup.stop().await;
+        let start_snap = start_handle.await.unwrap().unwrap();
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "stop did not cancel in-flight start promptly"
+        );
+        assert_eq!(stop_snap.state, TunnelState::Stopped);
+        assert_eq!(start_snap.state, TunnelState::Stopped);
+        assert!(
+            alive_pids().is_empty(),
+            "orphans remained after cancel: {:?}",
+            alive_pids()
+        );
     }
 }

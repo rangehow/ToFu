@@ -12,7 +12,7 @@ import '../styles/application/21-local-knowledge.css';
  * Entry point: _mountKnowledgePage (invoked by application.ts workspace loader).
  * Dependencies: page-host mount lifetime, feature-registry, knowledge-presenters.
  */
-import { t } from '../i18n';
+import { _applyI18n, t } from '../i18n';
 import { featureRegistry } from '../feature-registry';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import {
@@ -65,13 +65,22 @@ export async function _mountKnowledgePage(): Promise<void> {
   const root = document.getElementById('knowledgePageContainer');
   if (!root) throw new Error('Knowledge page container is missing');
 
-  const modal = document.getElementById('knowledgeModal');
+  let modal = document.getElementById('knowledgeModal');
+  let mountedFromTemplate = false;
+  if (!modal) {
+    const template = document.getElementById('settingsModalTemplate');
+    if (template && 'content' in template) {
+      modal = (template as HTMLTemplateElement).content.getElementById('knowledgeModal');
+      mountedFromTemplate = Boolean(modal);
+    }
+  }
   const originalParent = modal?.parentElement ?? null;
   const originalNextSibling = modal?.nextSibling ?? null;
   let disposed = false;
 
   if (modal && modal.parentElement !== root) {
     root.replaceChildren(modal);
+    if (mountedFromTemplate) _applyI18n(modal);
   }
   const workbench = root.querySelector<HTMLElement>('.kb-workbench');
   if (workbench) ensureBackButton(workbench);

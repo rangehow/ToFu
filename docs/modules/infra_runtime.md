@@ -1386,7 +1386,14 @@ but no Python application process runs from this repository.
 - **Owner-partitioned push, wake broker & event-driven streams (`packages/tofu-front-rs/host/`)**:
   `PushHub` (`packages/tofu-front-rs/host/src/push/hub.rs`) partitions sockets
   and subscriptions by `owner_user_id` with zero-allocation 0–1 target fast
-  paths; `coalesce_stream_snapshots`
+  paths and gates non-socket observers behind an atomic `active_observers`
+  count (with bounded `mpsc::Sender` queues reusing
+  `TOFU_PUSH_EVENT_QUEUE_CAPACITY` and dropping overflow with structured
+  warnings/counters) so zero-subscription webhook hosts keep `deliver_lazy`
+  allocation-free. The host detaches the startup subscription read. Lifecycle
+  tests await that same task before checking unregister or invalidating an
+  owner so a second read cannot race the background load.
+  `coalesce_stream_snapshots`
   (`packages/tofu-front-rs/host/src/push/commit_batch.rs`) runs in linear O(N)
   time; `ConversationWakeBroker`
   (`packages/tofu-front-rs/host/src/conversation_sse.rs`) partitions state by
@@ -1397,12 +1404,28 @@ but no Python application process runs from this repository.
   refresh asynchronously off Tokio workers, blocking filesystem routes offload
   via `spawn_blocking`, channel supervision
   (`packages/tofu-front-rs/host/src/routes/channels/supervisor.rs`) lists keys
-  without values and refreshes accounts only on reconcile triggers, live
+  without values, retains last-known accounts on transient discovery/read
+  failures (isolated per account key) instead of stopping live sessions,
+  reloads reaped accounts (failing closed on read error) before reconciling so
+  `needs_login` / `kicked` / `logged_out` bridges are never respawned, updates
+  in-memory account state to `needs_login` immediately on
+  `SendOutcome::AuthFailed`, and preserves `errorDetail` on deferred items, live
   translation tasks (`packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`)
   are never evicted by an artificial cap and route via `"cheap"` with usage
   accounting, and OpenAI streaming calls
   (`packages/tofu-front-rs/host/src/routes/llm_live.rs`) always request
   `stream_options.include_usage`.
+- **Push socket teardown** (`packages/tofu-front-rs/host/src/push/socket.rs`).
+  A peer that stops reading can leave a write pending even after shutdown or
+  backlog overflow. One task polls reads, batched writes, the existing receive
+  deadline and disconnect notifications together. Accepted frames stay with
+  the WebSocket transport, so a resumed flush cannot duplicate an event.
+  The registration guard releases subscriptions and RPC work before the close
+  handshake, including on task cancellation. A writable peer receives the
+  protocol close reply or the established 1001 or 1009 server code. A blocked
+  writer gets a best-effort close and the client reconciles from durable
+  state on reconnect. Waiting for a stalled flush would hold the connection
+  open past the deadline.
 - **Exact-invalidation caches & zero-clone wire encoding**: shell HTML/manifest
   parsing (`packages/tofu-front-rs/host/src/routes/pages.rs`, still verifying live
   asset existence on disk), static ETag validators (`packages/tofu-front-rs/host/src/static_http.rs`,

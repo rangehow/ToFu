@@ -1,13 +1,14 @@
 /** One ordered, replayable SSE owner for a turn-native conversation. */
 
-import type {
-  AttemptEvent,
-  ConnectionHealth,
-  ConversationRoundDirectory,
-  ConversationSyncApi,
-  ConversationSyncSnapshot,
-  ConversationTurnPage,
-  TurnRecord,
+import {
+  ConversationSyncContractError,
+  type AttemptEvent,
+  type ConnectionHealth,
+  type ConversationRoundDirectory,
+  type ConversationSyncApi,
+  type ConversationSyncSnapshot,
+  type ConversationTurnPage,
+  type TurnRecord,
 } from '../api/conversation-sync.generated';
 import {
   materializeSnapshotReferences,
@@ -86,8 +87,10 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   private readonly reads = new AbortController();
   private closed = false;
   private terminalStatus: number | null = null;
+  private terminalContractError: ConversationSyncContractError | null = null;
   private shouldConnect = false;
   private suspended = false;
+  private conversationRevision = 0;
   private sequence = 0;
   private cursorValue = '';
   private serverBootId = '';
@@ -127,12 +130,16 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
       get closed() { return coordinator.closed; },
       get terminalStatus() { return coordinator.terminalStatus; },
       set terminalStatus(value) { coordinator.terminalStatus = value; },
+      get terminalContractError() { return coordinator.terminalContractError; },
+      set terminalContractError(value) { coordinator.terminalContractError = value; },
       get shouldConnect() { return coordinator.shouldConnect; },
       set shouldConnect(value) { coordinator.shouldConnect = value; },
       get suspended() { return coordinator.suspended; },
       get snapshotRequired() { return coordinator.snapshotRequired; },
       set snapshotRequired(value) { coordinator.snapshotRequired = value; },
       get snapshotPromise() { return coordinator.snapshotPromise; },
+      get conversationRevision() { return coordinator.conversationRevision; },
+      set conversationRevision(value) { coordinator.conversationRevision = value; },
       get sequence() { return coordinator.sequence; },
       set sequence(value) { coordinator.sequence = value; },
       get cursorValue() { return coordinator.cursorValue; },
@@ -172,7 +179,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   }
 
   get isTerminal(): boolean {
-    return this.terminalStatus !== null;
+    return this.terminalStatus !== null || this.terminalContractError !== null;
   }
 
   get hasInFlightWork(): boolean {
@@ -194,14 +201,14 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
       this.stream.closeSource();
       this.stream.clearReconnectTimer();
       if (wasConnected || wasStalled) this.stream.publishHealth('idle', 'transport-suspended');
-    } else if (this.shouldConnect && this.terminalStatus === null) {
+    } else if (this.shouldConnect && !this.isTerminal) {
       // The shared read/open path already reports and schedules failures.
       void this.resume().catch(() => undefined);
     }
   }
 
   async resume(): Promise<void> {
-    if (this.closed || this.terminalStatus !== null) return;
+    if (this.closed || this.isTerminal) return;
     this.shouldConnect = true;
     if (this.suspended || this.stream.hasReconnectTimer) return;
     if (this.snapshotRequired || !this.cursorValue) {
@@ -220,17 +227,23 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
    * than one snapshot of this viewport's window.
    */
   async wake(): Promise<void> {
-    if (this.closed || this.terminalStatus !== null) return;
+    if (this.closed || this.isTerminal) return;
     this.shouldConnect = true;
     if (this.suspended) return;
     this.stream.retireSilentSource();
     await this.resume();
   }
 
-  async hydrate(connect = true): Promise<ConversationSyncSnapshot> {
+  async hydrate(
+    connect = true,
+    options?: { explicit?: boolean },
+  ): Promise<ConversationSyncSnapshot> {
     if (this.terminalStatus !== null) throw terminalNotFoundError(this.terminalStatus);
+    const explicit = options?.explicit === true;
+    if (this.terminalContractError !== null && !explicit) throw this.terminalContractError;
+    if (explicit) this.terminalContractError = null;
     this.shouldConnect = this.shouldConnect || connect;
-    const snapshot = await this.fetchSnapshot('hydrate');
+    const snapshot = await this.fetchSnapshot('hydrate', explicit);
     if (this.shouldConnect) this.stream.open('snapshot');
     return snapshot;
   }
@@ -242,8 +255,9 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
 
   async recover(reason = 'snapshot-recovery'): Promise<ConversationSyncSnapshot> {
     if (this.terminalStatus !== null) throw terminalNotFoundError(this.terminalStatus);
+    this.terminalContractError = null;
     this.shouldConnect = true;
-    const snapshot = await this.fetchSnapshot(reason);
+    const snapshot = await this.fetchSnapshot(reason, true);
     this.stream.open('snapshot');
     return snapshot;
   }
@@ -264,7 +278,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   }
 
   invalidate(_cursorHint?: string): void {
-    if (this.closed || this.terminalStatus !== null || this.suspended || !this.shouldConnect) return;
+    if (this.closed || this.isTerminal || this.suspended || !this.shouldConnect) return;
     this.stream.retireSilentSource();
     if (!this.stream.connected) this.stream.scheduleReconnect('invalidation-wakeup', 0);
   }
@@ -275,7 +289,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     this.stream.resetHeartbeatMismatch();
     this.stream.closeSource();
     this.stream.clearReconnectTimer();
-    if (!this.closed && this.terminalStatus === null) this.stream.publishHealth('idle');
+    if (!this.closed && !this.isTerminal) this.stream.publishHealth('idle');
   }
 
   close(): void {
@@ -290,12 +304,17 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     conversationConnectionHealth.clear(this.options.conversationId);
   }
 
-  private async fetchSnapshot(reason: string): Promise<ConversationSyncSnapshot> {
+  private async fetchSnapshot(
+    reason: string,
+    clearReconnectTimer: boolean,
+  ): Promise<ConversationSyncSnapshot> {
     if (this.closed) throw new Error('Conversation sync coordinator is closed');
     if (this.terminalStatus !== null) throw terminalNotFoundError(this.terminalStatus);
     if (this.snapshotPromise) return this.snapshotPromise;
     this.snapshotRequired = true;
-    this.stream.clearReconnectTimer();
+    // Preserve an active backoff timer on passive `hydrate` calls so repeated
+    // callers cannot wipe out backoff; only explicit retry/recover or success clears it.
+    if (clearReconnectTimer) this.stream.clearReconnectTimer();
     let startSnapshot!: () => void;
     // A snapshot captures an earlier replay head than events arriving while
     // its request is in flight. Fence that generation before the read, then
@@ -331,10 +350,13 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
               // acknowledge a read whose projection was rejected by its owner.
               this.options.onSnapshot({ ...snapshot, authoritativeFull: true });
               if (this.closed) throw new Error('Conversation sync coordinator is closed');
+              this.conversationRevision = snapshot.conversationRevision;
               this.sequence = snapshot.syncSeq;
               this.cursorValue = snapshot.cursor;
               this.serverBootId = snapshot.serverBootId;
               this.snapshotRequired = false;
+              this.terminalContractError = null;
+              this.stream.clearReconnectTimer();
               // Generated clients validate scope. Keep legacy injected snapshot
               // ports usable, but never admit their unscoped rank navigation.
               this.roundOwner = Number(snapshot.scope?.ownerId || 0);
@@ -360,25 +382,29 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
       if (!this.closed) {
         this.stream.incrementRetryCount();
         this.stream.protocolError(cause);
-        const status = cause && typeof cause === 'object' && 'status' in cause
-          ? Number((cause as { status?: unknown }).status)
-          : 0;
-        const definitiveRejection = status === 401 || status === 403 || status === 404 || status === 410 || status === 500;
-        if (definitiveRejection && !isTransientApiFailure(cause)) {
-          this.shouldConnect = false;
-          this.stream.clearReconnectTimer();
-          const isNotFound = status === 404 || status === 410;
-          if (isNotFound) {
-            this.terminalStatus = status;
-            this.snapshotRequired = false;
-          }
-          this.stream.publishHealth('offline', `http-${status}`);
-          if (isNotFound) {
-            notifyObserver('conversation-terminal-not-found', this.options.onTerminalNotFound,
-              this.options.conversationId);
-          }
+        if (cause instanceof ConversationSyncContractError) {
+          this.stream.haltForContractViolation(cause);
         } else {
-          this.stream.scheduleSnapshotRetry(reason);
+          const status = cause && typeof cause === 'object' && 'status' in cause
+            ? Number((cause as { status?: unknown }).status)
+            : 0;
+          const definitiveRejection = status === 401 || status === 403 || status === 404 || status === 410 || status === 500;
+          if (definitiveRejection && !isTransientApiFailure(cause)) {
+            this.shouldConnect = false;
+            this.stream.clearReconnectTimer();
+            const isNotFound = status === 404 || status === 410;
+            if (isNotFound) {
+              this.terminalStatus = status;
+              this.snapshotRequired = false;
+            }
+            this.stream.publishHealth('offline', `http-${status}`);
+            if (isNotFound) {
+              notifyObserver('conversation-terminal-not-found', this.options.onTerminalNotFound,
+                this.options.conversationId);
+            }
+          } else {
+            this.stream.scheduleSnapshotRetry(reason);
+          }
         }
       }
       throw cause;

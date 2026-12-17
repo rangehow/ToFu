@@ -1,2126 +1,567 @@
 //! Conversations, chat streaming, turns, context, and memory routes.
 
-use super::RouteRegistration;
-use crate::generated_api_v1::Transport;
+use super::{route, v4, Access::Authenticated, Access::Require, Owner, RouteRegistration};
+
+const CONVERSATIONS_EXT_STOP: Owner = owner!(
+    "routes/conversations_ext/stop",
+    "routes/conversations/chat_control"
+);
+const CONVERSATIONS_QUEUE_AND_BRANCHES: Owner = owner!(
+    "routes/conversations/queue_and_branches",
+    "routes/conversations_ext"
+);
+const LLM_LIVE_WITH_CONVERSATIONS_CHAT_CONTROL: Owner =
+    owner!("routes/llm_live", "routes/conversations/chat_control");
+const CONVERSATIONS_EXT_LIVE_GUIDANCE: Owner = owner!(
+    "routes/conversations_ext/live_guidance",
+    "routes/conversations/chat_control"
+);
+const LLM_LIVE_WITH_DIRECT_CHAT_BILLING: Owner =
+    owner!("routes/llm_live", "routes/llm_live/direct_chat_billing");
+const LLM_LIVE_WITH_TASKS: Owner = owner!("routes/llm_live", "routes/tasks");
+const MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS: Owner = owner!(
+    "routes/memory",
+    "routes/memory/flat_crud",
+    "routes/memory/working_facts_handlers"
+);
+const CONVERSATIONS_WITH_EXT: Owner = owner!("routes/conversations", "routes/conversations_ext");
+const CONVERSATIONS_SUPERVISION: Owner =
+    owner!("routes/conversations/supervision", "routes/conversations");
+const WORKSPACE_CHECKPOINTS: Owner = owner!("routes/workspace_checkpoints");
+const CONVERSATIONS_LIFECYCLE_MUTATIONS: Owner = owner!("routes/conversations/lifecycle_mutations");
+const MEMORY_WORKING_FACTS_HANDLERS: Owner = owner!("routes/memory/working_facts_handlers");
+const CONVERSATIONS_SYNC_PROJECTION: Owner =
+    owner!("routes/conversations/sync_projection", "conversation_sse");
+const TURN_REVIEW: Owner = owner!("routes/turn_review");
+const CONVERSATIONS: Owner = owner!("routes/conversations");
+const CONVERSATIONS_READ_LIST: Owner = owner!("routes/conversations/read_list");
+const MEMORY_WITH_FLAT_CRUD: Owner = owner!("routes/memory", "routes/memory/flat_crud");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/abort-conv/{conv_id}"),
-        rule: "/api/v4/chat/abort-conv/<conv_id>",
-        operation_id: Some("api_v1_chat_v4_chat_abort_conv_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_abort_conv_11",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-        handler: "chat_abort_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/abort/{task_id}"),
-        rule: "/api/v4/chat/abort/<task_id>",
-        operation_id: Some("api_v1_chat_v4_chat_abort_12_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_abort_12",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-        handler: "chat_abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/autopilot/arm"),
-        rule: "/api/v4/chat/autopilot/arm",
-        operation_id: Some("api_v1_chat_v4_chat_autopilot_arm_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_autopilot_arm_4",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_autopilot_arm",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/autopilot/disarm"),
-        rule: "/api/v4/chat/autopilot/disarm",
-        operation_id: Some("api_v1_chat_v4_chat_autopilot_disarm_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_autopilot_disarm_5",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_autopilot_disarm",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/autopilot/kick"),
-        rule: "/api/v4/chat/autopilot/kick",
-        operation_id: Some("api_v1_chat_v4_chat_autopilot_kick_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_autopilot_kick_6",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_autopilot_kick",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/chat/autopilot/report"),
-        rule: "/api/v4/chat/autopilot/report",
-        operation_id: Some("api_v1_chat_v4_chat_autopilot_report_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_autopilot_report_7",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_autopilot_report",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/background-command/{task_id}"),
-        rule: "/api/v4/chat/background-command/<task_id>",
-        operation_id: Some("api_v1_chat_v4_chat_background_command_14_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Move the current foreground command into the background",
-        tags: &["chat"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-        handler: "chat_background_command",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/completions"),
-        rule: "/api/v4/chat/completions",
-        operation_id: Some("api_v1_chat_v4_chat_completions_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Chat completion (Tofu native)",
-        tags: &["chat"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
-        handler: "chat_completions",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/llm_live.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/chat/flow-trace/{task_id}"),
-        rule: "/api/v4/chat/flow-trace/<task_id>",
-        operation_id: Some("api_v1_chat_v4_chat_flow_trace_15_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_flow_trace_15",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-        handler: "chat_flow_trace",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/human-response"),
-        rule: "/api/v4/chat/human-response",
-        operation_id: Some("api_v1_chat_v4_chat_human_response_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_human_response_9",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
-        handler: "chat_human_response",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/interrupt-command/{task_id}"),
-        rule: "/api/v4/chat/interrupt-command/<task_id>",
-        operation_id: Some("api_v1_chat_v4_chat_interrupt_command_13_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_interrupt_command_13",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-        handler: "chat_interrupt_command",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/chat/queue/{conv_id}"),
-        rule: "/api/v4/chat/queue/<conv_id>",
-        operation_id: Some("api_v1_chat_v4_chat_queue_clear_3_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_queue_clear_3",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_queue_clear",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/chat/queue/{conv_id}"),
-        rule: "/api/v4/chat/queue/<conv_id>",
-        operation_id: Some("api_v1_chat_v4_chat_queue_get_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_queue_get_1",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_queue_get",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/chat/queue/{conv_id}/{queue_id}"),
-        rule: "/api/v4/chat/queue/<conv_id>/<queue_id>",
-        operation_id: Some("api_v1_chat_v4_chat_queue_remove_2_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_queue_remove_2",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-        handler: "chat_queue_remove",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/stdin-response"),
-        rule: "/api/v4/chat/stdin-response",
-        operation_id: Some("api_v1_chat_v4_chat_stdin_response_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_stdin_response_8",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
-        handler: "chat_stdin_response",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/chat/stream-direct"),
-        rule: "/api/v4/chat/stream-direct",
-        operation_id: Some("api_v1_chat_direct_v4_chat_stream_direct_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Native-async streaming chat (on-loop, single-turn)",
-        tags: &["chat"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
-        handler: "chat_stream_direct",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/llm_live.rs",
-            "packages/tofu-front-rs/host/src/routes/llm_live/direct_chat_billing.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/chat/tool-state/{conv_id}"),
-        rule: "/api/v4/chat/tool-state/<conv_id>",
-        operation_id: Some("api_v1_chat_v4_chat_tool_state_10_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_chat_v4.chat_tool_state_10",
-        tags: &["chat"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
-        handler: "chat_tool_state",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/llm_live.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/context"),
-        rule: "/api/v4/context",
-        operation_id: Some("api_v1_memory_v4_get_user_context_v1_11_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get durable user context",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "get_user_context_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/context"),
-        rule: "/api/v4/context",
-        operation_id: Some("api_v1_memory_v4_create_user_context_v1_13_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create one durable user-context item",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "create_user_context_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/context"),
-        rule: "/api/v4/context",
-        operation_id: Some("api_v1_memory_v4_put_user_context_v1_12_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Replace durable user context",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "put_user_context_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/context/{item_id}"),
-        rule: "/api/v4/context/<item_id>",
-        operation_id: Some("api_v1_memory_v4_delete_user_context_v1_15_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete one durable user-context item",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "delete_user_context_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/context/{item_id}"),
-        rule: "/api/v4/context/<item_id>",
-        operation_id: Some("api_v1_memory_v4_update_user_context_v1_14_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update one durable user-context item",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "update_user_context_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/context/changes/{change_id}/undo"),
-        rule: "/api/v4/context/changes/<change_id>/undo",
-        operation_id: Some("api_v1_memory_v4_undo_user_context_change_v1_16_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Undo an assistant-learned context change",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "undo_user_context_change_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations"),
-        rule: "/api/v4/conversations",
-        operation_id: Some("api_v1_conversations_v4_list_convs_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List conversation metadata",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "list_convs",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations"),
-        rule: "/api/v4/conversations",
-        operation_id: Some("createConversation"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create a conversation and optionally start its first turn",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "create_conversation",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/snapshot"),
-        rule: "/api/v4/conversations/snapshot",
-        operation_id: Some("getConversationsSnapshot"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Batch snapshot of owned conversations with run state, pending questions, and stable state_sig",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "conversations_snapshot",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/watches"),
-        rule: "/api/v4/conversations/watches",
-        operation_id: Some("listConversationWatches"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List active event-driven conversation watch subscriptions",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "list_conversation_watches",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/watches"),
-        rule: "/api/v4/conversations/watches",
-        operation_id: Some("createConversationWatch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Subscribe a supervisor conversation to conversation lifecycle transitions",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "create_conversation_watch",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/conversations/watches/{watch_id}"),
-        rule: "/api/v4/conversations/watches/<watch_id>",
-        operation_id: Some("deleteConversationWatch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Unsubscribe an active conversation watch subscription",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "delete_conversation_watch",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/watch-events"),
-        rule: "/api/v4/conversations/watch-events",
-        operation_id: Some("streamConversationWatchEvents"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Stream real-time conversation lifecycle transitions over SSE",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "stream_conversation_watch_events",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/tail"),
-        rule: "/api/v4/conversations/<conv_id>/tail",
-        operation_id: Some("getConversationTail"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read compact recent turns, tool summaries, blocking point, and pending questions",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "conversation_tail",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/intervene"),
-        rule: "/api/v4/conversations/<conv_id>/intervene",
-        operation_id: Some("interveneConversation"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Intervene on an owned conversation (follow_up, steer, answer, resume, stop, abort)",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-        handler: "intervene_conversation",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/checkpoints"),
-        rule: "/api/v4/conversations/<conv_id>/checkpoints",
-        operation_id: Some("listConversationCheckpoints"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List shadow-git turn checkpoints with changed-file stats",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        handler: "list_conversation_checkpoints",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/diff"),
-        rule: "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/diff",
-        operation_id: Some("diffConversationCheckpoint"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Compute authoritative unified diff for a shadow-git checkpoint",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        handler: "diff_conversation_checkpoint",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/revert-file"),
-        rule: "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/revert-file",
-        operation_id: Some("revertConversationCheckpointFile"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Restore a single workspace-confined file from a shadow-git checkpoint",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        handler: "revert_conversation_checkpoint_file",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/rewind"),
-        rule: "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/rewind",
-        operation_id: Some("rewindConversationCheckpoint"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Rewind workspace to a shadow-git checkpoint (with optional branch snapshot)",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        handler: "rewind_conversation_checkpoint",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/conversations/{conv_id}"),
-        rule: "/api/v4/conversations/<conv_id>",
-        operation_id: Some("api_v1_conversations_v4_delete_conv_16_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Move a conversation to recoverable trash",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "delete_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}"),
-        rule: "/api/v4/conversations/<conv_id>",
-        operation_id: Some("api_v1_conversations_v4_get_conv_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.get_conv_7",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "get_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/clone"),
-        rule: "/api/v4/conversations/<conv_id>/clone",
-        operation_id: Some("api_v1_conversations_v4_clone_conv_18_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Clone a settled conversation atomically",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "clone_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/compact"),
-        rule: "/api/v4/conversations/<conv_id>/compact",
-        operation_id: Some("api_v1_conversations_v4_compact_conversation_22_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Compact a conversation's context",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        handler: "compact_conversation",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/conversations/{conv_id}/compact/scheduled/{request_id}"),
-        rule: "/api/v4/conversations/<conv_id>/compact/scheduled/<request_id>",
-        operation_id: Some("api_v1_conversations_v4_cancel_scheduled_compaction_23_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Cancel a scheduled working-view compaction",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        handler: "cancel_scheduled_compaction",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/compactions"),
-        rule: "/api/v4/conversations/<conv_id>/compactions",
-        operation_id: Some("api_v1_conversations_v4_list_compactions_20_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.list_compactions_20",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        handler: "list_compactions",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/compactions/{archive_id}"),
-        rule: "/api/v4/conversations/<conv_id>/compactions/<archive_id>",
-        operation_id: Some("api_v1_conversations_v4_get_compaction_21_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.get_compaction_21",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        handler: "get_compaction",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/debug-messages"),
-        rule: "/api/v4/conversations/<conv_id>/debug-messages",
-        operation_id: Some("api_v1_conversations_v4_debug_messages_10_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.debug_messages_10",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "debug_messages",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/diagnostic"),
-        rule: "/api/v4/conversations/<conv_id>/diagnostic",
-        operation_id: Some("api_v1_conversations_v4_get_conv_diagnostic_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read bounded conversation diagnostic bytes",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "get_conv_diagnostic",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/export"),
-        rule: "/api/v4/conversations/<conv_id>/export",
-        operation_id: Some("api_v1_conversations_v4_export_conv_11_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Export one conversation as a complete Markdown transcript",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "export_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/generate-title"),
-        rule: "/api/v4/conversations/<conv_id>/generate-title",
-        operation_id: Some("api_v1_conversations_v4_generate_conv_title_15_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.generate_conv_title_15",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "generate_conv_title",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/messages/by-id/{msg_id}/activity"),
-        rule: "/api/v4/conversations/<conv_id>/messages/by-id/<msg_id>/activity",
-        operation_id: Some("api_v1_conversations_v4_get_message_activity_8_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.get_message_activity_8",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "get_message_activity",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/preview"),
-        rule: "/api/v4/conversations/<conv_id>/preview",
-        operation_id: Some("api_v1_conversations_v4_conv_preview_9_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.conv_preview_9",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "conv_preview",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/restore"),
-        rule: "/api/v4/conversations/<conv_id>/restore",
-        operation_id: Some("api_v1_conversations_v4_restore_conv_17_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Restore a deleted conversation",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "restore_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/conversations/{conv_id}/settings"),
-        rule: "/api/v4/conversations/<conv_id>/settings",
-        operation_id: Some("api_v1_conversations_v4_patch_conv_settings_12_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.patch_conv_settings_12",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "patch_conv_settings",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/conversations/{conv_id}/settings/resolve"),
-        rule: "/api/v4/conversations/<conv_id>/settings/resolve",
-        operation_id: Some("api_v1_conversations_v4_patch_resolved_conv_settings_13_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Resolve and persist conversation settings in one request",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "patch_resolved_conv_settings",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/conversations/{conv_id}/title"),
-        rule: "/api/v4/conversations/<conv_id>/title",
-        operation_id: Some("api_v1_conversations_v4_rename_conv_14_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.rename_conv_14",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "rename_conv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/working-facts"),
-        rule: "/api/v4/conversations/<conv_id>/working-facts",
-        operation_id: Some("api_v1_working_facts_v4_read_working_facts_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read conversation working facts",
-        tags: &["memory"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        handler: "read_working_facts_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conv_id}/working-facts"),
-        rule: "/api/v4/conversations/<conv_id>/working-facts",
-        operation_id: Some("api_v1_working_facts_v4_update_working_facts_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Propose, correct, confirm or retract a conversation fact",
-        tags: &["memory"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        handler: "update_working_facts_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conv_id}/working-facts/consumers"),
-        rule: "/api/v4/conversations/<conv_id>/working-facts/consumers",
-        operation_id: Some("api_v1_working_facts_v4_read_working_fact_consumers_v1_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read tasks dependent on conversation working facts",
-        tags: &["memory"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        handler: "read_working_fact_consumers_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/events"),
-        rule: "/api/v4/conversations/<conversation_id>/events",
-        operation_id: Some("conversationSyncEvents"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_sync_events",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/conversations/{conversationId}/queue/{queueId}"),
-        rule: "/api/v4/conversations/<conversation_id>/queue/<queue_id>",
-        operation_id: Some("conversationQueueCancel"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_queue_cancel_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/sync"),
-        rule: "/api/v4/conversations/<conversation_id>/sync",
-        operation_id: Some("conversationSyncSnapshot"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_sync_snapshot",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns"),
-        rule: "/api/v4/conversations/<conversation_id>/turns",
-        operation_id: Some("conversationTurnCreate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_create_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>",
-        operation_id: Some("conversationTurnRead"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_read",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>",
-        operation_id: Some("conversationTurnUpdate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_update_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/attempts"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/attempts",
-        operation_id: Some("conversationAttemptCreate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_attempt_create_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/file-changes/redo"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/file-changes/redo",
-        operation_id: Some("conversationFileChangesRedo"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_file_changes_redo_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/file-changes/undo"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/file-changes/undo",
-        operation_id: Some("conversationFileChangesUndo"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_file_changes_undo_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/images/{imageIndex}"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/images/<int:image_index>",
-        operation_id: Some("conversationTurnImage"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_image",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/lanes"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/lanes",
-        operation_id: Some("conversationLaneCreate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_lane_create_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/lanes/{laneId}"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/lanes/<lane_id>",
-        operation_id: Some("conversationLaneDelete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_lane_delete_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/perception"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/perception",
-        operation_id: Some("conversationTurnPerceptionRecord"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_perception_record_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/plan/execute"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/plan/execute",
-        operation_id: Some("conversationPlanExecute"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_plan_execute_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversation_id}/turns/{turn_id}/review"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/review",
-        operation_id: Some("api_v1_turn_review_v4_read_turn_review_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read ordinary Turn owner acceptance",
-        tags: &["conversations"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/turn_review.rs",
-        handler: "read_turn_review_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/turn_review.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversation_id}/turns/{turn_id}/review"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/review",
-        operation_id: Some("api_v1_turn_review_v4_update_turn_review_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Save Turn requirements or an owner judgment of declared output versions",
-        tags: &["conversations"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/turn_review.rs",
-        handler: "update_turn_review_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/turn_review.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some(
-            "/api/v4/conversations/{conversationId}/turns/{turnId}/tool-effects/{operationId}",
-        ),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/tool-effects/<operation_id>",
-        operation_id: Some("conversationToolEffectInspection"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_tool_effect_inspection",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some(
-            "/api/v4/conversations/{conversationId}/turns/{turnId}/tool-results/{roundIndex}",
-        ),
-        rule:
-            "/api/v4/conversations/<conversation_id>/turns/<turn_id>/tool-results/<int:round_index>",
-        operation_id: Some("conversationTurnToolResult"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_tool_result",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/usage-recovery"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/usage-recovery",
-        operation_id: Some("conversationUsageRecovery"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_usage_recovery_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/{turnId}/usage-recovery"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/<turn_id>/usage-recovery",
-        operation_id: Some("conversationRecoverUsage"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_recover_usage_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/delete"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/delete",
-        operation_id: Some("conversationTurnsDelete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turns_delete_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/turns/history"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/history",
-        operation_id: Some("conversationTurnHistoryPage"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_turn_history_page",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/{conversationId}/turns/rounds"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/rounds",
-        operation_id: Some("conversationRoundDirectory"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_round_directory",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/{conversationId}/turns/settled"),
-        rule: "/api/v4/conversations/<conversation_id>/turns/settled",
-        operation_id: Some("conversationSettledTurnAppend"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.conversation-sync/v3"),
-        raw_success: false,
-        summary: "",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-        handler: "conversation_settled_turn_append_v3",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
-            "packages/tofu-front-rs/host/src/conversation_sse.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/branches/classify"),
-        rule: "/api/v4/conversations/branches/classify",
-        operation_id: Some("api_v1_conversations_v4_classify_branch_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Classify a branch title",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "classify_branch",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/config/resolve"),
-        rule: "/api/v4/conversations/config/resolve",
-        operation_id: Some("api_v1_conversations_v4_resolve_config_route_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Resolve runtime configuration for a conversation command",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "resolve_config_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/pending-resume"),
-        rule: "/api/v4/conversations/pending-resume",
-        operation_id: Some("api_v1_conversations_v4_list_pending_resume_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List conversations interrupted by the last server stop",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "list_pending_resume",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/pending-resume/dismiss"),
-        rule: "/api/v4/conversations/pending-resume/dismiss",
-        operation_id: Some("api_v1_conversations_v4_dismiss_pending_resume_route_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Dismiss the pending-resume boot hint",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "dismiss_pending_resume_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/conversations.rs",
-            "packages/tofu-front-rs/host/src/routes/conversations_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/conversations/search"),
-        rule: "/api/v4/conversations/search",
-        operation_id: Some("api_v1_conversations_v4_search_convs_19_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_conversations_v4.search_convs_19",
-        tags: &["conversations"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations/read_list.rs",
-        handler: "search_convs",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/read_list.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/conversations/settings/resolve"),
-        rule: "/api/v4/conversations/settings/resolve",
-        operation_id: Some("api_v1_conversations_v4_resolve_settings_route_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Resolve settings for persistence",
-        tags: &["conversations"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
-        handler: "resolve_settings_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/memory"),
-        rule: "/api/v4/memory",
-        operation_id: Some("api_v1_memory_v4_list_memories_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List memories",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "list_memories_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/memory"),
-        rule: "/api/v4/memory",
-        operation_id: Some("api_v1_memory_v4_create_memory_v1_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create a memory",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "create_memory_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/memory/search"),
-        rule: "/api/v4/memory/search",
-        operation_id: Some("api_v1_memory_v4_search_memories_v1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Hybrid BM25+HNSW semantic memory search",
-        tags: &["memory"],
-        scope: Some("agents:memory"),
-        public: Some(false),
-        required_scopes: Some(&["agents:memory"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "search_memories_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/memory/{memory_id}/promote"),
-        rule: "/api/v4/memory/<memory_id>/promote",
-        operation_id: Some("api_v1_memory_v4_promote_memory_v1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Promote repeated experience memory to a Skill or Rule",
-        tags: &["memory"],
-        scope: Some("agents:memory"),
-        public: Some(false),
-        required_scopes: Some(&["agents:memory"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "promote_memory_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/memory/{memory_id}"),
-        rule: "/api/v4/memory/<memory_id>",
-        operation_id: Some("api_v1_memory_v4_delete_memory_v1_4_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete a memory",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "delete_memory_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/memory/{memory_id}"),
-        rule: "/api/v4/memory/<memory_id>",
-        operation_id: Some("api_v1_memory_v4_get_memory_v1_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get one memory",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "get_memory_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/memory/{memory_id}"),
-        rule: "/api/v4/memory/<memory_id>",
-        operation_id: Some("api_v1_memory_v4_update_memory_v1_3_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update a memory",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "update_memory_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/memory/{memory_id}/toggle"),
-        rule: "/api/v4/memory/<memory_id>/toggle",
-        operation_id: Some("api_v1_memory_v4_toggle_memory_v1_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Enable / disable a memory",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "toggle_memory_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/memory/actions/clear"),
-        rule: "/api/v4/memory/actions/clear",
-        operation_id: Some("api_v1_memory_v4_preview_clear_memories_v1_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Preview clearing visible experience memories",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "preview_clear_memories_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/memory/actions/clear"),
-        rule: "/api/v4/memory/actions/clear",
-        operation_id: Some("api_v1_memory_v4_clear_memories_v1_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Clear visible experience memories",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "clear_memories_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/memory/merge"),
-        rule: "/api/v4/memory/merge",
-        operation_id: Some("api_v1_memory_v4_merge_memories_v1_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Merge multiple memories",
-        tags: &["memory"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
-        handler: "merge_memories_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/memory.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
-            "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
-        ],
-    },
+    v4("POST", "/api/v4/chat/abort-conv/<conv_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_abort_conv_11_post")
+        .openapi_path("/api/v4/chat/abort-conv/{conv_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_abort_conv_11")
+        .undocumented()
+        .handler(CONVERSATIONS_EXT_STOP, "chat_abort_conv"),
+    v4("POST", "/api/v4/chat/abort/<task_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_abort_12_post")
+        .openapi_path("/api/v4/chat/abort/{task_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_abort_12")
+        .undocumented()
+        .handler(CONVERSATIONS_EXT_STOP, "chat_abort"),
+    v4("POST", "/api/v4/chat/autopilot/arm", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_autopilot_arm_4_post")
+        .describe(&["chat"], "api_v1_chat_v4.chat_autopilot_arm_4")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_autopilot_arm"),
+    v4("POST", "/api/v4/chat/autopilot/disarm", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_autopilot_disarm_5_post")
+        .describe(&["chat"], "api_v1_chat_v4.chat_autopilot_disarm_5")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_autopilot_disarm"),
+    v4("POST", "/api/v4/chat/autopilot/kick", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_autopilot_kick_6_post")
+        .describe(&["chat"], "api_v1_chat_v4.chat_autopilot_kick_6")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_autopilot_kick"),
+    v4("GET", "/api/v4/chat/autopilot/report", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_autopilot_report_7_get")
+        .describe(&["chat"], "api_v1_chat_v4.chat_autopilot_report_7")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_autopilot_report"),
+    v4("POST", "/api/v4/chat/background-command/<task_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_background_command_14_post")
+        .openapi_path("/api/v4/chat/background-command/{task_id}")
+        .describe(&["chat"], "Move the current foreground command into the background")
+        .handler(CONVERSATIONS_EXT_STOP, "chat_background_command"),
+    v4("POST", "/api/v4/chat/completions", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_completions_0_post")
+        .describe(&["chat"], "Chat completion (Tofu native)")
+        .handler(LLM_LIVE_WITH_CONVERSATIONS_CHAT_CONTROL, "chat_completions"),
+    v4("GET", "/api/v4/chat/flow-trace/<task_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_flow_trace_15_get")
+        .openapi_path("/api/v4/chat/flow-trace/{task_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_flow_trace_15")
+        .undocumented()
+        .handler(CONVERSATIONS_EXT_STOP, "chat_flow_trace"),
+    v4("POST", "/api/v4/chat/human-response", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_human_response_9_post")
+        .describe(&["chat"], "api_v1_chat_v4.chat_human_response_9")
+        .undocumented()
+        .handler(CONVERSATIONS_EXT_LIVE_GUIDANCE, "chat_human_response"),
+    v4("POST", "/api/v4/chat/interrupt-command/<task_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_interrupt_command_13_post")
+        .openapi_path("/api/v4/chat/interrupt-command/{task_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_interrupt_command_13")
+        .undocumented()
+        .handler(CONVERSATIONS_EXT_STOP, "chat_interrupt_command"),
+    v4("DELETE", "/api/v4/chat/queue/<conv_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_queue_clear_3_delete")
+        .openapi_path("/api/v4/chat/queue/{conv_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_queue_clear_3")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_queue_clear"),
+    v4("GET", "/api/v4/chat/queue/<conv_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_queue_get_1_get")
+        .openapi_path("/api/v4/chat/queue/{conv_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_queue_get_1")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_queue_get"),
+    v4("DELETE", "/api/v4/chat/queue/<conv_id>/<queue_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_queue_remove_2_delete")
+        .openapi_path("/api/v4/chat/queue/{conv_id}/{queue_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_queue_remove_2")
+        .undocumented()
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "chat_queue_remove"),
+    v4("POST", "/api/v4/chat/stdin-response", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_stdin_response_8_post")
+        .describe(&["chat"], "api_v1_chat_v4.chat_stdin_response_8")
+        .undocumented()
+        .handler(CONVERSATIONS_EXT_LIVE_GUIDANCE, "chat_stdin_response"),
+    v4("POST", "/api/v4/chat/stream-direct", Require(&["chat"]))
+        .operation("api_v1_chat_direct_v4_chat_stream_direct_0_post")
+        .describe(&["chat"], "Native-async streaming chat (on-loop, single-turn)")
+        .handler(LLM_LIVE_WITH_DIRECT_CHAT_BILLING, "chat_stream_direct"),
+    v4("PATCH", "/api/v4/chat/tool-state/<conv_id>", Require(&["chat"]))
+        .operation("api_v1_chat_v4_chat_tool_state_10_patch")
+        .openapi_path("/api/v4/chat/tool-state/{conv_id}")
+        .describe(&["chat"], "api_v1_chat_v4.chat_tool_state_10")
+        .undocumented()
+        .handler(LLM_LIVE_WITH_TASKS, "chat_tool_state"),
+    v4("GET", "/api/v4/context", Authenticated)
+        .operation("api_v1_memory_v4_get_user_context_v1_11_get")
+        .describe(&["memory"], "Get durable user context")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "get_user_context_v1"),
+    v4("POST", "/api/v4/context", Authenticated)
+        .operation("api_v1_memory_v4_create_user_context_v1_13_post")
+        .describe(&["memory"], "Create one durable user-context item")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "create_user_context_v1"),
+    v4("PUT", "/api/v4/context", Authenticated)
+        .operation("api_v1_memory_v4_put_user_context_v1_12_put")
+        .describe(&["memory"], "Replace durable user context")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "put_user_context_v1"),
+    v4("DELETE", "/api/v4/context/<item_id>", Authenticated)
+        .operation("api_v1_memory_v4_delete_user_context_v1_15_delete")
+        .openapi_path("/api/v4/context/{item_id}")
+        .describe(&["memory"], "Delete one durable user-context item")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "delete_user_context_v1"),
+    v4("PUT", "/api/v4/context/<item_id>", Authenticated)
+        .operation("api_v1_memory_v4_update_user_context_v1_14_put")
+        .openapi_path("/api/v4/context/{item_id}")
+        .describe(&["memory"], "Update one durable user-context item")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "update_user_context_v1"),
+    v4("POST", "/api/v4/context/changes/<change_id>/undo", Authenticated)
+        .operation("api_v1_memory_v4_undo_user_context_change_v1_16_post")
+        .openapi_path("/api/v4/context/changes/{change_id}/undo")
+        .describe(&["memory"], "Undo an assistant-learned context change")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "undo_user_context_change_v1"),
+    v4("GET", "/api/v4/conversations", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_list_convs_3_get")
+        .describe(&["conversations"], "List conversation metadata")
+        .handler(CONVERSATIONS_WITH_EXT, "list_convs"),
+    v4("POST", "/api/v4/conversations", Require(&["conversations"]))
+        .operation("createConversation")
+        .describe(&["conversations"], "Create a conversation and optionally start its first turn")
+        .handler(CONVERSATIONS_SUPERVISION, "create_conversation"),
+    v4("GET", "/api/v4/conversations/snapshot", Require(&["conversations"]))
+        .operation("getConversationsSnapshot")
+        .describe(&["conversations"], "Batch snapshot of owned conversations with run state, pending questions, and stable state_sig")
+        .handler(CONVERSATIONS_SUPERVISION, "conversations_snapshot"),
+    v4("GET", "/api/v4/conversations/watches", Require(&["conversations"]))
+        .operation("listConversationWatches")
+        .describe(&["conversations"], "List active event-driven conversation watch subscriptions")
+        .handler(CONVERSATIONS_SUPERVISION, "list_conversation_watches"),
+    v4("POST", "/api/v4/conversations/watches", Require(&["conversations"]))
+        .operation("createConversationWatch")
+        .describe(&["conversations"], "Subscribe a supervisor conversation to conversation lifecycle transitions")
+        .handler(CONVERSATIONS_SUPERVISION, "create_conversation_watch"),
+    v4("DELETE", "/api/v4/conversations/watches/<watch_id>", Require(&["conversations"]))
+        .operation("deleteConversationWatch")
+        .openapi_path("/api/v4/conversations/watches/{watch_id}")
+        .describe(&["conversations"], "Unsubscribe an active conversation watch subscription")
+        .handler(CONVERSATIONS_SUPERVISION, "delete_conversation_watch"),
+    v4("GET", "/api/v4/conversations/watch-events", Require(&["conversations"]))
+        .operation("streamConversationWatchEvents")
+        .describe(&["conversations"], "Stream real-time conversation lifecycle transitions over SSE")
+        .raw_success()
+        .handler(CONVERSATIONS_SUPERVISION, "stream_conversation_watch_events"),
+    v4("GET", "/api/v4/conversations/<conv_id>/tail", Require(&["conversations"]))
+        .operation("getConversationTail")
+        .openapi_path("/api/v4/conversations/{conv_id}/tail")
+        .describe(&["conversations"], "Read compact recent turns, tool summaries, blocking point, and pending questions")
+        .handler(CONVERSATIONS_SUPERVISION, "conversation_tail"),
+    v4("POST", "/api/v4/conversations/<conv_id>/intervene", Require(&["conversations"]))
+        .operation("interveneConversation")
+        .openapi_path("/api/v4/conversations/{conv_id}/intervene")
+        .describe(&["conversations"], "Intervene on an owned conversation (follow_up, steer, answer, resume, stop, abort)")
+        .handler(CONVERSATIONS_SUPERVISION, "intervene_conversation"),
+    v4("GET", "/api/v4/conversations/<conv_id>/checkpoints", Require(&["conversations"]))
+        .operation("listConversationCheckpoints")
+        .openapi_path("/api/v4/conversations/{conv_id}/checkpoints")
+        .describe(&["conversations"], "List shadow-git turn checkpoints with changed-file stats")
+        .handler(WORKSPACE_CHECKPOINTS, "list_conversation_checkpoints"),
+    v4("GET", "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/diff", Require(&["conversations"]))
+        .operation("diffConversationCheckpoint")
+        .openapi_path("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/diff")
+        .describe(&["conversations"], "Compute authoritative unified diff for a shadow-git checkpoint")
+        .handler(WORKSPACE_CHECKPOINTS, "diff_conversation_checkpoint"),
+    v4("POST", "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/revert-file", Require(&["conversations"]))
+        .operation("revertConversationCheckpointFile")
+        .openapi_path("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/revert-file")
+        .describe(&["conversations"], "Restore a single workspace-confined file from a shadow-git checkpoint")
+        .handler(WORKSPACE_CHECKPOINTS, "revert_conversation_checkpoint_file"),
+    v4("POST", "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/rewind", Require(&["conversations"]))
+        .operation("rewindConversationCheckpoint")
+        .openapi_path("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/rewind")
+        .describe(&["conversations"], "Rewind workspace to a shadow-git checkpoint (with optional branch snapshot)")
+        .handler(WORKSPACE_CHECKPOINTS, "rewind_conversation_checkpoint"),
+    v4("DELETE", "/api/v4/conversations/<conv_id>", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_delete_conv_16_delete")
+        .openapi_path("/api/v4/conversations/{conv_id}")
+        .describe(&["conversations"], "Move a conversation to recoverable trash")
+        .handler(CONVERSATIONS_WITH_EXT, "delete_conv"),
+    v4("GET", "/api/v4/conversations/<conv_id>", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_get_conv_7_get")
+        .openapi_path("/api/v4/conversations/{conv_id}")
+        .describe(&["conversations"], "api_v1_conversations_v4.get_conv_7")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "get_conv"),
+    v4("POST", "/api/v4/conversations/<conv_id>/clone", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_clone_conv_18_post")
+        .openapi_path("/api/v4/conversations/{conv_id}/clone")
+        .describe(&["conversations"], "Clone a settled conversation atomically")
+        .handler(CONVERSATIONS_WITH_EXT, "clone_conv"),
+    v4("POST", "/api/v4/conversations/<conv_id>/compact", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_compact_conversation_22_post")
+        .openapi_path("/api/v4/conversations/{conv_id}/compact")
+        .describe(&["conversations"], "Compact a conversation's context")
+        .handler(CONVERSATIONS_LIFECYCLE_MUTATIONS, "compact_conversation"),
+    v4("DELETE", "/api/v4/conversations/<conv_id>/compact/scheduled/<request_id>", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_cancel_scheduled_compaction_23_delete")
+        .openapi_path("/api/v4/conversations/{conv_id}/compact/scheduled/{request_id}")
+        .describe(&["conversations"], "Cancel a scheduled working-view compaction")
+        .handler(CONVERSATIONS_LIFECYCLE_MUTATIONS, "cancel_scheduled_compaction"),
+    v4("GET", "/api/v4/conversations/<conv_id>/compactions", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_list_compactions_20_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/compactions")
+        .describe(&["conversations"], "api_v1_conversations_v4.list_compactions_20")
+        .undocumented()
+        .handler(CONVERSATIONS_LIFECYCLE_MUTATIONS, "list_compactions"),
+    v4("GET", "/api/v4/conversations/<conv_id>/compactions/<archive_id>", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_get_compaction_21_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/compactions/{archive_id}")
+        .describe(&["conversations"], "api_v1_conversations_v4.get_compaction_21")
+        .undocumented()
+        .handler(CONVERSATIONS_LIFECYCLE_MUTATIONS, "get_compaction"),
+    v4("GET", "/api/v4/conversations/<conv_id>/debug-messages", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_debug_messages_10_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/debug-messages")
+        .describe(&["conversations"], "api_v1_conversations_v4.debug_messages_10")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "debug_messages"),
+    v4("GET", "/api/v4/conversations/<conv_id>/diagnostic", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_get_conv_diagnostic_6_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/diagnostic")
+        .describe(&["conversations"], "Read bounded conversation diagnostic bytes")
+        .handler(CONVERSATIONS_WITH_EXT, "get_conv_diagnostic"),
+    v4("GET", "/api/v4/conversations/<conv_id>/export", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_export_conv_11_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/export")
+        .describe(&["conversations"], "Export one conversation as a complete Markdown transcript")
+        .raw_success()
+        .handler(CONVERSATIONS_WITH_EXT, "export_conv"),
+    v4("POST", "/api/v4/conversations/<conv_id>/generate-title", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_generate_conv_title_15_post")
+        .openapi_path("/api/v4/conversations/{conv_id}/generate-title")
+        .describe(&["conversations"], "api_v1_conversations_v4.generate_conv_title_15")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "generate_conv_title"),
+    v4("GET", "/api/v4/conversations/<conv_id>/messages/by-id/<msg_id>/activity", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_get_message_activity_8_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/messages/by-id/{msg_id}/activity")
+        .describe(&["conversations"], "api_v1_conversations_v4.get_message_activity_8")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "get_message_activity"),
+    v4("GET", "/api/v4/conversations/<conv_id>/preview", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_conv_preview_9_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/preview")
+        .describe(&["conversations"], "api_v1_conversations_v4.conv_preview_9")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "conv_preview"),
+    v4("POST", "/api/v4/conversations/<conv_id>/restore", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_restore_conv_17_post")
+        .openapi_path("/api/v4/conversations/{conv_id}/restore")
+        .describe(&["conversations"], "Restore a deleted conversation")
+        .handler(CONVERSATIONS_WITH_EXT, "restore_conv"),
+    v4("PATCH", "/api/v4/conversations/<conv_id>/settings", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_patch_conv_settings_12_patch")
+        .openapi_path("/api/v4/conversations/{conv_id}/settings")
+        .describe(&["conversations"], "api_v1_conversations_v4.patch_conv_settings_12")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "patch_conv_settings"),
+    v4("PATCH", "/api/v4/conversations/<conv_id>/settings/resolve", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_patch_resolved_conv_settings_13_patch")
+        .openapi_path("/api/v4/conversations/{conv_id}/settings/resolve")
+        .describe(&["conversations"], "Resolve and persist conversation settings in one request")
+        .handler(CONVERSATIONS_WITH_EXT, "patch_resolved_conv_settings"),
+    v4("PATCH", "/api/v4/conversations/<conv_id>/title", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_rename_conv_14_patch")
+        .openapi_path("/api/v4/conversations/{conv_id}/title")
+        .describe(&["conversations"], "api_v1_conversations_v4.rename_conv_14")
+        .undocumented()
+        .handler(CONVERSATIONS_WITH_EXT, "rename_conv"),
+    v4("GET", "/api/v4/conversations/<conv_id>/working-facts", Require(&["chat"]))
+        .operation("api_v1_working_facts_v4_read_working_facts_v1_0_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/working-facts")
+        .describe(&["memory"], "Read conversation working facts")
+        .handler(MEMORY_WORKING_FACTS_HANDLERS, "read_working_facts_v1"),
+    v4("POST", "/api/v4/conversations/<conv_id>/working-facts", Require(&["chat"]))
+        .operation("api_v1_working_facts_v4_update_working_facts_v1_1_post")
+        .openapi_path("/api/v4/conversations/{conv_id}/working-facts")
+        .describe(&["memory"], "Propose, correct, confirm or retract a conversation fact")
+        .handler(MEMORY_WORKING_FACTS_HANDLERS, "update_working_facts_v1"),
+    v4("GET", "/api/v4/conversations/<conv_id>/working-facts/consumers", Require(&["chat"]))
+        .operation("api_v1_working_facts_v4_read_working_fact_consumers_v1_2_get")
+        .openapi_path("/api/v4/conversations/{conv_id}/working-facts/consumers")
+        .describe(&["memory"], "Read tasks dependent on conversation working facts")
+        .handler(MEMORY_WORKING_FACTS_HANDLERS, "read_working_fact_consumers_v1"),
+    route("GET", "/api/v4/conversations/<conversation_id>/events", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationSyncEvents")
+        .openapi_path("/api/v4/conversations/{conversationId}/events")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_sync_events"),
+    route("DELETE", "/api/v4/conversations/<conversation_id>/queue/<queue_id>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationQueueCancel")
+        .openapi_path("/api/v4/conversations/{conversationId}/queue/{queueId}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_queue_cancel_v3"),
+    route("GET", "/api/v4/conversations/<conversation_id>/sync", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationSyncSnapshot")
+        .openapi_path("/api/v4/conversations/{conversationId}/sync")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_sync_snapshot"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnCreate")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_create_v3"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/<turn_id>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnRead")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_read"),
+    route("PATCH", "/api/v4/conversations/<conversation_id>/turns/<turn_id>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnUpdate")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_update_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/attempts", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationAttemptCreate")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/attempts")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_attempt_create_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/file-changes/redo", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationFileChangesRedo")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/file-changes/redo")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_file_changes_redo_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/file-changes/undo", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationFileChangesUndo")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/file-changes/undo")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_file_changes_undo_v3"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/images/<int:image_index>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnImage")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/images/{imageIndex}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_image"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/lanes", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationLaneCreate")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/lanes")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_lane_create_v3"),
+    route("DELETE", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/lanes/<lane_id>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationLaneDelete")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/lanes/{laneId}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_lane_delete_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/perception", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnPerceptionRecord")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/perception")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_perception_record_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/plan/execute", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationPlanExecute")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/plan/execute")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_plan_execute_v3"),
+    v4("GET", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/review", Require(&["chat"]))
+        .operation("api_v1_turn_review_v4_read_turn_review_v1_0_get")
+        .openapi_path("/api/v4/conversations/{conversation_id}/turns/{turn_id}/review")
+        .describe(&["conversations"], "Read ordinary Turn owner acceptance")
+        .handler(TURN_REVIEW, "read_turn_review_v1"),
+    v4("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/review", Require(&["chat"]))
+        .operation("api_v1_turn_review_v4_update_turn_review_v1_1_post")
+        .openapi_path("/api/v4/conversations/{conversation_id}/turns/{turn_id}/review")
+        .describe(&["conversations"], "Save Turn requirements or an owner judgment of declared output versions")
+        .handler(TURN_REVIEW, "update_turn_review_v1"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/tool-effects/<operation_id>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationToolEffectInspection")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/tool-effects/{operationId}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_tool_effect_inspection"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/tool-results/<int:round_index>", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnToolResult")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/tool-results/{roundIndex}")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_tool_result"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/usage-recovery", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationUsageRecovery")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/usage-recovery")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_usage_recovery_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/<turn_id>/usage-recovery", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationRecoverUsage")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/{turnId}/usage-recovery")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_recover_usage_v3"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/delete", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnsDelete")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/delete")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turns_delete_v3"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/history", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationTurnHistoryPage")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/history")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_turn_history_page"),
+    route("GET", "/api/v4/conversations/<conversation_id>/turns/rounds", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationRoundDirectory")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/rounds")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_round_directory"),
+    route("POST", "/api/v4/conversations/<conversation_id>/turns/settled", Require(&["chat"]))
+        .contract("tofu.conversation-sync/v3")
+        .operation("conversationSettledTurnAppend")
+        .openapi_path("/api/v4/conversations/{conversationId}/turns/settled")
+        .describe(&[], "")
+        .undocumented()
+        .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_settled_turn_append_v3"),
+    v4("POST", "/api/v4/conversations/branches/classify", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_classify_branch_2_post")
+        .describe(&["conversations"], "Classify a branch title")
+        .handler(CONVERSATIONS, "classify_branch"),
+    v4("POST", "/api/v4/conversations/config/resolve", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_resolve_config_route_0_post")
+        .describe(&["conversations"], "Resolve runtime configuration for a conversation command")
+        .handler(CONVERSATIONS, "resolve_config_route"),
+    v4("GET", "/api/v4/conversations/pending-resume", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_list_pending_resume_4_get")
+        .describe(&["conversations"], "List conversations interrupted by the last server stop")
+        .handler(CONVERSATIONS_WITH_EXT, "list_pending_resume"),
+    v4("POST", "/api/v4/conversations/pending-resume/dismiss", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_dismiss_pending_resume_route_5_post")
+        .describe(&["conversations"], "Dismiss the pending-resume boot hint")
+        .handler(CONVERSATIONS_WITH_EXT, "dismiss_pending_resume_route"),
+    v4("GET", "/api/v4/conversations/search", Authenticated)
+        .operation("api_v1_conversations_v4_search_convs_19_get")
+        .describe(&["conversations"], "api_v1_conversations_v4.search_convs_19")
+        .undocumented()
+        .handler(CONVERSATIONS_READ_LIST, "search_convs"),
+    v4("POST", "/api/v4/conversations/settings/resolve", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_resolve_settings_route_1_post")
+        .describe(&["conversations"], "Resolve settings for persistence")
+        .handler(CONVERSATIONS, "resolve_settings_route"),
+    v4("GET", "/api/v4/memory", Authenticated)
+        .operation("api_v1_memory_v4_list_memories_v1_0_get")
+        .describe(&["memory"], "List memories")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "list_memories_v1"),
+    v4("POST", "/api/v4/memory", Authenticated)
+        .operation("api_v1_memory_v4_create_memory_v1_2_post")
+        .describe(&["memory"], "Create a memory")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "create_memory_v1"),
+    v4("GET", "/api/v4/memory/search", Require(&["agents:memory"]))
+        .operation("api_v1_memory_v4_search_memories_v1_get")
+        .describe(&["memory"], "Hybrid BM25+HNSW semantic memory search")
+        .handler(MEMORY_WITH_FLAT_CRUD, "search_memories_v1"),
+    v4("POST", "/api/v4/memory/<memory_id>/promote", Require(&["agents:memory"]))
+        .operation("api_v1_memory_v4_promote_memory_v1_post")
+        .openapi_path("/api/v4/memory/{memory_id}/promote")
+        .describe(&["memory"], "Promote repeated experience memory to a Skill or Rule")
+        .handler(MEMORY_WITH_FLAT_CRUD, "promote_memory_v1"),
+    v4("DELETE", "/api/v4/memory/<memory_id>", Authenticated)
+        .operation("api_v1_memory_v4_delete_memory_v1_4_delete")
+        .openapi_path("/api/v4/memory/{memory_id}")
+        .describe(&["memory"], "Delete a memory")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "delete_memory_v1"),
+    v4("GET", "/api/v4/memory/<memory_id>", Authenticated)
+        .operation("api_v1_memory_v4_get_memory_v1_1_get")
+        .openapi_path("/api/v4/memory/{memory_id}")
+        .describe(&["memory"], "Get one memory")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "get_memory_v1"),
+    v4("PUT", "/api/v4/memory/<memory_id>", Authenticated)
+        .operation("api_v1_memory_v4_update_memory_v1_3_put")
+        .openapi_path("/api/v4/memory/{memory_id}")
+        .describe(&["memory"], "Update a memory")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "update_memory_v1"),
+    v4("POST", "/api/v4/memory/<memory_id>/toggle", Authenticated)
+        .operation("api_v1_memory_v4_toggle_memory_v1_6_post")
+        .openapi_path("/api/v4/memory/{memory_id}/toggle")
+        .describe(&["memory"], "Enable / disable a memory")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "toggle_memory_v1"),
+    v4("GET", "/api/v4/memory/actions/clear", Authenticated)
+        .operation("api_v1_memory_v4_preview_clear_memories_v1_7_get")
+        .describe(&["memory"], "Preview clearing visible experience memories")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "preview_clear_memories_v1"),
+    v4("POST", "/api/v4/memory/actions/clear", Authenticated)
+        .operation("api_v1_memory_v4_clear_memories_v1_8_post")
+        .describe(&["memory"], "Clear visible experience memories")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "clear_memories_v1"),
+    v4("POST", "/api/v4/memory/merge", Authenticated)
+        .operation("api_v1_memory_v4_merge_memories_v1_5_post")
+        .describe(&["memory"], "Merge multiple memories")
+        .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "merge_memories_v1"),
 ];

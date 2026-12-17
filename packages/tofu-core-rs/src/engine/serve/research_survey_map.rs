@@ -22,7 +22,7 @@ use tofu_research::research::survey;
 const SURVEY_PHASE_MAX_OUTPUT_TOKENS: u64 = 4_000;
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         job_id.to_owned(),
@@ -269,7 +269,7 @@ fn run(
     let processed = if finish_reason == "stop" && tool_calls.is_empty() {
         decode_strict_json(text.trim(), StrictJsonOptions::default())
             .ok()
-            .and_then(|parsed| input.reply.normalize(&parsed))
+            .and_then(|parsed| input.reply.normalize(&parsed, &request.lang))
     } else {
         None
     };
@@ -333,7 +333,7 @@ enum SurveyReply {
 }
 
 impl SurveyReply {
-    fn normalize(&self, parsed: &Value) -> Option<Value> {
+    fn normalize(&self, parsed: &Value, lang: &str) -> Option<Value> {
         match self {
             Self::Map { papers } => {
                 let usable = ["summary", "support", "counterevidence"]
@@ -365,7 +365,8 @@ impl SurveyReply {
                 if text.trim().is_empty() || !parsed["gap_map"]["open_gaps"].is_array() {
                     return None;
                 }
-                let (survey_md, gap_map) = survey::finalize(parsed, matrix, summaries);
+                let (survey_md, gap_map) =
+                    survey::finalize_for_language(parsed, matrix, summaries, lang);
                 let bound_refs = evidence
                     .as_ref()
                     .map(|cards| cards.bind_gap_refs(parsed))
@@ -436,7 +437,8 @@ fn prepare_map(
         .collect();
     let mut payload = json!({
         "direction":request.direction,"cards":batch["cards"],
-        "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and method_matrix rows. Every method_matrix row MUST include paper, method, core_mechanism, assumptions (the exact hidden assumptions the method relies on), evaluation_tasks (benchmarks & baselines), budget, and limitation (specific failure regime). Explicitly retain competing solutions, negative results, and counterevidence."
+        "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and one method_matrix row per paper. Use paper (exact arxiv_id without prefix), method, core_mechanism, assumptions, evaluation_tasks (benchmarks & baselines), budget (include units), limitation (specific failure regime). Use concise phrases in the requested language and null for unavailable details. Preserve competing solutions and negative results.",
+        "lang":request.lang
     });
     if !batch_digests.is_empty() {
         payload["deep_section_excerpts"] = Value::Object(batch_digests);
@@ -554,7 +556,7 @@ fn synthesis_payload(
     json!({
         "direction":request.direction,"lang":request.lang,"summaries":summaries,"method_matrix":matrix,
         "assumption_landscape":assumption_landscape,
-        "instruction":"Return survey_md (thematic taxonomy grouped by shared assumptions/mechanisms, not serial paper summaries) and gap_map (including clusters, method_matrix, and an open_gaps array where each gap has id, gap, why_open, failure_cause, scoped_claim, closest_work, counterevidence, falsifier, unknowns, kind_hint, and evidence paper IDs). Keep original paper IDs and contrary evidence; ground every gap in structural failure causes exposed by assumption_landscape."
+        "instruction":"Return survey_md in the requested language. Synthesize by mechanism. Explain which decision changes, who is affected and where comparable evidence conflicts. Cite paper IDs inline. Separate unmatched tasks, metrics and budgets. The peer table is added automatically. Return gap_map with clusters and open_gaps containing id, gap, why_open, failure_cause, consequence, scoped_claim, closest_work, counterevidence, falsifier, unknowns, kind_hint and evidence paper IDs. Ground gaps in the assumption landscape and rank by consequence and testability. Missing evidence alone cannot establish a gap."
     })
 }
 

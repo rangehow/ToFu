@@ -1,4 +1,7 @@
 [
+ {"roundNum": 100, "toolCallId": "call_paper", "toolName": "research_document", "status": "done",
+  "toolArgs": "{\"task_id\":\"research-doc-example\"}",
+  "toolContent": "{\"ok\":true,\"task_id\":\"research-doc-example\",\"stage\":\"evidence\",\"status\":\"stage_failed\",\"errors\":[\"The second claim lacks a baseline.\"],\"claims\":[{\"claim\":\"Verification missed its preregistered target.\",\"strength\":\"strong\",\"fact_ids\":[\"measured-9\"],\"evidence\":\"3/71 clusters qualified. <em>untrusted</em>\"}],\"experiment_requests\":[{\"claim\":\"Parallel work helps given complete information.\",\"comparison\":\"Parallel vs serial under equal budgets\",\"metric\":\"Task accuracy\",\"falsifier\":\"No improvement on held-out tasks\"}]}"},
  {"roundNum": 101, "toolCallId": "call_report", "toolName": "report_to_user", "query": "Send a Coordinator update", "status": "done",
   "toolArgs": "{\"title\": \"Extension URL fix merged\", \"message\": \"The extension now accepts **any** URL under the server, including `/#/chat`.\\n\\nNine other tasks are still running.\", \"kind\": \"progress\", \"idempotency_key\": \"report-ext-url\"}",
   "toolContent": "{\"conversationId\": \"coordinator-4950501b927a581b666a974cb9ce21b5\", \"turnId\": \"7c1f0a52-9d4b-4f1e-a0b4-1f2e3d4c5b6a\", \"published\": true}",

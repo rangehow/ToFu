@@ -23,9 +23,16 @@ function _purgeEmptyConvs() {
      *   conversation AND its project bar state (2026-08-21 report: "switching
      *   conversations loses the project bar's per-conv state"; frontend.log
      *   showed the user re-attaching via mpApplyFolders 4× in 7 minutes). */
+    /* Only purge purely client-local unsaved drafts. Server-backed shells are
+     *   marked `_localOnly = false` when adopted from catalog/coordination
+     *   endpoints; endpoints whose contract omits `rev` (such as
+     *   `CoordinatorConversationPage` in presence.js for `worker-*` rows, and
+     *   `createEmptyChat` in main_toolbar_ui.js) yield 0-turn shells without
+     *   `_serverRev`. Dropping them here caused coordinator groups to re-fetch
+     *   and re-adopt the exact same rows on every conversation switch. */
     const turnCount = runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0;
     const keep = turnCount > 0 || c.id === activeConvId || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired
-      || !!c.projectPath || Number.isInteger(c._serverRev);
+      || !!c.projectPath || Number.isInteger(c._serverRev) || c._localOnly === false;
     if (!keep) purged.push(`${c.id.slice(0,8)}(turns=${turnCount},srv=${c._serverTurnCount||0},snapshotRequired=${!!c._turnSnapshotRequired})`);
     return keep;
   });
@@ -687,6 +694,34 @@ function toggleImageGenTool() {
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
 const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+let toolProfile = 'full';
+function _normalizeToolProfile(raw) {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
+}
+function _applyToolProfileUI(profile) {
+  toolProfile = _normalizeToolProfile(profile);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    disabledTools.length > 0 || toolProfile !== 'full',
+  );
+  runtimeScope._onConversationToolProfileChanged?.(toolProfile);
+}
+function getConversationToolProfile() { return toolProfile; }
+function setConversationToolProfile(nextProfile) {
+  const clean = _normalizeToolProfile(nextProfile);
+  if (clean === toolProfile) return false;
+  _applyToolProfileUI(clean);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.toolProfile = clean;
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+  return true;
+}
 function _normalizeDisabledToolRules(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -701,7 +736,10 @@ function _normalizeDisabledToolRules(raw) {
 function _applyDisabledToolsUI(list) {
   disabledTools = _normalizeDisabledToolRules(list);
   const count = disabledTools.length;
-  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    count > 0 || (typeof toolProfile !== 'undefined' && toolProfile !== 'full'),
+  );
   const badge = document.getElementById('convToolsDisabledBadge');
   if (badge) {
     badge.textContent = count > 0 ? `-${count}` : '';
@@ -770,11 +808,14 @@ function restoreAllConversationTools() {
 if (typeof window !== 'undefined') {
   Object.assign(runtimeScope, {
     _applyDisabledToolsUI,
+    _applyToolProfileUI,
     _getActiveConvId: () => getActiveConv()?.id || '',
     getConversationDisabledTools,
     setConversationToolDisabled,
     toggleConversationToolDisabled,
     restoreAllConversationTools,
+    getConversationToolProfile,
+    setConversationToolProfile,
   });
 }
 function _applyHumanGuidanceUI(enabled) {
@@ -965,6 +1006,9 @@ function captureActiveConversationSettings() {
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
   conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
+  conv.toolProfile = typeof _normalizeToolProfile === 'function'
+    ? _normalizeToolProfile(typeof toolProfile !== 'undefined' ? toolProfile : 'full')
+    : 'full';
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -1046,6 +1090,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI(conv.toolProfile || 'full');
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
@@ -1098,7 +1143,6 @@ function _resetToolsToDefaults() {
   _applyFlowUI('');
   _applyImageGenToolUI(false);
   _applyImageGenUI(false);
-  if (typeof _applyCinemaModeUI === 'function') _applyCinemaModeUI(false);
   /* Human Guidance was never reset here, so a new chat silently inherited it
    * from whatever conversation came before — and since entering Plan mode
    * force-enables it (setAgentMode('plan') → _applyHumanGuidanceUI(true)),
@@ -1106,6 +1150,7 @@ function _resetToolsToDefaults() {
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI('full');
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */

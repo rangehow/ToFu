@@ -404,7 +404,7 @@ pub(super) fn publish(
     if let Err(refused) = ctx.verify_owner() {
         return refused;
     }
-    let conversation = json!({"conv_id":ctx.conversation_id,"include_messages":false});
+    let conversation = json!({"conv_id":ctx.conversation_id,"derive_messages":false});
     if !matches!(
         ctx.client
             .query("conversation.get", conversation.as_object(), None, None),
@@ -601,7 +601,7 @@ pub(super) fn publish_asset(
     if let Err(refused) = ctx.verify_owner() {
         return (refused, None);
     }
-    let conversation = json!({"conv_id": ctx.conversation_id, "include_messages": false});
+    let conversation = json!({"conv_id": ctx.conversation_id, "derive_messages": false});
     if !matches!(
         ctx.client
             .query("conversation.get", conversation.as_object(), None, None),
@@ -890,4 +890,143 @@ pub(super) fn publish_rich_response(
         },
         Some(frontend_row),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+    use tofu_storage_client::ClientConfig;
+
+    #[test]
+    fn publish_and_publish_asset_use_derive_messages_false() {
+        let dir = std::env::temp_dir().join(format!("tofu-resp-docs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            let (mut writer, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
+                return;
+            };
+            let _ = write_frame(
+                &mut writer,
+                &Message::Response(Response {
+                    correlation_id: hello.correlation_id,
+                    schema_id: hello.schema_ids[0],
+                    payload: Vec::new(),
+                    status: 0,
+                    error_code: None,
+                    error_message: None,
+                    retryable: false,
+                }),
+            );
+            while let Ok(Message::Request(req)) = read_frame(&mut reader) {
+                let payload: Value = serde_json::from_slice(&req.payload).unwrap_or(Value::Null);
+                seen_srv
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((req.operation.clone(), payload.clone()));
+                let bad = req.operation == "conversation.get"
+                    && (payload.get("include_messages").is_some()
+                        || payload.get("derive_messages") != Some(&json!(false)));
+                let resp = if bad {
+                    Response {
+                        correlation_id: req.correlation_id,
+                        schema_id: req.schema_id,
+                        payload: Vec::new(),
+                        status: 1,
+                        error_code: Some("database_protocol_error".into()),
+                        error_message: Some("rejected".into()),
+                        retryable: false,
+                    }
+                } else {
+                    Response {
+                        correlation_id: req.correlation_id,
+                        schema_id: req.schema_id,
+                        payload: serde_json::to_vec(&json!({"metadata": {"id": "conv-1"}}))
+                            .unwrap(),
+                        status: 0,
+                        error_code: None,
+                        error_message: None,
+                        retryable: false,
+                    }
+                };
+                if write_frame(&mut writer, &Message::Response(resp)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                b"0123456789abcdef0123456789abcdef",
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-1",
+            task_id: "task-1",
+            turn_id: "turn-1",
+            call_id: "call-1",
+            frame_id: 1,
+            pending_subframe_folds: None,
+        };
+        let root = PublicationRoot {
+            path: dir.clone(),
+            data_root: dir.clone(),
+            created_at_ms: 1_000,
+        };
+        let cancel = CancelToken::new();
+
+        // Both callers must pass `conversation.get` and proceed to path validation.
+        match publish(&root, &ctx, &json!({"path": "../escape.txt"}), &cancel) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(is_error);
+                assert!(
+                    output.contains("File outside"),
+                    "expected conversation.get to pass before path check, got: {output}"
+                );
+            }
+            other => panic!("unexpected publish result: {other:?}"),
+        }
+        match publish_asset(&root, &ctx, &json!({"path": "../escape.png"}), &cancel) {
+            (ToolRun::Finished { output, is_error }, None) => {
+                assert!(is_error);
+                assert!(
+                    output.contains("Image path is outside"),
+                    "expected conversation.get to pass before path check, got: {output}"
+                );
+            }
+            other => panic!("unexpected publish_asset result: {other:?}"),
+        }
+        drop(client);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = handle.join();
+
+        let calls = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let gets: Vec<&Value> = calls
+            .iter()
+            .filter(|(op, _)| op == "conversation.get")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(gets.len(), 2, "expected 2 conversation.get calls: {gets:?}");
+        for payload in gets {
+            assert!(payload.get("include_messages").is_none(), "{payload}");
+            assert_eq!(payload["derive_messages"], false, "{payload}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

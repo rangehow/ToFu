@@ -582,6 +582,12 @@ pub(super) fn compile_conversation(
             None,
         ),
         "conversation.get" => {
+            if payload.contains_key("include_messages") {
+                return Err(SemanticExecutionError::InvalidPayloadFence(
+                    "conversation.get: does not accept include_messages; use derive_messages"
+                        .to_owned(),
+                ));
+            }
             let conversation_id = required_text(&payload, "conv_id", 256)?.to_owned();
             let include_messages = payload
                 .get("derive_messages")
@@ -1357,4 +1363,99 @@ pub(super) fn compile_compaction_archive(
         result,
         command_effects: effects,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::AuthorityDatabase;
+    use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use crate::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+    use crate::semantic::{admit_request, AuthenticatedScope};
+
+    fn exec(
+        database: &mut AuthorityDatabase,
+        operation: &str,
+        payload: Value,
+        command_id: Option<&str>,
+    ) -> Result<Vec<u8>, SemanticExecutionError> {
+        let req = Request {
+            correlation_id: [1; 16],
+            deadline_unix_ms: 10_000_000_000,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: command_id.map(str::to_owned),
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: operation.to_owned(),
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let negotiated = NegotiatedProtocol {
+            protocol_version: PROTOCOL_VERSION,
+            schema_id: STORAGE_SCHEMA_VERSION,
+        };
+        let scope = AuthenticatedScope {
+            owner_id: 11,
+            tenant_id: Some(7),
+        };
+        let admitted = admit_request(&req, negotiated, scope, 1_000).unwrap();
+        crate::semantic_executor::execute_admitted_request(database, admitted, 1_000)
+    }
+
+    #[test]
+    fn conversation_get_rejects_include_messages_key_and_names_derive_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+        exec(
+            &mut db,
+            "conversation.create",
+            json!({"conv_id": "c1", "user_id": 11}),
+            Some("create-c1"),
+        )
+        .unwrap();
+
+        for bad in [
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": false}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": true}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": null}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": false, "derive_messages": false}),
+        ] {
+            let err = exec(&mut db, "conversation.get", bad.clone(), None).unwrap_err();
+            assert_eq!(err.code(), "database_protocol_error", "payload={bad}");
+            match &err {
+                SemanticExecutionError::InvalidPayloadFence(message) => {
+                    assert!(
+                        message.contains("include_messages") && message.contains("derive_messages"),
+                        "unexpected fence message for {bad}: {message}"
+                    );
+                }
+                other => panic!("expected InvalidPayloadFence for {bad}, got {other:?}"),
+            }
+        }
+
+        // Canonical `derive_messages: false` succeeds, and `conversation.list` keeps `include_messages`.
+        let doc: Value = serde_json::from_slice(
+            &exec(
+                &mut db,
+                "conversation.get",
+                json!({"conv_id": "c1", "user_id": 11, "derive_messages": false}),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["metadata"]["id"], "c1");
+        assert_eq!(doc["messages"], json!([]));
+
+        let listed: Value = serde_json::from_slice(
+            &exec(
+                &mut db,
+                "conversation.list",
+                json!({"user_id": 11, "include_messages": false, "limit": 10}),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
 }

@@ -2005,7 +2005,7 @@ fn resolve_conversation_workspace(ctx: &ServeContext, conversation_id: &str) -> 
         json!({
             "conv_id": conversation_id,
             "user_id": ctx.owner_user_id,
-            "include_messages": false,
+            "derive_messages": false,
         })
         .as_object(),
         None,
@@ -2746,5 +2746,114 @@ mod tests {
         });
         let err = parse_subagent_roster(&cycle).unwrap_err();
         assert!(err.contains("cyclic"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conversation_workspace_uses_derive_messages_false() {
+        use std::io::BufReader;
+        use std::net::{TcpListener, TcpStream};
+        use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+
+        let root = std::env::temp_dir().join(format!(
+            "tofu-swarm-ws-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let ws = root.join("project-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_reply = json!({"metadata": {"id": "conv-ws", "settings": {"projectPath": ws}}});
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            let (mut writer, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
+                return;
+            };
+            let _ = write_frame(
+                &mut writer,
+                &Message::Response(Response {
+                    correlation_id: hello.correlation_id,
+                    schema_id: hello.schema_ids[0],
+                    payload: Vec::new(),
+                    status: 0,
+                    error_code: None,
+                    error_message: None,
+                    retryable: false,
+                }),
+            );
+            while let Ok(Message::Request(req)) = read_frame(&mut reader) {
+                let payload: Value = serde_json::from_slice(&req.payload).unwrap_or(Value::Null);
+                seen_srv
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((req.operation.clone(), payload.clone()));
+                let bad = req.operation == "conversation.get"
+                    && (payload.get("include_messages").is_some()
+                        || payload.get("derive_messages") != Some(&json!(false)));
+                let resp = if bad {
+                    Response {
+                        correlation_id: req.correlation_id,
+                        schema_id: req.schema_id,
+                        payload: Vec::new(),
+                        status: 1,
+                        error_code: Some("database_protocol_error".into()),
+                        error_message: Some("rejected".into()),
+                        retryable: false,
+                    }
+                } else {
+                    Response {
+                        correlation_id: req.correlation_id,
+                        schema_id: req.schema_id,
+                        payload: serde_json::to_vec(&ws_reply).unwrap(),
+                        status: 0,
+                        error_code: None,
+                        error_message: None,
+                        retryable: false,
+                    }
+                };
+                if write_frame(&mut writer, &Message::Response(resp)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = Arc::new(
+            tofu_storage_client::StorageV2Client::new(tofu_storage_client::ClientConfig::new(
+                "127.0.0.1",
+                port,
+                b"0123456789abcdef0123456789abcdef",
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        let ctx = super::super::execute_job::settlement_and_queue_tests::test_serve_context(
+            client,
+            root.clone(),
+            7,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let resolved = resolve_conversation_workspace(&ctx, "conv-ws");
+        drop(ctx);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = handle.join();
+
+        assert_eq!(resolved, ws);
+        let calls = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "conversation.get");
+        assert!(
+            calls[0].1.get("include_messages").is_none(),
+            "{:?}",
+            calls[0].1
+        );
+        assert_eq!(calls[0].1["derive_messages"], false);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -40,7 +40,7 @@ use crate::storage::{self, OpenedStorage, StorageMode, UnconfiguredStorage};
 use crate::ServerError;
 use tofu_front_host::project_dispatch_service::DispatchEffectPort;
 use tofu_front_host::routes::execution::TaskExecutionPort;
-use tofu_storage_client::StorageV2Client;
+use tofu_storage_client::{StorageBackend, StorageV2Client};
 
 #[cfg(unix)]
 pub(crate) struct KnowledgeEnrichmentSupervisor {
@@ -746,11 +746,21 @@ pub fn compose_with_resident(
     let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
     // The capability is resolved once and never inherited by tool children.
     std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
+    let mut auth_gate = AuthGate::new(storage::auth_owner(&storage, owner_id));
+    if let Some(client) = storage
+        .client
+        .as_ref()
+        .filter(|client| client.backend() == StorageBackend::TofuDb)
+    {
+        auth_gate = auth_gate
+            .with_open_mode_owner(client.owner_id())
+            .map_err(ServerError::Host)?;
+    }
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host
         .with_native_push(Arc::clone(&push_hub))
         .with_auth(Arc::new(
-            AuthGate::new(storage::auth_owner(&storage, owner_id))
+            auth_gate
                 .with_process_agent_token(process_agent_token)
                 .with_protected_hosts(protected_hosts),
         ))

@@ -232,15 +232,8 @@ pub fn open_mode_admin_context(
         );
     }
     AuthContext {
-        key_id: "local".to_string(),
-        name: "local".to_string(),
-        scopes: BTreeSet::from([ADMIN_SCOPE.to_string()]),
-        rate_limit_rpm: 0,
-        rate_limit_tpd: 0,
-        via_open_mode: true,
         owner_user_id: Some(owner),
-        account_user_id: String::new(),
-        tenant_id: None,
+        ..local_admin_context()
     }
     .validate()
 }

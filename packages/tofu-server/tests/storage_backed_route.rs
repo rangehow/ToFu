@@ -982,6 +982,31 @@ fn request_with_body_bytes_timeout(
 }
 
 #[test]
+fn open_mode_routes_use_the_selected_native_owner() {
+    let root = scratch("native-open-mode-owner");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let owner = 7;
+    let authority = authority_with_owner(Some(database), owner);
+    let server = start_server_in(root, authority.port, |_, command| {
+        command.env("TOFUDB_OWNER_ID", owner.to_string());
+    });
+
+    let response = get(server.address, "/api/v4/model-routing");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    let seen = authority.seen.lock().unwrap();
+    assert!(seen.iter().any(|(operation, payload)| {
+        operation == "model_routing.get"
+            && payload["owner_user_id"] == owner
+            && payload["tenant_id"] == ""
+    }));
+    assert!(!seen.iter().any(|(operation, payload)| {
+        operation == "model_routing.get" && payload["owner_user_id"] == 1
+    }));
+}
+
+#[test]
 fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
     let root = scratch("native-document-upload-tofudb");
     let database = Arc::new(Mutex::new(

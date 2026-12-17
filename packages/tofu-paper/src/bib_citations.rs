@@ -94,11 +94,34 @@ fn re_field_head() -> &'static Regex {
 fn re_cite() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)\s*(?:\[[^\]]{0,200}\])*\s*\{([^}]{1,2000})\}",
-        )
+        Regex::new(concat!(
+            // Consume TeX line breaks as pairs so the second slash cannot start a command.
+            r"\\\\|\\(?:[Cc]ite(?:p|t|alt|alp|author)?(?:\s*\*)?|citeyear|citeyearpar",
+            r"|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)",
+            r"\s*(?:\[[^\]]{0,200}\]\s*)*\{([^}]{1,2000})\}",
+        ))
         .expect("static regex")
     })
+}
+
+/// Literal citation keys and their command's one-based line in comment-stripped TeX.
+pub(crate) fn citation_keys(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut line = 1;
+    let mut previous = 0;
+    re_cite()
+        .captures_iter(text)
+        .filter_map(|cap| Some((cap.get_match().start(), cap.get(1)?.as_str())))
+        .flat_map(move |(start, group)| {
+            line += text[previous..start].matches('\n').count();
+            previous = start;
+            group
+                .split(',')
+                .map(str::trim)
+                .filter(|key| {
+                    !key.is_empty() && key.chars().count() <= 256 && !re_macro_param().is_match(key)
+                })
+                .map(move |key| (key, line))
+        })
 }
 
 fn re_ref() -> &'static Regex {
@@ -177,8 +200,9 @@ pub fn strip_tex_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
+    let mut escaped = false;
     while i < bytes.len() {
-        if bytes[i] == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
+        if bytes[i] == b'%' && !escaped {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -186,6 +210,8 @@ pub fn strip_tex_comments(text: &str) -> String {
             let Some(ch) = text[i..].chars().next() else {
                 break;
             };
+            // Only an odd run of backslashes escapes the following percent sign.
+            escaped = ch == '\\' && !escaped;
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -1265,20 +1291,10 @@ pub fn audit_citations_from_texts(
 
     for (path, raw) in tex_files {
         let text = strip_tex_comments(raw);
-        for cap in re_cite().captures_iter(&text) {
-            let line = text[..cap.get_match().start()]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1;
-            for part in cap[1].split(',') {
-                let k = part.trim();
-                if !k.is_empty() && k.chars().count() <= 256 {
-                    cites
-                        .entry(k.to_owned())
-                        .or_insert_with(|| (path.clone(), line));
-                }
-            }
+        for (key, line) in citation_keys(&text) {
+            cites
+                .entry(key.to_owned())
+                .or_insert_with(|| (path.clone(), line));
         }
         for cap in re_ref().captures_iter(&text) {
             let line = text[..cap.get_match().start()]
@@ -1833,16 +1849,6 @@ fn audit_cursor_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^c1:([0-9a-f]{64}):(0|[1-9][0-9]{0,9})$").expect("valid cursor regex")
-    })
-}
-
-fn cite_cmd_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)\s*(?:\[[^\]]{0,200}\])*\s*\{([^}]{1,2000})\}",
-        )
-        .expect("valid cite regex")
     })
 }
 
@@ -2491,16 +2497,7 @@ pub fn plan_citation_audit_page(payload: &Value) -> PaperResult<Value> {
     let mut cites: HashSet<String> = HashSet::new();
     for (_, text) in &tex_pairs {
         let cleaned = strip_tex_comments(text);
-        for cap in cite_cmd_re().captures_iter(&cleaned) {
-            if let Some(m) = cap.get(1) {
-                for key in m.as_str().split(',') {
-                    let k = key.trim();
-                    if !k.is_empty() && k.chars().count() <= 256 {
-                        cites.insert(k.to_string());
-                    }
-                }
-            }
-        }
+        cites.extend(citation_keys(&cleaned).map(|(key, _)| key.to_owned()));
     }
 
     let end_slice = (start + max_entries).min(entries.len());
@@ -2971,6 +2968,66 @@ mod deep_pass2_tests {
             classify_citation(&entry, Some(&wrong_author), 1.0)["status"],
             "mismatch"
         );
+    }
+
+    #[test]
+    fn starred_citations_resolve_keys_and_locate_missing_ones() {
+        let tex = r"% \citep*{commented}
+\citet*{known}
+\citep*[see] [p.~2]{known, missing}";
+        let rows = audit_citations_from_texts(
+            &[("main.tex".into(), tex.into())],
+            &[("refs.bib".into(), "@misc{known,}".into())],
+            &[],
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["code"], "undefined_citation");
+        assert_eq!(
+            rows[0]["message"],
+            "Citation 'missing' has no entry in any .bib file"
+        );
+        assert_eq!(rows[0]["file"], "main.tex");
+        assert_eq!(rows[0]["line"], 3);
+    }
+
+    #[test]
+    fn starred_citations_in_paged_and_snapshot_audits_ignore_non_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let tex = r"\% \Citet *{known}
+\citep* [see] % \citep*{commented}
+  [p.~2]{missing, sibling}
+\\citep*{literal} \citep**{invalid} \citepExtra{other}
+\\% \citep*{after-break}
+\newcommand{\mycite}[1]{\citep*{#1}}";
+        std::fs::write(dir.path().join("main.tex"), tex).unwrap();
+        std::fs::write(
+            dir.path().join("refs.bib"),
+            "@misc{known,}\n@misc{sibling,}",
+        )
+        .unwrap();
+
+        let plan = plan_citation_audit_page(&json!({"base": dir.path(), "main_file": "main.tex"}))
+            .unwrap();
+        assert_eq!(plan["undefined"], json!(["missing"]));
+        assert_eq!(plan["unused"], json!([]));
+
+        let rows = crate::build_runner::audit::audit_citations(
+            dir.path(),
+            &["main.tex".into(), "refs.bib".into()],
+            &[],
+        )
+        .unwrap();
+        let missing: Vec<_> = rows
+            .iter()
+            .filter(|row| row["code"] == "undefined_citation")
+            .collect();
+        assert_eq!(missing.len(), 1, "{rows:?}");
+        assert_eq!(
+            missing[0]["message"],
+            "Citation 'missing' has no entry in any .bib file"
+        );
+        assert_eq!(missing[0]["line"], 2);
+        assert!(!rows.iter().any(|row| row["code"] == "unused_bib_entries"));
     }
 
     #[test]

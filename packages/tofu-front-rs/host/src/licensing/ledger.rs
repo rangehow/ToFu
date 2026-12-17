@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::licensing::crypto::normalize_tenant;
 use crate::licensing::model::{AccessDecision, CommercialFeature, CommercialTier, LicenseStatus};
 use crate::licensing::store::{validate_owner_id, FileStamp, LicenseStore, StoreError};
 
@@ -169,12 +170,12 @@ fn sanitize_title(raw: &str) -> String {
 }
 
 impl LicenseStore {
-    fn ledger_file(&self, owner_user_id: &str) -> Result<PathBuf, StoreError> {
-        let owner = validate_owner_id(owner_user_id)?;
-        Ok(self
-            .root_dir()
-            .join("ledger")
-            .join(format!("{owner}.jsonl")))
+    fn ledger_file(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<PathBuf, StoreError> {
+        self.scoped_owner_file("ledger", owner_user_id, tenant_id, "jsonl")
     }
 
     /// Read the owner's deliverable ledger summary in O(1) from memory while the
@@ -182,12 +183,14 @@ impl LicenseStore {
     pub fn ledger_summary(
         &self,
         owner_user_id: &str,
+        tenant_id: Option<&str>,
     ) -> Result<DeliverableLedgerSummary, StoreError> {
         let owner = validate_owner_id(owner_user_id)?;
-        let path = self.ledger_file(owner)?;
+        let normalized_tenant = normalize_tenant(tenant_id);
+        let path = self.ledger_file(owner, normalized_tenant)?;
         let stamp = FileStamp::read(&path);
 
-        if let Some(cached) = self.read_cached_ledger(owner, stamp) {
+        if let Some(cached) = self.read_cached_ledger(owner, normalized_tenant, stamp) {
             return Ok(cached);
         }
 
@@ -232,7 +235,7 @@ impl LicenseStore {
             summary.recent.reverse();
         }
 
-        self.write_cached_ledger(owner, stamp, summary.clone());
+        self.write_cached_ledger(owner, normalized_tenant, stamp, summary.clone());
         Ok(summary)
     }
 
@@ -249,8 +252,9 @@ impl LicenseStore {
         now_unix: u64,
     ) -> Result<ExportGateEvaluation, StoreError> {
         let owner = validate_owner_id(owner_user_id)?;
+        let normalized_tenant = normalize_tenant(tenant_id);
         let feature = kind.default_feature();
-        let (snap, decision) = self.check_feature(owner, tenant_id, feature, now_unix)?;
+        let (snap, decision) = self.check_feature(owner, normalized_tenant, feature, now_unix)?;
         let clean_title = sanitize_title(title);
 
         let (allowed, mode, preview_limit, watermark_text, upgrade_tier, reason) = match decision {
@@ -304,7 +308,7 @@ impl LicenseStore {
             receipt_sha256,
         };
 
-        let path = self.ledger_file(owner)?;
+        let path = self.ledger_file(owner, normalized_tenant)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
@@ -325,7 +329,7 @@ impl LicenseStore {
         }
 
         // Exact file-stamp invalidation automatically refreshes summary
-        let ledger = self.ledger_summary(owner)?;
+        let ledger = self.ledger_summary(owner, normalized_tenant)?;
         Ok(ExportGateEvaluation {
             feature,
             kind,
@@ -354,7 +358,7 @@ impl LicenseStore {
         let owner = validate_owner_id(owner_user_id)?;
         let snap = self.status(owner, tenant_id, now_unix)?;
         let devices = self.list_devices(owner, tenant_id, now_unix)?;
-        let ledger = self.ledger_summary(owner)?;
+        let ledger = self.ledger_summary(owner, tenant_id)?;
 
         let canonical = format!(
             "{STUDIO_CERTIFICATE_SCHEMA}|{owner}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -440,7 +444,7 @@ mod tests {
         assert_eq!(prev.ledger.clean_exports, 0);
 
         // Hot ledger read hits O(1) cache
-        let cached = store.ledger_summary("1").expect("cached ledger");
+        let cached = store.ledger_summary("1", None).expect("cached ledger");
         assert!(cached.cache_hit);
         assert_eq!(cached.total_exports, 1);
 
@@ -493,5 +497,201 @@ mod tests {
         assert_eq!(cert.certificate_sha256.len(), 64);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_files_and_cache_are_isolated_across_tenants_and_personal_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        let now = 1_710_000_000;
+
+        // Distinct scopes do not share cache entries even when their missing FileStamp matches.
+        let empty_a = store
+            .ledger_summary("1", Some("tenant-a"))
+            .expect("empty tenant-a");
+        assert!(!empty_a.cache_hit);
+        assert_eq!(empty_a.total_exports, 0);
+        let empty_b = store
+            .ledger_summary("1", Some("tenant-b"))
+            .expect("empty tenant-b");
+        assert!(!empty_b.cache_hit);
+        let empty_p = store.ledger_summary("1", None).expect("empty personal");
+        assert!(!empty_p.cache_hit);
+        assert!(
+            store
+                .ledger_summary("1", Some(" tenant-a "))
+                .expect("trimmed tenant-a cache hit")
+                .cache_hit
+        );
+        assert!(
+            store
+                .ledger_summary("1", Some(""))
+                .expect("blank personal cache hit")
+                .cache_hit
+        );
+
+        let personal = store
+            .evaluate_export_gate(
+                "1",
+                None,
+                DeliverableKind::PaperPdf,
+                "Personal Paper",
+                Some(8),
+                now,
+            )
+            .expect("personal export");
+        assert_eq!(personal.ledger.total_exports, 1);
+        assert_eq!(personal.ledger.recent[0].title, "Personal Paper");
+
+        let tenant_a = store
+            .evaluate_export_gate(
+                "1",
+                Some("tenant-a"),
+                DeliverableKind::PaperPdf,
+                "Tenant A Paper",
+                Some(8),
+                now + 1,
+            )
+            .expect("tenant-a export");
+        assert_eq!(tenant_a.ledger.total_exports, 1);
+        assert_eq!(tenant_a.ledger.recent[0].title, "Tenant A Paper");
+
+        let tenant_b = store
+            .evaluate_export_gate(
+                "1",
+                Some("tenant-b"),
+                DeliverableKind::PaperPdf,
+                "Tenant B Paper",
+                Some(8),
+                now + 2,
+            )
+            .expect("tenant-b export");
+        assert_eq!(tenant_b.ledger.total_exports, 1);
+        assert_eq!(tenant_b.ledger.recent[0].title, "Tenant B Paper");
+
+        let legacy_path = dir.path().join("licensing").join("ledger").join("1.jsonl");
+        let tenant_a_path = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("tenant-a"))
+            .join("ledger")
+            .join("1.jsonl");
+        let tenant_b_path = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("tenant-b"))
+            .join("ledger")
+            .join("1.jsonl");
+        assert!(legacy_path.exists());
+        assert!(tenant_a_path.exists());
+        assert!(tenant_b_path.exists());
+
+        store
+            .evaluate_export_gate(
+                "1",
+                Some(" tenant-a "),
+                DeliverableKind::SlidesPptx,
+                "Tenant A Deck",
+                Some(12),
+                now + 3,
+            )
+            .expect("second tenant-a export");
+
+        let cert_a = store
+            .studio_certificate("1", Some("tenant-a"), now + 4)
+            .expect("cert-a");
+        let cert_b = store
+            .studio_certificate("1", Some("tenant-b"), now + 4)
+            .expect("cert-b");
+        let cert_p = store
+            .studio_certificate("1", None, now + 4)
+            .expect("cert-p");
+        assert_eq!(cert_a.total_verified_deliverables, 2);
+        assert_eq!(cert_b.total_verified_deliverables, 1);
+        assert_eq!(cert_p.total_verified_deliverables, 1);
+
+        let sum_a = store
+            .ledger_summary("1", Some("tenant-a"))
+            .expect("summary-a");
+        let sum_b = store
+            .ledger_summary("1", Some("tenant-b"))
+            .expect("summary-b");
+        let sum_p = store.ledger_summary("1", None).expect("summary-p");
+        assert!(sum_a.cache_hit);
+        assert!(sum_b.cache_hit);
+        assert!(sum_p.cache_hit);
+        assert_eq!(sum_a.total_exports, 2);
+        assert_eq!(sum_b.total_exports, 1);
+        assert_eq!(sum_p.total_exports, 1);
+        assert_eq!(sum_a.recent[0].title, "Tenant A Deck");
+        assert_eq!(sum_b.recent[0].title, "Tenant B Paper");
+        assert_eq!(sum_p.recent[0].title, "Personal Paper");
+
+        // Fresh store reads legacy ledger/1.jsonl for personal scope while keeping tenants isolated.
+        let cold = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        let cold_p = cold.ledger_summary("1", None).expect("cold personal");
+        assert!(!cold_p.cache_hit);
+        assert_eq!(cold_p.total_exports, 1);
+        assert_eq!(cold_p.recent[0].title, "Personal Paper");
+        assert!(
+            cold.ledger_summary("1", Some("   "))
+                .expect("cold blank personal")
+                .cache_hit
+        );
+        let cold_c = cold
+            .ledger_summary("1", Some("tenant-c"))
+            .expect("cold tenant-c");
+        assert_eq!(cold_c.total_exports, 0);
+
+        // Even identical (exists, mtime, len) file stamps across two tenants stay cache-isolated.
+        let line_a = fs::read_to_string(&legacy_path).expect("read legacy line");
+        let line_b = line_a.replace("Personal Paper", "Tenant X Paper");
+        assert_eq!(line_a.len(), line_b.len());
+        let same_a_path = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("same-a"))
+            .join("ledger")
+            .join("1.jsonl");
+        let same_b_path = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("same-b"))
+            .join("ledger")
+            .join("1.jsonl");
+        fs::create_dir_all(same_a_path.parent().expect("parent")).expect("mkdir same-a");
+        fs::create_dir_all(same_b_path.parent().expect("parent")).expect("mkdir same-b");
+        fs::write(&same_a_path, &line_a).expect("write same-a");
+        fs::write(&same_b_path, &line_b).expect("write same-b");
+        let fixed_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
+        fs::File::options()
+            .write(true)
+            .open(&same_a_path)
+            .expect("open same-a")
+            .set_modified(fixed_mtime)
+            .expect("set_modified same-a");
+        fs::File::options()
+            .write(true)
+            .open(&same_b_path)
+            .expect("open same-b")
+            .set_modified(fixed_mtime)
+            .expect("set_modified same-b");
+        assert_eq!(FileStamp::read(&same_a_path), FileStamp::read(&same_b_path));
+
+        let same_a = cold
+            .ledger_summary("1", Some("same-a"))
+            .expect("cold same-a");
+        let same_b = cold
+            .ledger_summary("1", Some("same-b"))
+            .expect("cold same-b");
+        assert!(!same_a.cache_hit);
+        assert!(!same_b.cache_hit);
+        assert_eq!(same_a.recent[0].title, "Personal Paper");
+        assert_eq!(same_b.recent[0].title, "Tenant X Paper");
     }
 }

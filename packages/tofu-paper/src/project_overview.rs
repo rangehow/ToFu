@@ -61,6 +61,14 @@ const SOURCE_SKIP_DIRS: &[&str] = &[
     "uploads",
 ];
 
+/// Canonical Cargo target-directory metadata file (external Cargo contract).
+const CARGO_RUSTC_INFO_FILENAME: &str = ".rustc_info.json";
+
+/// Cache Directory Tagging Standard filename and required 43-byte ASCII prefix
+/// (<https://bford.info/cachedir/>).
+const CACHEDIR_TAG_FILENAME: &str = "CACHEDIR.TAG";
+const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
 /// Git pathspecs used to discover manuscript sources, outputs, and review receipts.
 pub const PAPER_GIT_PATHSPECS: &[&str] = &[
     "*.tex",
@@ -283,6 +291,7 @@ pub struct ProjectWatchManifest {
     pub watched_dirs: Vec<(PathBuf, Option<PaperFileStamp>)>,
     pub watched_files: Vec<(PathBuf, Option<PaperFileStamp>)>,
     pub nested_git_markers: Vec<(PathBuf, Option<PaperFileStamp>)>,
+    pub skipped_dir_markers: Vec<(PathBuf, Option<PaperFileStamp>)>,
     pub primary_pdf: Option<PathBuf>,
 }
 
@@ -320,6 +329,7 @@ struct WatchRecorder {
     dirs: BTreeMap<PathBuf, Option<PaperFileStamp>>,
     files: BTreeMap<PathBuf, Option<PaperFileStamp>>,
     nested_git_markers: BTreeMap<PathBuf, Option<PaperFileStamp>>,
+    skipped_dir_markers: BTreeMap<PathBuf, Option<PaperFileStamp>>,
     primary_pdf: Option<PathBuf>,
 }
 
@@ -329,6 +339,10 @@ impl WatchRecorder {
             self.dirs
                 .insert(dir.to_path_buf(), PaperFileStamp::from_symlink_path(dir));
         }
+    }
+
+    fn record_dir_with_stamp(&mut self, dir: PathBuf, stamp: Option<PaperFileStamp>) {
+        self.dirs.entry(dir).or_insert(stamp);
     }
 
     fn record_file(&mut self, file: &Path) {
@@ -342,13 +356,14 @@ impl WatchRecorder {
         self.files.entry(file.to_path_buf()).or_insert(Some(stamp));
     }
 
-    fn record_nested_git(&mut self, marker: &Path) {
-        if !self.nested_git_markers.contains_key(marker) {
-            self.nested_git_markers.insert(
-                marker.to_path_buf(),
-                PaperFileStamp::from_symlink_path(marker),
-            );
-        }
+    fn record_nested_git_with_stamp(&mut self, marker: PathBuf, stamp: PaperFileStamp) {
+        self.nested_git_markers.entry(marker).or_insert(Some(stamp));
+    }
+
+    fn record_skipped_dir_marker_with_stamp(&mut self, marker: PathBuf, stamp: PaperFileStamp) {
+        self.skipped_dir_markers
+            .entry(marker)
+            .or_insert(Some(stamp));
     }
 
     fn finish(self) -> ProjectWatchManifest {
@@ -360,6 +375,7 @@ impl WatchRecorder {
             watched_dirs: self.dirs.into_iter().collect(),
             watched_files: self.files.into_iter().collect(),
             nested_git_markers: self.nested_git_markers.into_iter().collect(),
+            skipped_dir_markers: self.skipped_dir_markers.into_iter().collect(),
             primary_pdf: self.primary_pdf,
         }
     }
@@ -1723,25 +1739,16 @@ fn read_git_pointer_line(path: &Path) -> Option<String> {
     Some(text.lines().next().unwrap_or("").trim().to_owned())
 }
 
-fn repo_has_local_git_excludes(canon_root: &Path) -> bool {
-    if fs::symlink_metadata(canon_root.join(".gitignore")).is_ok() {
-        return true;
-    }
+fn resolve_git_common_dir(canon_root: &Path) -> Option<PathBuf> {
     let dot_git = canon_root.join(".git");
-    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
-        return false;
-    };
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
     let git_dir = if meta.file_type().is_dir() {
         dot_git
     } else if meta.file_type().is_file() {
-        let Some(line) = read_git_pointer_line(&dot_git) else {
-            return false;
-        };
-        let Some(raw) = line.strip_prefix("gitdir:").map(str::trim) else {
-            return false;
-        };
+        let line = read_git_pointer_line(&dot_git)?;
+        let raw = line.strip_prefix("gitdir:")?.trim();
         if raw.is_empty() {
-            return false;
+            return None;
         }
         let cand = PathBuf::from(raw);
         if cand.is_absolute() {
@@ -1750,9 +1757,9 @@ fn repo_has_local_git_excludes(canon_root: &Path) -> bool {
             canon_root.join(cand)
         }
     } else {
-        return false;
+        return None;
     };
-    let common_dir = match read_git_pointer_line(&git_dir.join("commondir")) {
+    Some(match read_git_pointer_line(&git_dir.join("commondir")) {
         Some(raw) if !raw.is_empty() => {
             let cand = PathBuf::from(&raw);
             if cand.is_absolute() {
@@ -1762,23 +1769,251 @@ fn repo_has_local_git_excludes(canon_root: &Path) -> bool {
             }
         }
         _ => git_dir,
-    };
-    let Ok(file) = fs::File::open(common_dir.join("info/exclude")) else {
-        return false;
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    while let Ok(n) = reader.read_line(&mut line) {
-        if n == 0 {
-            break;
+    })
+}
+
+fn has_gitignore_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}', '\\'])
+}
+
+/// Conservative summary of root `.gitignore` and `<common-dir>/info/exclude`
+/// used to skip `git check-ignore` on untracked subtrees and candidate files
+/// that no local root exclude rule can match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RootExcludeScope {
+    anchored_prefixes: HashSet<String>,
+    unanchored_ext_globs: HashSet<String>,
+    unanchored_file_names: HashSet<String>,
+    has_unanchored_dir_rule: bool,
+    has_unanchored_file_rule: bool,
+    has_unanchored_dotfile_rule: bool,
+}
+
+impl RootExcludeScope {
+    fn for_repo(canon_root: &Path) -> Self {
+        let mut scope = Self::default();
+        scope.ingest_file(&canon_root.join(".gitignore"));
+        if scope.is_unbounded() {
+            return scope;
         }
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+        match resolve_git_common_dir(canon_root) {
+            Some(common_dir) => scope.ingest_file(&common_dir.join("info/exclude")),
+            None if fs::symlink_metadata(canon_root.join(".git")).is_ok() => {
+                // Symlinked or unreadable `.git` pointer: fall back conservatively.
+                scope.mark_unbounded();
+            }
+            None => {}
+        }
+        scope
+    }
+
+    fn is_unbounded(&self) -> bool {
+        self.has_unanchored_dir_rule && self.has_unanchored_file_rule
+    }
+
+    fn mark_unbounded(&mut self) {
+        self.has_unanchored_dir_rule = true;
+        self.has_unanchored_file_rule = true;
+    }
+
+    fn ingest_file(&mut self, path: &Path) {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.mark_unbounded();
+                return;
+            }
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    self.ingest_line(&line);
+                    if self.is_unbounded() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Non-UTF-8 or I/O error: fall back conservatively.
+                    self.mark_unbounded();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn ingest_line(&mut self, raw_line: &str) {
+        if self.is_unbounded() {
+            return;
+        }
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.starts_with('#') {
+            return;
+        }
+        if line.contains('\\') {
+            self.mark_unbounded();
+            return;
+        }
+        let line = line.trim_end_matches(' ');
+        if line.is_empty() {
+            return;
+        }
+        let (pattern, negated) = match line.strip_prefix('!') {
+            Some(rest) => (rest, true),
+            None => (line, false),
+        };
+        if pattern.is_empty() {
+            return;
+        }
+        let (body, dir_only) = match pattern.strip_suffix('/') {
+            Some(stripped) => (stripped, true),
+            None => (pattern, false),
+        };
+        if body.is_empty() || body.ends_with('/') {
+            self.mark_unbounded();
+            return;
+        }
+        // Per gitignore(5), a `/` at the beginning or middle anchors the pattern
+        // to the repo root (including negated anchored rules like `!/foo/bar`).
+        if body.contains('/') {
+            let rel = body.strip_prefix('/').unwrap_or(body);
+            let first_seg = rel.split('/').next().unwrap_or("");
+            if first_seg.is_empty() || has_gitignore_glob_meta(first_seg) {
+                self.mark_unbounded();
+            } else if !is_skipped_untracked_dir_name(first_seg) {
+                self.anchored_prefixes
+                    .insert(first_seg.to_ascii_lowercase());
+            }
+            return;
+        }
+        // Unanchored negation (e.g. `!keep.tex`) can affect any subtree.
+        if negated {
+            self.mark_unbounded();
+            return;
+        }
+        if !has_gitignore_glob_meta(body) {
+            if is_skipped_untracked_dir_name(body) {
+                if !dir_only {
+                    self.unanchored_file_names.insert(body.to_ascii_lowercase());
+                }
+            } else {
+                self.has_unanchored_dir_rule = true;
+                if !dir_only {
+                    self.has_unanchored_file_rule = true;
+                }
+            }
+            return;
+        }
+        // Dot-prefixed unanchored globs (e.g. `.env.*`, `.*.swp`) cannot match
+        // non-skipped directories because all dot-directories are skipped.
+        if body.starts_with('.') {
+            if !dir_only {
+                self.has_unanchored_dotfile_rule = true;
+            }
+            return;
+        }
+        // Pure `*.ext` (or `*.ext/`) globs are tracked by extension so unrelated
+        // directories and candidate files bypass `git check-ignore`, while still
+        // checking any directory or file whose basename ends with `.ext`.
+        if let Some(ext) = body.strip_prefix("*.") {
+            if !ext.is_empty() && !ext.contains('.') && !has_gitignore_glob_meta(ext) {
+                self.unanchored_ext_globs.insert(ext.to_ascii_lowercase());
+                return;
+            }
+        }
+        self.mark_unbounded();
+    }
+
+    fn matches_unanchored_ext(&self, name: &str) -> bool {
+        if self.unanchored_ext_globs.is_empty() {
+            return false;
+        }
+        let Some((_, ext)) = name.rsplit_once('.') else {
+            return false;
+        };
+        !ext.is_empty()
+            && self
+                .unanchored_ext_globs
+                .contains(&ext.to_ascii_lowercase())
+    }
+
+    fn check_subtree_dir_ignores_for(&self, dir_rel: &str) -> bool {
+        if self.has_unanchored_dir_rule {
             return true;
         }
-        line.clear();
+        let first_seg = dir_rel
+            .trim_end_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        first_seg.is_empty()
+            || self
+                .anchored_prefixes
+                .contains(&first_seg.to_ascii_lowercase())
     }
-    false
+
+    #[cfg(test)]
+    fn check_dir_ignores_for(&self, dir_rel: &str) -> bool {
+        if self.check_subtree_dir_ignores_for(dir_rel) {
+            return true;
+        }
+        let last_seg = dir_rel
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        self.matches_unanchored_ext(last_seg)
+    }
+
+    fn should_check_file_ignore(&self, rel: &str, subtree_check_ignores: bool) -> bool {
+        if subtree_check_ignores || self.has_unanchored_file_rule {
+            return true;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if self.has_unanchored_dotfile_rule && name.starts_with('.') {
+            return true;
+        }
+        if self.matches_unanchored_ext(name) {
+            return true;
+        }
+        !self.unanchored_file_names.is_empty()
+            && self
+                .unanchored_file_names
+                .contains(&name.to_ascii_lowercase())
+    }
+}
+
+enum BuildCacheMarker {
+    None,
+    Prune(PathBuf, PaperFileStamp),
+    InvalidTag(PathBuf, PaperFileStamp),
+}
+
+fn inspect_build_cache_marker(dir: &Path) -> BuildCacheMarker {
+    let rustc_info = dir.join(CARGO_RUSTC_INFO_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&rustc_info) {
+        if meta.file_type().is_file() {
+            return BuildCacheMarker::Prune(rustc_info, PaperFileStamp::from_metadata(&meta));
+        }
+    }
+    let tag_path = dir.join(CACHEDIR_TAG_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&tag_path) {
+        let stamp = PaperFileStamp::from_metadata(&meta);
+        if meta.file_type().is_file() && meta.len() >= CACHEDIR_TAG_SIGNATURE.len() as u64 {
+            if let Ok(mut file) = fs::File::open(&tag_path) {
+                let mut header = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
+                if file.read_exact(&mut header).is_ok() && &header == CACHEDIR_TAG_SIGNATURE {
+                    return BuildCacheMarker::Prune(tag_path, stamp);
+                }
+            }
+        }
+        return BuildCacheMarker::InvalidTag(tag_path, stamp);
+    }
+    BuildCacheMarker::None
 }
 
 fn is_skipped_untracked_dir_name(name: &str) -> bool {
@@ -1808,8 +2043,9 @@ fn matches_paper_git_pathspec(file_name: &str) -> bool {
         || lower.ends_with("review.md")
 }
 
-fn resolve_safe_dir_under(canon_root: &Path, dir_rel: &str) -> Option<PathBuf> {
+fn resolve_safe_dir_under(canon_root: &Path, dir_rel: &str) -> Option<(PathBuf, PaperFileStamp)> {
     let mut cursor = canon_root.to_path_buf();
+    let mut last_meta: Option<fs::Metadata> = None;
     for seg in dir_rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return None;
@@ -1819,8 +2055,192 @@ fn resolve_safe_dir_under(canon_root: &Path, dir_rel: &str) -> Option<PathBuf> {
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return None;
         }
+        last_meta = Some(meta);
     }
-    Some(cursor)
+    let meta = last_meta?;
+    Some((cursor, PaperFileStamp::from_metadata(&meta)))
+}
+
+struct UntrackedFileCandidate {
+    path: PathBuf,
+    rel: String,
+    is_paper: bool,
+    is_relevant: bool,
+    check_ignores: bool,
+}
+
+#[derive(Default)]
+struct UntrackedSubtreeResult {
+    dirs: Vec<(PathBuf, Option<PaperFileStamp>)>,
+    files: Vec<(PathBuf, Option<PaperFileStamp>)>,
+    nested_git_markers: Vec<(PathBuf, PaperFileStamp)>,
+    skipped_dir_markers: Vec<(PathBuf, PaperFileStamp)>,
+    candidates: Vec<UntrackedFileCandidate>,
+}
+
+/// BFS across a single non-skipped untracked directory returned by
+/// `git ls-files --others --exclude-standard --directory`, pruning nested `.git`
+/// repos and canonical build-cache marker directories, and invoking
+/// `git check-ignore` only when an exclude rule or nested `.gitignore` applies.
+/// Returns `None` only when `git check-ignore` itself fails.
+fn walk_untracked_subtree(
+    canon_root: &Path,
+    dir_rel: &str,
+    exclude_scope: &RootExcludeScope,
+) -> Option<UntrackedSubtreeResult> {
+    struct UntrackedDirNode {
+        path: PathBuf,
+        rel: String,
+        stamp: Option<PaperFileStamp>,
+        invalid_tag: Option<(PathBuf, PaperFileStamp)>,
+        check_dir_ignores: bool,
+    }
+
+    let mut result = UntrackedSubtreeResult::default();
+    let Some((dir_path, dir_stamp)) = resolve_safe_dir_under(canon_root, dir_rel) else {
+        return Some(result);
+    };
+    let nested_git = dir_path.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&nested_git) {
+        result
+            .nested_git_markers
+            .push((nested_git, PaperFileStamp::from_metadata(&meta)));
+        return Some(result);
+    }
+    let root_invalid_tag = match inspect_build_cache_marker(&dir_path) {
+        BuildCacheMarker::Prune(marker, stamp) => {
+            result.skipped_dir_markers.push((marker, stamp));
+            return Some(result);
+        }
+        BuildCacheMarker::InvalidTag(tag_path, stamp) => Some((tag_path, stamp)),
+        BuildCacheMarker::None => None,
+    };
+    let mut root_check_dir_ignores = exclude_scope.check_subtree_dir_ignores_for(dir_rel);
+    if let Some((parent_rel, _)) = dir_rel.rsplit_once('/') {
+        let mut ancestor = canon_root.to_path_buf();
+        for seg in parent_rel.split('/') {
+            ancestor.push(seg);
+            let gi = ancestor.join(".gitignore");
+            if let Ok(meta) = fs::symlink_metadata(&gi) {
+                result
+                    .files
+                    .push((gi, Some(PaperFileStamp::from_metadata(&meta))));
+                root_check_dir_ignores = true;
+            }
+        }
+    }
+
+    let mut current_level = vec![UntrackedDirNode {
+        path: dir_path,
+        rel: dir_rel.to_owned(),
+        stamp: Some(dir_stamp),
+        invalid_tag: root_invalid_tag,
+        check_dir_ignores: root_check_dir_ignores,
+    }];
+
+    while !current_level.is_empty() {
+        let mut next_level: Vec<UntrackedDirNode> = Vec::new();
+        for node in current_level {
+            let dir_stamp = node
+                .stamp
+                .or_else(|| PaperFileStamp::from_symlink_path(&node.path));
+            result.dirs.push((node.path.clone(), dir_stamp));
+            if let Some((tag_path, tag_stamp)) = node.invalid_tag {
+                result.files.push((tag_path, Some(tag_stamp)));
+            }
+            let Ok(entries) = fs::read_dir(&node.path) else {
+                continue;
+            };
+            let mut child_check_ignores = node.check_dir_ignores;
+            let mut local_subdirs: Vec<(PathBuf, String, Option<(PathBuf, PaperFileStamp)>)> =
+                Vec::new();
+            let mut local_candidates: Vec<(PathBuf, String, bool, bool)> = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                let path = entry.path();
+                if ft.is_dir() {
+                    if is_skipped_untracked_dir_name(name) {
+                        continue;
+                    }
+                    let nested_git = path.join(".git");
+                    if let Ok(meta) = fs::symlink_metadata(&nested_git) {
+                        result
+                            .nested_git_markers
+                            .push((nested_git, PaperFileStamp::from_metadata(&meta)));
+                        continue;
+                    }
+                    let invalid_tag = match inspect_build_cache_marker(&path) {
+                        BuildCacheMarker::Prune(marker, stamp) => {
+                            result.skipped_dir_markers.push((marker, stamp));
+                            continue;
+                        }
+                        BuildCacheMarker::InvalidTag(tag_path, stamp) => Some((tag_path, stamp)),
+                        BuildCacheMarker::None => None,
+                    };
+                    let child_rel = format!("{}/{name}", node.rel);
+                    local_subdirs.push((path, child_rel, invalid_tag));
+                } else if ft.is_file() {
+                    if name == ".gitignore" {
+                        let stamp = PaperFileStamp::from_symlink_path(&path);
+                        result.files.push((path, stamp));
+                        child_check_ignores = true;
+                        continue;
+                    }
+                    let is_paper = matches_paper_git_pathspec(name);
+                    let child_rel = format!("{}/{name}", node.rel);
+                    let is_relevant = is_manuscript_relevant_path(&child_rel);
+                    if is_paper || is_relevant {
+                        local_candidates.push((path, child_rel, is_paper, is_relevant));
+                    }
+                }
+            }
+            for (path, rel, is_paper, is_relevant) in local_candidates {
+                result.candidates.push(UntrackedFileCandidate {
+                    path,
+                    rel,
+                    is_paper,
+                    is_relevant,
+                    check_ignores: child_check_ignores,
+                });
+            }
+            for (sub_path, sub_rel, invalid_tag) in local_subdirs {
+                next_level.push(UntrackedDirNode {
+                    path: sub_path,
+                    rel: sub_rel,
+                    stamp: None,
+                    invalid_tag,
+                    check_dir_ignores: child_check_ignores,
+                });
+            }
+        }
+        let dirs_to_check: Vec<String> = next_level
+            .iter()
+            .filter(|n| {
+                n.check_dir_ignores
+                    || exclude_scope
+                        .matches_unanchored_ext(n.rel.rsplit('/').next().unwrap_or(&n.rel))
+            })
+            .map(|n| n.rel.clone())
+            .collect();
+        if !dirs_to_check.is_empty() {
+            let ignored_dirs = git_check_ignored_rel_paths(canon_root, &dirs_to_check)?;
+            if !ignored_dirs.is_empty() {
+                next_level.retain(|n| !ignored_dirs.contains(&n.rel));
+            }
+        }
+        current_level = next_level;
+    }
+
+    Some(result)
 }
 
 struct CollectedProjectFiles {
@@ -1892,16 +2312,9 @@ fn collect_project_files_via_git(
     }
 
     // 2. Untracked entries collapsed to directory boundaries; walk only non-skipped
-    //    untracked dirs in Rust so `.tofu/`, dot-dirs, `SOURCE_SKIP_DIRS`, and nested
-    //    `.git` repos are never traversed.
-    struct UntrackedDirNode {
-        path: PathBuf,
-        rel: String,
-        check_dir_ignores: bool,
-    }
-
-    let repo_has_excludes = repo_has_local_git_excludes(canon_root);
-    let mut current_level: Vec<UntrackedDirNode> = Vec::new();
+    //    untracked dirs in Rust so `.tofu/`, dot-dirs, `SOURCE_SKIP_DIRS`, nested
+    //    `.git` repos, and canonical build-cache marker directories are never traversed.
+    let mut top_level_dir_rels: Vec<String> = Vec::new();
     let mut seen_untracked_dirs: HashSet<String> = HashSet::new();
 
     for raw in others_stdout.split(|&b| b == 0) {
@@ -1918,31 +2331,7 @@ fn collect_project_files_via_git(
             {
                 continue;
             }
-            let Some(dir_path) = resolve_safe_dir_under(canon_root, dir_rel) else {
-                continue;
-            };
-            let nested_git = dir_path.join(".git");
-            if fs::symlink_metadata(&nested_git).is_ok() {
-                recorder.record_nested_git(&nested_git);
-                continue;
-            }
-            let mut check_dir_ignores = repo_has_excludes;
-            if let Some((parent_rel, _)) = dir_rel.rsplit_once('/') {
-                let mut ancestor = canon_root.to_path_buf();
-                for seg in parent_rel.split('/') {
-                    ancestor.push(seg);
-                    let gi = ancestor.join(".gitignore");
-                    if fs::symlink_metadata(&gi).is_ok() {
-                        recorder.record_file(&gi);
-                        check_dir_ignores = true;
-                    }
-                }
-            }
-            current_level.push(UntrackedDirNode {
-                path: dir_path,
-                rel: dir_rel.to_owned(),
-                check_dir_ignores,
-            });
+            top_level_dir_rels.push(dir_rel.to_owned());
             continue;
         }
 
@@ -1981,93 +2370,97 @@ fn collect_project_files_via_git(
         }
     }
 
-    // BFS across non-skipped untracked directories, batch-filtering child directories
-    // through `git check-ignore` only when a root/ancestor/nested `.gitignore` or
-    // non-empty `info/exclude` applies to that subtree.
-    let mut raw_untracked_candidates: Vec<(PathBuf, String, bool, bool)> = Vec::new();
-    while !current_level.is_empty() {
-        let mut next_level: Vec<UntrackedDirNode> = Vec::new();
-        for node in current_level {
-            recorder.record_dir(&node.path);
-            let Ok(entries) = fs::read_dir(&node.path) else {
-                continue;
-            };
-            let mut child_check_ignores = node.check_dir_ignores;
-            let mut local_subdirs: Vec<(PathBuf, String)> = Vec::new();
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let os_name = entry.file_name();
-                let Some(name) = os_name.to_str() else {
-                    continue;
-                };
-                let path = entry.path();
-                if ft.is_dir() {
-                    if is_skipped_untracked_dir_name(name) {
-                        continue;
-                    }
-                    let nested_git = path.join(".git");
-                    if fs::symlink_metadata(&nested_git).is_ok() {
-                        recorder.record_nested_git(&nested_git);
-                        continue;
-                    }
-                    let child_rel = format!("{}/{name}", node.rel);
-                    local_subdirs.push((path, child_rel));
-                } else if ft.is_file() {
-                    if name == ".gitignore" {
-                        recorder.record_file(&path);
-                        child_check_ignores = true;
-                        continue;
-                    }
-                    let is_paper = matches_paper_git_pathspec(name);
-                    let child_rel = format!("{}/{name}", node.rel);
-                    let is_relevant = is_manuscript_relevant_path(&child_rel);
-                    if is_paper || is_relevant {
-                        raw_untracked_candidates.push((path, child_rel, is_paper, is_relevant));
-                    }
+    // Traverse top-level untracked subtrees concurrently without an artificial
+    // worker cap (AGENTS.md Principle 3), merging results in sorted order so
+    // discovered files and `ProjectWatchManifest` entries stay deterministic.
+    top_level_dir_rels.sort();
+    let exclude_scope = if top_level_dir_rels.is_empty() {
+        RootExcludeScope::default()
+    } else {
+        RootExcludeScope::for_repo(canon_root)
+    };
+    let subtree_results = match top_level_dir_rels.len() {
+        0 => Vec::new(),
+        1 => vec![walk_untracked_subtree(
+            canon_root,
+            &top_level_dir_rels[0],
+            &exclude_scope,
+        )?],
+        _ => std::thread::scope(|s| -> Option<Vec<UntrackedSubtreeResult>> {
+            enum Slot<'scope> {
+                Spawned(std::thread::ScopedJoinHandle<'scope, Option<UntrackedSubtreeResult>>),
+                Inline(Option<UntrackedSubtreeResult>),
+            }
+            let scope_ref = &exclude_scope;
+            let mut slots = Vec::with_capacity(top_level_dir_rels.len());
+            for dir_rel in &top_level_dir_rels {
+                match std::thread::Builder::new().spawn_scoped(s, move || {
+                    walk_untracked_subtree(canon_root, dir_rel, scope_ref)
+                }) {
+                    Ok(handle) => slots.push(Slot::Spawned(handle)),
+                    Err(_) => slots.push(Slot::Inline(walk_untracked_subtree(
+                        canon_root, dir_rel, scope_ref,
+                    ))),
                 }
             }
-            for (sub_path, sub_rel) in local_subdirs {
-                next_level.push(UntrackedDirNode {
-                    path: sub_path,
-                    rel: sub_rel,
-                    check_dir_ignores: child_check_ignores,
-                });
+            let mut merged = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let item = match slot {
+                    Slot::Spawned(handle) => handle.join().ok().flatten()?,
+                    Slot::Inline(res) => res?,
+                };
+                merged.push(item);
+            }
+            Some(merged)
+        })?,
+    };
+
+    let mut raw_untracked_candidates: Vec<UntrackedFileCandidate> = Vec::new();
+    for subtree in subtree_results {
+        for (dir, stamp) in subtree.dirs {
+            recorder.record_dir_with_stamp(dir, stamp);
+        }
+        for (file, stamp) in subtree.files {
+            if let Some(stamp) = stamp {
+                recorder.record_file_with_stamp(&file, stamp);
+            } else {
+                recorder.files.entry(file).or_insert(None);
             }
         }
-        let dirs_to_check: Vec<String> = next_level
-            .iter()
-            .filter(|n| n.check_dir_ignores)
-            .map(|n| n.rel.clone())
-            .collect();
-        if !dirs_to_check.is_empty() {
-            let ignored_dirs = git_check_ignored_rel_paths(canon_root, &dirs_to_check)?;
-            next_level.retain(|n| !n.check_dir_ignores || !ignored_dirs.contains(&n.rel));
+        for (marker, stamp) in subtree.nested_git_markers {
+            recorder.record_nested_git_with_stamp(marker, stamp);
         }
-        current_level = next_level;
+        for (marker, stamp) in subtree.skipped_dir_markers {
+            recorder.record_skipped_dir_marker_with_stamp(marker, stamp);
+        }
+        raw_untracked_candidates.extend(subtree.candidates);
     }
+
+    raw_untracked_candidates.sort_by(|a, b| a.rel.cmp(&b.rel).then_with(|| a.path.cmp(&b.path)));
+    raw_untracked_candidates.dedup_by(|a, b| a.rel == b.rel && a.path == b.path);
 
     if !raw_untracked_candidates.is_empty() {
         let candidate_rels: Vec<String> = raw_untracked_candidates
             .iter()
-            .map(|(_, rel, _, _)| rel.clone())
+            .filter(|c| exclude_scope.should_check_file_ignore(&c.rel, c.check_ignores))
+            .map(|c| c.rel.clone())
             .collect();
-        let ignored_files = git_check_ignored_rel_paths(canon_root, &candidate_rels)?;
-        for (path, rel, is_paper, is_relevant) in raw_untracked_candidates {
-            if ignored_files.contains(&rel) {
+        let ignored_files = if candidate_rels.is_empty() {
+            HashSet::new()
+        } else {
+            git_check_ignored_rel_paths(canon_root, &candidate_rels)?
+        };
+        for cand in raw_untracked_candidates {
+            if ignored_files.contains(&cand.rel) {
                 continue;
             }
-            let Some((resolved, meta)) = resolve_safe_regular_file(canon_root, &path) else {
+            let Some((resolved, meta)) = resolve_safe_regular_file(canon_root, &cand.path) else {
                 continue;
             };
-            if is_relevant {
-                untracked_relevant_files.push(rel);
+            if cand.is_relevant {
+                untracked_relevant_files.push(cand.rel);
             }
-            if is_paper && seen.insert(resolved.clone()) {
+            if cand.is_paper && seen.insert(resolved.clone()) {
                 if let Some(parent) = resolved.parent() {
                     recorder.record_dir(parent);
                 }
@@ -2150,12 +2543,25 @@ fn collect_project_files(canon_root: &Path, recorder: &mut WatchRecorder) -> Col
                 if SOURCE_SKIP_DIRS.contains(&lower.as_str()) {
                     continue;
                 }
-                // Never cross into nested independent Git repositories from a parent
-                // workspace directory; each repo owns its own manuscripts.
+                // Never cross into nested independent Git repositories (including broken
+                // `.git` symlinks) or canonical build-cache directories.
                 let nested_git = path.join(".git");
-                if nested_git.exists() {
-                    recorder.record_nested_git(&nested_git);
+                if let Ok(meta) = fs::symlink_metadata(&nested_git) {
+                    recorder.record_nested_git_with_stamp(
+                        nested_git,
+                        PaperFileStamp::from_metadata(&meta),
+                    );
                     continue;
+                }
+                match inspect_build_cache_marker(&path) {
+                    BuildCacheMarker::Prune(marker, stamp) => {
+                        recorder.record_skipped_dir_marker_with_stamp(marker, stamp);
+                        continue;
+                    }
+                    BuildCacheMarker::InvalidTag(tag_path, stamp) => {
+                        recorder.record_file_with_stamp(&tag_path, stamp);
+                    }
+                    BuildCacheMarker::None => {}
                 }
                 stack.push(path);
             } else if ft.is_file() {
@@ -6384,6 +6790,535 @@ Body text that must never be swallowed into the title.
             manifest.untracked_files_digest
         );
         assert!(summary_manifest.git_status_digest.is_none());
+    }
+
+    fn init_test_git_repo(canon: &Path) -> bool {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(canon)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return false;
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(canon)
+            .args(["config", "user.email", "test@example.com"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(canon)
+            .args(["config", "user.name", "Test"])
+            .status();
+        true
+    }
+
+    fn write_test_file(root: &Path, rel: &str, body: &str) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(full, body).expect("write");
+    }
+
+    fn sample_min_tex(title: &str) -> String {
+        format!(
+            "\\documentclass{{article}}\n\\title{{{title}}}\n\\begin{{document}}Hi\\end{{document}}\n"
+        )
+    }
+
+    fn test_overview_input(id: &str, canon: &Path) -> PaperOverviewInput {
+        PaperOverviewInput {
+            project_id: id.to_owned(),
+            project_path: canon.to_path_buf(),
+            project_name: id.to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        }
+    }
+
+    fn recorded_git_invocations(canon: &Path) -> Vec<Vec<String>> {
+        TEST_GIT_INVOCATIONS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.get(canon).cloned())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn discovery_prunes_build_cache_marker_dirs_in_git_and_nongit_and_invalidates_on_change() {
+        const VALID_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by test.\n";
+        for use_git in [true, false] {
+            let tmp = TempDir::new().expect("tempdir");
+            let canon = fs::canonicalize(tmp.path()).expect("canon");
+            if use_git && !init_test_git_repo(&canon) {
+                return;
+            }
+            write_test_file(&canon, "main.tex", &sample_min_tex("Main Paper"));
+            if use_git {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&canon)
+                    .args(["add", "main.tex"])
+                    .status();
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&canon)
+                    .args(["commit", "-qm", "init"])
+                    .status();
+            }
+
+            // Top-level and nested Cargo `.rustc_info.json` cache dirs.
+            write_test_file(&canon, "cargo_top/.rustc_info.json", "{}");
+            write_test_file(
+                &canon,
+                "cargo_top/deep/hidden.tex",
+                &sample_min_tex("Hidden Top Cargo"),
+            );
+            write_test_file(&canon, "tmp_work/cargo_nested/.rustc_info.json", "{}");
+            write_test_file(
+                &canon,
+                "tmp_work/cargo_nested/deep/hidden.tex",
+                &sample_min_tex("Hidden Nested Cargo"),
+            );
+            // Valid `CACHEDIR.TAG` dir.
+            write_test_file(&canon, "tmp_work/tagged_cache/CACHEDIR.TAG", VALID_TAG);
+            write_test_file(
+                &canon,
+                "tmp_work/tagged_cache/deep/hidden.tex",
+                &sample_min_tex("Hidden Tagged"),
+            );
+            // Invalid `CACHEDIR.TAG` dir must NOT be pruned.
+            write_test_file(
+                &canon,
+                "tmp_work/invalid_tag/CACHEDIR.TAG",
+                "Signature: 00000000000000000000000000000000\n",
+            );
+            write_test_file(
+                &canon,
+                "tmp_work/invalid_tag/sub/visible.tex",
+                &sample_min_tex("Visible Invalid Tag"),
+            );
+            // Symlinked `CACHEDIR.TAG` must NOT be pruned (symlink-refusing).
+            #[cfg(unix)]
+            {
+                write_test_file(&canon, "valid_tag_src.txt", VALID_TAG);
+                fs::create_dir_all(canon.join("tmp_work/symlink_tag/sub")).expect("mkdir");
+                std::os::unix::fs::symlink(
+                    canon.join("valid_tag_src.txt"),
+                    canon.join("tmp_work/symlink_tag/CACHEDIR.TAG"),
+                )
+                .expect("symlink");
+                write_test_file(
+                    &canon,
+                    "tmp_work/symlink_tag/sub/visible_sym.tex",
+                    &sample_min_tex("Visible Symlink Tag"),
+                );
+            }
+
+            let input = test_overview_input("cache-prune", &canon);
+            let (overview, manifest) = analyze_paper_project_with_manifest(&input);
+            assert_eq!(manifest.used_git, use_git);
+
+            let paths: BTreeSet<&str> = overview
+                .manuscripts
+                .iter()
+                .filter_map(|m| m.main_tex_path.as_deref())
+                .collect();
+            let mut expected = BTreeSet::from(["main.tex", "tmp_work/invalid_tag/sub/visible.tex"]);
+            #[cfg(unix)]
+            expected.insert("tmp_work/symlink_tag/sub/visible_sym.tex");
+            assert_eq!(paths, expected, "use_git={use_git}");
+
+            let watched_dirs: BTreeSet<&Path> = manifest
+                .watched_dirs
+                .iter()
+                .map(|(p, _)| p.as_path())
+                .collect();
+            assert!(!watched_dirs.contains(canon.join("cargo_top").as_path()));
+            assert!(!watched_dirs.contains(canon.join("cargo_top/deep").as_path()));
+            assert!(!watched_dirs.contains(canon.join("tmp_work/cargo_nested").as_path()));
+            assert!(!watched_dirs.contains(canon.join("tmp_work/cargo_nested/deep").as_path()));
+            assert!(!watched_dirs.contains(canon.join("tmp_work/tagged_cache").as_path()));
+            assert!(!watched_dirs.contains(canon.join("tmp_work/tagged_cache/deep").as_path()));
+            assert!(watched_dirs.contains(canon.join("tmp_work/invalid_tag").as_path()));
+            assert!(watched_dirs.contains(canon.join("tmp_work/invalid_tag/sub").as_path()));
+
+            let skipped_markers: BTreeSet<&Path> = manifest
+                .skipped_dir_markers
+                .iter()
+                .map(|(p, _)| p.as_path())
+                .collect();
+            assert_eq!(
+                skipped_markers,
+                BTreeSet::from([
+                    canon.join("cargo_top/.rustc_info.json").as_path(),
+                    canon
+                        .join("tmp_work/cargo_nested/.rustc_info.json")
+                        .as_path(),
+                    canon.join("tmp_work/tagged_cache/CACHEDIR.TAG").as_path(),
+                ]),
+                "use_git={use_git}"
+            );
+            assert!(watched_stamps_unchanged(&manifest.skipped_dir_markers));
+
+            // Removing `.rustc_info.json` invalidates `skipped_dir_markers` and rediscovers `.tex`.
+            fs::remove_file(canon.join("cargo_top/.rustc_info.json")).expect("rm rustc_info");
+            assert!(
+                !watched_stamps_unchanged(&manifest.skipped_dir_markers),
+                "removing .rustc_info.json must invalidate manifest (use_git={use_git})"
+            );
+            let (overview_after_rm, manifest_after_rm) =
+                analyze_paper_project_with_manifest(&input);
+            let paths_after_rm: BTreeSet<&str> = overview_after_rm
+                .manuscripts
+                .iter()
+                .filter_map(|m| m.main_tex_path.as_deref())
+                .collect();
+            assert!(paths_after_rm.contains("cargo_top/deep/hidden.tex"));
+            assert!(!paths_after_rm.contains("tmp_work/tagged_cache/deep/hidden.tex"));
+
+            // Corrupting `CACHEDIR.TAG` invalidates `skipped_dir_markers` and rediscovers `.tex`.
+            write_test_file(
+                &canon,
+                "tmp_work/tagged_cache/CACHEDIR.TAG",
+                "not a cache tag\n",
+            );
+            assert!(
+                !watched_stamps_unchanged(&manifest_after_rm.skipped_dir_markers),
+                "altering CACHEDIR.TAG must invalidate manifest (use_git={use_git})"
+            );
+            let (overview2, manifest2) = analyze_paper_project_with_manifest(&input);
+            let paths2: BTreeSet<&str> = overview2
+                .manuscripts
+                .iter()
+                .filter_map(|m| m.main_tex_path.as_deref())
+                .collect();
+            assert!(paths2.contains("cargo_top/deep/hidden.tex"));
+            assert!(paths2.contains("tmp_work/tagged_cache/deep/hidden.tex"));
+
+            // Upgrading a previously invalid `CACHEDIR.TAG` in place invalidates `watched_files`
+            // and prunes the directory on rescan.
+            write_test_file(&canon, "tmp_work/invalid_tag/CACHEDIR.TAG", VALID_TAG);
+            assert!(
+                !watched_stamps_unchanged(&manifest2.watched_files),
+                "updating invalid CACHEDIR.TAG to valid must invalidate manifest (use_git={use_git})"
+            );
+            let (overview3, _manifest3) = analyze_paper_project_with_manifest(&input);
+            let paths3: BTreeSet<&str> = overview3
+                .manuscripts
+                .iter()
+                .filter_map(|m| m.main_tex_path.as_deref())
+                .collect();
+            assert!(!paths3.contains("tmp_work/invalid_tag/sub/visible.tex"));
+        }
+    }
+
+    #[test]
+    fn git_discovery_skips_check_ignore_for_unrelated_anchored_excludes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        if !init_test_git_repo(&canon) {
+            return;
+        }
+        write_test_file(&canon, "main.tex", &sample_min_tex("Main"));
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["add", "main.tex"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["commit", "-qm", "init"])
+            .status();
+        write_test_file(
+            &canon,
+            ".git/info/exclude",
+            "# comment\n/other-dir/\n*.pyc\n*.pyo\n.DS_Store\nnode_modules/\n",
+        );
+        write_test_file(
+            &canon,
+            "unrelated/sub/paper.tex",
+            &sample_min_tex("Unrelated Paper"),
+        );
+
+        let input = test_overview_input("scoped-exclude", &canon);
+        let (overview, manifest) = analyze_paper_project_with_manifest(&input);
+        assert!(manifest.used_git);
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from(["main.tex", "unrelated/sub/paper.tex"])
+        );
+
+        let check_ignore_calls = recorded_git_invocations(&canon)
+            .into_iter()
+            .filter(|argv| argv.iter().any(|a| a == "check-ignore"))
+            .count();
+        assert_eq!(
+            check_ignore_calls, 0,
+            "unrelated untracked dir must not trigger git check-ignore"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nongit_discovery_skips_dir_with_broken_git_symlink() {
+        let tmp = TempDir::new().expect("tempdir");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        write_test_file(&canon, "main.tex", &sample_min_tex("Main"));
+        fs::create_dir_all(canon.join("broken_repo")).expect("mkdir");
+        std::os::unix::fs::symlink(
+            canon.join("nonexistent_git_dir"),
+            canon.join("broken_repo/.git"),
+        )
+        .expect("symlink");
+        write_test_file(
+            &canon,
+            "broken_repo/hidden.tex",
+            &sample_min_tex("Hidden Nested"),
+        );
+
+        let input = test_overview_input("broken-git-symlink", &canon);
+        let (overview, manifest) = analyze_paper_project_with_manifest(&input);
+        assert!(!manifest.used_git);
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(paths, BTreeSet::from(["main.tex"]));
+        assert!(!manifest
+            .watched_dirs
+            .iter()
+            .any(|(p, _)| p == &canon.join("broken_repo")));
+        assert!(manifest
+            .nested_git_markers
+            .iter()
+            .any(|(p, stamp)| p == &canon.join("broken_repo/.git") && stamp.is_some()));
+    }
+
+    #[test]
+    fn root_exclude_scope_classifies_anchored_unanchored_and_wildcards_conservatively() {
+        let mut scope = RootExcludeScope::default();
+        for line in [
+            "# leading comment",
+            "   ",
+            "/other-dir/",
+            "/nested/path/file.txt",
+            "rel/anchored/",
+            "!/other-dir/keep.tex",
+            "/with-glob-after/**",
+            "*.pyc",
+            "*.pyo",
+            ".DS_Store",
+            ".env.*",
+            ".pytest_cache/",
+            "node_modules/",
+            "__pycache__",
+            "target",
+        ] {
+            scope.ingest_line(line);
+        }
+        assert!(!scope.has_unanchored_dir_rule);
+        assert!(!scope.has_unanchored_file_rule);
+        assert!(!scope.check_dir_ignores_for("unrelated"));
+        assert!(!scope.check_dir_ignores_for("tmp.abc123"));
+        assert!(!scope.check_dir_ignores_for("unrelated/nested"));
+        assert!(scope.check_dir_ignores_for("other-dir"));
+        assert!(scope.check_dir_ignores_for("other-dir/sub"));
+        assert!(scope.check_dir_ignores_for("nested/sub"));
+        assert!(scope.check_dir_ignores_for("rel/sub"));
+        assert!(scope.check_dir_ignores_for("with-glob-after/deep"));
+        assert!(scope.check_dir_ignores_for("dir.pyc"));
+        assert!(!scope.should_check_file_ignore("unrelated/paper.tex", false));
+        assert!(scope.should_check_file_ignore("unrelated/paper_helper.pyc", false));
+        assert!(scope.should_check_file_ignore("unrelated/.env.paper", false));
+        assert!(scope.should_check_file_ignore("unrelated/paper.tex", true));
+
+        for unbounded_rule in [
+            "scratch",
+            "scratch/",
+            "!keep.tex",
+            "**",
+            "**/scratch",
+            "/tmp*/",
+            "a[0-9]/b",
+            "*.py[co]",
+            "{a,b}",
+            "\\#escaped",
+            "foo//",
+        ] {
+            let mut s = RootExcludeScope::default();
+            s.ingest_line(unbounded_rule);
+            assert!(
+                s.check_dir_ignores_for("unrelated"),
+                "rule {unbounded_rule:?} must fall back conservatively"
+            );
+        }
+    }
+
+    #[test]
+    fn git_discovery_honors_matching_anchored_unanchored_wildcard_negation_and_nested_excludes() {
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            (
+                "anchored-sub",
+                "/scoped/nested/ignored/\n/other/\n*.pyc\n",
+                &[
+                    "scoped/keep.tex",
+                    "scoped/nested/ignored/drop.tex",
+                    "unrelated/keep2.tex",
+                    "unrelated/bad.pyc/drop_dir.tex",
+                    "other/drop_other.tex",
+                ],
+                &["main.tex", "scoped/keep.tex", "unrelated/keep2.tex"],
+            ),
+            (
+                "unanchored-dir",
+                "scratch\n",
+                &["work/keep.tex", "work/scratch/drop.tex"],
+                &["main.tex", "work/keep.tex"],
+            ),
+            (
+                "negation",
+                "*.tex\n!keep.tex\n",
+                &["work/drop.tex", "work/keep.tex"],
+                &["main.tex", "work/keep.tex"],
+            ),
+            (
+                "globstar",
+                "**/gen/**\n",
+                &["work/keep.tex", "work/a/gen/b/drop.tex"],
+                &["main.tex", "work/keep.tex"],
+            ),
+        ];
+
+        for (label, exclude_body, files, expected) in cases {
+            let tmp = TempDir::new().expect("tempdir");
+            let canon = fs::canonicalize(tmp.path()).expect("canon");
+            if !init_test_git_repo(&canon) {
+                return;
+            }
+            write_test_file(&canon, "main.tex", &sample_min_tex("Main"));
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&canon)
+                .args(["add", "main.tex"])
+                .status();
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&canon)
+                .args(["commit", "-qm", "init"])
+                .status();
+            write_test_file(&canon, ".git/info/exclude", exclude_body);
+            for (idx, rel) in files.iter().enumerate() {
+                write_test_file(
+                    &canon,
+                    rel,
+                    &sample_min_tex(&format!("Paper {label} {idx}")),
+                );
+            }
+            // Nested `.gitignore` inside an otherwise unrelated subtree with sibling files.
+            write_test_file(&canon, "nested_case/a_drop.tex", &sample_min_tex("Drop A"));
+            write_test_file(&canon, "nested_case/z_drop.tex", &sample_min_tex("Drop Z"));
+            write_test_file(&canon, "nested_case/.gitignore", "a_drop.tex\nz_drop.tex\n");
+            write_test_file(
+                &canon,
+                "nested_case/keep_nested.tex",
+                &sample_min_tex("Keep Nested"),
+            );
+            // Only checked when `*.pyc` is in `exclude_body`: relevant-named `.pyc` must be dropped.
+            write_test_file(&canon, "unrelated/paper_helper.pyc", "bytecode");
+
+            let (overview, manifest) =
+                analyze_paper_project_with_manifest(&test_overview_input(label, &canon));
+            assert!(manifest.used_git, "case={label}");
+            let paths: BTreeSet<&str> = overview
+                .manuscripts
+                .iter()
+                .filter_map(|m| m.main_tex_path.as_deref())
+                .collect();
+            let mut want: BTreeSet<&str> = expected.iter().copied().collect();
+            if *label != "negation" {
+                want.insert("nested_case/keep_nested.tex");
+            }
+            assert_eq!(paths, want, "case={label}");
+
+            if *label == "anchored-sub" {
+                let changed: BTreeSet<&str> = overview
+                    .manuscripts
+                    .iter()
+                    .flat_map(|m| m.recent_changes.changed_files.iter())
+                    .map(|f| f.path.as_str())
+                    .collect();
+                assert!(!changed.contains("unrelated/paper_helper.pyc"));
+            }
+        }
+    }
+
+    #[test]
+    fn git_discovery_parallel_untracked_subtrees_are_deterministic() {
+        const VALID_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by test.\n";
+        let tmp = TempDir::new().expect("tempdir");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        if !init_test_git_repo(&canon) {
+            return;
+        }
+        write_test_file(&canon, "main.tex", &sample_min_tex("Main"));
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["add", "main.tex"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["commit", "-qm", "init"])
+            .status();
+        write_test_file(&canon, ".git/info/exclude", "/ignored_top/\n*.pyc\n");
+
+        for i in 0..8 {
+            write_test_file(
+                &canon,
+                &format!("dir_{i:02}/sub/paper.tex"),
+                &sample_min_tex(&format!("Paper {i}")),
+            );
+            fs::create_dir_all(canon.join(format!("dir_{i:02}/empty"))).expect("empty");
+        }
+        write_test_file(&canon, "cache_rustc/.rustc_info.json", "{}");
+        write_test_file(&canon, "cache_rustc/drop.tex", &sample_min_tex("Drop R"));
+        write_test_file(&canon, "cache_tag/CACHEDIR.TAG", VALID_TAG);
+        write_test_file(&canon, "cache_tag/drop.tex", &sample_min_tex("Drop T"));
+        fs::create_dir_all(canon.join("nested_git/.git")).expect("nested git");
+        write_test_file(&canon, "nested_git/drop.tex", &sample_min_tex("Drop G"));
+        write_test_file(&canon, "with_gi/.gitignore", "drop.tex\n");
+        write_test_file(&canon, "with_gi/drop.tex", &sample_min_tex("Drop GI"));
+        write_test_file(&canon, "with_gi/keep.tex", &sample_min_tex("Keep GI"));
+
+        let input = test_overview_input("parallel-det", &canon);
+        let (ov1, m1) = analyze_paper_project_with_manifest(&input);
+        let (ov2, m2) = analyze_paper_project_with_manifest(&input);
+        assert_eq!(m1, m2);
+        assert_eq!(
+            serde_json::to_value(&ov1).expect("json1"),
+            serde_json::to_value(&ov2).expect("json2")
+        );
+        let paths: BTreeSet<&str> = ov1
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(paths.len(), 10); // main.tex + 8 dir_XX + with_gi/keep.tex
+        assert!(paths.contains("with_gi/keep.tex"));
     }
 
     #[test]

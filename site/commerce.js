@@ -91,6 +91,7 @@
     const pay = byId('pay');
     pay.hidden = true;
     pay.removeAttribute('href');
+    let afdianItem = false;
     if (['early', 'monthly', 'annual'].includes(id)) {
       const link = checkoutLinks[id]?.[currency];
       if (link && URL.canParse(link)) {
@@ -99,7 +100,10 @@
           && /^\/a(?:\/|$)/i.test(url.pathname);
         if (url.protocol === 'https:' && !url.username && !url.password && !profilePage) {
           pay.href = url.href;
-          pay.textContent = tr('前往店铺付款', 'Continue to checkout') + ' ↗ ' + url.hostname;
+          afdianItem = url.hostname === 'ifdian.net' && url.pathname.startsWith('/item/');
+          pay.textContent = afdianItem
+            ? tr('去爱发电核对商品', 'Review item on Afdian') + ' ↗'
+            : tr('前往店铺付款', 'Continue to checkout') + ' ↗ ' + url.hostname;
           pay.hidden = false;
         }
       }
@@ -107,6 +111,11 @@
     byId('fulfillment').textContent = isLab || id === 'team'
       ? tr('这是预算参考。试用无自动续费，部署范围和采购条件由双方确认。', 'Budget estimate only. Pilots do not renew automatically. Confirm scope before purchase.')
       : tr('自备模型或订阅。请先核对系统与商业发行版。核款后发送离线授权码，有效期从签发日算起。', 'Bring your own model. Check your commercial build before purchase. License time starts at issuance after payment verification.');
+    if (afdianItem) {
+      byId('fulfillment').textContent = tr(
+        `自备模型。请核对爱发电商品为「${name}」${amount} / ${term}，仅购买 1 份。信息不符请先邮件咨询。商家核款后通过原订单渠道发送激活码，签发日起算。普通赞助不会开通 Pro。`,
+        `Bring your own model. Check that the listing matches ${name} at ${amount} for ${term}. Buy one item only. Email us first if anything differs. After payment verification the seller sends your code through the original order channel. The term starts at issuance. Donations do not activate Pro.`);
+    }
     const profile = byId('creatorProfile');
     profile.hidden = true;
     profile.removeAttribute('href');

@@ -31,11 +31,11 @@
 }
 ```
 
-不使用爱发电可省略此配置。凭据缺失时查单返回 503。按[查单文档](https://guide.afdian.com/creator/developer)，服务器只向固定的平台 HTTPS 地址请求该笔交易。限定单笔、交易成功、售卖商品、指定 SKU、数量 1、实付与目录早鸟人民币价一致。折扣、混合订单、赠码和其他商品需要另行核对。平台不可用时先恢复查单，避免重复操作。配置切换前先处理旧价格的存量订单。
+`early_bird_sku` 使用平台订单 `sku_detail[0].sku_id` 中经确认的型号。不能根据商品链接的路径推断该值。访问链接或返回官网不会触发签发。不使用爱发电可省略此配置。凭据缺失时查单返回 503。按[查单文档](https://guide.afdian.com/creator/developer)，服务器只向固定的平台 HTTPS 地址请求该笔交易。限定单笔、交易成功、售卖商品、指定 SKU、数量 1、实付与目录早鸟人民币价一致。折扣、混合订单、赠码和其他商品需要另行核对。平台不可用时先恢复查单，避免重复操作。配置切换前先处理旧价格的存量订单。
 
 ## 公开网站
 
-发布整个 `site/` 目录，包含脚本和样式。无需站点构建步骤。默认提供邮件草稿和手工复制。人民币早鸟卡另有[爱发电主页](https://ifdian.net/a/rangehow_tofu)入口，普通赞助不发码。主页不能填作商品链接。确认数字商品已上架且试单成功后才启用对应付款入口。商务地址为 [rangehow@foxmail.com](mailto:rangehow@foxmail.com)。价格或邮箱变动时编辑 [价格目录](../contracts/commercial_offers_v1.json)，运行 `make contracts`，重新构建服务和前端，并更新静态站点。
+发布整个 `site/` 目录，包含脚本和样式。无需站点构建步骤。默认提供邮件草稿和手工复制。人民币早鸟年卡指向商家提供的[爱发电商品页](https://ifdian.net/item/95719e2cf9e611f1b31a525400c8052f)。移除该商品链接后回退到[创作者主页](https://ifdian.net/a/rangehow_tofu)。普通赞助不发码。公开发布前在未登录窗口核对店主、商品、单份金额与期限，并走完试单。商务地址为 [rangehow@foxmail.com](mailto:rangehow@foxmail.com)。价格或邮箱变动时编辑 [价格目录](../contracts/commercial_offers_v1.json)，运行 `make contracts`，重新构建服务和前端，并更新静态站点。
 
 在 [checkout.js](../site/checkout.js) 里按已上架商品填写公开的 HTTPS 地址。以下为示意，不可直接用于收款。
 

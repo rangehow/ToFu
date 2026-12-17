@@ -21,9 +21,8 @@ use crate::routes::fernet::{
 use crate::routes::{
     now_seconds, optional_bool, optional_int, optional_list_str, optional_str, parse_json_body,
     percent_decode_segment, random_hex, require_owner_id, require_str, sha256_hex, tenant_id_str,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
-    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -116,7 +115,7 @@ pub(crate) async fn handle(
     if path == "/api/v4/credentials" {
         return match *method {
             Method::GET | Method::HEAD => {
-                handle_list_vault_credentials(routes, method, headers, principal, request_id).await
+                handle_list_vault_credentials(routes, method, principal, request_id).await
             }
             Method::POST => Some(
                 handle_set_vault_credential(routes, method, headers, body, principal, request_id)
@@ -147,12 +146,12 @@ pub(crate) async fn handle(
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;
         }
-        return Some(handle_whoami(method, headers, principal, request_id));
+        return Some(handle_whoami(method, principal, request_id));
     }
     if path == "/api/v4/keys" {
         return match *method {
             Method::GET | Method::HEAD => {
-                Some(handle_list_keys(routes, method, headers, principal, request_id).await)
+                Some(handle_list_keys(routes, method, principal, request_id).await)
             }
             Method::POST => {
                 Some(handle_create_key(routes, method, headers, body, principal, request_id).await)
@@ -162,12 +161,9 @@ pub(crate) async fn handle(
     }
     if let Some(key_id) = match_key_id_path(path) {
         return match *method {
-            Method::GET | Method::HEAD => Some(
-                handle_get_key(
-                    routes, method, path, &key_id, headers, principal, request_id,
-                )
-                .await,
-            ),
+            Method::GET | Method::HEAD => {
+                Some(handle_get_key(routes, method, path, &key_id, principal, request_id).await)
+            }
             Method::PATCH => Some(
                 handle_update_key(
                     routes, method, path, &key_id, headers, body, principal, request_id,
@@ -211,7 +207,6 @@ fn is_managed_vault_name(name: &str) -> bool {
 async fn handle_list_vault_credentials(
     routes: &NativeRoutes,
     method: &Method,
-    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -279,9 +274,9 @@ async fn handle_list_vault_credentials(
             request_id,
         ));
     };
-    Some(v4_conditional_read_response(
+    Some(v4_json_response(
         method,
-        headers,
+        StatusCode::OK,
         &json!({ "credentials": result }),
         request_id,
     ))
@@ -413,14 +408,13 @@ async fn handle_reveal_vault_credential(
 
 fn handle_whoami(
     method: &Method,
-    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let Some(ctx) = principal.filter(|context| context.is_authenticated()) else {
-        return v4_conditional_read_response(
+        return v4_json_response(
             method,
-            headers,
+            StatusCode::OK,
             &json!({"authenticated": false}),
             request_id,
         );
@@ -441,7 +435,7 @@ fn handle_whoami(
         "rate_limit_tpd": ctx.rate_limit_tpd,
         "scopes": scopes,
     });
-    v4_conditional_read_response(method, headers, &data, request_id)
+    v4_json_response(method, StatusCode::OK, &data, request_id)
 }
 
 fn boundary_payload(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
@@ -496,7 +490,6 @@ fn operator_key_payload(
 async fn handle_list_keys(
     routes: &NativeRoutes,
     method: &Method,
-    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -516,7 +509,7 @@ async fn handle_list_keys(
         Ok(_) => Vec::new(),
         Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
     };
-    v4_conditional_read_response(method, headers, &json!({"keys": rows}), request_id)
+    v4_json_response(method, StatusCode::OK, &json!({"keys": rows}), request_id)
 }
 
 fn parse_expires_at(value: Option<&Value>) -> Result<Value, &'static str> {
@@ -717,7 +710,6 @@ async fn handle_get_key(
     method: &Method,
     path: &str,
     key_id: &str,
-    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -729,7 +721,7 @@ async fn handle_get_key(
     payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
     match routes.query("credential.get", payload).await {
         Ok(Value::Null) => v4_not_found(method, "Key not found", path, request_id),
-        Ok(row) => v4_conditional_read_response(method, headers, &json!({"key": row}), request_id),
+        Ok(row) => v4_json_response(method, StatusCode::OK, &json!({"key": row}), request_id),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
@@ -1160,5 +1152,104 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
+    }
+
+    #[tokio::test]
+    async fn sensitive_get_routes_set_no_store_and_omit_etag() {
+        struct KeyStore;
+        impl crate::routes::ApiStoragePort for KeyStore {
+            fn query(
+                &self,
+                op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match op {
+                    "credential.list" => Ok(json!([{"id": "k_1", "name": "demo"}])),
+                    "credential.get" => Ok(json!({"id": "k_1", "name": "demo"})),
+                    _ => Ok(Value::Null),
+                }
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let assert_no_store = |resp: &Response<BoxBody>, label: &str| {
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            let cc = resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok());
+            assert!(
+                cc.is_some_and(|v| v.contains("no-store")),
+                "{label}: expected Cache-Control containing no-store, got {cc:?}"
+            );
+            assert!(
+                resp.headers().get(http::header::ETAG).is_none(),
+                "{label}: expected no ETag header, got {:?}",
+                resp.headers().get(http::header::ETAG)
+            );
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(KeyStore)).with_data_dir(tmp.path());
+        let admin = crate::auth::local_admin_context();
+        let mut cond_headers = HeaderMap::new();
+        cond_headers.insert(
+            http::header::IF_NONE_MATCH,
+            http::HeaderValue::from_static("*"),
+        );
+
+        let cases = [
+            (
+                "/api/v4/credentials",
+                Some(&admin),
+                "GET /api/v4/credentials",
+            ),
+            ("/api/v4/keys", Some(&admin), "GET /api/v4/keys"),
+            ("/api/v4/keys/k_1", Some(&admin), "GET /api/v4/keys/{id}"),
+            (
+                "/api/v4/keys/whoami",
+                Some(&admin),
+                "GET /api/v4/keys/whoami (auth)",
+            ),
+            (
+                "/api/v4/keys/whoami",
+                None,
+                "GET /api/v4/keys/whoami (anon)",
+            ),
+        ];
+        for (path, principal, label) in cases {
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                path,
+                &HeaderMap::new(),
+                b"",
+                principal,
+                "req-cache",
+            )
+            .await
+            .unwrap();
+            assert_no_store(&resp, label);
+
+            let cond_resp = handle(
+                &routes,
+                &Method::GET,
+                path,
+                &cond_headers,
+                b"",
+                principal,
+                "req-cache-cond",
+            )
+            .await
+            .unwrap();
+            assert_no_store(&cond_resp, &format!("{label} with If-None-Match"));
+        }
     }
 }

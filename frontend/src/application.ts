@@ -311,8 +311,29 @@ const mountStudioLaunchpad = (host: HTMLElement | null) => {
     });
   }
 };
+/** Pure DOM/workspace visibility check for `#welcome` so mounting the launchpad
+ *  never forces a synchronous layout read (`getClientRects`) after workspace switches. */
+const isWelcomeVisible = (): boolean => {
+  const welcome = document.getElementById('welcome');
+  if (!welcome || !welcome.isConnected) return false;
+  const workspace = document.body?.dataset.workspace;
+  if (workspace === 'world') {
+    if (document.body.dataset.conversationDock !== 'chat') return false;
+  } else if (workspace && workspace !== 'chat') {
+    return false;
+  } else if (!workspace) {
+    if (document.documentElement?.dataset.landing === 'world') return false;
+    const addressed = workspaceFromPath(workspacePath());
+    if (addressed && addressed !== 'chat') return false;
+  }
+  if (welcome.closest('.paper-preview-open[data-paper-preview-reading="true"]')) return false;
+  for (let el: HTMLElement | null = welcome; el && el !== document.body; el = el.parentElement) {
+    if (el.hidden || el.style.display === 'none') return false;
+  }
+  return true;
+};
 setRuntimeService('mountStudioLaunchpad', mountStudioLaunchpad);
-if (document.getElementById('welcome')?.getClientRects().length) {
+if (isWelcomeVisible()) {
   mountStudioLaunchpad(document.getElementById('welcomeStudioLaunchpadHost'));
 }
 /* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
@@ -944,7 +965,7 @@ export function startApplication(): Promise<void> {
         if (typeof flushRestore === 'function') (flushRestore as () => void)();
         const flushVoice = getRuntimeService('flushDeferredVoice');
         if (typeof flushVoice === 'function') (flushVoice as () => void)();
-        if (document.getElementById('welcome')?.getClientRects().length) {
+        if (isWelcomeVisible()) {
           mountStudioLaunchpad(document.getElementById('welcomeStudioLaunchpadHost'));
         }
         if (!convDockOpen) {

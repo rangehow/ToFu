@@ -654,7 +654,7 @@ VERIFY_TOOL="$PROJECT/scripts/release_build_verify.cjs"
 # not a build of the revision its receipt names. This list is code, and a receipt
 # that declares a different one is refused, so a hand-edited receipt cannot
 # declare the whole checkout "generated" and walk past the gate.
-BUILD_GENERATED_PATHS=(static/vite "static/.vite-build-*")
+BUILD_GENERATED_PATHS=(static/vite "static/.vite-build-*" "static/.vite-restore-*" "static/.vite-old-*")
 
 BUILD_PLAN=""
 BUILD_REUSED=0
@@ -1646,6 +1646,7 @@ async function fetchJson(url) {
   const dirtySource = safeGit([
     "status", "--porcelain", "--untracked-files=no",
     "--", ".", ":(exclude)static/vite", ":(exclude)static/.vite-build-*",
+    ":(exclude)static/.vite-restore-*", ":(exclude)static/.vite-old-*",
   ]);
   const health = await fetchJson(`${serverUrl}/api/health`);
   const sup = await fetchJson(`${supervisorUrl}/status?projectPath=${encodeURIComponent(project)}`);

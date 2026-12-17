@@ -632,7 +632,7 @@ pub(super) async fn handle_sync_snapshot(
         method,
         StatusCode::OK,
         bytes,
-        None,
+        Some("private, no-store"),
         &extra,
     ))
 }
@@ -807,6 +807,12 @@ mod tests {
         )
         .await
         .expect("sync response");
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
         let (status, body) = read_json(resp).await;
         assert_eq!(status, StatusCode::OK, "body={body}");
         assert_eq!(body["settings"]["model"], json!("test-model"));

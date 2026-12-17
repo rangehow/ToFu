@@ -1305,32 +1305,29 @@ pub async fn handle(
                                 .and_then(Result::ok);
                         if let Some(status) = live_status {
                             let clients = status["clients"].as_array().cloned().unwrap_or_default();
-                            if !clients.is_empty() {
-                                let selected = if let Some(ref cid) = requested_client {
-                                    match clients.iter().find(|c| {
-                                        c.get("client_id").and_then(Value::as_str)
-                                            == Some(cid.as_str())
-                                    }) {
-                                        Some(c) => c,
-                                        None => {
-                                            return Some(v4_bad_request(
-                                                method,
-                                                "clientId is not connected for this user",
-                                                path,
-                                                request_id,
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    clients
-                                        .iter()
-                                        .max_by(|left, right| {
-                                            left["lastPoll"].as_f64().unwrap_or(0.0).total_cmp(
-                                                &right["lastPoll"].as_f64().unwrap_or(0.0),
-                                            )
-                                        })
-                                        .expect("clients is non-empty")
+                            let selected = if clients.is_empty() {
+                                None
+                            } else if let Some(ref cid) = requested_client {
+                                let Some(selected) = clients.iter().find(|c| {
+                                    c.get("client_id").and_then(Value::as_str) == Some(cid.as_str())
+                                }) else {
+                                    return Some(v4_bad_request(
+                                        method,
+                                        "clientId is not connected for this user",
+                                        path,
+                                        request_id,
+                                    ));
                                 };
+                                Some(selected)
+                            } else {
+                                clients.iter().max_by(|left, right| {
+                                    left["lastPoll"]
+                                        .as_f64()
+                                        .unwrap_or(0.0)
+                                        .total_cmp(&right["lastPoll"].as_f64().unwrap_or(0.0))
+                                })
+                            };
+                            if let Some(selected) = selected {
                                 let client_id = selected
                                     .get("client_id")
                                     .and_then(Value::as_str)

@@ -202,8 +202,16 @@ resolver applies per-destination proxy and bypass rules.
 The engine reports the signed route, route ID and original URL together so
 the authority can validate each observation. Proxy authentication failures
 count against the route. HTTP/1.1 and HTTP/2 pools include the proxy scheme
-and credentials in their hashed identity. A missing response head cannot
-prove a POST was never dispatched. Once an HTTP/1.1 write starts or HTTP/2
+and credentials in their hashed identity.
+
+An HTTP/1.1 peer can close an idle connection after a complete response.
+Before writing the next POST, the engine checks the pooled TCP or TLS stream
+with a nonblocking read. It reuses the stream only on `WouldBlock`. On EOF,
+other errors or unsolicited bytes, it discards the stream and obtains another
+connection on the same admitted route.
+
+A missing response head cannot prove a POST was never dispatched.
+Once an HTTP/1.1 write starts or HTTP/2
 accepts the request, a write failure or lost response head is terminal.
 The provider reports uncertain delivery and stops automatic replay, including
 on pooled sockets. Failures during connection setup remain eligible for

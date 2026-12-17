@@ -40,7 +40,13 @@ pub(in crate::routes) fn raw_v3_ok(method: &Method, val: &Value) -> Response<Box
         obj.entry("ok".to_owned()).or_insert(Value::Bool(true));
     }
     let bytes = serde_json::to_vec(&owned).unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
-    json_bytes_response(method, StatusCode::OK, bytes, None, &[])
+    json_bytes_response(
+        method,
+        StatusCode::OK,
+        bytes,
+        Some("private, no-store"),
+        &[],
+    )
 }
 
 pub(in crate::routes) fn native_turn_command_error(
@@ -358,4 +364,33 @@ pub(super) fn sniff_image_mime(head: &[u8]) -> Option<&'static str> {
         return Some("image/webp");
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn raw_v3_ok_sets_private_no_store_cache_control() {
+        for method in [Method::GET, Method::POST, Method::HEAD] {
+            let resp = raw_v3_ok(&method, &json!({"state": "ready"}));
+            assert_eq!(resp.status(), StatusCode::OK, "method={method}");
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "method={method}"
+            );
+            assert!(resp.headers().get(ETAG).is_none(), "method={method}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            if method == Method::HEAD {
+                assert!(bytes.is_empty());
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body, json!({"ok": true, "state": "ready"}));
+            }
+        }
+    }
 }

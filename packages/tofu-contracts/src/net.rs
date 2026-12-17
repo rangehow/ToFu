@@ -61,8 +61,9 @@ fn ipv6_is_public(v6: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000) // benchmarking 2001:2::/48
         || (s[0] == 0x2001 && (0x0010..=0x001f).contains(&s[1])) // ORCHID 2001:10::/28
         || (s[0] == 0x2001 && (0x0020..=0x002f).contains(&s[1])) // ORCHIDv2 2001:20::/28
-        || (s[0] == 0x2001 && s[1] == 0x0db8)
-    // documentation 2001:db8::/32
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000)
+    // documentation 3fff::/20 (RFC 9637)
     {
         return false;
     }
@@ -151,6 +152,11 @@ mod tests {
             "2001:20::1",                              // ORCHIDv2
             "2001:2f:ffff::1",                         // ORCHIDv2 upper
             "2001:db8::1",                             // documentation
+            // RFC 9637 documentation prefix 3fff::/20
+            "3fff::",
+            "3fff::1",
+            "3fff:0fff:ffff::1",
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
             // 6to4 wrapping non-public IPv4
             "2002:7f00:0001::1",
             "2002:0a00:0001::1",
@@ -183,6 +189,8 @@ mod tests {
             "2002:0101:0101::1",
             "2606:4700:4700::1111",
             "3000::1",
+            "3ffe:ffff::1",
+            "3fff:1000::1",
             "64:ff9b::1.1.1.1",
         ] {
             let ip: IpAddr = allowed.parse().unwrap();

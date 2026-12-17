@@ -235,7 +235,8 @@ block an update or get discarded wholesale.
 
 `tofu_core_utils::runtime_layout` owns the boundary: runtime state
 (`.tofu*`, `data/`, `logs/`, `uploads/`, `outputs/`, caches), generated output
-(`static/vite/`, `.vite-build-*` staging), and tracked source. The same
+(`static/vite/`, `static/.vite-build-*`, `static/.vite-restore-*`, and
+`static/.vite-old-*` staging/swap directories), and tracked source. The same
 classification drives the dirty check, the apply overlap restore, and overlay
 skips. A clean source tree is still required: generated output is tolerated
 because it is reproducible, never because it is disposable user data.

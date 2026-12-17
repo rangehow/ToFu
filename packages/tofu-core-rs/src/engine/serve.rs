@@ -1762,19 +1762,30 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         Duration::ZERO
     };
     let unwind_wait = Duration::from_millis(WORKER_LEASE_MS);
-    let drain = crate::engine::restart_drain::drain_for_stop_with_grace(
+    let stop_reason = stop.reason();
+    let subsystems_cancelled = std::cell::Cell::new(false);
+    let cancel_runtime_subsystems = || {
+        if !subsystems_cancelled.replace(true) {
+            shutdown_cancel.cancel(stop_reason);
+            handler.swarms.cancel_all(stop_reason);
+            channel_stop.cancel(stop_reason);
+            ctx.browser.close();
+        }
+    };
+    let drain = crate::engine::restart_drain::drain_for_stop_with_grace_and_hook(
         &registry,
         stop,
         restart,
         cooperative_wait,
         unwind_wait,
+        cancel_runtime_subsystems,
     );
     // The drain itself ended on the observable state: every attempt is either
     // settled (it unwound) or named in `resumableAtBoundary` for the successor. What
     // is left live is what it named as settled by this stop, so nothing here needs a
     // second decision — no timeout decided anything, and no attempt is unnamed.
     eprintln!(
-        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} resumableAtBoundary={:?} forceSettled={} forceSettledAttempts={:?} stillRunning={} waitedMs={}",
+        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} resumableAtBoundary={:?} forceSettled={} forceSettledAttempts={:?} stillRunning={} stillRunningAttempts={:?} cooperativeMs={} unwindMs={} waitedMs={}",
         drain.stop.noun(),
         drain.settlement(),
         drain.verdict(),
@@ -1786,18 +1797,27 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.force_settled,
         drain.force_settled_attempts,
         drain.still_running,
+        drain.still_running_attempts,
+        drain.cooperative_ms,
+        drain.unwind_ms,
         drain.waited_ms
     );
-    // Swarms, channels, browser, and specialized jobs are cancelled after the
-    // drain finishes so attempts yielding at resumable boundaries do not lose
-    // live dependencies mid-drain, and unobserved exits still fire shutdown.
-    shutdown_cancel.cancel(drain.reason.as_str());
-    handler.swarms.cancel_all(drain.reason.as_str());
-    channel_stop.cancel(drain.reason.as_str());
-    ctx.browser.close();
+    // Swarms, channels, browser, and specialized jobs are cancelled during
+    // escalation (so unmarked attempts blocked on them can unwind within
+    // `unwind_wait`), and ensured cancelled here once the drain finishes when
+    // every attempt settled cooperatively or the process was idle.
+    cancel_runtime_subsystems();
     sweeper.stop_and_join();
-    for handle in worker_threads {
-        let _ = handle.join();
+    let worker_join = join_worker_threads_for_shutdown(worker_threads, drain.still_running);
+    if worker_join.detached > 0 {
+        eprintln!(
+            "tofu-engine serve: detached {} wedged worker thread(s) after drain (joined={} stillRunning={} stillRunningAttempts={:?} threads={:?})",
+            worker_join.detached,
+            worker_join.joined,
+            drain.still_running,
+            drain.still_running_attempts,
+            worker_join.detached_threads
+        );
     }
     if let Some(pool) = ctx.compaction_pool.get() {
         pool.shutdown();
@@ -1877,6 +1897,46 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     authority.client.close();
     Ok(())
+}
+
+struct WorkerJoinSummary {
+    joined: usize,
+    detached: usize,
+    detached_threads: Vec<String>,
+}
+
+/// Join engine worker threads during shutdown.
+///
+/// When `still_running == 0`, every worker handle is joined so teardown waits
+/// for exiting workers to complete. When `still_running > 0` after
+/// `unwind_wait` has already expired, only finished handles are joined and
+/// remaining wedged handles are detached so shutdown completes before
+/// `SUPERVISOR_STOP_CONTRACT`.
+fn join_worker_threads_for_shutdown(
+    worker_threads: Vec<JoinHandle<()>>,
+    still_running: usize,
+) -> WorkerJoinSummary {
+    let mut joined = 0usize;
+    let mut detached_threads = Vec::new();
+    for handle in worker_threads {
+        if still_running == 0 || handle.is_finished() {
+            let _ = handle.join();
+            joined += 1;
+        } else {
+            let current = handle.thread();
+            let detail = match current.name() {
+                Some(name) if !name.is_empty() => format!("{name}({:?})", current.id()),
+                _ => format!("{:?}", current.id()),
+            };
+            detached_threads.push(detail);
+            drop(handle);
+        }
+    }
+    WorkerJoinSummary {
+        joined,
+        detached: detached_threads.len(),
+        detached_threads,
+    }
 }
 
 struct SweepSignal {
@@ -3033,5 +3093,75 @@ mod restart_guard_tests {
         assert!(should_confirm_stopped_state(false, false, true, true));
         assert!(!should_confirm_stopped_state(false, true, true, false));
         assert!(!should_confirm_stopped_state(false, false, true, false));
+    }
+
+    #[test]
+    fn join_worker_threads_for_shutdown_detaches_wedged_when_still_running() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        // 1. `still_running > 0`: join finished threads and detach wedged ones immediately.
+        let finished_ran = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::clone(&finished_ran);
+        let finished = thread::spawn(move || {
+            finished_flag.store(true, Ordering::SeqCst);
+        });
+        let wait_finished = Instant::now() + Duration::from_secs(2);
+        while !finished.is_finished() {
+            assert!(
+                Instant::now() < wait_finished,
+                "finished worker did not exit"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let wedged = thread::Builder::new()
+            .name("wedged-worker".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+            })
+            .unwrap();
+
+        let started = Instant::now();
+        let summary = join_worker_threads_for_shutdown(vec![finished, wedged], 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown must not block on wedged worker when still_running > 0"
+        );
+        assert_eq!(summary.joined, 1);
+        assert_eq!(summary.detached, 1);
+        assert_eq!(summary.detached_threads.len(), 1);
+        assert!(
+            summary.detached_threads[0].contains("wedged-worker"),
+            "{:?}",
+            summary.detached_threads
+        );
+        assert!(finished_ran.load(Ordering::SeqCst));
+
+        // Release the detached thread so the test leaves no thread behind.
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // 2. `still_running == 0`: join still-running worker to completion.
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_flag = Arc::clone(&completed);
+        let (go_tx, go_rx) = mpsc::channel();
+        let active = thread::spawn(move || {
+            let _ = go_rx.recv();
+            completed_flag.store(true, Ordering::SeqCst);
+        });
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _ = go_tx.send(());
+        });
+        let clean = join_worker_threads_for_shutdown(vec![active], 0);
+        releaser.join().unwrap();
+        assert_eq!(clean.joined, 1);
+        assert_eq!(clean.detached, 0);
+        assert!(clean.detached_threads.is_empty());
+        assert!(completed.load(Ordering::SeqCst));
     }
 }

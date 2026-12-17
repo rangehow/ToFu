@@ -825,28 +825,35 @@ async fn run_startup_hydration(weak: Weak<NativeRoutes>, mut shutdown_rx: watch:
 /// `push::client::resolve_event_queue_capacity` (the existing `retention`
 /// transport queue bound; no new tuning constants or env vars).
 pub fn attach_webhook_dispatcher_for_routes(hub: &Arc<PushHub>, routes: &Arc<NativeRoutes>) {
+    // The host starts serving while the initial subscription read runs.
+    drop(start_webhook_dispatcher(hub, routes));
+}
+
+fn start_webhook_dispatcher(
+    hub: &Arc<PushHub>,
+    routes: &Arc<NativeRoutes>,
+) -> tokio::task::JoinHandle<()> {
     let capacity = crate::push::client::resolve_event_queue_capacity(
         std::env::var("TOFU_PUSH_EVENT_QUEUE_CAPACITY")
             .ok()
             .as_deref(),
     );
-    attach_webhook_dispatcher_with_capacity(hub, routes, capacity);
+    attach_webhook_dispatcher_with_capacity(hub, routes, capacity)
 }
 
-pub(crate) fn attach_webhook_dispatcher_with_capacity(
+fn attach_webhook_dispatcher_with_capacity(
     hub: &Arc<PushHub>,
     routes: &Arc<NativeRoutes>,
     capacity: usize,
-) {
+) -> tokio::task::JoinHandle<()> {
     let (tx, mut rx) = mpsc::channel::<PushEventEnvelope>(capacity.max(1));
     routes.webhook_cache().bind_observer(hub, tx);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let weak_hydrate = Arc::downgrade(routes);
-    let hydrate_shutdown = shutdown_rx.clone();
-    crate::spawn_task(async move {
-        run_startup_hydration(weak_hydrate, hydrate_shutdown).await;
-    });
+    let startup = crate::spawn_task(run_startup_hydration(
+        Arc::downgrade(routes),
+        shutdown_rx.clone(),
+    ));
 
     let weak = Arc::downgrade(routes);
     crate::spawn_task(async move {
@@ -876,6 +883,7 @@ pub(crate) fn attach_webhook_dispatcher_with_capacity(
         }
         let _ = shutdown_tx.send(true);
     });
+    startup
 }
 
 #[cfg(test)]
@@ -1329,11 +1337,11 @@ mod tests {
         let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.path())
             .with_test_webhook_loopback();
-        attach_webhook_dispatcher_for_routes(&hub, &routes);
+        let startup = start_webhook_dispatcher(&hub, &routes);
 
         // Immediately and after hydration with 0 subscriptions, observer stays disabled.
         assert!(!hub.has_observers());
-        hydrate_webhook_subscriptions_once(&routes).await.unwrap();
+        startup.await.unwrap();
         assert!(!hub.has_observers());
         let built = AtomicUsize::new(0);
         hub.deliver_lazy("task", "t-0", "1", None, || {
@@ -1505,9 +1513,9 @@ mod tests {
         let hub = Arc::new(PushHub::new());
         let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.path());
-        attach_webhook_dispatcher_for_routes(&hub, &routes);
-        hydrate_webhook_subscriptions_once(&routes).await.unwrap();
+        start_webhook_dispatcher(&hub, &routes).await.unwrap();
         assert!(!hub.has_observers());
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
 
         // Seed active sub on a fresh hub/routes and confirm hydration flips it true.
         store.records.lock().unwrap().insert(
@@ -1526,9 +1534,9 @@ mod tests {
         let hub2 = Arc::new(PushHub::new());
         let routes2 = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.path());
-        attach_webhook_dispatcher_for_routes(&hub2, &routes2);
-        hydrate_webhook_subscriptions_once(&routes2).await.unwrap();
+        start_webhook_dispatcher(&hub2, &routes2).await.unwrap();
         assert!(hub2.has_observers());
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
 
         // Dropping routes immediately unregisters the observer from the hub.
         drop(routes2);
@@ -1542,7 +1550,9 @@ mod tests {
         let hub = Arc::new(PushHub::new());
         let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.path());
-        attach_webhook_dispatcher_with_capacity(&hub, &routes, 2);
+        attach_webhook_dispatcher_with_capacity(&hub, &routes, 2)
+            .await
+            .unwrap();
         routes.webhook_cache().invalidate_owner(1);
         assert!(hub.has_observers());
 
@@ -1627,8 +1637,7 @@ mod tests {
         let routes = NativeRoutes::with_store(store as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.path())
             .with_test_webhook_loopback();
-        attach_webhook_dispatcher_for_routes(&hub, &routes);
-        hydrate_webhook_subscriptions_once(&routes).await.unwrap();
+        start_webhook_dispatcher(&hub, &routes).await.unwrap();
         // Force owner 1 to perform a cold (blocked) lookup while owner 2 stays cached.
         routes.webhook_cache().invalidate_owner(1);
 

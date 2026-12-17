@@ -156,18 +156,44 @@ struct ManagedChild {
 }
 
 impl ManagedChild {
-    async fn stop(mut self) {
+    async fn stop(self) {
+        let _ = self
+            .stop_until(tokio::time::Instant::now() + Duration::from_secs(3))
+            .await;
+    }
+
+    fn start_kill_and_abort_readers(&mut self) {
         let current_id = tokio::task::try_id();
-        for task in self.reader_tasks {
+        for task in self.reader_tasks.drain(..) {
             if current_id.is_none() || Some(task.id()) != current_id {
                 task.abort();
             }
         }
         let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+    }
+
+    async fn stop_until(mut self, deadline: tokio::time::Instant) -> bool {
+        self.start_kill_and_abort_readers();
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(3));
+        let reaped = if remaining.is_zero() {
+            matches!(self.child.try_wait(), Ok(Some(_)))
+        } else {
+            tokio::time::timeout(remaining, self.child.wait())
+                .await
+                .is_ok()
+        };
+        let mut files_cleaned = true;
         for file in self.temp_files {
-            let _ = tokio::fs::remove_file(file).await;
+            if tokio::time::timeout_at(deadline, tokio::fs::remove_file(file))
+                .await
+                .is_err()
+            {
+                files_cleaned = false;
+            }
         }
+        reaped && files_cleaned
     }
 }
 
@@ -668,46 +694,136 @@ impl RemoteAccessSupervisor {
         }
     }
 
-    pub async fn stop(&self) -> TunnelRuntimeSnapshot {
+    fn reset_inner_to_stopped(
+        guard: &mut SupervisorInner,
+        protected_hosts: &ProtectedHosts,
+    ) -> (Option<ManagedChild>, Option<ManagedChild>, Option<PathBuf>) {
+        guard.generation = guard.generation.saturating_add(1);
+        guard.snapshot.state = TunnelState::Stopped;
+        guard.snapshot.public_url = None;
+        guard.snapshot.public_host = None;
+        guard.snapshot.started_at_ms = None;
+        guard.snapshot.auth_url = None;
+        guard.snapshot.auth_qr = None;
+        guard.snapshot.last_error = None;
+        guard.snapshot.last_error_code = None;
+        guard.snapshot.serve_enable_url = None;
+        guard.snapshot.egress_mode = None;
+        guard.tailscale_serve_configured = false;
+        protected_hosts.replace_single(None);
+        (
+            guard.managed.take(),
+            guard.tailscale_daemon.take(),
+            guard.tailscale_socket.take(),
+        )
+    }
+
+    /// Supersede any in-flight start immediately without blocking on
+    /// `lifecycle_lock` so callers can wake startup waits when shutdown begins.
+    pub fn begin_stop(&self) {
         self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
         self.url_ready.notify_waiters();
+    }
+
+    pub async fn stop(&self) -> TunnelRuntimeSnapshot {
+        self.begin_stop();
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.stop_locked().await
     }
 
+    /// Supersede any in-flight start and stop managed children within
+    /// `deadline`. Returns `Some(snapshot)` when `lifecycle_lock` was acquired
+    /// and cleanup finished within `deadline`, or `None` if `deadline` elapsed
+    /// (after bumping `lifecycle_epoch`, notifying startup waits, and
+    /// best-effort terminating any registered child without blocking on
+    /// `lifecycle_lock`).
+    pub async fn stop_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Option<TunnelRuntimeSnapshot> {
+        self.begin_stop();
+        let Ok(_lifecycle) = tokio::time::timeout_at(deadline, self.lifecycle_lock.lock()).await
+        else {
+            // `inner` is never held across `.await`, so try a non-blocking take
+            // to signal registered children immediately without blocking past
+            // `deadline`; the superseded `lifecycle_lock` holder will unwind on
+            // the bumped `lifecycle_epoch`.
+            if let Ok(mut guard) = self.inner.try_lock() {
+                let (old_child, old_daemon, _) =
+                    Self::reset_inner_to_stopped(&mut guard, &self.protected_hosts);
+                drop(guard);
+                self.url_ready.notify_waiters();
+                if let Some(mut child) = old_child {
+                    child.start_kill_and_abort_readers();
+                }
+                if let Some(mut daemon) = old_daemon {
+                    daemon.start_kill_and_abort_readers();
+                }
+            }
+            return None;
+        };
+        let (snapshot, completed) = self.stop_locked_until(Some(deadline)).await;
+        completed.then_some(snapshot)
+    }
+
     async fn stop_locked(&self) -> TunnelRuntimeSnapshot {
+        self.stop_locked_until(None).await.0
+    }
+
+    async fn stop_locked_until(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> (TunnelRuntimeSnapshot, bool) {
         let (old_child, old_daemon, old_sock) = {
-            let mut guard = self.inner.lock().await;
-            guard.generation = guard.generation.saturating_add(1);
-            guard.snapshot.state = TunnelState::Stopped;
-            guard.snapshot.public_url = None;
-            guard.snapshot.public_host = None;
-            guard.snapshot.started_at_ms = None;
-            guard.snapshot.auth_url = None;
-            guard.snapshot.auth_qr = None;
-            guard.snapshot.last_error = None;
-            guard.snapshot.last_error_code = None;
-            guard.snapshot.serve_enable_url = None;
-            guard.snapshot.egress_mode = None;
-            guard.tailscale_serve_configured = false;
-            self.protected_hosts.replace_single(None);
-            (
-                guard.managed.take(),
-                guard.tailscale_daemon.take(),
-                guard.tailscale_socket.take(),
-            )
+            let mut guard = match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, self.inner.lock()).await {
+                    Ok(guard) => guard,
+                    Err(_) => return (TunnelRuntimeSnapshot::default(), false),
+                },
+                None => self.inner.lock().await,
+            };
+            Self::reset_inner_to_stopped(&mut guard, &self.protected_hosts)
         };
         self.url_ready.notify_waiters();
-        if let Some(child) = old_child {
-            child.stop().await;
-        }
-        if let Some(daemon) = old_daemon {
-            daemon.stop().await;
-        }
-        if let Some(sock) = old_sock {
-            let _ = tokio::fs::remove_file(sock).await;
-        }
-        self.inner.lock().await.snapshot_with_logs()
+        let stop_child = async {
+            match (old_child, deadline) {
+                (Some(child), Some(dl)) => child.stop_until(dl).await,
+                (Some(child), None) => {
+                    child.stop().await;
+                    true
+                }
+                (None, _) => true,
+            }
+        };
+        let stop_daemon = async {
+            match (old_daemon, deadline) {
+                (Some(daemon), Some(dl)) => daemon.stop_until(dl).await,
+                (Some(daemon), None) => {
+                    daemon.stop().await;
+                    true
+                }
+                (None, _) => true,
+            }
+        };
+        let (child_ok, daemon_ok) = tokio::join!(stop_child, stop_daemon);
+        let sock_ok = match (old_sock, deadline) {
+            (Some(sock), Some(dl)) => tokio::time::timeout_at(dl, tokio::fs::remove_file(sock))
+                .await
+                .is_ok(),
+            (Some(sock), None) => {
+                let _ = tokio::fs::remove_file(sock).await;
+                true
+            }
+            (None, _) => true,
+        };
+        let snapshot = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, self.inner.lock()).await {
+                Ok(guard) => guard.snapshot_with_logs(),
+                Err(_) => return (TunnelRuntimeSnapshot::default(), false),
+            },
+            None => self.inner.lock().await.snapshot_with_logs(),
+        };
+        (snapshot, child_ok && daemon_ok && sock_ok)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1047,6 +1163,9 @@ impl RemoteAccessSupervisor {
 
         // Stop any existing managed process first.
         let _ = self.stop_locked().await;
+        if self.lifecycle_superseded(my_epoch) {
+            return Ok(self.snapshot_for_data_dir(None).await);
+        }
 
         let local_port = self.local_port();
         let data_dir = routes.data_dir();
@@ -1125,13 +1244,15 @@ impl RemoteAccessSupervisor {
                             };
                             guard.generation
                         };
-                        let _ = self
-                            .reconcile_tailscale_probe(
+                        let cancelled = tokio::select! {
+                            biased;
+                            _ = self.wait_cancelled(my_epoch) => true,
+                            _ = self.reconcile_tailscale_probe(
                                 generation, &data_dir, None, false, local_port, custom_url, &probe,
                                 true,
-                            )
-                            .await;
-                        if self.lifecycle_superseded(my_epoch) {
+                            ) => false,
+                        };
+                        if cancelled || self.lifecycle_superseded(my_epoch) {
                             return Ok(self.stop_locked().await);
                         }
                         return Ok(self.inner.lock().await.snapshot_with_logs());
@@ -1264,13 +1385,23 @@ impl RemoteAccessSupervisor {
                     }));
                 }
 
-                {
+                let daemon_managed = ManagedChild {
+                    child: daemon_child,
+                    temp_files: Vec::new(),
+                    reader_tasks: daemon_readers,
+                };
+                let orphan_daemon = {
                     let mut guard = self.inner.lock().await;
-                    guard.tailscale_daemon = Some(ManagedChild {
-                        child: daemon_child,
-                        temp_files: Vec::new(),
-                        reader_tasks: daemon_readers,
-                    });
+                    if guard.generation == generation && !self.lifecycle_superseded(my_epoch) {
+                        guard.tailscale_daemon = Some(daemon_managed);
+                        None
+                    } else {
+                        Some(daemon_managed)
+                    }
+                };
+                if let Some(daemon) = orphan_daemon {
+                    daemon.stop().await;
+                    return Ok(self.stop_locked().await);
                 }
 
                 // Wait for the managed userspace socket to answer `tailscale status --json`.
@@ -1316,8 +1447,10 @@ impl RemoteAccessSupervisor {
                             .as_deref()
                             .and_then(|u| normalize_public_url(u).ok());
                         if custom_url.is_some() || p.suggested_url.is_some() {
-                            let _ = self
-                                .reconcile_tailscale_probe(
+                            let cancelled = tokio::select! {
+                                biased;
+                                _ = self.wait_cancelled(my_epoch) => true,
+                                _ = self.reconcile_tailscale_probe(
                                     generation,
                                     &data_dir,
                                     Some(&sock_path),
@@ -1326,9 +1459,9 @@ impl RemoteAccessSupervisor {
                                     custom_url,
                                     p,
                                     true,
-                                )
-                                .await;
-                            if self.lifecycle_superseded(my_epoch) {
+                                ) => false,
+                            };
+                            if cancelled || self.lifecycle_superseded(my_epoch) {
                                 return Ok(self.stop_locked().await);
                             }
                             return Ok(self.inner.lock().await.snapshot_with_logs());
@@ -1413,13 +1546,23 @@ impl RemoteAccessSupervisor {
                     }));
                 }
 
-                {
+                let up_managed = ManagedChild {
+                    child: up_child,
+                    temp_files: Vec::new(),
+                    reader_tasks: up_readers,
+                };
+                let orphan_up = {
                     let mut guard = self.inner.lock().await;
-                    guard.managed = Some(ManagedChild {
-                        child: up_child,
-                        temp_files: Vec::new(),
-                        reader_tasks: up_readers,
-                    });
+                    if guard.generation == generation && !self.lifecycle_superseded(my_epoch) {
+                        guard.managed = Some(up_managed);
+                        None
+                    } else {
+                        Some(up_managed)
+                    }
+                };
+                if let Some(managed) = orphan_up {
+                    managed.stop().await;
+                    return Ok(self.stop_locked().await);
                 }
 
                 // Wait briefly for the interactive Tailscale auth QR URL (or instant login).
@@ -1432,7 +1575,13 @@ impl RemoteAccessSupervisor {
                     if self.lifecycle_superseded(my_epoch) {
                         return Ok(self.stop_locked().await);
                     }
-                    let snap = self.snapshot_for_data_dir(Some(&data_dir)).await;
+                    let snap = tokio::select! {
+                        biased;
+                        _ = self.wait_cancelled(my_epoch) => {
+                            return Ok(self.stop_locked().await);
+                        }
+                        snap = self.snapshot_for_data_dir(Some(&data_dir)) => snap,
+                    };
                     if self.lifecycle_superseded(my_epoch) {
                         return Ok(self.stop_locked().await);
                     }
@@ -1521,6 +1670,11 @@ impl RemoteAccessSupervisor {
                             )
                         })?;
 
+                if self.lifecycle_superseded(my_epoch) {
+                    let _ = tokio::fs::remove_file(&token_file).await;
+                    return Ok(self.stop_locked().await);
+                }
+
                 let mut cmd = Command::new(&bin);
                 cmd.args([
                     "tunnel",
@@ -1604,13 +1758,23 @@ impl RemoteAccessSupervisor {
                         }
                     }));
                 }
-                {
+                let managed = ManagedChild {
+                    child,
+                    temp_files: vec![token_file],
+                    reader_tasks,
+                };
+                let orphan = {
                     let mut guard = self.inner.lock().await;
-                    guard.managed = Some(ManagedChild {
-                        child,
-                        temp_files: vec![token_file],
-                        reader_tasks,
-                    });
+                    if guard.generation == generation && !self.lifecycle_superseded(my_epoch) {
+                        guard.managed = Some(managed);
+                        None
+                    } else {
+                        Some(managed)
+                    }
+                };
+                if let Some(managed) = orphan {
+                    managed.stop().await;
+                    return Ok(self.stop_locked().await);
                 }
                 if self
                     .wait_for_ready_or_cancel(my_epoch, Duration::from_millis(600))
@@ -1695,6 +1859,11 @@ impl RemoteAccessSupervisor {
                         )
                     })?;
 
+                if self.lifecycle_superseded(my_epoch) {
+                    let _ = tokio::fs::remove_file(&cfg_file).await;
+                    return Ok(self.stop_locked().await);
+                }
+
                 let mut cmd = Command::new(&bin);
                 cmd.args(["-c"])
                     .arg(&cfg_file)
@@ -1764,13 +1933,23 @@ impl RemoteAccessSupervisor {
                         }
                     }));
                 }
-                {
+                let managed = ManagedChild {
+                    child,
+                    temp_files: vec![cfg_file],
+                    reader_tasks,
+                };
+                let orphan = {
                     let mut guard = self.inner.lock().await;
-                    guard.managed = Some(ManagedChild {
-                        child,
-                        temp_files: vec![cfg_file],
-                        reader_tasks,
-                    });
+                    if guard.generation == generation && !self.lifecycle_superseded(my_epoch) {
+                        guard.managed = Some(managed);
+                        None
+                    } else {
+                        Some(managed)
+                    }
+                };
+                if let Some(managed) = orphan {
+                    managed.stop().await;
+                    return Ok(self.stop_locked().await);
                 }
                 if self
                     .wait_for_ready_or_cancel(my_epoch, Duration::from_millis(600))
@@ -4244,5 +4423,67 @@ mod tests {
         .await
         .is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn stop_until_does_not_hang_when_lifecycle_lock_is_held() {
+        let sup = Arc::new(RemoteAccessSupervisor::new(0, ProtectedHosts::default()));
+        let epoch_before = sup.lifecycle_epoch.load(Ordering::SeqCst);
+        let cancel_waiter = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.wait_cancelled(epoch_before).await })
+        };
+        tokio::task::yield_now().await;
+
+        let _held = sup.lifecycle_lock.lock().await;
+        #[cfg(unix)]
+        let child_pid = {
+            let child = Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleep");
+            let pid = child.id().expect("child pid");
+            let mut guard = sup.inner.lock().await;
+            guard.snapshot.state = TunnelState::Starting;
+            guard.managed = Some(ManagedChild {
+                child,
+                temp_files: Vec::new(),
+                reader_tasks: Vec::new(),
+            });
+            pid
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+        let outcome = tokio::time::timeout(Duration::from_millis(250), sup.stop_until(deadline))
+            .await
+            .expect("stop_until hung while lifecycle_lock was held");
+        assert!(
+            outcome.is_none(),
+            "expected None when lifecycle_lock stayed held past deadline"
+        );
+        assert!(sup.lifecycle_epoch.load(Ordering::SeqCst) > epoch_before);
+        {
+            let guard = sup.inner.lock().await;
+            assert_eq!(guard.snapshot.state, TunnelState::Stopped);
+            assert!(guard.managed.is_none());
+        }
+        #[cfg(unix)]
+        {
+            let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while pid_is_alive(child_pid) && tokio::time::Instant::now() < reap_deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !pid_is_alive(child_pid),
+                "child pid {child_pid} stayed alive"
+            );
+        }
+        tokio::time::timeout(Duration::from_millis(100), cancel_waiter)
+            .await
+            .expect("wait_cancelled must wake immediately on stop_until")
+            .expect("waiter joined");
     }
 }

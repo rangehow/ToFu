@@ -1301,20 +1301,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             })?;
             let (bibtex, key) = entry;
 
-            let addition = append_plan["addition"].as_str().unwrap_or("");
-            if !addition.is_empty() {
-                if let Some(parent) = bib_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| paper_err(format!("failed creating bib dir: {e}")))?;
-                }
-                let mut updated_bib = existing_bib;
-                updated_bib.push_str(addition);
-                std::fs::write(&bib_path, updated_bib).map_err(|e| {
-                    paper_err(format!("failed writing {}: {e}", bib_path.display()))
-                })?;
-            }
-
-            let mut inserted = false;
+            // Resolve and validate both plans before either file can change.
+            let mut tex_edit = None;
             let mut already_cited = false;
             let mut tex_path_out: Option<String> = None;
 
@@ -1336,6 +1324,12 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         "paper_cite_insert anchor insertion requires 'tex_file' or a discoverable main .tex file",
                     ));
                 };
+                if tex_path == bib_path {
+                    return Err(paper_err_typed(
+                        "source_path",
+                        "The bibliography and TeX source must have distinct paths.",
+                    ));
+                }
                 let tex_raw = read_regular_string_bounded(
                     &tex_path,
                     tofu_paper::bib_citations::MAX_BIB_BYTES,
@@ -1363,15 +1357,32 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
                 })?;
                 already_cited = insert_plan["already_cited"].as_bool().unwrap_or(false);
+                tex_path_out = Some(tex_path.to_string_lossy().into_owned());
                 if !already_cited {
                     let replacement = insert_plan["replace"].as_str().unwrap_or("");
-                    let updated_tex = tex_raw.replacen(anchor, replacement, 1);
-                    std::fs::write(&tex_path, updated_tex).map_err(|e| {
-                        paper_err(format!("failed writing {}: {e}", tex_path.display()))
-                    })?;
-                    inserted = true;
+                    tex_edit = Some((tex_path, tex_raw.replacen(anchor, replacement, 1)));
                 }
-                tex_path_out = Some(tex_path.to_string_lossy().into_owned());
+            }
+
+            // Publish the definition first so a failed bibliography write cannot
+            // leave a new reference to an undefined key.
+            let addition = append_plan["addition"].as_str().unwrap_or("");
+            if !addition.is_empty() {
+                if let Some(parent) = bib_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| paper_err(format!("failed creating bib dir: {e}")))?;
+                }
+                let mut updated_bib = existing_bib;
+                updated_bib.push_str(addition);
+                std::fs::write(&bib_path, updated_bib).map_err(|e| {
+                    paper_err(format!("failed writing {}: {e}", bib_path.display()))
+                })?;
+            }
+            let inserted = tex_edit.is_some();
+            if let Some((tex_path, updated_tex)) = tex_edit {
+                std::fs::write(&tex_path, updated_tex).map_err(|e| {
+                    paper_err(format!("failed writing {}: {e}", tex_path.display()))
+                })?;
             }
 
             Ok(json!({
@@ -2113,6 +2124,45 @@ mod tests {
             remaining -= n;
         }
         enc.finish().expect("finish repeated gzip member");
+    }
+
+    #[test]
+    fn rejected_citation_anchor_leaves_bibliography_and_manuscript_untouched() {
+        let ws = tempfile::tempdir().unwrap();
+        let tex = "% Draft text\nVisible text\n";
+        let bib = "@article{old, title={Prior work}}\n";
+        std::fs::write(ws.path().join("main.tex"), tex).unwrap();
+        std::fs::write(ws.path().join("refs.bib"), bib).unwrap();
+        for (anchor, bibliography, expected) in [
+            ("Draft text", "refs.bib", "anchor_not_found"),
+            ("Missing text", "refs.bib", "anchor_not_found"),
+            ("Visible text", "main.tex", "source_path"),
+        ] {
+            let error = dispatch_paper(
+                "paper_cite_insert",
+                &json!({
+                    "workspace": ws.path(),
+                    "path": "main.tex",
+                    "cite_file": bibliography,
+                    "bibtex": "@article{new, title={New work}}",
+                    "anchor": anchor
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, DomainCliError::Remote { ref error_type, .. }
+                if error_type == expected),
+                "{error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("refs.bib")).unwrap(),
+                bib
+            );
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("main.tex")).unwrap(),
+                tex
+            );
+        }
     }
 
     fn run_layout(ws: &Path) -> Value {

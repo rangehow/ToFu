@@ -22,9 +22,9 @@ resolved against public scholarly indexes — the manubot model:
    negotiation for DataCite DOIs such as arXiv), synthesizes a minimal entry
    from the OpenAlex record when no BibTeX source answers, appends the entry
    to the project .bib (deduplicated by key AND DOI), and inserts `\cite{key}`
-   at a unique text anchor. Both mutations go through
-   `packages/tofu-project/`, so they are journaled and undoable like
-   every other agent edit.
+   at a unique text anchor. The engine validates both edits before writing
+   either file. It writes the bibliography first so a failed bibliography
+   write cannot leave a new citation without its definition.
 3. `paper_citation_audit` pages through parsed .bib entries against OpenAlex (DOI
    preferred, else title search with a 0.85 similarity floor), comparing title
    similarity, year (±1) and first-author surname, and flags
@@ -195,8 +195,9 @@ deadlines use a call-local ContextVar that is restored on every exit.
   limits produce typed errors. The TeX planner refuses missing or
   ambiguous anchors and returns
   `anchor_not_found` if the insertion point falls inside a comment.
-  The tool may already have appended the bibliography entry when TeX
-  planning fails. Retry with a unique anchor in the manuscript text.
+  The two paths must be distinct. A refused plan leaves both files
+  unchanged. The writes are separate, so a TeX I/O failure can still
+  leave an appended entry. A retry deduplicates the definition.
 
 ## Enterprise seam
 

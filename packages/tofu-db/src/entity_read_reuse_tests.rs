@@ -287,3 +287,74 @@ fn cached_read_commit_faults_recover_acknowledged_state_without_partial_values()
         }
     }
 }
+
+#[test]
+fn borrowed_point_reads_share_retained_bytes_and_witness_the_original_version() {
+    for overlay in [false, true] {
+        let (_, mut db) = database(overlay);
+        let mut tx = db.begin(7, 11).unwrap();
+        let ptr = db
+            .get_with(&mut tx, &key(1), |v| v.unwrap().as_ptr())
+            .unwrap();
+        assert_eq!(
+            db.get_with(&mut tx, &key(1), |v| v.unwrap().as_ptr())
+                .unwrap(),
+            ptr
+        );
+        db.get_with(&mut tx, &key(2), |v| assert!(v.is_none()))
+            .unwrap();
+        db.put(&mut tx, key(1), vec![22]).unwrap();
+        db.get_with(&mut tx, &key(1), |v| assert_eq!(v, Some(&[22][..])))
+            .unwrap();
+        db.delete(&mut tx, key(1)).unwrap();
+        db.get_with(&mut tx, &key(1), |v| assert!(v.is_none()))
+            .unwrap();
+        let mut other = db.begin(7, 11).unwrap();
+        db.put(&mut other, key(2), vec![33]).unwrap();
+        db.commit(other).unwrap();
+        assert_eq!(db.commit(tx).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn read_snapshot_pins_overlay_and_tree_without_accumulating_witnesses() {
+    let (_, mut db) = database(false);
+    db.set_write_overlay_enabled(true);
+    let mut tx = db.begin(7, 11).unwrap();
+    db.put(&mut tx, key(2), vec![20]).unwrap();
+    db.put(&mut tx, key(3), vec![]).unwrap();
+    db.commit(tx).unwrap();
+    let old = db.begin_read(7, 11).unwrap();
+    let mut tx = db.begin(7, 11).unwrap();
+    db.delete(&mut tx, key(1)).unwrap();
+    db.put(&mut tx, key(2), vec![21]).unwrap();
+    db.commit(tx).unwrap();
+    let recent = db.begin_read(7, 11).unwrap();
+    db.merge_overlay_fully().unwrap();
+    assert_eq!(old.get(&db, &key(1)).unwrap(), Some(vec![19; 512]));
+    assert_eq!(old.get(&db, &key(2)).unwrap(), Some(vec![20]));
+    assert_eq!(recent.get(&db, &key(1)).unwrap(), None);
+    assert_eq!(recent.get(&db, &key(2)).unwrap(), Some(vec![21]));
+    assert_eq!(recent.get(&db, &key(3)).unwrap(), Some(vec![]));
+    assert_eq!(recent.get(&db, &key(4)).unwrap(), None);
+    let foreign = EntityKey::new(7, 12, "reuse", &[1]).unwrap();
+    assert_eq!(
+        old.get(&db, &foreign).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let (_, other) = database(false);
+    assert!(old.get(&other, &key(1)).is_err());
+    let mut rows = Vec::new();
+    recent
+        .scan_prefix(&db, "reuse", b"", ScanDirection::Reverse, |k, v| {
+            rows.push((k.to_vec(), v.to_vec()));
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(rows, vec![(vec![3], vec![]), (vec![2], vec![21])]);
+    let metrics = db.snapshot_pin_metrics().unwrap();
+    assert_eq!(metrics.retained_transaction_bytes, 0);
+    assert_eq!(metrics.active_handles, 2);
+    drop((old, recent));
+    assert_eq!(db.snapshot_pin_metrics().unwrap().active_handles, 0);
+}

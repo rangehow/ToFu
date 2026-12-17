@@ -1110,6 +1110,18 @@ pub(super) async fn hub_summary(
 mod tests {
     use super::*;
 
+    #[test]
+    fn malformed_oauth_problems_return_an_internal_error() {
+        for issue in [
+            Value::Null,
+            json!({"code":"bad"}),
+            json!({"code":1,"detail":"bad"}),
+        ] {
+            let response = problem(&Method::GET, COLLECTION, "req", StatusCode::CONFLICT, issue);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn write_oauth_config_is_owner_only_and_refuses_symlinks() {

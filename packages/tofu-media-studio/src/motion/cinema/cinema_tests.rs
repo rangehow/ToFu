@@ -345,6 +345,84 @@ fn forensics_detects_cuts_polarity_flip_and_glitches() {
 }
 
 #[test]
+fn preview_rejects_frame_totals_that_overflow_timeline_positions() {
+    let result = dispatch_cinema_op(
+        "cinema_render_cutlist",
+        &json!({"sheet_only": true, "cutlist": {"version": 1, "shots": [
+            {"id": "a", "modality": "still", "source_path": "a.png", "frames": usize::MAX},
+            {"id": "b", "modality": "still", "source_path": "b.png", "frames": 1}
+        ]}}),
+    );
+    assert!(result.unwrap_err().contains("frame count overflow"));
+}
+
+#[test]
+fn sheet_only_reports_missing_source_without_reserving_the_entire_timeline() {
+    let dir = temp_test_dir("sheet_missing_source");
+    // A frame vector of this length would overflow its capacity before opening the plate.
+    let result = dispatch_cinema_op(
+        "cinema_render_cutlist",
+        &json!({
+            "base_dir": dir, "sheet_only": true, "sheet_out": dir.join("preview.png"),
+            "cutlist": {"version": 1, "shots": [
+                {"id": "a", "modality": "still", "source_path": "missing.png", "frames": usize::MAX}
+            ]}
+        }),
+    );
+    assert!(result.unwrap_err().contains("cannot open image"));
+    assert!(!dir.join("preview.png").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sheet_only_matches_full_render_at_odd_even_and_single_frame_midpoints() {
+    let dir = temp_test_dir("sheet_midpoints");
+    let sheet = dir.join("preview.png");
+    let plate = synthetic_moving_blob_frame(64, 36, 17.0, 23.0);
+    save_rgb_f32(&plate, &dir.join("plate.png"), 95).unwrap();
+    let cutlist: CinemaCutList = serde_json::from_value(json!({
+        "version": 1, "width": 64, "height": 36, "fps": 25.0,
+        "shots": [
+            {"id": "a", "modality": "still", "source_path": "plate.png", "frames": 1},
+            {"id": "b", "modality": "still", "source_path": "plate.png", "frames": 4,
+             "zoom_rate": 0.1, "transition": "crossfade", "transition_frames": 4},
+            {"id": "c", "modality": "procedural_vfx", "source_path": "plate.png", "frames": 5,
+             "vfx": [{"kind": "ink_reveal", "seed": 7}], "transition": "fade_black", "transition_frames": 5}
+        ]
+    })).unwrap();
+    let (frames, expected) =
+        render_cutlist_frames(&cutlist, &BTreeMap::new(), &dir, None, Some(&sheet)).unwrap();
+    assert_eq!(frames.len(), 10);
+    let expected_png = std::fs::read(&sheet).unwrap();
+    std::fs::remove_file(&sheet).unwrap();
+
+    let preview = dispatch_cinema_op(
+        "cinema_render_cutlist",
+        &json!({
+            "base_dir": dir, "cutlist": cutlist, "sheet_only": true, "sheet_out": sheet
+        }),
+    )
+    .unwrap();
+    assert_eq!(preview, expected);
+    assert_eq!(preview["cut_frames"], json!([0, 1, 5]));
+    assert_eq!(preview["duration_s"], 0.4);
+    assert!(
+        std::fs::read(sheet).unwrap() == expected_png,
+        "sheet changed"
+    );
+
+    let mut request = json!({"base_dir": dir, "cutlist": cutlist});
+    let receipt = dispatch_cinema_op("cinema_render_cutlist", &request).unwrap();
+    assert_eq!(receipt["total_frames"], 10);
+    assert!(receipt["sheet_path"].is_null());
+    request["cutlist"]["shots"][2]["source_path"] = json!("missing.png");
+    assert!(dispatch_cinema_op("cinema_render_cutlist", &request)
+        .unwrap_err()
+        .contains("cannot open image"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     let dir = temp_test_dir("compositor");
     let plate = synthetic_parabola_plate(

@@ -144,6 +144,29 @@ pub struct VectorIndexMeta {
 }
 
 impl VectorIndexMeta {
+    pub(crate) fn validate_query(
+        &self,
+        expected_metric: DistanceMetric,
+        query: &[f32],
+    ) -> Result<(), IndexError> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        if self.dim as usize != query.len() {
+            return Err(IndexError::DimensionMismatch {
+                expected: self.dim as usize,
+                actual: query.len(),
+            });
+        }
+        if self.metric != expected_metric {
+            return Err(IndexError::MetricMismatch {
+                expected: self.metric,
+                actual: expected_metric,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(VMETA_ENCODED_LEN);
         buf.extend_from_slice(&self.dim.to_le_bytes());

@@ -479,6 +479,28 @@ mod tests {
     }
 
     #[test]
+    fn restart_shutdown_budget_matches_the_serving_worker() {
+        let fx = ScratchManager::new("shutdown-budget");
+        let mut s = fx.mgr.lock();
+        // tofu-server reserves the last two seconds of this budget for runtime shutdown.
+        for (raw, expected) in [
+            ("NaN", 30.0),
+            ("inf", 30.0),
+            ("-inf", 30.0),
+            ("0", 30.0),
+            ("-5", 30.0),
+            ("invalid", 30.0),
+            ("1", 5.0),
+            (" 12.5 ", 12.5),
+            ("600", 300.0),
+        ] {
+            s.state
+                .insert("serverEnv".into(), json!({"TOFU_SHUTDOWN_HARD_SECS": raw}));
+            assert_eq!(fx.mgr.worker_shutdown_hard_seconds(&s), expected, "{raw}");
+        }
+    }
+
+    #[test]
     fn restart_refuses_invalid_worker_arguments_before_runtime_preparation() {
         let fx = ScratchManager::new("restart-args");
         // A missing pin makes reaching runtime preparation observable without

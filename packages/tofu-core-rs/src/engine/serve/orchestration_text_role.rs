@@ -756,7 +756,7 @@ mod tests {
             utf8_run.as_str(),
             "run\r1",
             "run\n1",
-            "run\01",
+            "run\x001",
             "run\x7f1",
         ] {
             let id = transition_command_id(7, "p", run_id, 2, "running", 9);

@@ -882,6 +882,9 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
 
   function render(view: CoordinatorProgressView, actionPorts: CoordinatorProgressActions) {
     last = [view, actionPorts];
+    // Building the new task groups moves retained deliverables out of the live card.
+    const focused = document.activeElement instanceof HTMLElement && content.contains(document.activeElement)
+      ? document.activeElement : null;
     card.dataset.state = view.kind;
     const title = document.createElement('span');
     title.className = 'coordinator-progress-title';
@@ -1285,13 +1288,13 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     }
     commandNodes.push(createButton({ label: t('coordinatorProgress.history'), size: 'sm', variant: 'ghost', onClick: actionPorts.history }));
     // A task toggle or Worker summary is rebuilt by every paint; keep keyboard focus on the same control.
-    const focused = document.activeElement instanceof HTMLElement && content.contains(document.activeElement)
-      ? document.activeElement : null;
     const focusedTask = focused?.closest<HTMLElement>('.coordinator-progress-task-toggle')?.dataset.task;
     const focusedWorker = focused?.closest<HTMLElement>('.coordinator-progress-workers')?.dataset.task;
     head.replaceChildren(...headNodes);
     content.replaceChildren(...contentNodes);
-    if (focusedTask) {
+    if (focused && content.contains(focused)) {
+      focused.focus({ preventScroll: true });
+    } else if (focusedTask) {
       content.querySelector<HTMLElement>(`.coordinator-progress-task-toggle[data-task="${focusedTask}"]`)?.focus();
     }
     if (focusedWorker) {

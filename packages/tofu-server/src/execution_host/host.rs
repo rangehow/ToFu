@@ -752,6 +752,9 @@ impl NativeExecutionHost {
             return json!([]);
         }
         let mut rows = Vec::new();
+        // Match settlement's lock order. Keep the transfer blocked across
+        // both reads so a task cannot appear as both active and settled.
+        let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
         {
             let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             for task_id in active.owner_task_ids(owner_user_id) {
@@ -776,7 +779,6 @@ impl NativeExecutionHost {
             }
         }
         {
-            let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
             settled.evict_expired(now_unix_ms());
             for task_id in settled.owner_task_ids(owner_user_id) {
                 let Some(entry) = settled.get(task_id) else {
@@ -2200,6 +2202,37 @@ mod conversation_abort_tests {
         assert!(!report.terminal_committed);
         assert_eq!(report.content, "large assistant body");
         assert_eq!(report.tools.len(), 1);
+    }
+
+    #[test]
+    fn owner_snapshot_lists_a_task_once_while_it_settles() {
+        let host = NativeExecutionHost::with_event_sink(
+            Arc::new(BlockingLauncher::new()),
+            Arc::new(NullEventSink),
+        );
+        let publishing = Arc::new(std::sync::Barrier::new(2));
+        let worker = Arc::clone(&publishing);
+        host.observe_settlements(Arc::new(move |_, _| {
+            worker.wait();
+        }));
+        host.start(request("handoff")).unwrap();
+        host.abort_conversation(7, "handoff", "stop").unwrap();
+
+        // The terminal report precedes the move between the two task tables.
+        publishing.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = host.snapshot_owned(7);
+            let rows = snapshot.as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{snapshot}");
+            assert_eq!(rows[0]["task_id"], "dag-handoff");
+            if !rows[0]["finished_at"].is_null() {
+                assert_eq!(rows[0]["status"], "aborted");
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing settled receipt");
+            std::thread::yield_now();
+        }
     }
 
     #[test]

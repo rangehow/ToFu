@@ -920,15 +920,17 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
-        let cmds = store.commands.lock().unwrap();
-        assert_eq!(cmds.len(), 3);
-        assert_eq!(cmds[0].0, "queue.clear");
-        assert_eq!(cmds[0].1, cmds[1].1);
-        assert_bounded_clean(&cmds[0].1);
-        assert!(cmds[0].1.starts_with("queue-clear:7:"));
-        assert_bounded_clean(&cmds[2].1);
-        assert!(cmds[2].1.starts_with("queue-clear:8:"));
-        assert_ne!(cmds[0].1, cmds[2].1);
+        {
+            let cmds = store.commands.lock().unwrap();
+            assert_eq!(cmds.len(), 3);
+            assert_eq!(cmds[0].0, "queue.clear");
+            assert_eq!(cmds[0].1, cmds[1].1);
+            assert_bounded_clean(&cmds[0].1);
+            assert!(cmds[0].1.starts_with("queue-clear:7:"));
+            assert_bounded_clean(&cmds[2].1);
+            assert!(cmds[2].1.starts_with("queue-clear:8:"));
+            assert_ne!(cmds[0].1, cmds[2].1);
+        }
 
         // Short single item retains legacy format.
         let short_store = Arc::new(QueueBranchStore {

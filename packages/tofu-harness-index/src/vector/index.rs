@@ -545,18 +545,7 @@ impl VectorIndex {
         if meta.count == 0 {
             return Ok(Vec::new());
         }
-        if meta.dim as usize != query.len() {
-            return Err(IndexError::DimensionMismatch {
-                expected: meta.dim as usize,
-                actual: query.len(),
-            });
-        }
-        if meta.metric != self.metric {
-            return Err(IndexError::MetricMismatch {
-                expected: meta.metric,
-                actual: self.metric,
-            });
-        }
+        meta.validate_query(self.metric, query)?;
 
         let qv = QueryVector::new(query);
         let dim_usize = meta.dim as usize;
@@ -652,18 +641,7 @@ impl VectorIndex {
         if meta.count == 0 {
             return Ok(Vec::new());
         }
-        if meta.dim as usize != query.len() {
-            return Err(IndexError::DimensionMismatch {
-                expected: meta.dim as usize,
-                actual: query.len(),
-            });
-        }
-        if meta.metric != self.metric {
-            return Err(IndexError::MetricMismatch {
-                expected: meta.metric,
-                actual: self.metric,
-            });
-        }
+        meta.validate_query(self.metric, query)?;
 
         let qv = QueryVector::new(query);
         let dim_usize = meta.dim as usize;

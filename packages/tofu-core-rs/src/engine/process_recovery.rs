@@ -1736,7 +1736,7 @@ mod tests {
             retire_utf8.as_str(),
             "att\r1",
             "att\n1",
-            "att\01",
+            "att\x001",
             "att\x7f1",
         ] {
             let cmd = retire_source_command_id(attempt_id);
@@ -1775,7 +1775,7 @@ mod tests {
         for attempt_id in [
             "att\r1",
             "att\n1",
-            "att\01",
+            "att\x001",
             "att\x7f1",
             retire_utf8.as_str(),
         ] {

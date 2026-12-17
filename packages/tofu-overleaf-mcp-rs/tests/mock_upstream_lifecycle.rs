@@ -146,8 +146,16 @@ async fn spawn_overleaf_with_child_upstream() -> (
 ) {
     let exe = std::env::current_exe().expect("current test exe");
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", "mock_upstream_child_entrypoint", "--nocapture"])
-        .env(CHILD_ENV, "1");
+    // In serial mode libtest's pretty formatter leaves "test <name> ... "
+    // on the same line as the first JSON-RPC reply. Terse mode waits until
+    // the child test exits before printing its result marker.
+    cmd.args([
+        "--exact",
+        "mock_upstream_child_entrypoint",
+        "--nocapture",
+        "--format=terse",
+    ])
+    .env(CHILD_ENV, "1");
     let upstream = RmcpUpstream::spawn(cmd)
         .await
         .expect("spawn local mock upstream child over stdio");

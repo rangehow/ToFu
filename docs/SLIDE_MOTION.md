@@ -127,6 +127,12 @@ root or a file supplied through `resolved_assets`. If the image is missing
 or unreadable, export reports the page number and stops before replacing
 the PPTX, its editable sidecar or the undo history.
 
+For pictures stretched to the full frame, PPTX import and previews preserve
+nonnegative `a:srcRect` insets as editable `crop` fractions. The `fill` mode
+stretches that region to the frame, so resizing and re-exporting keep the
+same crop. The original image stays embedded. Tiled fills, nonzero
+destination insets and unsupported crops retain the `cover` fallback.
+
 PPTX import and previews keep unrotated straight connectors (`p:cxnSp` with
 `line` or `straightConnector1`) as editable lines with explicit sRGB strokes,
 solid, dashed or dotted styles and triangular arrowheads. Flips preserve

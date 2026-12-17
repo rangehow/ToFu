@@ -308,8 +308,11 @@ header. The pass stops when a diagnostic line is clipped or exactly fills
 the byte budget, including its newline. The tail remains independent.
 Gap markers count toward the same byte budget and are omitted when no part
 of the next numbered line fits.
-The reader also accepts earlier receipts without a tail. It uses only stored
-L1 evidence, so the seal never expands an omitted range from the raw log.
+The reader also accepts earlier receipts without a tail. Both seal paths reuse
+inline L1 text and tool arguments from the covered span metadata. They scan
+raw records only for gaps in preview coverage, including legacy rows without
+metadata. Even then, synthesis uses only stored L1 evidence and never expands
+an omitted range from the raw log.
 
 The first matching diagnostic and the conclusion share the existing 220-byte
 UTF-8 excerpt. Each of the eight available open threads keeps the first

@@ -416,6 +416,9 @@ requests, one Coordinator request and both durable Worker outcomes.
 The Coordinator Board fixture observes each model round's tool receipt before
 waiting for the next one. If progress stops, the failure names the last
 receipt so a stalled round can be distinguished from several slow rounds.
+The shared resident child in `storage_backed_route` separates the libtest
+banner from the first `execution.ready` line. Serial and parallel tests both
+require a complete JSON event, a matching PID and a ready state file.
 When replaying a pinned `storage_backed_route` executable, set
 `TOFU_SERVER_CERTIFICATION_BIN` to the frozen `tofu-server` path alongside the
 existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.

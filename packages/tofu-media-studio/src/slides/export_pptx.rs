@@ -753,18 +753,16 @@ fn build_picture_xml(
         }
     }
 
-    let src_rect_xml = if fit != "fill" {
-        let l = (cl.clamp(0.0, 0.99) * 100000.0).round() as i64;
-        let t = (ct.clamp(0.0, 0.99) * 100000.0).round() as i64;
-        let r = (cr.clamp(0.0, 0.99) * 100000.0).round() as i64;
-        let b = (cb.clamp(0.0, 0.99) * 100000.0).round() as i64;
-        if l != 0 || t != 0 || r != 0 || b != 0 {
-            format!("<a:srcRect l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\"/>")
-        } else {
-            String::new()
-        }
-    } else {
+    // Keep the existing contain/cover clamp. A stretched crop can use the
+    // full precision of srcRect, down to one visible DrawingML unit.
+    let max_inset = if fit == "fill" { 1.0 } else { 0.99 };
+    let [l, t, r, b] = [cl, ct, cr, cb]
+        .map(|side| (side.clamp(0.0, max_inset) * OOXML_FULL_SCALE as f64).round() as i64);
+    let empty_region = l + r >= OOXML_FULL_SCALE || t + b >= OOXML_FULL_SCALE;
+    let src_rect_xml = if [l, t, r, b] == [0; 4] || (fit == "fill" && empty_region) {
         String::new()
+    } else {
+        format!("<a:srcRect l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\"/>")
     };
 
     let cs = el.get("cropShape");
@@ -2572,6 +2570,93 @@ mod tests {
         assert_eq!(attr(2, "xfrm", "flipV"), "1");
         assert_eq!(attr(2, "headEnd", "type"), "triangle");
         assert_eq!(attr(2, "prstDash", "val"), "sysDot");
+    }
+
+    #[test]
+    fn picture_crop_survives_import_and_page_preview() {
+        use super::super::import_pptx::{import_pptx, import_pptx_preview};
+        use super::super::ooxml::{
+            clark, parse_xml_strict, parse_zip_directory, read_zip_entry, NS_A, NS_P,
+        };
+        use super::super::render_html::render_page_html;
+
+        let dir = temp_dir("picture-crop");
+        let source = dir.join("source.pptx");
+        image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8, y as u8, 0]))
+            .save(dir.join("grid.png"))
+            .unwrap();
+        let crop = json!({"left": 0.375, "right": 0.125, "top": 0.25, "bottom": 0.5});
+        write_pptx_package(&json!({
+            "out_path": source,
+            "deck": {"root": dir, "pages": [{"elements": [
+                {"elementId": "detail", "elementType": "image", "bounds": [20,30,400,200],
+                 "src": "grid.png", "crop": crop},
+                {"elementId": "whole", "elementType": "image", "bounds": [440,30,400,200],
+                 "src": "grid.png", "fit": {"mode": "fill"}}
+            ]}]}
+        }))
+        .expect("export cropped picture");
+        let root = dir.to_str().unwrap();
+        let path = source.to_str().unwrap();
+        let imported = import_pptx(path, root, "", None).unwrap();
+        let preview = import_pptx_preview(path, root, 1).unwrap();
+        for report in [&imported, &preview] {
+            let pictures = &report["pages"][0]["data"]["elements"];
+            assert_eq!(pictures[0]["crop"], crop);
+            assert_eq!(pictures[0]["fit"]["mode"], "fill");
+            assert_eq!(pictures[1]["fit"]["mode"], "fill");
+            assert!(pictures[1].get("crop").is_none());
+        }
+
+        // Resizing the frame must not add a new center crop.
+        let mut page = imported["pages"][0]["data"].clone();
+        page["elements"][0]["bounds"][2] = json!(200);
+        let out = dir.join("edited.pptx");
+        write_pptx_package(&json!({"out_path": out, "deck": {"root": dir, "pages": [page]}}))
+            .expect("export edited picture");
+        let qa = crate::slides::pptx_qa::inspect_pptx_package(out.to_str().unwrap(), Some(1));
+        assert_eq!(qa["ok"], true, "{qa}");
+        let bytes = std::fs::read(&out).unwrap();
+        let entries = parse_zip_directory(&bytes).unwrap();
+        let read_part = |name| {
+            let entry = entries.iter().find(|e| e.name == name).unwrap();
+            read_zip_entry(&bytes, entry, entry.uncompressed_size).unwrap()
+        };
+        assert_eq!(
+            read_part("ppt/media/image1.png"),
+            std::fs::read(dir.join("grid.png")).unwrap()
+        );
+        let doc = parse_xml_strict(&read_part("ppt/slides/slide1.xml")).unwrap();
+        let mut pictures = Vec::new();
+        doc.iter_tag(&clark(NS_P, "pic"), &mut pictures);
+        let src: [&str; 2] = [&clark(NS_P, "blipFill"), &clark(NS_A, "srcRect")];
+        let rect = pictures[0]
+            .find_path(&src)
+            .expect("edited source rectangle");
+        assert_eq!(
+            ["l", "t", "r", "b"].map(|side| rect.get_attr(side).unwrap()),
+            ["37500", "25000", "12500", "50000"]
+        );
+        assert!(pictures[1].find_path(&src).is_none());
+
+        let rendered = render_page_html(
+            1280,
+            720,
+            root,
+            &preview["theme"],
+            &preview["pages"][0]["data"],
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let html = rendered["html"].as_str().unwrap();
+        assert!(
+            html.contains(
+                "object-fit:fill;transform-origin:0 0;transform:scale(2,4) translate(-37.5%,-25%)"
+            ),
+            "{html}"
+        );
     }
 
     #[test]

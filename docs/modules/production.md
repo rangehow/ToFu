@@ -259,11 +259,13 @@ Cinema contact-sheet previews composite only the midpoint of each shot.
 Transitions end before that frame, so the compositor can seek directly to it
 and keep global overlay and label timing. Receipt-only requests skip frame
 composition. Both paths validate every shot source and report the full timeline.
-For video files the reader drains and counts the entire FFmpeg RGB24 stream
-under the same byte limit and deadline. It keeps one frame for a sheet,
-holding the last frame if the source ends early, and no pixels for a receipt.
-This preserves frame numbering and exposes late decoder failures. Empty
-streams, partial frames and overflowing timeline totals fail validation.
+Previews retain one source frame per shot for a sheet, holding the last frame
+if the source ends early, and no sequence pixels for a receipt. The video
+reader drains and counts the entire FFmpeg RGB24 stream under the same byte
+limit and deadline. For sorted PNG/JPEG directories, the reader fully decodes
+each image in turn to catch damage beyond the header, converting only retained
+frames to floating-point RGB. Empty sequences, partial frames and overflowing
+timeline totals fail validation.
 
 Cinema prepares vector overlays once per render. To avoid retaining and
 scanning a full canvas per cue, it packs each painted row from the first

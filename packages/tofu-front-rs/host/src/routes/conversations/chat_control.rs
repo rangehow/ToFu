@@ -2158,11 +2158,12 @@ mod tests {
         let short_task = "conversation-attempt:ok-1".to_owned();
 
         for task_id in [&long_task, &ctrl_task, &short_task] {
+            let encoded = crate::routes::percent_encode_component(task_id);
             let resp = handle_chat_abort(
                 &routes,
                 task_id,
                 &Method::POST,
-                "/api/v4/chat/abort",
+                &format!("/api/v4/chat/abort/{encoded}"),
                 Some(&principal),
                 "req",
             )

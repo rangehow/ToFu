@@ -197,14 +197,17 @@ impl LabF32 {
     }
 }
 
-pub fn load_rgb_f32(path: &Path) -> io::Result<RgbF32> {
-    let img = image::open(path).map_err(|e| {
+pub(super) fn decode_image(path: &Path) -> io::Result<DynamicImage> {
+    image::open(path).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("cannot open image: {e}"),
         )
-    })?;
-    Ok(RgbF32::from_rgb_image(&img.to_rgb8()))
+    })
+}
+
+pub fn load_rgb_f32(path: &Path) -> io::Result<RgbF32> {
+    Ok(RgbF32::from_rgb_image(&decode_image(path)?.into_rgb8()))
 }
 
 pub fn save_rgb_f32(img: &RgbF32, path: &Path, jpeg_quality: u8) -> io::Result<()> {

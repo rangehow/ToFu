@@ -366,6 +366,10 @@ Unverified builds remain readable with source following disabled.
 
 ## Overleaf artifact producer
 
+The offline `mock_upstream_lifecycle` integration test exercises the native
+lease server against a local child over stdio. The child's terse test output
+keeps the initialization reply on its own JSON-RPC line even in serial runs.
+
 The built-in MCP catalog launches the native `tofu-overleaf-mcp` lease server.
 It spawns the maintained upstream `overleaf-mcp-plus[compile]==0.3.2` server
 with `--exclude-newer-package overleaf-mcp-plus=false` so the reviewed exact

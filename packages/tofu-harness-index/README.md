@@ -35,6 +35,12 @@ frequencies and postings. The first query with text terms loads and validates
 them against that table. A failed scan leaves the table available for reuse
 and the next text query retries the load.
 
+Cached vector and hybrid searches check the embedding against the stored
+dimension and metric before scanning documents, postings or vectors. Each
+scope and COW root shares the decoded vector header. An incompatible query
+can therefore return its typed error after one cold metadata read. A text-only
+retry ranks BM25 once and leaves the vector graph unloaded.
+
 Cached BM25 checks the namespace and metadata filter once per candidate,
 even when a rejected document matches many query terms. Its position table
 records rejections alongside accepted positions for this query only.

@@ -27,7 +27,7 @@ use super::anchor_lock::{
     screen_arc_y, solve_framing, AnchorMode, DetectedAnchor, FramingSolution, PlateLockRecord,
 };
 use super::cadence::{
-    decode_selected_video_frames, decode_video_frames, load_frame_sequence, VideoFrames,
+    decode_selected_video_frames, decode_video_frames, load_selected_frame_sequence, VideoFrames,
 };
 use super::cutlist::{
     validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, LowerThirdSpec,
@@ -368,10 +368,12 @@ fn load_shot_source(
         ShotModality::Still | ShotModality::ProceduralVfx => {
             Ok(LoadedShotSource::SinglePlate(load_rgb_f32(&resolved)?))
         }
-        ShotModality::Frames => Ok(LoadedShotSource::Sequence(load_frame_sequence(&resolved)?)),
-        ShotModality::Video | ShotModality::HtmlMotion => {
-            if resolved.is_dir() {
-                Ok(LoadedShotSource::Sequence(load_frame_sequence(&resolved)?))
+        ShotModality::Frames | ShotModality::Video | ShotModality::HtmlMotion => {
+            if shot.modality == ShotModality::Frames || resolved.is_dir() {
+                Ok(LoadedShotSource::Sequence(load_selected_frame_sequence(
+                    &resolved,
+                    video_frames,
+                )?))
             } else {
                 let ff = ffmpeg.ok_or_else(|| {
                     io::Error::new(
@@ -1851,6 +1853,40 @@ pub fn render_ab_comparison_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_preview_retains_only_the_requested_source_frame() {
+        let dir = std::env::temp_dir().join(format!("cinema-sequence-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (name, value) in [("02.png", 230), ("00.jpg", 10), ("01.PNG", 120)] {
+            image::RgbImage::from_pixel(16, 8, image::Rgb([value; 3]))
+                .save(dir.join(name))
+                .unwrap();
+        }
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1, "shots": [{"id": "a", "modality": "frames", "source_path": ".", "frames": 3}]
+        }))
+        .unwrap();
+        let load = |selection| {
+            let source =
+                load_shot_source(&cutlist.shots[0], &dir, None, &cutlist, selection).unwrap();
+            let LoadedShotSource::Sequence(frames) = source else {
+                panic!("expected frame sequence");
+            };
+            frames
+        };
+        let all = load(VideoFrames::All);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1].to_raw_rgb24()[0], 120);
+        assert_eq!(all[2].to_raw_rgb24()[0], 230);
+        for index in [0, 1, usize::MAX] {
+            let selected = load(VideoFrames::One(index));
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].data, all[index.min(2)].data);
+        }
+        assert!(load(VideoFrames::ValidateOnly).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn dense_and_rescaled_overlays_keep_the_full_raster() {

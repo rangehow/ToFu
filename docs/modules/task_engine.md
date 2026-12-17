@@ -138,7 +138,9 @@ end, while line ranges include it.
    that already entered retain their uncertain outcome.
 5. The terminal path writes Turn settlement, task events and artifact
    projections through the shared durable store, then releases the live task
-   control plane.
+   control plane. Owner task lists lock the settled table before reading the
+   active table, matching the worker's transfer order. A task finishing
+   during a refresh appears once, with active tasks still listed first.
 6. Abort, steer, command interrupt and background-command handoff enter through
    the private execution control, never through a second task store.
 

@@ -1300,11 +1300,18 @@ pub(super) mod bounded_command_tests {
             .unwrap_or("script");
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
-        {
-            let mut file = std::fs::File::create(&tmp).expect("create temp script");
-            file.write_all(body.as_bytes()).expect("write temp script");
-            file.sync_all().expect("sync temp script");
-        }
+        // A concurrent fork in the test runner can inherit a writable file
+        // descriptor even across rename, causing ETXTBSY on the next exec.
+        // Only the writer child may open the executable for writing.
+        let mut writer = Command::new("tee")
+            .arg(&tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start script writer");
+        let written = writer.stdin.take().unwrap().write_all(body.as_bytes());
+        assert!(writer.wait().expect("wait for script writer").success());
+        written.expect("write temp script");
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))
             .expect("chmod temp script");
         std::fs::rename(&tmp, path).expect("rename temp script");

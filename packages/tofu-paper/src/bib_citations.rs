@@ -1169,24 +1169,36 @@ pub fn plan_append_bib_entries(
     max_entries: usize,
     max_bytes: usize,
 ) -> PaperResult<Value> {
-    let (parsed_heads, _) = parse_bib_entries(existing_text, max_entries.max(MAX_BIB_ENTRIES));
-    let mut existing_keys: HashSet<String> = parsed_heads.into_iter().map(|e| e.key).collect();
-    let mut existing_dois: HashSet<String> = collect_bib_entries(existing_text, "")
-        .into_iter()
-        .filter_map(|row| {
-            let d = value_as_string(row.get("doi"));
-            if d.is_empty() {
-                None
-            } else {
-                Some(d.to_ascii_lowercase())
+    use std::collections::hash_map::Entry;
+
+    // A skipped key can still be inserted into TeX. Keep its own DOI evidence,
+    // withholding it for incomplete records and multiply defined keys.
+    let mut key_dois = HashMap::new();
+    let mut existing_dois = HashSet::new();
+    for record in bib_records(existing_text) {
+        let slot = match key_dois.entry(record.entry.key) {
+            Entry::Vacant(slot) => slot,
+            Entry::Occupied(mut slot) => {
+                slot.insert(None);
+                continue;
             }
-        })
-        .collect();
+        };
+        let doi = record.fields.and_then(|fields| fields.get("doi").copied());
+        slot.insert(doi);
+        if key_dois.len() > max_entries {
+            return Err(PaperError::build_error(
+                "bib_limit",
+                format!("Bibliography exceeds the {max_entries}-entry .bib cap"),
+            ));
+        }
+        if let Some(doi) = doi {
+            existing_dois.insert(doi.to_ascii_lowercase());
+        }
+    }
 
     let mut added: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut blocks: Vec<String> = Vec::new();
-    let mut total_entries = existing_keys.len();
 
     for (bibtex, key) in entries {
         validate_key(key)?;
@@ -1203,26 +1215,37 @@ pub fn plan_append_bib_entries(
                     ),
                 )
             })?;
-        let doi = fields
-            .get("doi")
-            .copied()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if existing_keys.contains(key) || (!doi.is_empty() && existing_dois.contains(&doi)) {
+        let doi = fields.get("doi").copied();
+        let existing = key_dois.get(key);
+        if let (Some(claim), Some(prior)) = (doi, existing) {
+            if !citation_doi(claim)
+                .zip(prior.and_then(citation_doi))
+                .is_some_and(|(requested, stored)| requested.eq_ignore_ascii_case(stored))
+            {
+                return Err(PaperError::build_error(
+                    "bibtex_invalid",
+                    format!(
+                        "Cannot confirm the requested DOI for existing BibTeX key {key}. \
+                         Check the record or choose a different key."
+                    ),
+                ));
+            }
+        }
+        let folded_doi = doi.unwrap_or_default().to_ascii_lowercase();
+        if existing.is_some() || (!folded_doi.is_empty() && existing_dois.contains(&folded_doi)) {
             skipped.push(key.clone());
             continue;
         }
-        total_entries += 1;
-        if total_entries > max_entries {
+        if key_dois.len() >= max_entries {
             return Err(PaperError::build_error(
                 "bib_limit",
                 format!("Appending would exceed the {max_entries}-entry .bib cap"),
             ));
         }
         blocks.push(block.to_owned());
-        existing_keys.insert(key.clone());
-        if !doi.is_empty() {
-            existing_dois.insert(doi);
+        key_dois.insert(key.clone(), doi);
+        if !folded_doi.is_empty() {
+            existing_dois.insert(folded_doi);
         }
         added.push(key.clone());
     }
@@ -3093,6 +3116,54 @@ mod deep_pass2_tests {
             .unwrap_err();
             assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
         }
+    }
+
+    #[test]
+    fn bibtex_append_refuses_to_reuse_a_key_for_a_different_doi() {
+        let incoming = [(
+            "@article{smith2024, doi={10.1000/final}}".into(),
+            "smith2024".into(),
+        )];
+        for existing in [
+            "@article{smith2024, doi={10.1000/draft}}",
+            "@article{smith2024, note={doi={10.1000/final}}}",
+            "@article{smith2024, doi={10.1000/final}",
+            "@article{smith2024, doi={10.1000/final}}\n@article{smith2024, doi={10.1000/draft}}",
+            "@article{smith2024, doi={10.1000/draft}}\n@article{other, doi={10.1000/final}}",
+        ] {
+            let err = plan_append_bib_entries(existing, &incoming, MAX_BIB_ENTRIES, MAX_BIB_BYTES)
+                .unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("bibtex_invalid"), "{existing}");
+            assert!(err.message.contains("smith2024"));
+        }
+
+        let retry = plan_append_bib_entries(
+            "@article{smith2024, doi={https://doi.org/10.1000/FINAL}}",
+            &incoming,
+            1,
+            MAX_BIB_BYTES,
+        )
+        .unwrap();
+        assert_eq!(retry["skipped"], json!(["smith2024"]));
+        assert_eq!(retry["addition"], "");
+    }
+
+    #[test]
+    fn bibtex_append_checks_generated_key_collisions_within_a_batch() {
+        let article = |doi| {
+            synthesize_bibtex(
+                &json!({
+                    "authors": ["Alex Smith"], "year": 2024, "title": "Shared Title", "doi": doi
+                }),
+                "article",
+            )
+        };
+        let draft = article("10.1000/draft");
+        let edition = article("10.1000/final");
+        assert_eq!(draft.1, edition.1);
+        let err = plan_append_bib_entries("", &[draft, edition], MAX_BIB_ENTRIES, MAX_BIB_BYTES)
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
     }
 
     #[test]

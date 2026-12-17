@@ -16338,6 +16338,27 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/resources/colab/config",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read Colab OAuth configuration and authorization status",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/colab.rs"
+      ]
+    },
+    {
       "method": "PUT",
       "path": "/api/v4/resources/colab/config",
       "transport": "http",

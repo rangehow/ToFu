@@ -697,6 +697,8 @@ mod tests {
         assert!(cfg.redirect_uri.ends_with(CALLBACK_PATH));
 
         let colab_json = serde_json::to_vec(&crate::colab::OAuthClientConfig {
+            client_type: Default::default(),
+            project_id: None,
             client_id: "cid-1".into(),
             client_secret: "sec-1".into(),
             redirect_uri: "http://localhost:15000/api/v4/resources/colab/oauth/callback".into(),

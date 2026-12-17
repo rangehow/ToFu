@@ -374,6 +374,10 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("resources_colab_allocate")
         .describe(&["capabilities"], "Directly allocate or reuse a Google Colab runtime in one step")
         .handler(COLAB, "serve"),
+    v4("GET", "/api/v4/resources/colab/config", Require(&["admin"]))
+        .operation("resources_colab_config")
+        .describe(&["capabilities"], "Read Colab OAuth configuration and authorization status")
+        .handler(COLAB, "serve"),
     v4("PUT", "/api/v4/resources/colab/config", Require(&["admin"]))
         .operation("resources_colab_configure")
         .describe(&["capabilities"], "Configure Google Colab OAuth client directly from the UI")

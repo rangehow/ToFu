@@ -297,6 +297,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn cold_storage_plan_keeps_per_user_data_beside_checkout_control_files() {
+        let fx = ScratchManager::new("cold-auto-layout");
+        let intree = fx.dir.join("data");
+        std::fs::remove_file(intree.join(".keep")).unwrap();
+        std::fs::write(intree.join(crate::manager::MANAGER_STATE_FILE), "{}").unwrap();
+        std::fs::write(intree.join(crate::datapaths::FRONTEND_BUILD_LOCK_FILE), "").unwrap();
+        let per_user = fx.dir.join("per-user");
+        let data_root = per_user.join("Tofu/data");
+        let authority = data_root.join("tofudb-authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("CONTROL"), "existing store").unwrap();
+        std::fs::create_dir(fx.dir.join("contracts")).unwrap();
+        std::fs::write(
+            fx.dir.join("contracts/native_storage_connection_v2.json"),
+            "{}",
+        )
+        .unwrap();
+        let engine = fx.dir.join("target/release/tofu-db");
+        crate::write_executable(&engine, "#!/bin/sh\nexit 0\n");
+
+        let server_env = Env::from([
+            ("TOFU_DATA_DIR".into(), String::new()),
+            ("TOFU_DATA_LAYOUT".into(), "auto".into()),
+            (
+                "XDG_DATA_HOME".into(),
+                per_user.to_string_lossy().into_owned(),
+            ),
+            ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into()),
+        ]);
+        let prepared_env = fx.mgr.worker_environment(&server_env, 15000).unwrap();
+        let runtime = dummy_runtime(&fx.dir);
+        let prepared = fx
+            .mgr
+            .prepare_resident_services(&prepared_env, false, false, Some(&runtime), None)
+            .unwrap();
+        let storage = prepared.storage_plan.unwrap();
+        assert_eq!(storage["dataRoot"], json!(data_root));
+        assert_eq!(storage["dataDirectory"], json!(authority));
+        assert_eq!(
+            std::fs::read(authority.join("CONTROL")).unwrap(),
+            b"existing store"
+        );
+        assert!(!intree.join("tofudb-authority").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn retained_storage_requires_the_selected_runtime_snapshot_contract() {
         use std::fs;
 

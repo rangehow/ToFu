@@ -23,7 +23,7 @@ use tofu_resource_fabric::{
         Settlement, NAMESPACE as CHANGES_NAMESPACE,
     },
     colab::{
-        Authorization, Body, GrantTokens, OAuthClient, Runtime, RuntimeRequirement, Tokens,
+        Authorization, Body, GrantTokens, Runtime, RuntimeRequirement, Tokens,
         AUTHORIZATION_NAMESPACE, SECRET_PURPOSE,
     },
     colab_execution::{
@@ -123,9 +123,6 @@ fn active_token(
     grant_id: &str,
     cancel: &CancelToken,
 ) -> Result<String, &'static str> {
-    let path = config_dir.join("colab-oauth.json");
-    let config = std::fs::read(path).map_err(|_| "Connect Google Colab in Resources.")?;
-    let client = OAuthClient::from_json(&config)?;
     let key = ctx.owner_user_id.to_string();
     let row = get(ctx, AUTHORIZATION_NAMESPACE, &key)?;
     if row.is_null() {
@@ -137,8 +134,16 @@ fn active_token(
         .ok_or("The Colab authorization record has no storage version.")?;
     let mut auth: Authorization = serde_json::from_value(row["value"].clone())
         .map_err(|_| "The stored Google Colab authorization is invalid.")?;
-    let grant = auth.grant.as_mut().filter(|grant| grant.id == grant_id && grant.client_id == client.client_id)
-        .ok_or("This allocation belongs to an earlier Google grant. Review a new allocation in Resources.")?;
+    let grant = auth
+        .grant
+        .as_mut()
+        .filter(|grant| grant.id == grant_id)
+        .ok_or(
+        "This allocation belongs to an earlier Google grant. Review a new allocation in Resources.",
+    )?;
+    let client = grant
+        .resolve_client(config_dir)
+        .ok_or("Reconnect Google Colab in Resources.")?;
     let secret_key = SecretKeySource::ConfigDir(config_dir.to_owned())
         .resolve_key_bytes()
         .map_err(|_| "The Colab grant could not be opened.")?;
@@ -225,9 +230,6 @@ fn auto_resolve_allocation(
     requirements: &RuntimeRequirement,
     cancel: &CancelToken,
 ) -> Result<(String, String, String, String), &'static str> {
-    let path = config_dir.join("colab-oauth.json");
-    let config = std::fs::read(path).map_err(|_| "Connect Google Colab in Resources.")?;
-    let client = OAuthClient::from_json(&config)?;
     let key = ctx.owner_user_id.to_string();
     let row = get(ctx, AUTHORIZATION_NAMESPACE, &key)?;
     if row.is_null() {
@@ -237,12 +239,13 @@ fn auto_resolve_allocation(
         .map_err(|_| "The stored Google Colab authorization is invalid.")?;
     let grant = auth
         .grant
-        .filter(|grant| grant.client_id == client.client_id)
+        .filter(|grant| grant.resolve_client(config_dir).is_some())
         .ok_or("Connect Google Colab in Resources.")?;
 
     // 1. Reuse any existing ready allocation for this owner & grant.
     let list_req = json!({
         "namespace": CHANGES_NAMESPACE,
+        "user_id": ctx.owner_user_id,
         "prefix": format!("{}:", ctx.owner_user_id),
         "after_key": "",
         "limit": 200,

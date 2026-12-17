@@ -10,6 +10,8 @@
 //! both current and historical rotated signing keys without requiring server
 //! restarts or manual environment variable edits.
 
+pub(crate) mod fulfillment;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -116,6 +118,12 @@ pub struct IssuedLicenseRecord {
     pub payment: Option<Payment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_source: Option<PaymentSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refunded_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewed_from: Option<String>,
     pub token: String,
     pub revoked: bool,
 }
@@ -139,6 +147,7 @@ pub struct AdminStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminOverview {
+    pub as_of: u64,
     pub issuer: Option<IssuerPublicSummary>,
     pub trusted_public_keys: Vec<String>,
     pub revoked_ids: Vec<String>,
@@ -279,19 +288,27 @@ impl LicenseStore {
         let revoked_set: HashSet<&str> = revoked_ids.iter().map(String::as_str).collect();
 
         let mut issued = self.read_issued_records()?;
+        let renewed: HashSet<String> = issued
+            .iter()
+            .filter(|record| {
+                record.refunded_at.is_none() && !revoked_set.contains(record.license_id.as_str())
+            })
+            .filter_map(|record| record.renewed_from.clone())
+            .collect();
         let mut active_pro = 0usize;
         let mut active_lab = 0usize;
         let mut active_enterprise = 0usize;
         let mut revoked_count = 0usize;
         for item in &mut issued {
-            item.revoked = revoked_set.contains(item.license_id.as_str());
+            item.revoked =
+                item.refunded_at.is_some() || revoked_set.contains(item.license_id.as_str());
             let expired = item
                 .grace_until
                 .or(item.expires_at)
-                .is_some_and(|limit| now_unix > limit);
+                .is_some_and(|limit| now_unix >= limit);
             if item.revoked {
                 revoked_count += 1;
-            } else if !expired {
+            } else if !expired && !renewed.contains(&item.license_id) {
                 match item.tier {
                     CommercialTier::Pro => active_pro += 1,
                     CommercialTier::Lab => active_lab += 1,
@@ -318,6 +335,7 @@ impl LicenseStore {
         };
 
         Ok(AdminOverview {
+            as_of: now_unix,
             issuer,
             trusted_public_keys,
             revoked_ids,
@@ -371,6 +389,15 @@ impl LicenseStore {
         req: AdminMintRequest,
         now_unix: u64,
     ) -> Result<AdminMintResult, AdminError> {
+        self.admin_mint_with_renewal(req, None, now_unix)
+    }
+
+    pub(crate) fn admin_mint_with_renewal(
+        &self,
+        req: AdminMintRequest,
+        renew_license_id: Option<&str>,
+        now_unix: u64,
+    ) -> Result<AdminMintResult, AdminError> {
         if matches!(
             req.tier,
             CommercialTier::SelfHosted | CommercialTier::Community
@@ -404,7 +431,7 @@ impl LicenseStore {
         let kp = SigningKeypair::from_pkcs8_b64(&stored_key.private_pkcs8_b64)
             .map_err(|e| AdminError::Crypto(e.to_string()))?;
 
-        let order_ref = req.order_ref.map(|s| s.trim().to_owned());
+        let order_ref = req.order_ref.as_ref().map(|s| s.trim().to_owned());
         if order_ref.as_ref().is_some_and(|s| {
             s.is_empty() || s.chars().count() > 120 || s.chars().any(char::is_control)
         }) {
@@ -427,13 +454,14 @@ impl LicenseStore {
         if let Some(payment) = &req.payment {
             if count != 1
                 || order_ref.is_none()
+                || req.days.unwrap_or(0) == 0
                 || !(1..=MAX_SAFE_INTEGER).contains(&payment.amount_minor)
                 || payment
                     .cost_minor
                     .is_some_and(|cost| cost > MAX_SAFE_INTEGER)
             {
                 return Err(AdminError::InvalidInput(
-                    "a payment needs one license, an order_ref and valid minor units".into(),
+                    "a payment needs one license, an order_ref, a positive term and valid minor units".into(),
                 ));
             }
         }
@@ -446,16 +474,36 @@ impl LicenseStore {
         if order_ref.is_some() && existing.iter().any(|item| item.order_ref == order_ref) {
             return Err(AdminError::DuplicateOrder);
         }
-        let grace_days = req.grace_days.unwrap_or(7);
+        let previous = renew_license_id
+            .map(|id| {
+                self.renewal_record(&existing, id, &req, tenant_id.as_deref(), seats, now_unix)
+            })
+            .transpose()?;
+        let starts_at = previous
+            .and_then(|old| old.expires_at)
+            .unwrap_or(now_unix)
+            .max(now_unix);
         let expires_at = req
             .days
-            .filter(|d| *d > 0)
-            .map(|d| now_unix.saturating_add(d.saturating_mul(86_400)));
-        let grace_until = expires_at.map(|e| e.saturating_add(grace_days.saturating_mul(86_400)));
+            .filter(|days| *days > 0)
+            .map(|days| fulfillment::extend(starts_at, days))
+            .transpose()?;
+        let grace_until = expires_at
+            .map(|end| fulfillment::extend(end, req.grace_days.unwrap_or(7)))
+            .transpose()?;
 
-        let prefix = sanitize_slug(&req.owner_prefix, "customer");
-        let display_name = clean_opt(req.display_name, 120);
-        let billing_email = clean_opt(req.billing_email, 160);
+        let (prefix, display_name, billing_email) = match previous {
+            Some(old) => (
+                old.owner_user_id.clone(),
+                old.display_name.clone(),
+                old.billing_email.clone(),
+            ),
+            None => (
+                sanitize_slug(&req.owner_prefix, "customer"),
+                clean_opt(req.display_name, 120),
+                clean_opt(req.billing_email, 160),
+            ),
+        };
         let note = clean_opt(req.note, 240);
 
         let mut minted = Vec::with_capacity(count);
@@ -479,7 +527,9 @@ impl LicenseStore {
                 },
                 tier: req.tier,
                 seats,
-                max_devices: req.max_devices.or_else(|| req.tier.default_max_devices()),
+                max_devices: previous
+                    .map(|old| old.max_devices)
+                    .unwrap_or_else(|| req.max_devices.or_else(|| req.tier.default_max_devices())),
                 issued_at: now_unix,
                 expires_at,
                 grace_until,
@@ -507,6 +557,9 @@ impl LicenseStore {
                 note: note.clone(),
                 payment: req.payment.clone(),
                 payment_source: req.payment.as_ref().map(|_| req.payment_source),
+                delivered_at: None,
+                refunded_at: None,
+                renewed_from: renew_license_id.map(str::to_owned),
                 token,
                 revoked: false,
             });
@@ -541,6 +594,16 @@ impl LicenseStore {
         {
             let _lock = self.admin_mutation_lock();
             let _file_lock = self.lock_registry()?;
+            if !revoked
+                && self
+                    .read_issued_records()?
+                    .iter()
+                    .any(|r| r.license_id == clean_id && r.refunded_at.is_some())
+            {
+                return Err(AdminError::InvalidInput(
+                    "Refunded licenses cannot be restored".into(),
+                ));
+            }
             let mut list = self.read_registry_list("revoked.json")?;
             if revoked {
                 if !list.iter().any(|id| id == clean_id) {
@@ -575,6 +638,99 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    #[test]
+    fn paid_fulfillment_and_renewal_survive_restart_without_losing_paid_time() {
+        use fulfillment::Action::{Delivered, Refunded};
+        let dir = tempfile::tempdir().unwrap();
+        let store = LicenseStore::new(dir.path(), vec![]);
+        let key = store.init_issuer_key(false, 100).unwrap();
+        let order = |no: &str| {
+            serde_json::from_value::<AdminMintRequest>(serde_json::json!({
+            "tier":"pro","days":365,"order_ref":no,"payment":{"currency":"CNY","amount_minor":19900}
+        })).unwrap()
+        };
+        let mut no_term = order("no-term");
+        no_term.days = None;
+        assert!(store.admin_mint(no_term, 101).is_err());
+        let mut first = order("A");
+        first.owner_prefix = "alice".into();
+        let old = store.admin_mint(first, 101).unwrap().minted.remove(0);
+        let id = &old.license_id;
+        store.confirm_fulfillment(id, Delivered, 102).unwrap();
+        let store = LicenseStore::new(dir.path(), vec![]);
+        assert_eq!(
+            store
+                .confirm_fulfillment(id, Delivered, 103)
+                .unwrap()
+                .issued[0]
+                .delivered_at,
+            Some(102)
+        );
+        let renew = |req, time| store.admin_mint_with_renewal(req, Some(id), time);
+        let mut unpaid = order("B");
+        unpaid.payment = None;
+        assert!(renew(unpaid, 104).is_err());
+        let mut other = order("B");
+        other.tenant_id = Some("outside".into());
+        assert!(renew(other, 104).is_err());
+        let mut forever = order("B");
+        forever.days = Some(0);
+        assert!(renew(forever, 104).is_err());
+        let new = renew(order("B"), 104).unwrap().minted.remove(0);
+        assert_eq!(new.expires_at, Some(101 + 730 * 86400));
+        assert_eq!(new.owner_user_id, "alice");
+        assert_eq!(new.renewed_from.as_deref(), Some(id.as_str()));
+        assert_eq!(new.delivered_at, None);
+        assert_eq!(store.admin_overview(105).unwrap().stats.active_pro, 1);
+        assert!(renew(order("C"), 105).is_err());
+        assert!(store.confirm_fulfillment(id, Refunded, 105).is_err());
+        let customer = LicenseStore::new(dir.path(), vec![key.public_key_b64]);
+        let active = customer.activate("1", None, &new.token, 105).unwrap();
+        assert_eq!(active.report.expires_at, new.expires_at);
+        store
+            .confirm_fulfillment(&new.license_id, Refunded, 106)
+            .unwrap();
+        assert_eq!(
+            store
+                .confirm_fulfillment(&new.license_id, Refunded, 107)
+                .unwrap()
+                .issued[0]
+                .refunded_at,
+            Some(106)
+        );
+        assert_eq!(
+            customer.status("1", None, 108).unwrap().report.status,
+            LicenseStatus::Revoked
+        );
+        assert!(store
+            .admin_set_revoked(&new.license_id, false, 109)
+            .is_err());
+        assert!(store
+            .confirm_fulfillment(&new.license_id, Delivered, 109)
+            .is_err());
+        assert!(renew(order("B"), 110).is_err());
+        let later = old.expires_at.unwrap() + 86400;
+        let next = renew(order("C"), later).unwrap().minted.remove(0);
+        assert_eq!(next.expires_at, Some(later + 365 * 86400));
+        let trial = store
+            .admin_mint(
+                serde_json::from_value(serde_json::json!({"tier":"pro","days":14})).unwrap(),
+                later,
+            )
+            .unwrap()
+            .minted
+            .remove(0);
+        assert!(store
+            .confirm_fulfillment(&trial.license_id, Delivered, later)
+            .is_err());
+        assert!(store
+            .confirm_fulfillment(&trial.license_id, Refunded, later)
+            .is_err());
+        assert!(store
+            .confirm_fulfillment("missing", Delivered, later)
+            .is_err());
     }
 
     #[test]

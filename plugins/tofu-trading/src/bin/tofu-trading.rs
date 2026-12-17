@@ -118,11 +118,7 @@ fn open_repository(path: &Path) -> Result<TradingRepository, String> {
 
 fn open_storage(path: &Path) -> Result<Arc<StorageV2Client>, String> {
     let config = read_connection_file(path)?;
-    let hex: String = config
-        .secret
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex = hex::encode(&config.secret);
     let redactor = KnownCredentialRedactor::build([
         ("storage", std::str::from_utf8(&config.secret).ok()),
         ("storage_hex", Some(hex.as_str())),

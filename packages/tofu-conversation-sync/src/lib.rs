@@ -55,9 +55,7 @@ pub fn is_lineage_value(value: &str) -> bool {
 /// Stable `sha256(f"{user_id}:{conversation_id}")[:16]` scope fingerprint.
 pub fn scope_fingerprint(conversation_id: &str, user_id: &str) -> String {
     let digest = Sha256::digest(format!("{user_id}:{conversation_id}"));
-    let mut prefix = format!("{digest:x}");
-    prefix.truncate(16);
-    prefix
+    hex::encode(&digest[..8])
 }
 
 /// Base-36 encoding; negative sequences are refused.

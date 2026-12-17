@@ -1169,13 +1169,39 @@ pub fn plan_append_bib_entries(
     max_entries: usize,
     max_bytes: usize,
 ) -> PaperResult<Value> {
+    plan_bib_entries(existing_text, entries, max_entries, max_bytes, false)
+}
+
+/// An anchored insertion must leave the exact requested key defined.
+pub fn plan_cite_entry(existing_text: &str, entry: &(String, String)) -> PaperResult<Value> {
+    plan_bib_entries(
+        existing_text,
+        std::slice::from_ref(entry),
+        MAX_BIB_ENTRIES,
+        MAX_BIB_BYTES,
+        true,
+    )
+}
+
+fn plan_bib_entries(
+    existing_text: &str,
+    entries: &[(String, String)],
+    max_entries: usize,
+    max_bytes: usize,
+    require_cite_key: bool,
+) -> PaperResult<Value> {
     use std::collections::hash_map::Entry;
 
+    let fold_doi = |doi: &str| citation_doi(doi).unwrap_or(doi).to_ascii_lowercase();
     // A skipped key can still be inserted into TeX. Keep its own DOI evidence,
     // withholding it for incomplete records and multiply defined keys.
     let mut key_dois = HashMap::new();
     let mut existing_dois = HashSet::new();
     for record in bib_records(existing_text) {
+        let doi = record.fields.and_then(|fields| fields.get("doi").copied());
+        if let Some(doi) = doi {
+            existing_dois.insert(fold_doi(doi));
+        }
         let slot = match key_dois.entry(record.entry.key) {
             Entry::Vacant(slot) => slot,
             Entry::Occupied(mut slot) => {
@@ -1183,16 +1209,12 @@ pub fn plan_append_bib_entries(
                 continue;
             }
         };
-        let doi = record.fields.and_then(|fields| fields.get("doi").copied());
         slot.insert(doi);
         if key_dois.len() > max_entries {
             return Err(PaperError::build_error(
                 "bib_limit",
                 format!("Bibliography exceeds the {max_entries}-entry .bib cap"),
             ));
-        }
-        if let Some(doi) = doi {
-            existing_dois.insert(doi.to_ascii_lowercase());
         }
     }
 
@@ -1231,8 +1253,15 @@ pub fn plan_append_bib_entries(
                 ));
             }
         }
-        let folded_doi = doi.unwrap_or_default().to_ascii_lowercase();
-        if existing.is_some() || (!folded_doi.is_empty() && existing_dois.contains(&folded_doi)) {
+        let folded_doi = doi.map(fold_doi).unwrap_or_default();
+        let duplicate_doi = !folded_doi.is_empty() && existing_dois.contains(&folded_doi);
+        if require_cite_key && existing.is_none() && duplicate_doi {
+            return Err(PaperError::build_error(
+                "bibtex_invalid",
+                format!("This DOI already has another BibTeX key. Use the existing key instead of {key}."),
+            ));
+        }
+        if existing.is_some() || duplicate_doi {
             skipped.push(key.clone());
             continue;
         }
@@ -3146,6 +3175,12 @@ mod deep_pass2_tests {
         .unwrap();
         assert_eq!(retry["skipped"], json!(["smith2024"]));
         assert_eq!(retry["addition"], "");
+
+        let aliases = "@article{other, doi={https://doi.org/10.1000/FINAL}}";
+        let error = plan_cite_entry(aliases, &incoming[0]).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("bibtex_invalid"));
+        let batch = plan_append_bib_entries(aliases, &incoming, 1, MAX_BIB_BYTES).unwrap();
+        assert_eq!(batch["skipped"], json!(["smith2024"]));
     }
 
     #[test]

@@ -19,6 +19,11 @@
 //! - Never touches worktrees whose `HEAD` has unmerged commits not reachable from
 //!   the destination branch `HEAD` (`git merge-base --is-ancestor`).
 //! - Never invokes `git worktree remove --force`.
+//! - Re-verifies every safety guard (existence, canonical path, admin `gitdir`,
+//!   lock marker, caller/live process `cwd`, integration lease/intent, current
+//!   `HEAD` ancestry and optional expected target ref/OID, in-progress Git
+//!   operations, and clean working tree) immediately before reclaiming `target/`
+//!   or invoking `git worktree remove`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -511,15 +516,62 @@ fn dir_or_lock_is_actively_held(path: &Path) -> bool {
     false
 }
 
-fn sweep_orphaned_removing_dirs(
+fn removing_dir_protection_reason(
+    path: &Path,
+    canon: &Path,
+    original_sibling: &Path,
+    git_common_dir: &Path,
+    caller_cwd: Option<&Path>,
+    fresh_caller_cwd: Option<&Path>,
+    proc_cwds: Result<&[PathBuf], &'static str>,
+    proc_fds: &[PathBuf],
+) -> Option<&'static str> {
+    if caller_cwd
+        .into_iter()
+        .chain(fresh_caller_cwd)
+        .any(|cwd| path_is_within_worktree(cwd, path, canon))
+    {
+        return Some("active_process");
+    }
+    match proc_cwds {
+        Ok(cwds) => {
+            if cwds
+                .iter()
+                .any(|cwd| path_is_within_worktree(cwd, path, canon))
+            {
+                return Some("active_process");
+            }
+        }
+        Err(reason) => return Some(reason),
+    }
+    if proc_fds
+        .iter()
+        .any(|fd| path_is_within_worktree(fd, path, canon))
+    {
+        return Some("active_process");
+    }
+    if let Some(reason) = active_integration_lease_reason(git_common_dir, path, Some(canon))
+        .or_else(|| active_integration_lease_reason(git_common_dir, original_sibling, None))
+    {
+        return Some(reason);
+    }
+    if dir_or_lock_is_actively_held(canon) {
+        return Some("active_lock");
+    }
+    None
+}
+
+fn sweep_orphaned_removing_dirs<F>(
     managed_roots: &[(PathBuf, PathBuf)],
     git_common_dir: &Path,
     entries: &[WorktreeEntry],
     caller_cwd: Option<&Path>,
-    proc_cwds: &[PathBuf],
+    proc_cwds_provider: &mut F,
     apply: bool,
     report: &mut PruneWorktreesReport,
-) {
+) where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+{
     let mut candidates = Vec::new();
     for (_raw_root, real_root) in managed_roots {
         let Ok(read_dir) = fs::read_dir(real_root) else {
@@ -546,6 +598,8 @@ fn sweep_orphaned_removing_dirs(
         return;
     }
     candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    let fresh_caller_cwd = current_caller_cwd();
+    let proc_cwds = proc_cwds_provider();
     let proc_fds = live_process_open_fd_targets();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -594,30 +648,17 @@ fn sweep_orphaned_removing_dirs(
             });
             continue;
         }
-        if caller_cwd.is_some_and(|cwd| cwd == canon || cwd.starts_with(&canon))
-            || proc_cwds
-                .iter()
-                .any(|cwd| cwd == &canon || cwd.starts_with(&canon))
-            || proc_fds
-                .iter()
-                .any(|fd| fd == &canon || fd.starts_with(&canon))
-        {
-            report.protected += 1;
-            report.entries.push(PruneWorktreeDecision {
-                path: path_str,
-                branch: None,
-                head: None,
-                status: "protected".into(),
-                reason: "active_process".into(),
-                action: "keep".into(),
-                error: None,
-            });
-            continue;
-        }
         let original_sibling = real_root.join(original_name);
-        if let Some(reason) = active_integration_lease_reason(git_common_dir, &path, Some(&canon))
-            .or_else(|| active_integration_lease_reason(git_common_dir, &original_sibling, None))
-        {
+        if let Some(reason) = removing_dir_protection_reason(
+            &path,
+            &canon,
+            &original_sibling,
+            git_common_dir,
+            caller_cwd,
+            fresh_caller_cwd.as_deref(),
+            proc_cwds.as_deref().map_err(|err| *err),
+            &proc_fds,
+        ) {
             report.protected += 1;
             report.entries.push(PruneWorktreeDecision {
                 path: path_str,
@@ -625,19 +666,6 @@ fn sweep_orphaned_removing_dirs(
                 head: None,
                 status: "protected".into(),
                 reason: reason.into(),
-                action: "keep".into(),
-                error: None,
-            });
-            continue;
-        }
-        if dir_or_lock_is_actively_held(&canon) {
-            report.protected += 1;
-            report.entries.push(PruneWorktreeDecision {
-                path: path_str,
-                branch: None,
-                head: None,
-                status: "protected".into(),
-                reason: "active_lock".into(),
                 action: "keep".into(),
                 error: None,
             });
@@ -653,6 +681,32 @@ fn sweep_orphaned_removing_dirs(
                 status: "reclaimable".into(),
                 reason: "orphaned_removing_directory".into(),
                 action: "would_remove".into(),
+                error: None,
+            });
+            continue;
+        }
+        let recheck_caller_cwd = current_caller_cwd();
+        let recheck_proc_cwds = proc_cwds_provider();
+        let recheck_proc_fds = live_process_open_fd_targets();
+        if let Some(reason) = removing_dir_protection_reason(
+            &path,
+            &canon,
+            &original_sibling,
+            git_common_dir,
+            caller_cwd,
+            recheck_caller_cwd.as_deref(),
+            recheck_proc_cwds.as_deref().map_err(|err| *err),
+            &recheck_proc_fds,
+        ) {
+            report.protected += 1;
+            report.reclaimable = report.reclaimable.saturating_sub(1);
+            report.entries.push(PruneWorktreeDecision {
+                path: path_str,
+                branch: None,
+                head: None,
+                status: "protected".into(),
+                reason: reason.into(),
+                action: "keep".into(),
                 error: None,
             });
             continue;
@@ -728,14 +782,55 @@ fn resolve_repo_roots(
     Ok((main_checkout, git_common_dir, entries))
 }
 
-fn live_process_cwds() -> Vec<PathBuf> {
+fn current_caller_cwd() -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        return Some(canonicalize_lossy(&cwd));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Fall back to `/proc/self/cwd` so a caller whose cwd sits inside a
+        // deleted subdirectory (`<wt>/sub (deleted)`) is still detected even
+        // though `getcwd(2)` returns `ENOENT`.
+        if let Ok(target) = fs::read_link("/proc/self/cwd") {
+            return Some(canonicalize_lossy(&target));
+        }
+    }
+    None
+}
+
+fn path_is_within_worktree(path: &Path, raw_path: &Path, canonical_path: &Path) -> bool {
+    path.starts_with(canonical_path) || (raw_path != canonical_path && path.starts_with(raw_path))
+}
+
+fn active_cwd_reason(
+    initial_caller_cwd: Option<&Path>,
+    fresh_caller_cwd: Option<&Path>,
+    proc_cwds: Result<&[PathBuf], &'static str>,
+    raw_path: &Path,
+    canonical_path: &Path,
+) -> Option<&'static str> {
+    if initial_caller_cwd
+        .into_iter()
+        .chain(fresh_caller_cwd)
+        .any(|cwd| path_is_within_worktree(cwd, raw_path, canonical_path))
+    {
+        return Some("current_working_directory");
+    }
+    match proc_cwds {
+        Ok(cwds) => cwds
+            .iter()
+            .any(|cwd| path_is_within_worktree(cwd, raw_path, canonical_path))
+            .then_some("active_process"),
+        Err(reason) => Some(reason),
+    }
+}
+
+fn live_process_cwds() -> Result<Vec<PathBuf>, &'static str> {
     #[cfg(target_os = "linux")]
     {
         let mut cwds = Vec::new();
         let self_pid = std::process::id();
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return cwds;
-        };
+        let entries = fs::read_dir("/proc").map_err(|_| "active_process_probe_failed")?;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(pid_str) = name.to_str() else {
@@ -748,14 +843,18 @@ fn live_process_cwds() -> Vec<PathBuf> {
                 continue;
             }
             if let Ok(target) = fs::read_link(entry.path().join("cwd")) {
-                cwds.push(canonicalize_lossy(&target));
+                let canon = canonicalize_lossy(&target);
+                if canon != target {
+                    cwds.push(target);
+                }
+                cwds.push(canon);
             }
         }
-        cwds
+        Ok(cwds)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 
@@ -780,15 +879,26 @@ fn active_integration_lease_reason(
     canonical_path: Option<&Path>,
 ) -> Option<&'static str> {
     let meta_dir = git_common_dir.join("tofu-integration");
-    if !meta_dir.is_dir() {
-        return None;
+    match fs::metadata(&meta_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some("active_integration_lease"),
     }
     for key in integration_lease_keys(raw_path, canonical_path) {
-        if meta_dir.join(format!("{key}.create.json")).exists() {
-            return Some("active_integration_intent");
+        let intent_path = meta_dir.join(format!("{key}.create.json"));
+        match fs::symlink_metadata(&intent_path) {
+            Ok(_) => return Some("active_integration_intent"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some("active_integration_intent"),
         }
         let lock_path = meta_dir.join(format!("{key}.lock"));
-        if lock_path.exists() {
+        let lock_exists = match fs::symlink_metadata(&lock_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Some("active_integration_lease"),
+        };
+        if lock_exists {
             match File::options()
                 .read(true)
                 .write(true)
@@ -808,10 +918,27 @@ fn active_integration_lease_reason(
     None
 }
 
-fn has_in_progress_git_operation(
+fn check_marker_exists(path: &Path) -> Result<bool, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("git_dir_probe_failed"),
+    }
+}
+
+fn resolve_worktree_git_dir(
     wt_real: &Path,
+    git_common_dir: &Path,
     env: Option<&HashMap<String, String>>,
-) -> Result<bool, &'static str> {
+) -> Result<PathBuf, &'static str> {
+    // Require a regular `.git` pointer file directly inside `wt_real` so Git
+    // cannot walk up into a parent repository or accept a standalone `.git`
+    // directory as a linked worktree.
+    let dot_git = wt_real.join(".git");
+    let dot_git_meta = fs::symlink_metadata(&dot_git).map_err(|_| "git_dir_probe_failed")?;
+    if !dot_git_meta.file_type().is_file() {
+        return Err("git_dir_probe_failed");
+    }
     let out =
         run_git(wt_real, &["rev-parse", "--git-dir"], env).map_err(|_| "git_dir_probe_failed")?;
     if !out.status.success() {
@@ -828,6 +955,41 @@ fn has_in_progress_git_operation(
     } else {
         wt_real.join(git_dir_path)
     };
+    let git_dir_canon = fs::canonicalize(&git_dir).map_err(|_| "git_dir_probe_failed")?;
+    let worktrees_dir = canonicalize_lossy(&git_common_dir.join("worktrees"));
+    if !git_dir_canon.is_dir()
+        || git_dir_canon == git_common_dir
+        || git_dir_canon == worktrees_dir
+        || !git_dir_canon.starts_with(&worktrees_dir)
+    {
+        return Err("git_dir_probe_failed");
+    }
+    let back_raw = read_small_regular_file(&git_dir_canon.join("gitdir"), MAX_GIT_POINTER_BYTES)
+        .ok_or("git_dir_probe_failed")?;
+    let back_trimmed = back_raw.trim();
+    if back_trimmed.is_empty() {
+        return Err("git_dir_probe_failed");
+    }
+    let back_path = Path::new(back_trimmed);
+    let back_abs = if back_path.is_absolute() {
+        back_path.to_path_buf()
+    } else {
+        git_dir_canon.join(back_path)
+    };
+    let back_canon = fs::canonicalize(&back_abs).map_err(|_| "git_dir_probe_failed")?;
+    let dot_git_canon = fs::canonicalize(&dot_git).map_err(|_| "git_dir_probe_failed")?;
+    if back_canon != dot_git_canon {
+        return Err("git_dir_probe_failed");
+    }
+    Ok(git_dir_canon)
+}
+
+fn git_dir_is_locked(git_dir: &Path) -> Result<bool, &'static str> {
+    Ok(check_marker_exists(&git_dir.join("locked"))?
+        || check_marker_exists(&git_dir.join("locked.lock"))?)
+}
+
+fn git_dir_has_in_progress_operation(git_dir: &Path) -> Result<bool, &'static str> {
     const MARKERS: &[&str] = &[
         "MERGE_HEAD",
         "REBASE_HEAD",
@@ -837,7 +999,76 @@ fn has_in_progress_git_operation(
         "rebase-merge",
         "rebase-apply",
     ];
-    Ok(MARKERS.iter().any(|marker| git_dir.join(marker).exists()))
+    for marker in MARKERS {
+        if check_marker_exists(&git_dir.join(marker))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_worktree_head_oid(
+    wt_real: &Path,
+    env: Option<&HashMap<String, String>>,
+) -> Result<String, &'static str> {
+    let out = run_git(wt_real, &["rev-parse", "--verify", "--quiet", "HEAD"], env)
+        .map_err(|_| "missing_head")?;
+    if !out.status.success() {
+        return Err("missing_head");
+    }
+    let raw = String::from_utf8(out.stdout).map_err(|_| "missing_head")?;
+    let trimmed = raw.trim();
+    if is_valid_oid(trimmed) {
+        Ok(trimmed.to_owned())
+    } else {
+        Err("missing_head")
+    }
+}
+
+/// Returns `Ok(Some("refs/heads/..."))` when `HEAD` is symbolic, `Ok(None)` when
+/// detached, and `Err("missing_head")` if Git fails to inspect `HEAD`.
+fn resolve_worktree_symbolic_head(
+    wt_real: &Path,
+    env: Option<&HashMap<String, String>>,
+) -> Result<Option<String>, &'static str> {
+    let out = run_git(wt_real, &["symbolic-ref", "-q", "HEAD"], env).map_err(|_| "missing_head")?;
+    match out.status.code() {
+        Some(0) => {
+            let raw = String::from_utf8(out.stdout).map_err(|_| "missing_head")?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("missing_head")
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(1) => Ok(None),
+        _ => Err("missing_head"),
+    }
+}
+
+fn head_is_merged(
+    main_checkout: &Path,
+    head: &str,
+    unmerged_batch: Option<&HashSet<String>>,
+    also_accept_candidate_ref: bool,
+    env: Option<&HashMap<String, String>>,
+) -> Result<bool, &'static str> {
+    let merged = if let Some(unmerged) = unmerged_batch {
+        !unmerged.contains(head)
+    } else {
+        is_ancestor_of_ref(main_checkout, head, "HEAD", env)?
+    };
+    if merged {
+        Ok(true)
+    } else if also_accept_candidate_ref {
+        Ok(matches!(
+            is_ancestor_of_ref(main_checkout, head, "refs/tofu/candidate", env),
+            Ok(true)
+        ))
+    } else {
+        Ok(false)
+    }
 }
 
 fn worktree_is_clean(
@@ -1321,12 +1552,219 @@ enum Classification {
     MergedCleanSettled(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ExpectedWorktreeTarget<'a> {
+    branch_ref: Option<&'a str>,
+    detached_oid: Option<&'a str>,
+}
+
+impl ExpectedWorktreeTarget<'_> {
+    fn matches(self, branch: Option<&str>, detached: bool, head: Option<&str>) -> bool {
+        let branch_matches = self
+            .branch_ref
+            .is_some_and(|expected| branch == Some(expected));
+        let detached_source_matches =
+            detached && self.detached_oid.is_some_and(|src| head == Some(src));
+        branch_matches || detached_source_matches
+    }
+}
+
+struct PreRemovalContext<'a> {
+    raw_path: &'a Path,
+    wt_real: &'a Path,
+    main_checkout: &'a Path,
+    git_common_dir: &'a Path,
+    required_root: Option<&'a Path>,
+    also_accept_candidate_ref: bool,
+    expected_target: Option<ExpectedWorktreeTarget<'a>>,
+    env: Option<&'a HashMap<String, String>>,
+}
+
+struct VerifiedWorktreeState {
+    branch: Option<String>,
+}
+
+enum LinkedWorktreeRemoval {
+    Removed {
+        reclaimed_target_bytes: u64,
+        verified_branch: Option<String>,
+    },
+    Protected {
+        reason: &'static str,
+        reclaimed_target_bytes: u64,
+    },
+    Failed {
+        reclaimed_target_bytes: u64,
+        error: String,
+        spawn_error: bool,
+    },
+}
+
+fn recheck_worktree_metadata_and_activity<F>(
+    ctx: &PreRemovalContext<'_>,
+    caller_cwd: Option<&Path>,
+    proc_cwds_provider: &mut F,
+) -> Result<VerifiedWorktreeState, &'static str>
+where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+{
+    let entry_meta = fs::symlink_metadata(ctx.raw_path).map_err(|_| "path_unreadable")?;
+    if !entry_meta.file_type().is_dir() {
+        return Err("path_unreadable");
+    }
+    let current_real = fs::canonicalize(ctx.raw_path).map_err(|_| "path_unreadable")?;
+    if current_real == ctx.main_checkout {
+        return Err("main_checkout");
+    }
+    if current_real != ctx.wt_real {
+        return Err("path_unreadable");
+    }
+    if let Some(root_real) = ctx.required_root {
+        if !current_real.starts_with(root_real) {
+            return Err("path_unreadable");
+        }
+    }
+    let git_dir = resolve_worktree_git_dir(&current_real, ctx.git_common_dir, ctx.env)?;
+    if git_dir_is_locked(&git_dir)? {
+        return Err("locked");
+    }
+    let fresh_caller_cwd = current_caller_cwd();
+    let fresh_proc_cwds = proc_cwds_provider();
+    if let Some(reason) = active_cwd_reason(
+        caller_cwd,
+        fresh_caller_cwd.as_deref(),
+        fresh_proc_cwds.as_deref().map_err(|err| *err),
+        ctx.raw_path,
+        &current_real,
+    ) {
+        return Err(reason);
+    }
+    if current_real
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with(SPARE_PREFIX))
+    {
+        return Err("spare_pool_reserved");
+    }
+    if let Some(reason) =
+        active_integration_lease_reason(ctx.git_common_dir, ctx.raw_path, Some(&current_real))
+    {
+        return Err(reason);
+    }
+    let current_head = resolve_worktree_head_oid(&current_real, ctx.env)?;
+    if !head_is_merged(
+        ctx.main_checkout,
+        &current_head,
+        None,
+        ctx.also_accept_candidate_ref,
+        ctx.env,
+    )? {
+        return Err("unmerged_commits");
+    }
+    let current_branch = resolve_worktree_symbolic_head(&current_real, ctx.env)?;
+    if let Some(target) = ctx.expected_target {
+        if !target.matches(
+            current_branch.as_deref(),
+            current_branch.is_none(),
+            Some(&current_head),
+        ) {
+            return Err("target_head_changed");
+        }
+    }
+    if git_dir_has_in_progress_operation(&git_dir)? {
+        return Err("in_progress_git_operation");
+    }
+    Ok(VerifiedWorktreeState {
+        branch: current_branch,
+    })
+}
+
+fn verify_worktree_before_removal<F>(
+    ctx: &PreRemovalContext<'_>,
+    caller_cwd: Option<&Path>,
+    proc_cwds_provider: &mut F,
+) -> Result<VerifiedWorktreeState, &'static str>
+where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+{
+    let _ = recheck_worktree_metadata_and_activity(ctx, caller_cwd, proc_cwds_provider)?;
+    if !worktree_is_clean(ctx.wt_real, ctx.env)? {
+        return Err("dirty_working_tree");
+    }
+    // Re-check fast metadata/activity once more after `git status` completes so
+    // a process started, lock taken, lease acquired, or commit created while
+    // `git status` ran on a slow filesystem is still caught before removal.
+    recheck_worktree_metadata_and_activity(ctx, caller_cwd, proc_cwds_provider)
+}
+
+fn reclaim_verified_linked_worktree<F>(
+    ctx: &PreRemovalContext<'_>,
+    caller_cwd: Option<&Path>,
+    proc_cwds_provider: &mut F,
+) -> LinkedWorktreeRemoval
+where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+{
+    let mut verified = match verify_worktree_before_removal(ctx, caller_cwd, proc_cwds_provider) {
+        Ok(state) => state,
+        Err(reason) => {
+            return LinkedWorktreeRemoval::Protected {
+                reason,
+                reclaimed_target_bytes: 0,
+            };
+        }
+    };
+    // Immediately reclaim gitignored Cargo `target/` cache only after the fresh
+    // pre-removal check succeeds.
+    let had_target_dir = fs::symlink_metadata(ctx.wt_real.join("target"))
+        .is_ok_and(|meta| meta.file_type().is_dir());
+    let reclaimed_target_bytes = if had_target_dir {
+        reclaim_worktree_target_cache(ctx.wt_real, ctx.env)
+    } else {
+        0
+    };
+    if had_target_dir {
+        // Removing a large `target/` tree can take seconds; re-verify metadata
+        // and active processes before invoking `git worktree remove`.
+        match recheck_worktree_metadata_and_activity(ctx, caller_cwd, proc_cwds_provider) {
+            Ok(state) => verified = state,
+            Err(reason) => {
+                return LinkedWorktreeRemoval::Protected {
+                    reason,
+                    reclaimed_target_bytes,
+                };
+            }
+        }
+    }
+    let wt_arg = ctx.raw_path.to_string_lossy().into_owned();
+    match run_git(
+        ctx.main_checkout,
+        &["worktree", "remove", "--", &wt_arg],
+        ctx.env,
+    ) {
+        Ok(out) if out.status.success() => LinkedWorktreeRemoval::Removed {
+            reclaimed_target_bytes,
+            verified_branch: verified.branch,
+        },
+        Ok(out) => LinkedWorktreeRemoval::Failed {
+            reclaimed_target_bytes,
+            error: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            spawn_error: false,
+        },
+        Err(error) => LinkedWorktreeRemoval::Failed {
+            reclaimed_target_bytes,
+            error,
+            spawn_error: true,
+        },
+    }
+}
+
 fn classify_linked_worktree(
     entry: &WorktreeEntry,
     main_checkout: &Path,
     git_common_dir: &Path,
     caller_cwd: Option<&Path>,
-    proc_cwds: &[PathBuf],
+    proc_cwds: Result<&[PathBuf], &'static str>,
     unmerged_batch: Option<&HashSet<String>>,
     also_accept_candidate_ref: bool,
     env: Option<&HashMap<String, String>>,
@@ -1349,16 +1787,8 @@ fn classify_linked_worktree(
     if wt_real == main_checkout {
         return Classification::Protected("main_checkout");
     }
-    if let Some(cwd) = caller_cwd {
-        if cwd == wt_real || cwd.starts_with(&wt_real) {
-            return Classification::Protected("current_working_directory");
-        }
-    }
-    if proc_cwds
-        .iter()
-        .any(|cwd| cwd == &wt_real || cwd.starts_with(&wt_real))
-    {
-        return Classification::Protected("active_process");
+    if let Some(reason) = active_cwd_reason(caller_cwd, None, proc_cwds, &entry.path, &wt_real) {
+        return Classification::Protected(reason);
     }
     if wt_real
         .file_name()
@@ -1377,28 +1807,27 @@ fn classify_linked_worktree(
     };
     // Check ancestry before expensive `git status` when batch ancestry already
     // proves the worktree has unmerged commits.
-    let merged = if let Some(unmerged) = unmerged_batch {
-        !unmerged.contains(head)
-    } else {
-        match is_ancestor_of_ref(main_checkout, head, "HEAD", env) {
-            Ok(val) => val,
-            Err(reason) => return Classification::Protected(reason),
-        }
-    };
-    let merged = if merged {
-        true
-    } else if also_accept_candidate_ref {
-        matches!(
-            is_ancestor_of_ref(main_checkout, head, "refs/tofu/candidate", env),
-            Ok(true)
-        )
-    } else {
-        false
-    };
-    if !merged {
-        return Classification::Protected("unmerged_commits");
+    match head_is_merged(
+        main_checkout,
+        head,
+        unmerged_batch,
+        also_accept_candidate_ref,
+        env,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return Classification::Protected("unmerged_commits"),
+        Err(reason) => return Classification::Protected(reason),
     }
-    match has_in_progress_git_operation(&wt_real, env) {
+    let git_dir = match resolve_worktree_git_dir(&wt_real, git_common_dir, env) {
+        Ok(dir) => dir,
+        Err(reason) => return Classification::Protected(reason),
+    };
+    match git_dir_is_locked(&git_dir) {
+        Ok(true) => return Classification::Protected("locked"),
+        Ok(false) => {}
+        Err(reason) => return Classification::Protected(reason),
+    }
+    match git_dir_has_in_progress_operation(&git_dir) {
         Ok(true) => return Classification::Protected("in_progress_git_operation"),
         Ok(false) => {}
         Err(reason) => return Classification::Protected(reason),
@@ -1418,9 +1847,23 @@ pub fn prune_worktrees(
     options: PruneWorktreesOptions,
     env: Option<&HashMap<String, String>>,
 ) -> ProjectResult<PruneWorktreesReport> {
+    prune_worktrees_with_hooks(checkout, options, env, live_process_cwds, |_| {})
+}
+
+fn prune_worktrees_with_hooks<F, H>(
+    checkout: &Path,
+    options: PruneWorktreesOptions,
+    env: Option<&HashMap<String, String>>,
+    mut proc_cwds_provider: F,
+    mut on_before_recheck: H,
+) -> ProjectResult<PruneWorktreesReport>
+where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+    H: FnMut(&Path),
+{
     let (main_checkout, git_common_dir, entries) = resolve_repo_roots(checkout, env)?;
-    let caller_cwd = std::env::current_dir().ok().map(|p| canonicalize_lossy(&p));
-    let proc_cwds = live_process_cwds();
+    let caller_cwd = current_caller_cwd();
+    let proc_cwds = proc_cwds_provider();
     let managed_roots = managed_worktree_roots(&main_checkout, env);
 
     let linked_heads: Vec<&str> = entries
@@ -1472,7 +1915,7 @@ pub fn prune_worktrees(
             &main_checkout,
             &git_common_dir,
             caller_cwd.as_deref(),
-            &proc_cwds,
+            proc_cwds.as_deref().map_err(|err| *err),
             unmerged_batch.as_ref(),
             false,
             env,
@@ -1531,28 +1974,49 @@ pub fn prune_worktrees(
                     });
                     continue;
                 }
-                // TOCTOU re-check immediately prior to removal (never --force).
-                if !matches!(worktree_is_clean(&wt_real, env), Ok(true)) {
-                    report.protected += 1;
-                    report.reclaimable = report.reclaimable.saturating_sub(1);
-                    report.entries.push(PruneWorktreeDecision {
-                        path: path_str,
-                        branch: entry.branch.clone(),
-                        head: entry.head.clone(),
-                        status: "protected".into(),
-                        reason: "dirty_working_tree".into(),
-                        action: "keep".into(),
-                        error: None,
-                    });
-                    continue;
-                }
-                // Immediately reclaim gitignored Cargo `target/` cache before removing worktree.
-                report.reclaimed_target_bytes = report
-                    .reclaimed_target_bytes
-                    .saturating_add(reclaim_worktree_target_cache(&wt_real, env));
-                let wt_arg = entry.path.to_string_lossy().into_owned();
-                match run_git(&main_checkout, &["worktree", "remove", "--", &wt_arg], env) {
-                    Ok(out) if out.status.success() => {
+                on_before_recheck(&wt_real);
+                // TOCTOU re-check immediately prior to target/ and worktree removal (never --force).
+                let ctx = PreRemovalContext {
+                    raw_path: &entry.path,
+                    wt_real: &wt_real,
+                    main_checkout: &main_checkout,
+                    git_common_dir: &git_common_dir,
+                    required_root: None,
+                    also_accept_candidate_ref: false,
+                    expected_target: None,
+                    env,
+                };
+                match reclaim_verified_linked_worktree(
+                    &ctx,
+                    caller_cwd.as_deref(),
+                    &mut proc_cwds_provider,
+                ) {
+                    LinkedWorktreeRemoval::Protected {
+                        reason,
+                        reclaimed_target_bytes,
+                    } => {
+                        report.reclaimed_target_bytes = report
+                            .reclaimed_target_bytes
+                            .saturating_add(reclaimed_target_bytes);
+                        report.protected += 1;
+                        report.reclaimable = report.reclaimable.saturating_sub(1);
+                        report.entries.push(PruneWorktreeDecision {
+                            path: path_str,
+                            branch: entry.branch.clone(),
+                            head: entry.head.clone(),
+                            status: "protected".into(),
+                            reason: reason.into(),
+                            action: "keep".into(),
+                            error: None,
+                        });
+                    }
+                    LinkedWorktreeRemoval::Removed {
+                        reclaimed_target_bytes,
+                        verified_branch,
+                    } => {
+                        report.reclaimed_target_bytes = report
+                            .reclaimed_target_bytes
+                            .saturating_add(reclaimed_target_bytes);
                         report.removed += 1;
                         if let Some((_, root_real)) = managed_roots
                             .iter()
@@ -1562,7 +2026,7 @@ pub fn prune_worktrees(
                         }
                         let _ = delete_merged_worker_branch(
                             &main_checkout,
-                            entry.branch.as_deref(),
+                            verified_branch.as_deref(),
                             env,
                         );
                         report.entries.push(PruneWorktreeDecision {
@@ -1575,20 +2039,14 @@ pub fn prune_worktrees(
                             error: None,
                         });
                     }
-                    Ok(out) => {
-                        report.errors += 1;
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                        report.entries.push(PruneWorktreeDecision {
-                            path: path_str,
-                            branch: entry.branch.clone(),
-                            head: entry.head.clone(),
-                            status: "error".into(),
-                            reason: "merged_clean_settled".into(),
-                            action: "remove_failed".into(),
-                            error: Some(stderr),
-                        });
-                    }
-                    Err(err) => {
+                    LinkedWorktreeRemoval::Failed {
+                        reclaimed_target_bytes,
+                        error,
+                        ..
+                    } => {
+                        report.reclaimed_target_bytes = report
+                            .reclaimed_target_bytes
+                            .saturating_add(reclaimed_target_bytes);
                         report.errors += 1;
                         report.entries.push(PruneWorktreeDecision {
                             path: path_str,
@@ -1597,7 +2055,7 @@ pub fn prune_worktrees(
                             status: "error".into(),
                             reason: "merged_clean_settled".into(),
                             action: "remove_failed".into(),
-                            error: Some(err),
+                            error: Some(error),
                         });
                     }
                 }
@@ -1621,7 +2079,7 @@ pub fn prune_worktrees(
         &git_common_dir,
         &entries,
         caller_cwd.as_deref(),
-        &proc_cwds,
+        &mut proc_cwds_provider,
         options.apply,
         &mut report,
     );
@@ -1655,6 +2113,30 @@ pub fn reclaim_settled_integration_worktrees_on_land(
     previous_head: Option<&str>,
     env: &HashMap<String, String>,
 ) -> usize {
+    reclaim_settled_integration_worktrees_on_land_with_hooks(
+        main_checkout,
+        branch,
+        landed_source,
+        previous_head,
+        env,
+        live_process_cwds,
+        |_| {},
+    )
+}
+
+fn reclaim_settled_integration_worktrees_on_land_with_hooks<F, H>(
+    main_checkout: &Path,
+    branch: Option<&str>,
+    landed_source: Option<&str>,
+    previous_head: Option<&str>,
+    env: &HashMap<String, String>,
+    mut proc_cwds_provider: F,
+    mut on_before_recheck: H,
+) -> usize
+where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+    H: FnMut(&Path),
+{
     let managed_roots = managed_worktree_roots(main_checkout, Some(env));
     if managed_roots.is_empty() {
         return 0;
@@ -1663,8 +2145,8 @@ pub fn reclaim_settled_integration_worktrees_on_land(
     else {
         return 0;
     };
-    let caller_cwd = std::env::current_dir().ok().map(|p| canonicalize_lossy(&p));
-    let proc_cwds = live_process_cwds();
+    let caller_cwd = current_caller_cwd();
+    let proc_cwds = proc_cwds_provider();
     let expected_branch_ref = branch.filter(|b| !b.is_empty()).map(|b| {
         if b.starts_with("refs/") {
             b.to_owned()
@@ -1674,6 +2156,10 @@ pub fn reclaim_settled_integration_worktrees_on_land(
     });
     let distinct_source = landed_source
         .filter(|src| is_valid_oid(src) && previous_head.is_none_or(|prev| prev != *src));
+    let expected_target = ExpectedWorktreeTarget {
+        branch_ref: expected_branch_ref.as_deref(),
+        detached_oid: distinct_source,
+    };
 
     let mut reclaimed = 0usize;
     let mut need_prune = false;
@@ -1697,12 +2183,11 @@ pub fn reclaim_settled_integration_worktrees_on_land(
             }
             continue;
         }
-        let branch_matches = expected_branch_ref
-            .as_deref()
-            .is_some_and(|expected| entry.branch.as_deref() == Some(expected));
-        let detached_source_matches =
-            entry.detached && distinct_source.is_some_and(|src| entry.head.as_deref() == Some(src));
-        if !branch_matches && !detached_source_matches {
+        if !expected_target.matches(
+            entry.branch.as_deref(),
+            entry.detached,
+            entry.head.as_deref(),
+        ) {
             continue;
         }
         let Classification::MergedCleanSettled(wt_real) = classify_linked_worktree(
@@ -1710,7 +2195,7 @@ pub fn reclaim_settled_integration_worktrees_on_land(
             &repo_main,
             &git_common_dir,
             caller_cwd.as_deref(),
-            &proc_cwds,
+            proc_cwds.as_deref().map_err(|err| *err),
             None,
             false,
             Some(env),
@@ -1720,19 +2205,26 @@ pub fn reclaim_settled_integration_worktrees_on_land(
         if !wt_real.starts_with(matched_root_real) {
             continue;
         }
-        let _ = reclaim_worktree_target_cache(&wt_real, Some(env));
-        let wt_arg = entry.path.to_string_lossy().into_owned();
-        if let Ok(out) = run_git(
-            &repo_main,
-            &["worktree", "remove", "--", &wt_arg],
-            Some(env),
-        ) {
-            if out.status.success() {
-                reclaimed += 1;
-                need_prune = true;
-                prune_empty_ancestors_within(&wt_real, matched_root_real);
-                let _ = delete_merged_worker_branch(&repo_main, entry.branch.as_deref(), Some(env));
-            }
+        on_before_recheck(&wt_real);
+        let ctx = PreRemovalContext {
+            raw_path: &entry.path,
+            wt_real: &wt_real,
+            main_checkout: &repo_main,
+            git_common_dir: &git_common_dir,
+            required_root: Some(matched_root_real),
+            also_accept_candidate_ref: false,
+            expected_target: Some(expected_target),
+            env: Some(env),
+        };
+        if let LinkedWorktreeRemoval::Removed {
+            verified_branch, ..
+        } =
+            reclaim_verified_linked_worktree(&ctx, caller_cwd.as_deref(), &mut proc_cwds_provider)
+        {
+            reclaimed += 1;
+            need_prune = true;
+            prune_empty_ancestors_within(&wt_real, matched_root_real);
+            let _ = delete_merged_worker_branch(&repo_main, verified_branch.as_deref(), Some(env));
         }
     }
 
@@ -1758,6 +2250,26 @@ pub fn reclaim_managed_integration_worktree(
     managed_root: &Path,
     workspace_path: &Path,
 ) -> ProjectResult<bool> {
+    reclaim_managed_integration_worktree_with_hooks(
+        project,
+        managed_root,
+        workspace_path,
+        live_process_cwds,
+        |_| {},
+    )
+}
+
+fn reclaim_managed_integration_worktree_with_hooks<F, H>(
+    project: &Path,
+    managed_root: &Path,
+    workspace_path: &Path,
+    mut proc_cwds_provider: F,
+    mut on_before_recheck: H,
+) -> ProjectResult<bool>
+where
+    F: FnMut() -> Result<Vec<PathBuf>, &'static str>,
+    H: FnMut(&Path),
+{
     let managed_root_real = canonicalize_lossy(managed_root);
     let (repo_main, git_common_dir, entries) = resolve_repo_roots(project, None)?;
     let target_canon = if workspace_path.exists() {
@@ -1778,14 +2290,14 @@ pub fn reclaim_managed_integration_worktree(
         return Ok(false);
     };
 
-    let caller_cwd = std::env::current_dir().ok().map(|p| canonicalize_lossy(&p));
-    let proc_cwds = live_process_cwds();
+    let caller_cwd = current_caller_cwd();
+    let proc_cwds = proc_cwds_provider();
     match classify_linked_worktree(
         entry,
         &repo_main,
         &git_common_dir,
         caller_cwd.as_deref(),
-        &proc_cwds,
+        proc_cwds.as_deref().map_err(|err| *err),
         None,
         true,
         None,
@@ -1799,16 +2311,37 @@ pub fn reclaim_managed_integration_worktree(
             if !wt_real.starts_with(&managed_root_real) {
                 return Ok(false);
             }
-            let _ = reclaim_worktree_target_cache(&wt_real, None);
-            let wt_arg = entry.path.to_string_lossy().into_owned();
-            let out = run_git(&repo_main, &["worktree", "remove", "--", &wt_arg], None)
-                .map_err(ProjectError::runtime)?;
-            if !out.status.success() {
-                return Ok(false);
+            on_before_recheck(&wt_real);
+            let ctx = PreRemovalContext {
+                raw_path: &entry.path,
+                wt_real: &wt_real,
+                main_checkout: &repo_main,
+                git_common_dir: &git_common_dir,
+                required_root: Some(&managed_root_real),
+                also_accept_candidate_ref: true,
+                expected_target: None,
+                env: None,
+            };
+            match reclaim_verified_linked_worktree(
+                &ctx,
+                caller_cwd.as_deref(),
+                &mut proc_cwds_provider,
+            ) {
+                LinkedWorktreeRemoval::Removed { .. } => {
+                    let _ = run_git(&repo_main, &["worktree", "prune", "--expire=now"], None);
+                    prune_empty_ancestors_within(&wt_real, &managed_root_real);
+                    Ok(true)
+                }
+                LinkedWorktreeRemoval::Protected { .. }
+                | LinkedWorktreeRemoval::Failed {
+                    spawn_error: false, ..
+                } => Ok(false),
+                LinkedWorktreeRemoval::Failed {
+                    spawn_error: true,
+                    error,
+                    ..
+                } => Err(ProjectError::runtime(error)),
             }
-            let _ = run_git(&repo_main, &["worktree", "prune", "--expire=now"], None);
-            prune_empty_ancestors_within(&wt_real, &managed_root_real);
-            Ok(true)
         }
         Classification::Protected(_) => Ok(false),
     }
@@ -2473,5 +3006,733 @@ mod tests {
         assert!(foreign.is_dir());
         #[cfg(target_os = "linux")]
         assert!(busy.is_dir());
+    }
+
+    fn init_repo_ignoring_target() -> TempDirGuard {
+        let repo = init_repo();
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        git(root, &["add", ".gitignore"]);
+        git(root, &["commit", "-m", "ignore target"]);
+        repo
+    }
+
+    fn seed_target_artifact(wt: &Path) -> PathBuf {
+        let artifact = wt.join("target/debug/marker.rlib");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, vec![b'k'; 4096]).unwrap();
+        artifact
+    }
+
+    fn decision_for(report: &PruneWorktreesReport, target: &Path) -> String {
+        let target_s = target.to_string_lossy();
+        let target_canon = canonicalize_lossy(target).to_string_lossy().into_owned();
+        report
+            .entries
+            .iter()
+            .find(|e| e.path == target_s || e.path == target_canon)
+            .map(|e| format!("{}:{}:{}", e.status, e.reason, e.action))
+            .unwrap_or_else(|| format!("missing entry for {}", target.display()))
+    }
+
+    fn integration_key_for(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(path.to_str().unwrap().as_bytes()))
+    }
+
+    #[test]
+    fn toctou_active_process_cwd_after_snapshot_protects_prune_land_and_managed_reclaim() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-toctou-cwd-").unwrap();
+
+        // 1. `prune_worktrees --apply`: cwd appears after the initial snapshot.
+        let prune_wt = wts.path().join("prune-cwd-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                prune_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let prune_artifact = seed_target_artifact(&prune_wt);
+        let prune_wt_canon = canonicalize_lossy(&prune_wt);
+        let calls = AtomicUsize::new(0);
+        let report = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![prune_wt_canon.clone()])
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.errors, 0, "{report:?}");
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert_eq!(report.reclaimable, 0, "{report:?}");
+        assert_eq!(report.reclaimed_target_bytes, 0, "{report:?}");
+        assert_eq!(
+            decision_for(&report, &prune_wt),
+            "protected:active_process:keep"
+        );
+        assert!(prune_wt.is_dir(), "worktree must survive cwd TOCTOU");
+        assert!(
+            prune_artifact.is_file(),
+            "target/ cache must survive cwd TOCTOU"
+        );
+
+        // 2. `reclaim_settled_integration_worktrees_on_land`: cwd in subdir appears after snapshot.
+        let managed_root = root.join("data/integration/worktrees");
+        fs::create_dir_all(&managed_root).unwrap();
+        let land_wt = managed_root.join("land-cwd-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-land-cwd",
+                land_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        fs::write(land_wt.join("done.txt"), "ok\n").unwrap();
+        git(&land_wt, &["add", "done.txt"]);
+        git(&land_wt, &["commit", "-m", "done"]);
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let landed_head = git(&land_wt, &["rev-parse", "HEAD"]);
+        git(root, &["merge", "--ff-only", "worker/asgn-land-cwd"]);
+        let land_artifact = seed_target_artifact(&land_wt);
+        let land_wt_canon = canonicalize_lossy(&land_wt);
+        let land_calls = AtomicUsize::new(0);
+        let reclaimed = reclaim_settled_integration_worktrees_on_land_with_hooks(
+            root,
+            Some("worker/asgn-land-cwd"),
+            Some(&landed_head),
+            Some(&head),
+            &env,
+            || {
+                if land_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![land_wt_canon.join("nested")])
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(reclaimed, 0);
+        assert!(land_wt.is_dir(), "landed worktree must survive cwd TOCTOU");
+        assert!(
+            land_artifact.is_file(),
+            "landed worktree target/ must survive cwd TOCTOU"
+        );
+
+        // 3. `reclaim_managed_integration_worktree`: cwd appears after classification.
+        let managed_wt = managed_root.join("managed-cwd-race");
+        let cur_head = git(root, &["rev-parse", "HEAD"]);
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                managed_wt.to_str().unwrap(),
+                &cur_head,
+            ],
+        );
+        let managed_artifact = seed_target_artifact(&managed_wt);
+        let managed_wt_canon = canonicalize_lossy(&managed_wt);
+        let entered = AtomicBool::new(false);
+        let removed = reclaim_managed_integration_worktree_with_hooks(
+            root,
+            &managed_root,
+            &managed_wt,
+            || {
+                if entered.load(Ordering::SeqCst) {
+                    Ok(vec![managed_wt_canon.clone()])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            |_| {
+                entered.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert!(!removed);
+        assert!(managed_wt.is_dir());
+        assert!(managed_artifact.is_file());
+    }
+
+    #[test]
+    fn toctou_lock_after_snapshot_protects_worktree_and_target() {
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-toctou-lock-").unwrap();
+        let wt = wts.path().join("locked-race");
+        git(
+            root,
+            &["worktree", "add", "--detach", wt.to_str().unwrap(), &head],
+        );
+        let artifact = seed_target_artifact(&wt);
+
+        let report = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(Vec::new()),
+            |candidate| {
+                git(root, &["worktree", "lock", candidate.to_str().unwrap()]);
+            },
+        )
+        .unwrap();
+        assert_eq!(report.errors, 0, "{report:?}");
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert_eq!(report.reclaimable, 0, "{report:?}");
+        assert_eq!(report.reclaimed_target_bytes, 0, "{report:?}");
+        assert_eq!(decision_for(&report, &wt), "protected:locked:keep");
+        assert!(wt.is_dir());
+        assert!(artifact.is_file());
+    }
+
+    #[test]
+    fn toctou_clean_unmerged_commit_after_snapshot_protects_worktree_and_target() {
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-toctou-commit-").unwrap();
+        let wt = wts.path().join("commit-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "late-commit",
+                wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let artifact = seed_target_artifact(&wt);
+
+        let report = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(Vec::new()),
+            |candidate| {
+                fs::write(candidate.join("new_work.txt"), "valuable\n").unwrap();
+                git(candidate, &["add", "new_work.txt"]);
+                git(candidate, &["commit", "-m", "late clean commit"]);
+            },
+        )
+        .unwrap();
+        assert_eq!(report.errors, 0, "{report:?}");
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert_eq!(report.reclaimable, 0, "{report:?}");
+        assert_eq!(report.reclaimed_target_bytes, 0, "{report:?}");
+        assert_eq!(
+            decision_for(&report, &wt),
+            "protected:unmerged_commits:keep"
+        );
+        assert!(wt.join("new_work.txt").is_file());
+        assert!(artifact.is_file());
+    }
+
+    #[test]
+    fn toctou_integration_intent_and_lease_after_snapshot_protect_worktree_and_target() {
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let git_common = PathBuf::from(git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let meta_dir = git_common.join("tofu-integration");
+        let wts = TempDirGuard::new("tofu-wt-toctou-lease-").unwrap();
+
+        let intent_wt = wts.path().join("intent-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                intent_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let intent_artifact = seed_target_artifact(&intent_wt);
+        let intent_canon = canonicalize_lossy(&intent_wt);
+
+        let lease_wt = wts.path().join("lease-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                lease_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let lease_artifact = seed_target_artifact(&lease_wt);
+        let lease_canon = canonicalize_lossy(&lease_wt);
+
+        let mut held_locks: Vec<File> = Vec::new();
+        let report = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(Vec::new()),
+            |candidate| {
+                fs::create_dir_all(&meta_dir).unwrap();
+                let key = integration_key_for(candidate);
+                if candidate == intent_canon {
+                    fs::write(meta_dir.join(format!("{key}.create.json")), "{}\n").unwrap();
+                } else if candidate == lease_canon {
+                    let lock = File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(meta_dir.join(format!("{key}.lock")))
+                        .unwrap();
+                    lock.try_lock_exclusive().unwrap();
+                    held_locks.push(lock);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(report.errors, 0, "{report:?}");
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert_eq!(report.reclaimed_target_bytes, 0, "{report:?}");
+        assert_eq!(
+            decision_for(&report, &intent_wt),
+            "protected:active_integration_intent:keep"
+        );
+        assert_eq!(
+            decision_for(&report, &lease_wt),
+            "protected:active_integration_lease:keep"
+        );
+        assert!(intent_artifact.is_file());
+        assert!(lease_artifact.is_file());
+        drop(held_locks);
+    }
+
+    #[test]
+    fn toctou_in_progress_git_op_and_dirty_and_land_target_drift_are_protected() {
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let base_head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-toctou-op-").unwrap();
+
+        // 1. In-progress MERGE_HEAD appears mid-sweep.
+        let merge_wt = wts.path().join("merge-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                merge_wt.to_str().unwrap(),
+                &base_head,
+            ],
+        );
+        let merge_artifact = seed_target_artifact(&merge_wt);
+        let merge_git_dir = PathBuf::from(git(&merge_wt, &["rev-parse", "--git-dir"]));
+        let report = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(Vec::new()),
+            |_| {
+                fs::write(merge_git_dir.join("MERGE_HEAD"), format!("{base_head}\n")).unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert_eq!(report.reclaimed_target_bytes, 0, "{report:?}");
+        assert_eq!(
+            decision_for(&report, &merge_wt),
+            "protected:in_progress_git_operation:keep"
+        );
+        assert!(merge_artifact.is_file());
+
+        // 2. Land reclaim: worktree switches to another (still-merged) branch or becomes dirty,
+        //    or detached worktree switches to a different (still-merged) commit.
+        let managed_root = root.join("data/integration/worktrees");
+        fs::create_dir_all(&managed_root).unwrap();
+        let env: HashMap<String, String> = std::env::vars().collect();
+
+        let branch_wt = managed_root.join("branch-drift");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-drift",
+                branch_wt.to_str().unwrap(),
+                &base_head,
+            ],
+        );
+        fs::write(branch_wt.join("b.txt"), "b\n").unwrap();
+        git(&branch_wt, &["add", "b.txt"]);
+        git(&branch_wt, &["commit", "-m", "b"]);
+        let landed_oid = git(&branch_wt, &["rev-parse", "HEAD"]);
+        git(root, &["merge", "--ff-only", "worker/asgn-drift"]);
+        git(root, &["branch", "other-merged", &landed_oid]);
+        let branch_artifact = seed_target_artifact(&branch_wt);
+        let reclaimed = reclaim_settled_integration_worktrees_on_land_with_hooks(
+            root,
+            Some("worker/asgn-drift"),
+            Some(&landed_oid),
+            Some(&base_head),
+            &env,
+            || Ok(Vec::new()),
+            |candidate| {
+                git(candidate, &["switch", "other-merged"]);
+            },
+        );
+        assert_eq!(reclaimed, 0);
+        assert!(branch_wt.is_dir());
+        assert!(branch_artifact.is_file());
+
+        let detached_wt = managed_root.join("detached-drift");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                detached_wt.to_str().unwrap(),
+                &landed_oid,
+            ],
+        );
+        let detached_artifact = seed_target_artifact(&detached_wt);
+        let reclaimed_det = reclaim_settled_integration_worktrees_on_land_with_hooks(
+            root,
+            None,
+            Some(&landed_oid),
+            Some(&base_head),
+            &env,
+            || Ok(Vec::new()),
+            |candidate| {
+                git(candidate, &["checkout", "--detach", &base_head]);
+            },
+        );
+        assert_eq!(reclaimed_det, 0);
+        assert!(detached_wt.is_dir());
+        assert!(detached_artifact.is_file());
+
+        let dirty_land_wt = managed_root.join("dirty-land-race");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-dirty-land",
+                dirty_land_wt.to_str().unwrap(),
+                &landed_oid,
+            ],
+        );
+        let dirty_artifact = seed_target_artifact(&dirty_land_wt);
+        let reclaimed_dirty = reclaim_settled_integration_worktrees_on_land_with_hooks(
+            root,
+            Some("worker/asgn-dirty-land"),
+            Some(&landed_oid),
+            Some(&base_head),
+            &env,
+            || Ok(Vec::new()),
+            |candidate| {
+                fs::write(candidate.join("late.txt"), "unsaved\n").unwrap();
+            },
+        );
+        assert_eq!(reclaimed_dirty, 0);
+        assert!(dirty_land_wt.is_dir());
+        assert!(dirty_artifact.is_file());
+    }
+
+    #[test]
+    fn toctou_settled_worktree_removed_and_cwd_matching_and_probe_error_fail_closed() {
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-toctou-ok-").unwrap();
+
+        let settled = wts.path().join("wt");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                settled.to_str().unwrap(),
+                &head,
+            ],
+        );
+        seed_target_artifact(&settled);
+        let settled_canon = canonicalize_lossy(&settled);
+
+        let sub_deleted = wts.path().join("wt-sub-del");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                sub_deleted.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let sub_deleted_canon = canonicalize_lossy(&sub_deleted);
+
+        // Sibling prefix (`wt-other`) and unlinked root name (`wt (deleted)`) must NOT block `wt`,
+        // while a deleted subdirectory (`wt-sub-del/sub (deleted)`) MUST block `wt-sub-del`.
+        let sibling_prefix = wts.path().join("wt-other");
+        let deleted_root_name = wts.path().join("wt (deleted)");
+        let cwds = vec![
+            sibling_prefix,
+            deleted_root_name,
+            sub_deleted_canon.join("sub (deleted)"),
+        ];
+        let report = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(cwds.clone()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.errors, 0, "{report:?}");
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert!(report.reclaimed_target_bytes >= 4096, "{report:?}");
+        assert!(!settled.exists(), "{settled_canon:?} should be removed");
+        assert_eq!(
+            decision_for(&report, &sub_deleted),
+            "protected:active_process:keep"
+        );
+        assert!(sub_deleted.is_dir());
+
+        // Probe error on `/proc` scan after snapshot must fail closed.
+        let probe_wt = wts.path().join("probe-err");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                probe_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let probe_artifact = seed_target_artifact(&probe_wt);
+        let mut called = false;
+        let report_err = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || {
+                if !called {
+                    called = true;
+                    Ok(Vec::new())
+                } else {
+                    Err("active_process_probe_failed")
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report_err.removed, 0, "{report_err:?}");
+        assert_eq!(report_err.reclaimed_target_bytes, 0, "{report_err:?}");
+        assert_eq!(
+            decision_for(&report_err, &probe_wt),
+            "protected:active_process_probe_failed:keep"
+        );
+        assert!(probe_wt.is_dir());
+        assert!(probe_artifact.is_file());
+    }
+
+    #[test]
+    fn toctou_caller_cwd_symlink_parent_missing_gitfile_mid_target_and_removing_dir() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let repo = init_repo_ignoring_target();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let root_canon = canonicalize_lossy(root);
+        let git_common = canonicalize_lossy(Path::new(&git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )));
+
+        // 1. Path containment checks both raw symlinked parent and canonical path
+        //    on whole path components without matching sibling prefixes.
+        let raw = Path::new("/mnt/link/wt");
+        let canon = Path::new("/mnt/real/wt");
+        assert!(path_is_within_worktree(
+            Path::new("/mnt/link/wt"),
+            raw,
+            canon
+        ));
+        assert!(path_is_within_worktree(
+            Path::new("/mnt/link/wt/src"),
+            raw,
+            canon
+        ));
+        assert!(path_is_within_worktree(
+            Path::new("/mnt/real/wt/src"),
+            raw,
+            canon
+        ));
+        assert!(!path_is_within_worktree(
+            Path::new("/mnt/link/wt-2"),
+            raw,
+            canon
+        ));
+        assert!(!path_is_within_worktree(
+            Path::new("/mnt/real/wt (deleted)"),
+            raw,
+            canon
+        ));
+
+        // 2. `caller_cwd` inside the candidate fails closed with `current_working_directory`,
+        //    and removing `.git` on a nested worktree fails closed with `git_dir_probe_failed`
+        //    instead of walking up into the parent repo's `.git`.
+        let nested_root = root.join("data/worktrees");
+        fs::create_dir_all(&nested_root).unwrap();
+        let nested_wt = nested_root.join("nested-guard");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                nested_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let nested_canon = canonicalize_lossy(&nested_wt);
+        let ctx = PreRemovalContext {
+            raw_path: &nested_wt,
+            wt_real: &nested_canon,
+            main_checkout: &root_canon,
+            git_common_dir: &git_common,
+            required_root: None,
+            also_accept_candidate_ref: false,
+            expected_target: None,
+            env: None,
+        };
+        let mut empty_cwds = || Ok(Vec::new());
+        let err = verify_worktree_before_removal(&ctx, Some(&nested_canon), &mut empty_cwds)
+            .err()
+            .expect("caller cwd inside worktree must be rejected");
+        assert_eq!(err, "current_working_directory");
+
+        let nested_artifact = seed_target_artifact(&nested_wt);
+        let report_no_git = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(Vec::new()),
+            |candidate| {
+                fs::remove_file(candidate.join(".git")).unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(report_no_git.removed, 0, "{report_no_git:?}");
+        assert_eq!(report_no_git.reclaimed_target_bytes, 0, "{report_no_git:?}");
+        assert_eq!(
+            decision_for(&report_no_git, &nested_wt),
+            "protected:git_dir_probe_failed:keep"
+        );
+        assert!(nested_artifact.is_file());
+
+        // 3. A process entering `wt` while `target/` is being reclaimed stops `git worktree remove`.
+        let mid_repo = init_repo_ignoring_target();
+        let mid_root = mid_repo.path();
+        let mid_head = git(mid_root, &["rev-parse", "HEAD"]);
+        let mid_wts = TempDirGuard::new("tofu-wt-toctou-mid-").unwrap();
+        let mid_wt = mid_wts.path().join("mid-target");
+        git(
+            mid_root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                mid_wt.to_str().unwrap(),
+                &mid_head,
+            ],
+        );
+        let mid_artifact = seed_target_artifact(&mid_wt);
+        let mid_canon = canonicalize_lossy(&mid_wt);
+        let mid_report = prune_worktrees_with_hooks(
+            mid_root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || {
+                if mid_artifact.exists() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![mid_canon.clone()])
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(mid_report.errors, 0, "{mid_report:?}");
+        assert_eq!(mid_report.removed, 0, "{mid_report:?}");
+        assert!(mid_report.reclaimed_target_bytes >= 4096, "{mid_report:?}");
+        assert_eq!(
+            decision_for(&mid_report, &mid_wt),
+            "protected:active_process:keep"
+        );
+        assert!(mid_wt.is_dir());
+
+        // 4. Orphaned `.removing-*` sweep refreshes `proc_cwds` after the initial snapshot.
+        let rem_repo = init_repo();
+        let rem_root = rem_repo.path();
+        let rem_parent = rem_root.join("data/worktrees");
+        fs::create_dir_all(&rem_parent).unwrap();
+        let rem_dir = rem_parent.join(".removing-asgn-race-1700000000000");
+        fs::create_dir_all(&rem_dir).unwrap();
+        let rem_canon = canonicalize_lossy(&rem_dir);
+        let rem_calls = AtomicUsize::new(0);
+        let rem_report = prune_worktrees_with_hooks(
+            rem_root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || {
+                if rem_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![rem_canon.clone()])
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(rem_report.removed, 0, "{rem_report:?}");
+        assert_eq!(
+            decision_for(&rem_report, &rem_dir),
+            "protected:active_process:keep"
+        );
+        assert!(rem_dir.is_dir());
+
+        assert!(live_process_cwds().is_ok());
     }
 }

@@ -303,6 +303,7 @@ fn ensure_idle_plain_text(messages: &[Value]) -> Result<(), TaskExecutionFailure
 }
 
 fn summary_provider(
+    owner_user_id: u64,
     route: ResolvedProviderRoute,
     request_id: &str,
     transport: Arc<dyn StreamingTransportPort>,
@@ -332,6 +333,7 @@ fn summary_provider(
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id,
     }
 }
 
@@ -645,7 +647,7 @@ pub(crate) fn compact(
     let deployment_id = route.deployment_id.clone();
     let redactor = route.credential_redactor();
     let transport = network.ok_or_else(settlement_unavailable)?;
-    let provider = summary_provider(route, &request_id, transport);
+    let provider = summary_provider(owner_scope, route, &request_id, transport);
     let billing = if let Some(account) = account {
         let held = price
             .reserve(context_window, output, account.margin)

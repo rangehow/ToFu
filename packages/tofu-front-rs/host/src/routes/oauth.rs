@@ -795,16 +795,9 @@ async fn sync_one_cached_local_cli_catalog(
     }
 }
 
-struct CapturedModelRoutingSlot {
-    owner_id: i64,
-    row: Option<Value>,
-}
-
-tokio::task_local! {
-    static CAPTURED_MODEL_ROUTING_ROW: Arc<Mutex<CapturedModelRoutingSlot>>;
-}
-
-fn minimal_routing_snapshot(row: &Value) -> Value {
+/// Extract the minimal `offerings` / `subscription_accounts` snapshot needed by
+/// `server_config` without retaining unrelated collections such as credentials.
+pub(super) fn minimal_routing_snapshot(row: &Value) -> Value {
     if row.is_null() {
         return Value::Null;
     }
@@ -818,44 +811,6 @@ fn minimal_routing_snapshot(row: &Value) -> Value {
     json!({ "document": Value::Object(doc) })
 }
 
-fn record_captured_model_routing_row(principal: Option<&AuthContext>, row: &Value) {
-    let Some(owner_id) = principal.and_then(|ctx| ctx.owner_user_id) else {
-        return;
-    };
-    let _ = CAPTURED_MODEL_ROUTING_ROW.try_with(|slot| {
-        let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
-        if guard.owner_id == owner_id {
-            guard.row = Some(minimal_routing_snapshot(row));
-        }
-    });
-}
-
-/// Run `fut` while capturing the raw `offerings` / `subscription_accounts` snapshot
-/// flowing through [`sync_cached_local_cli_catalogs`] for `owner_id`, allowing
-/// composite callers such as `GET /api/v4/bootstrap` to reuse the already-loaded
-/// `model_routing.get` row without issuing a second storage read.
-pub(super) async fn with_captured_model_routing_row<F>(
-    owner_id: i64,
-    fut: F,
-) -> (F::Output, Option<Value>)
-where
-    F: Future,
-{
-    let slot = Arc::new(Mutex::new(CapturedModelRoutingSlot {
-        owner_id,
-        row: None,
-    }));
-    let output = CAPTURED_MODEL_ROUTING_ROW
-        .scope(Arc::clone(&slot), fut)
-        .await;
-    let captured = slot
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .row
-        .take();
-    (output, captured)
-}
-
 /// Lazily reconcile already-cached disk CLI catalogs (`opencode_u1.json` and
 /// `antigravity_u1.json`) into the owner's `model-routing/v2` authority without
 /// ever spawning a CLI subprocess on read endpoints.
@@ -865,16 +820,6 @@ where
 /// opencode_cache_stamp, antigravity_cache_stamp, last_seen_revision, ...)`
 /// so unchanged reads skip disk reads, JSON parsing, and normalization.
 pub(super) async fn sync_cached_local_cli_catalogs(
-    routes: &NativeRoutes,
-    principal: Option<&AuthContext>,
-    stored_row: Value,
-) -> Value {
-    let row = sync_cached_local_cli_catalogs_inner(routes, principal, stored_row).await;
-    record_captured_model_routing_row(principal, &row);
-    row
-}
-
-async fn sync_cached_local_cli_catalogs_inner(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
     mut stored_row: Value,
@@ -1563,7 +1508,8 @@ mod tests {
         let personal_boundary = antigravity_routing_boundary(7, Some(&personal_admin));
         assert_eq!(personal_boundary.get("tenant_id"), Some(&json!("")));
 
-        // Task-local snapshot capture filters by owner_id and retains only offerings/accounts.
+        // Minimal routing snapshot retains only offerings/accounts and passes null through.
+        assert_eq!(minimal_routing_snapshot(&Value::Null), Value::Null);
         let full_row = json!({
             "revision": 3,
             "document": {
@@ -1572,16 +1518,12 @@ mod tests {
                 "credentials": [{"secret_reference": "vault:secret"}],
             }
         });
-        let other_owner = admin_principal(99, None);
-        let (_, captured) = with_captured_model_routing_row(PERSONAL_USER_ID, async {
-            let _ =
-                sync_cached_local_cli_catalogs(&routes, Some(&other_owner), full_row.clone()).await;
-            sync_cached_local_cli_catalogs(&routes, Some(&personal_admin), full_row).await
-        })
-        .await;
-        let captured = captured.unwrap();
-        assert_eq!(captured["document"]["offerings"][0]["wire_model_id"], "m1");
-        assert!(captured["document"]["subscription_accounts"].is_array());
-        assert!(captured["document"].get("credentials").is_none());
+        let synced =
+            sync_cached_local_cli_catalogs(&routes, Some(&personal_admin), full_row.clone()).await;
+        assert_eq!(synced, full_row);
+        let snapshot = minimal_routing_snapshot(&full_row);
+        assert_eq!(snapshot["document"]["offerings"][0]["wire_model_id"], "m1");
+        assert!(snapshot["document"]["subscription_accounts"].is_array());
+        assert!(snapshot["document"].get("credentials").is_none());
     }
 }

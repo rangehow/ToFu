@@ -8,12 +8,75 @@ import {createButton} from '../../ui';
 import type {RemoteAccessStatus} from '../devices/remote_access';
 import type {SettingsReadSession} from './panel-read-session';
 
+function parseIpv4(host: string): [number, number, number, number] | undefined {
+  const parts = host.split('.');
+  if (parts.length !== 4) return;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || (part.length > 1 && part.startsWith('0'))) return;
+    const value = Number(part);
+    if (value > 255) return;
+    octets.push(value);
+  }
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+
+function parseIpv6(host: string): number[] | undefined {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (!bare.includes(':')) return;
+  const halves = bare.split('::');
+  if (halves.length > 2) return;
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | undefined => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (allowIpv4Tail && i === tokens.length - 1 && token.includes('.')) {
+        const v4 = parseIpv4(token);
+        if (!v4) return;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return;
+        out.push(parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const left = parseSide(halves[0], halves.length === 1);
+  if (!left) return;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  const right = parseSide(halves[1], true);
+  if (!right || left.length + right.length >= 8) return;
+  return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
+}
+
+/** Reject localhost, IPv4 loopback (127.0.0.0/8) / this-network (0.0.0.0/8),
+ * IPv6 :: and ::1, and IPv4-mapped IPv6 (::ffff:0:0/96) wrapping those ranges.
+ * Mirrors `tofu_contracts::net::is_loopback_or_mapped` plus unspecified/0/8.
+ */
+function isLocalOrUnspecifiedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (!host || /(?:^|\.)localhost\.?$/.test(host)) return true;
+  const v4 = parseIpv4(host);
+  if (v4) return v4[0] === 127 || v4[0] === 0;
+  const v6 = parseIpv6(host);
+  if (!v6) return false;
+  if (v6[0] || v6[1] || v6[2] || v6[3] || v6[4]) return false;
+  if (v6[5] === 0 && v6[6] === 0 && v6[7] <= 1) return true;
+  if (v6[5] === 0xffff) {
+    const firstOctet = v6[6] >> 8;
+    return firstOctet === 127 || firstOctet === 0;
+  }
+  return false;
+}
+
 function webBase(raw: string | undefined): URL | undefined {
   if (!raw) return;
   try {
     const url = new URL(raw);
     if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash ||
-        /^(?:127\.|0\.0\.0\.0$|\[::1?\]$)|(?:^|\.)localhost\.?$/i.test(url.hostname)) return;
+        isLocalOrUnspecifiedHost(url.hostname)) return;
     return url;
   } catch {
     return;
@@ -28,9 +91,17 @@ function shortcut(url: string, os: 'Windows' | 'macOS') {
     : '[InternetShortcut]\r\nURL=' + url + '\r\n';
   const a = document.createElement('a');
   a.download = 'Tofu-Resources.' + (mac ? 'webloc' : 'url');
-  a.href = URL.createObjectURL(new Blob([text], {type: 'application/octet-stream'}));
-  try { a.click(); }
-  finally { URL.revokeObjectURL(a.href); }
+  const href = URL.createObjectURL(new Blob([text], {type: 'application/octet-stream'}));
+  a.href = href;
+  try {
+    a.click();
+  } catch (error) {
+    URL.revokeObjectURL(href);
+    throw error;
+  }
+  // Defer revocation past the click turn so browsers fetching blob downloads
+  // asynchronously (Firefox/Safari) do not race against URL removal.
+  setTimeout(() => URL.revokeObjectURL(href), 0);
 }
 
 function addressActions(url: string): HTMLElement {

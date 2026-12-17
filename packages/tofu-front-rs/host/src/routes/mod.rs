@@ -1758,19 +1758,6 @@ pub(super) async fn persist_owner_supply_quota_exhausted(
     }
 }
 
-pub(super) fn parse_credential_supply_id(supply_id: &str) -> Option<(&str, &str, &str)> {
-    let rest = supply_id.strip_prefix("cred:")?;
-    let cli_prefix = tofu_resource_fabric::supply::LOCAL_CLI_PROVIDER_PREFIX;
-    let (provider, tail) = if let Some(after_cli) = rest.strip_prefix(cli_prefix) {
-        let (cli_name, tail) = after_cli.split_once(':')?;
-        (&rest[..cli_prefix.len() + cli_name.len()], tail)
-    } else {
-        rest.split_once(':')?
-    };
-    let (cred_id, acct_id) = tail.split_once(':').unwrap_or((tail, ""));
-    Some((provider, cred_id, acct_id))
-}
-
 /// Hydrate durable un-expired `SupplyHealthStatus::Exhausted` credential
 /// entries into `health`, matching `tofu-core-rs`'s `bootstrap_turn.rs`
 /// semantics (keeping multi-account `oauth_*` sibling accounts isolated and
@@ -1792,7 +1779,9 @@ pub(super) fn hydrate_health_table_from_ledger(
         else {
             continue;
         };
-        let Some((provider, cred_id, acct_id)) = parse_credential_supply_id(supply_id) else {
+        let Some((provider, cred_id, acct_id)) =
+            tofu_resource_fabric::supply::SupplyHealthLedger::parse_credential_supply_id(supply_id)
+        else {
             continue;
         };
         let is_multi_account_oauth = provider.starts_with("oauth_") && !acct_id.is_empty();
@@ -2230,20 +2219,31 @@ mod tests {
     #[test]
     fn parse_credential_supply_id_preserves_local_cli_vendor_and_account() {
         assert_eq!(
-            parse_credential_supply_id("cred:local_cli:antigravity:c1:"),
+            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:antigravity:c1:"),
             Some(("local_cli:antigravity", "c1", ""))
         );
         assert_eq!(
-            parse_credential_supply_id("cred:openai:c2:"),
+            SupplyHealthLedger::parse_credential_supply_id("cred:openai:c2:"),
             Some(("openai", "c2", ""))
         );
         assert_eq!(
-            parse_credential_supply_id("cred:oauth_codex:shared:acct-1"),
+            SupplyHealthLedger::parse_credential_supply_id("cred:oauth_codex:shared:acct-1"),
             Some(("oauth_codex", "shared", "acct-1"))
         );
-        assert_eq!(parse_credential_supply_id("opencode:gpt-free"), None);
         assert_eq!(
-            parse_credential_supply_id("cred:local_cli:antigravity"),
+            SupplyHealthLedger::parse_credential_supply_id("opencode:gpt-free"),
+            None
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:antigravity"),
+            None
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred::c1:"),
+            None
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli::c1:"),
             None
         );
     }

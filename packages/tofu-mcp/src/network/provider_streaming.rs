@@ -405,6 +405,7 @@ mod tests {
             circuit_breaker: None,
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(
@@ -470,6 +471,7 @@ mod tests {
             circuit_breaker: None,
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(

@@ -1052,7 +1052,7 @@ fn validate_redirect_url(url: &reqwest::Url, allow_insecure_loopback: bool) -> R
     let bare_host = host_str.trim_matches(['[', ']']);
     let parsed_ip = bare_host.parse::<IpAddr>().ok();
     if allow_insecure_loopback {
-        let is_loopback = parsed_ip.is_some_and(|ip| ip.is_loopback())
+        let is_loopback = parsed_ip.is_some_and(tofu_contracts::net::is_loopback_or_mapped)
             || bare_host.eq_ignore_ascii_case("localhost");
         if matches!(url.scheme(), "http" | "https") && is_loopback {
             return Ok(());
@@ -1353,6 +1353,29 @@ mod tests {
                 "expected blocked URL: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn redirect_url_validator_treats_ipv4_mapped_loopback_as_loopback() {
+        for raw in [
+            "http://[::ffff:127.0.0.1]/release",
+            "https://[::ffff:127.0.0.1]:8443/release",
+            "http://[::ffff:127.0.0.2]/release",
+        ] {
+            let parsed = reqwest::Url::parse(raw).expect("parse");
+            assert!(
+                validate_redirect_url(&parsed, true).is_ok(),
+                "expected mapped loopback allowed when allow_insecure_loopback=true: {raw}"
+            );
+            assert!(
+                validate_redirect_url(&parsed, false).is_err(),
+                "expected mapped loopback blocked when allow_insecure_loopback=false: {raw}"
+            );
+        }
+
+        let non_loopback_mapped =
+            reqwest::Url::parse("http://[::ffff:10.0.0.1]/release").expect("parse");
+        assert!(validate_redirect_url(&non_loopback_mapped, true).is_err());
     }
 
     #[cfg(unix)]

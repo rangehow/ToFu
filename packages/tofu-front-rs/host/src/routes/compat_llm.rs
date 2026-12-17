@@ -276,7 +276,7 @@ fn connection_failure(
     } else {
         (StatusCode::BAD_GATEWAY, "connection_error")
     };
-    routing::record_candidate_failure(routes, cand, None, kind);
+    routing::record_candidate_failure(routes, cand, None, kind, &[], "");
     (status, error.detail)
 }
 
@@ -340,9 +340,21 @@ async fn request_blocking_candidate<'a>(
             if !is_failover_status(status) {
                 return Err(error);
             }
-            let failure =
-                routing::classify_http_failure_kind(status, &String::from_utf8_lossy(body));
-            routing::record_candidate_failure(routes, cand, Some(i64::from(status)), failure);
+            let raw_body = String::from_utf8_lossy(body);
+            let failure = routing::classify_http_failure_kind(status, &raw_body);
+            let header_pairs: Vec<(&str, &str)> = response
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            routing::record_candidate_failure(
+                routes,
+                cand,
+                Some(i64::from(status)),
+                failure,
+                &header_pairs,
+                &raw_body,
+            );
             if failure == "insufficient_quota" {
                 if let Some(scope) = routing::quota_scope_key(cand) {
                     exhausted_scopes.insert(scope);
@@ -357,7 +369,14 @@ async fn request_blocking_candidate<'a>(
                 match parse_blocking_completion(&cand.target.protocol, body) {
                     Ok(raw) => raw,
                     Err(detail) => {
-                        routing::record_candidate_failure(routes, cand, None, "malformed_response");
+                        routing::record_candidate_failure(
+                            routes,
+                            cand,
+                            None,
+                            "malformed_response",
+                            &[],
+                            "",
+                        );
                         last_err = Some((StatusCode::BAD_GATEWAY, detail.to_owned()));
                         continue;
                     }
@@ -398,12 +417,25 @@ where
             }
             Ok(opened) => {
                 let status = opened.status;
+                let failover = is_failover_status(status);
+                let resp_headers = failover.then(|| opened.headers().clone());
                 let err_body = opened.read_error_body(64 * 1024).await;
                 let raw_body = String::from_utf8_lossy(&err_body);
                 let detail = extract_upstream_error_detail(status, &err_body);
-                if is_failover_status(status) {
+                if let Some(resp_headers) = resp_headers {
                     let kind = routing::classify_http_failure_kind(status, &raw_body);
-                    routing::record_candidate_failure(routes, cand, Some(status as i64), kind);
+                    let header_pairs: Vec<(&str, &str)> = resp_headers
+                        .iter()
+                        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+                        .collect();
+                    routing::record_candidate_failure(
+                        routes,
+                        cand,
+                        Some(status as i64),
+                        kind,
+                        &header_pairs,
+                        &raw_body,
+                    );
                     if kind == "insufficient_quota" {
                         if let Some(scope) = routing::quota_scope_key(cand) {
                             exhausted_scopes.insert(scope);
@@ -2793,5 +2825,308 @@ mod tests {
             0,
             "non-streaming loop must skip sibling candidate on already-exhausted quota scope"
         );
+    }
+
+    async fn spawn_mock_llm_with_headers(
+        handler: impl Fn(String) -> (u16, &'static str, Vec<(String, String)>, Vec<u8>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                crate::spawn_task(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (status, ct, extra_headers, body) = h(raw);
+                    let reason = match status {
+                        200 => "OK",
+                        402 => "Payment Required",
+                        429 => "Too Many Requests",
+                        _ => "Error",
+                    };
+                    let mut head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n",
+                        body.len()
+                    );
+                    for (name, value) in extra_headers {
+                        head.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    head.push_str("Connection: close\r\n\r\n");
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn quota_exhausted_blocking_and_streaming_persist_exact_reset_horizon() {
+        use tofu_resource_fabric::supply::{
+            SupplyHealthLedger, SupplyHealthStatus, SUPPLY_HEALTH_NAMESPACE,
+        };
+        use tokio::sync::Notify;
+
+        struct ResetNotifyStore {
+            doc: Value,
+            records: Mutex<HashMap<(String, String), (u64, Value)>>,
+            put_notify: Arc<Notify>,
+        }
+
+        impl ApiStoragePort for ResetNotifyStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "model_routing.get" => Ok(json!({ "document": self.doc, "revision": 1 })),
+                    "record.get" => {
+                        let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                        let key = payload["key"].as_str().unwrap_or("").to_owned();
+                        if let Some((ver, val)) =
+                            self.records.lock().unwrap().get(&(ns.clone(), key.clone()))
+                        {
+                            return Ok(json!({
+                                "namespace": ns,
+                                "key": key,
+                                "value": val,
+                                "version": ver,
+                            }));
+                        }
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.put" {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    let expected = payload["expected_version"].as_u64().unwrap_or(0);
+                    let mut guard = self.records.lock().unwrap();
+                    let current = guard.get(&(ns.clone(), key.clone())).map_or(0, |(v, _)| *v);
+                    if expected != current {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version mismatch",
+                            true,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next_ver = current + 1;
+                    guard.insert((ns.clone(), key), (next_ver, payload["value"].clone()));
+                    drop(guard);
+                    if ns == SUPPLY_HEALTH_NAMESPACE {
+                        self.put_notify.notify_waiters();
+                    }
+                    return Ok(json!({ "ok": true, "version": next_ver }));
+                }
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let base_secs = (now_millis() / 1000) + 5 * 86_400;
+        let fmt_http_date = |secs: i64| {
+            chrono::DateTime::from_timestamp(secs, 0)
+                .unwrap()
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string()
+        };
+
+        let blocking_json_secs = base_secs + 137;
+        let blocking_hdr_secs = base_secs + 86_400 + 251;
+        let stream_hdr_secs = base_secs + 2 * 86_400 + 389;
+        let stream_json_secs = base_secs + 3 * 86_400 + 503;
+
+        let cases: Vec<(
+            &str,
+            i64,
+            bool,
+            u16,
+            Vec<(String, String)>,
+            Vec<u8>,
+            i64,
+            &str,
+        )> = vec![
+            (
+                "blocking-429-resets-at",
+                101,
+                false,
+                429,
+                vec![],
+                serde_json::to_vec(&json!({
+                    "error": {
+                        "code": "insufficient_quota",
+                        "message": r#"{"error":{"message":"Monthly token plan exhausted"}}"#,
+                        "resets_at": blocking_json_secs,
+                    }
+                }))
+                .unwrap(),
+                blocking_json_secs * 1000,
+                "Monthly token plan exhausted",
+            ),
+            (
+                "blocking-402-retry-after-date",
+                102,
+                false,
+                402,
+                vec![("Retry-After".to_owned(), fmt_http_date(blocking_hdr_secs))],
+                Vec::new(),
+                blocking_hdr_secs * 1000,
+                "insufficient_quota",
+            ),
+            (
+                "streaming-402-retry-after-date",
+                103,
+                true,
+                402,
+                vec![("Retry-After".to_owned(), fmt_http_date(stream_hdr_secs))],
+                br#"{"error":{"message":"Streaming plan depleted"}}"#.to_vec(),
+                stream_hdr_secs * 1000,
+                "Streaming plan depleted",
+            ),
+            (
+                "streaming-429-resets-at",
+                104,
+                true,
+                429,
+                vec![],
+                serde_json::to_vec(&json!({
+                    "error": {
+                        "code": "insufficient_quota",
+                        "message": "Streaming monthly quota reached",
+                        "resets_at": stream_json_secs,
+                    }
+                }))
+                .unwrap(),
+                stream_json_secs * 1000,
+                "Streaming monthly quota reached",
+            ),
+        ];
+
+        for (
+            label,
+            owner_id,
+            stream,
+            status,
+            extra_headers,
+            err_body,
+            expected_ms,
+            expected_detail,
+        ) in cases
+        {
+            let primary_url = spawn_mock_llm_with_headers(move |_req| {
+                (
+                    status,
+                    "application/json",
+                    extra_headers.clone(),
+                    err_body.clone(),
+                )
+            })
+            .await;
+            let backup_url = spawn_mock_llm(move |_req| {
+                if stream {
+                    let sse = concat!(
+                        "data: {\"id\":\"chatcmpl-b\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello from backup\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-b\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (200, "text/event-stream", sse.as_bytes().to_vec())
+                } else {
+                    let body = json!({
+                        "id": "chatcmpl-b",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "gpt-test",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "backup"}, "finish_reason": "stop"}],
+                    });
+                    (200, "application/json", serde_json::to_vec(&body).unwrap())
+                }
+            })
+            .await;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let put_notify = Arc::new(Notify::new());
+            let store = Arc::new(ResetNotifyStore {
+                doc: dual_route_doc(&primary_url, &backup_url),
+                records: Mutex::new(HashMap::new()),
+                put_notify: Arc::clone(&put_notify),
+            });
+            let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+                .with_data_dir(tmp.path());
+            std::fs::create_dir_all(routes.config_dir()).unwrap();
+            let owner = chat_ctx(owner_id);
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", "application/json".parse().unwrap());
+            let req_body = serde_json::to_vec(&json!({
+                "model": "gpt-test",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+
+            let notified = put_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                "/v1/chat/completions",
+                &hdrs,
+                &req_body,
+                Some(&owner),
+                label,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            let payload = resp.into_body().collect().await.unwrap().to_bytes();
+            let payload_text = String::from_utf8_lossy(&payload);
+            assert!(
+                payload_text.contains("backup"),
+                "{label}: expected backup failover payload, got {payload_text}"
+            );
+
+            let wait_res = tokio::time::timeout(std::time::Duration::from_secs(5), notified).await;
+            assert!(wait_res.is_ok(), "{label}: expected ledger write");
+
+            let supply_key = (
+                SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                SupplyHealthLedger::storage_key(owner_id as u64),
+            );
+            let persisted_val = store
+                .records
+                .lock()
+                .unwrap()
+                .get(&supply_key)
+                .cloned()
+                .expect("ledger row written")
+                .1;
+            let ledger: SupplyHealthLedger = serde_json::from_value(persisted_val).unwrap();
+            let entry = ledger
+                .entries
+                .get(&SupplyHealthLedger::credential_supply_id(
+                    "prov_a", "cred_a", "",
+                ))
+                .expect("cred_a entry in durable ledger");
+            assert_eq!(entry.status, SupplyHealthStatus::Exhausted, "{label}");
+            assert_eq!(entry.cooled_until_ms, Some(expected_ms), "{label}");
+            assert_eq!(entry.detail.as_deref(), Some(expected_detail), "{label}");
+        }
     }
 }

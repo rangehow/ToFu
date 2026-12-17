@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::{GzDecoder, MultiGzDecoder};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -393,6 +393,57 @@ fn fetch_openalex_work(
         return Ok(tofu_paper::bib_citations::normalize_work(&first));
     }
     Ok(tofu_paper::bib_citations::normalize_work(&resp))
+}
+
+fn read_confined_synctex(root: &Path, file_name: &str, gzipped: bool) -> Option<String> {
+    let limit = tofu_paper::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
+    let resolved = resolve_confined_path(root, file_name).ok()?;
+    // Reject internal symlinks (which `resolve_confined_path` resolves) as well
+    // as non-regular entries before opening.
+    if !std::fs::symlink_metadata(root.join(file_name))
+        .ok()?
+        .file_type()
+        .is_file()
+    {
+        return None;
+    }
+    if !std::fs::symlink_metadata(&resolved)
+        .ok()?
+        .file_type()
+        .is_file()
+    {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&resolved).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let limit_u64 = limit as u64;
+    let cap = limit_u64.saturating_add(1);
+    let mut buf = Vec::new();
+    if gzipped {
+        MultiGzDecoder::new(file)
+            .take(cap)
+            .read_to_end(&mut buf)
+            .ok()?;
+    } else {
+        if meta.len() > limit_u64 {
+            return None;
+        }
+        file.take(cap).read_to_end(&mut buf).ok()?;
+    }
+    if buf.len() > limit {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn read_single_paper_file(workspace: &Path, raw_path: &str) -> Result<Value, DomainCliError> {
@@ -1217,19 +1268,12 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| {
-                    let gz_path = root.join(format!("{stem}.synctex.gz"));
-                    if gz_path.is_file() {
-                        let bytes = std::fs::read(&gz_path).ok()?;
-                        let mut dec = GzDecoder::new(bytes.as_slice());
-                        let mut s = String::new();
-                        dec.read_to_string(&mut s).ok()?;
+                    let gz_name = format!("{stem}.synctex.gz");
+                    if let Some(s) = read_confined_synctex(&root, &gz_name, true) {
                         return Some(s);
                     }
-                    let plain_path = root.join(format!("{stem}.synctex"));
-                    if plain_path.is_file() {
-                        return std::fs::read_to_string(&plain_path).ok();
-                    }
-                    None
+                    let plain_name = format!("{stem}.synctex");
+                    read_confined_synctex(&root, &plain_name, false)
                 });
 
             if let Some(raw_sync) = synctex_raw {
@@ -1789,5 +1833,168 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             domain: DomainKind::Paper,
             op: op.to_owned(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::{write::GzEncoder, Compression};
+    use tofu_paper::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
+
+    use super::*;
+
+    const SAMPLE_TEX: &str =
+        "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nHi\n\\end{document}\n";
+    const SAMPLE_SYNCTEX: &str =
+        "SyncTeX Version:1\nInput:1:main.tex\nOutput:pdf\n{1\n}1\nPostamble:\n";
+
+    fn write_gzip_file(path: &Path, parts: &[&[u8]]) {
+        let mut file = std::fs::File::create(path).expect("create gzip file");
+        for part in parts {
+            let mut enc = GzEncoder::new(&mut file, Compression::fast());
+            enc.write_all(part).expect("write gzip member");
+            enc.finish().expect("finish gzip member");
+        }
+    }
+
+    fn write_repeated_gzip_member(file: &mut std::fs::File, total_bytes: usize) {
+        let mut enc = GzEncoder::new(file, Compression::fast());
+        let chunk = [b'a'; 64 * 1024];
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            enc.write_all(&chunk[..n]).expect("write gzip chunk");
+            remaining -= n;
+        }
+        enc.finish().expect("finish repeated gzip member");
+    }
+
+    fn run_layout(ws: &Path) -> Value {
+        dispatch_paper(
+            "paper_layout",
+            &json!({
+                "workspace": ws.to_string_lossy(),
+                "path": "main.tex",
+            }),
+        )
+        .expect("paper_layout should succeed")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paper_layout_ignores_symlinked_synctex() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(ws.path().join("main.tex"), SAMPLE_TEX).expect("write tex");
+
+        let gz_path = ws.path().join("main.synctex.gz");
+        let plain_path = ws.path().join("main.synctex");
+
+        // Regular .synctex.gz is loaded.
+        write_gzip_file(&gz_path, &[SAMPLE_SYNCTEX.as_bytes()]);
+        assert_eq!(run_layout(ws.path())["has_synctex"], json!(true));
+        std::fs::remove_file(&gz_path).expect("remove regular gz");
+
+        // External symlinked .synctex.gz is ignored.
+        let ext_gz = outside.path().join("secret.synctex.gz");
+        write_gzip_file(&ext_gz, &[SAMPLE_SYNCTEX.as_bytes()]);
+        symlink(&ext_gz, &gz_path).expect("symlink external gz");
+        let ext_res = run_layout(ws.path());
+        assert_eq!(ext_res["ok"], json!(true));
+        assert_eq!(
+            ext_res["has_synctex"],
+            json!(false),
+            "external symlinked .synctex.gz must be ignored"
+        );
+        std::fs::remove_file(&gz_path).expect("remove external gz link");
+
+        // Internal symlinked .synctex.gz is also ignored.
+        let inner_gz = ws.path().join("other.synctex.gz");
+        write_gzip_file(&inner_gz, &[SAMPLE_SYNCTEX.as_bytes()]);
+        symlink(&inner_gz, &gz_path).expect("symlink internal gz");
+        assert_eq!(
+            run_layout(ws.path())["has_synctex"],
+            json!(false),
+            "internal symlinked .synctex.gz must be ignored"
+        );
+        std::fs::remove_file(&gz_path).expect("remove internal gz link");
+
+        // Symlinked plain .synctex is ignored.
+        let inner_plain = ws.path().join("other.synctex");
+        std::fs::write(&inner_plain, SAMPLE_SYNCTEX).expect("write inner plain");
+        symlink(&inner_plain, &plain_path).expect("symlink internal plain");
+        assert_eq!(
+            run_layout(ws.path())["has_synctex"],
+            json!(false),
+            "symlinked .synctex must be ignored"
+        );
+    }
+
+    #[test]
+    fn paper_layout_ignores_oversized_synctex() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        std::fs::write(ws.path().join("main.tex"), SAMPLE_TEX).expect("write tex");
+        let gz_path = ws.path().join("main.synctex.gz");
+        let plain_path = ws.path().join("main.synctex");
+
+        // Small multi-member .synctex.gz is accepted and decoded across all members.
+        let mid = SAMPLE_SYNCTEX.len() / 2;
+        write_gzip_file(
+            &gz_path,
+            &[
+                SAMPLE_SYNCTEX[..mid].as_bytes(),
+                SAMPLE_SYNCTEX[mid..].as_bytes(),
+            ],
+        );
+        assert_eq!(
+            read_confined_synctex(ws.path(), "main.synctex.gz", true).as_deref(),
+            Some(SAMPLE_SYNCTEX)
+        );
+        assert_eq!(run_layout(ws.path())["has_synctex"], json!(true));
+
+        // Single-member gzip exceeding MAX_SYNCTEX_DECOMPRESSED_BYTES is ignored.
+        {
+            let mut file = std::fs::File::create(&gz_path).expect("create bomb gz");
+            write_repeated_gzip_member(&mut file, MAX_SYNCTEX_DECOMPRESSED_BYTES + 1024);
+        }
+        let bomb_res = run_layout(ws.path());
+        assert_eq!(bomb_res["ok"], json!(true));
+        assert_eq!(
+            bomb_res["has_synctex"],
+            json!(false),
+            "oversized .synctex.gz must be ignored"
+        );
+
+        // Multi-member gzip exceeding MAX_SYNCTEX_DECOMPRESSED_BYTES across members is ignored.
+        {
+            let mut file = std::fs::File::create(&gz_path).expect("create multi bomb gz");
+            let half = MAX_SYNCTEX_DECOMPRESSED_BYTES / 2 + 512;
+            write_repeated_gzip_member(&mut file, half);
+            write_repeated_gzip_member(&mut file, half);
+        }
+        assert_eq!(
+            run_layout(ws.path())["has_synctex"],
+            json!(false),
+            "oversized multi-member .synctex.gz must be ignored"
+        );
+        std::fs::remove_file(&gz_path).expect("remove bomb gz");
+
+        // Oversized plain .synctex is ignored (sparse file avoids writing 32 MiB of data).
+        {
+            let mut file = std::fs::File::create(&plain_path).expect("create oversized plain");
+            file.write_all(SAMPLE_SYNCTEX.as_bytes())
+                .expect("write synctex header");
+            file.set_len((MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+                .expect("extend sparse plain synctex");
+        }
+        assert_eq!(
+            run_layout(ws.path())["has_synctex"],
+            json!(false),
+            "oversized .synctex must be ignored"
+        );
     }
 }

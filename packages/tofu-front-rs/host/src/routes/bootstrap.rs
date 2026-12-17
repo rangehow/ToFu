@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    conversations, conversations_ext, folders, meta, model_routing, oauth, parse_query_pairs,
+    conversations, conversations_ext, folders, meta, model_routing, parse_query_pairs,
     require_owner_id, server_config, users, v4_bad_request, v4_conditional_read_response,
     v4_json_response_with_headers, v4_unauthorized, NativeRoutes,
 };
@@ -271,17 +271,12 @@ pub(crate) async fn handle(
                 (unwrap_v4_data(cfg_resp).await, None)
             } else {
                 let epoch_before = model_routing::model_routing_epoch(owner_id);
-                let (mr_resp, captured_raw) = oauth::with_captured_model_routing_row(
-                    owner_id,
-                    model_routing::handle(
-                        routes,
-                        &Method::GET,
-                        "/api/v4/model-routing",
-                        None,
-                        &inner_headers,
-                        Some(ctx),
-                        request_id,
-                    ),
+                let (mr_resp, captured_raw) = model_routing::handle_get_model_routing_with_raw(
+                    routes,
+                    &Method::GET,
+                    &inner_headers,
+                    Some(ctx),
+                    request_id,
                 )
                 .await;
                 let routing_doc = unwrap_v4_data(mr_resp).await;

@@ -446,7 +446,7 @@ fn is_loopback_url(raw_url: &str) -> bool {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
 fn direct_loopback_client() -> Result<reqwest::Client, TaskExecutionFailure> {
@@ -632,5 +632,31 @@ impl NativeExecution {
                 output_tokens,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_url;
+
+    #[test]
+    fn is_loopback_url_recognizes_ipv4_mapped_loopback() {
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "https://[::ffff:127.0.0.2]/v1",
+            "http://localhost:11434/v1",
+            "http://api.localhost/v1",
+        ] {
+            assert!(is_loopback_url(url), "expected loopback URL: {url}");
+        }
+        for url in [
+            "http://[::ffff:10.0.0.1]/v1",
+            "https://api.example.com/v1",
+            "not-a-url",
+        ] {
+            assert!(!is_loopback_url(url), "expected non-loopback URL: {url}");
+        }
     }
 }

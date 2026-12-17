@@ -1850,6 +1850,30 @@ pub(super) fn reap_process_group(
     reap_process_group_with_extra(child, pgid, None)
 }
 
+/// Poll `try_wait` after `SIGKILL` up to `REAP_GRACE_MS`, returning
+/// `ErrorKind::TimedOut` if the child stays unreapable (e.g. kernel `D`-state).
+#[cfg(unix)]
+fn wait_after_sigkill<T>(
+    mut try_wait: impl FnMut() -> std::io::Result<Option<T>>,
+) -> std::io::Result<T> {
+    let grace = Duration::from_millis(REAP_GRACE_MS);
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = try_wait()? {
+            return Ok(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("child did not exit within {REAP_GRACE_MS}ms after SIGKILL"),
+            ));
+        }
+        thread::sleep(poll.min(deadline.saturating_duration_since(now)));
+    }
+}
+
 #[cfg(unix)]
 fn reap_process_group_with_extra(
     child: &mut Child,
@@ -1871,7 +1895,24 @@ fn reap_process_group_with_extra(
     }
     signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
     let _ = child.kill();
-    let status = child.wait()?;
+    let pid = child.id();
+    let status = match wait_after_sigkill(|| child.try_wait()) {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+            let _ = child.kill();
+            eprintln!(
+                "tofu-core-rs command: child pid={pid} pgid={pgid} did not exit within {REAP_GRACE_MS}ms after SIGKILL; detaching waiter"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "child pid={pid} pgid={pgid} did not exit within {REAP_GRACE_MS}ms after SIGKILL"
+                ),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
     Ok(status)
 }
@@ -4653,5 +4694,75 @@ mod stdin_tests {
         assert!(!output.contains("[Command cancelled]"), "{output}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_after_sigkill_returns_timed_out_bounded_by_reap_grace() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let polls_bg = Arc::clone(&polls);
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            let res: std::io::Result<()> = wait_after_sigkill(|| {
+                polls_bg.fetch_add(1, Ordering::Relaxed);
+                if stop_bg.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "test watchdog aborted unbounded wait",
+                    ));
+                }
+                Ok(None)
+            });
+            let _ = tx.send((res, started.elapsed()));
+        });
+
+        let watchdog = Duration::from_millis(REAP_GRACE_MS * 10);
+        let outcome = rx.recv_timeout(watchdog);
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("waiter helper thread should exit");
+
+        let (res, elapsed) = outcome.expect("wait_after_sigkill must not hang past REAP_GRACE_MS");
+        let err = res.expect_err("expected TimedOut when try_wait keeps returning Ok(None)");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= Duration::from_millis(REAP_GRACE_MS),
+            "returned before REAP_GRACE_MS elapsed: {elapsed:?}"
+        );
+        assert!(
+            polls.load(Ordering::Relaxed) >= 2,
+            "expected multiple poll attempts within grace window"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_after_sigkill_returns_status_and_propagates_errors() {
+        let mut attempts = 0_usize;
+        let status = wait_after_sigkill(|| {
+            attempts += 1;
+            if attempts == 3 {
+                Ok(Some(42_u8))
+            } else {
+                Ok(None)
+            }
+        })
+        .expect("should return status when child exits within grace");
+        assert_eq!(status, 42);
+        assert_eq!(attempts, 3);
+
+        let err: std::io::Error = wait_after_sigkill::<()>(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "boom",
+            ))
+        })
+        .expect_err("should propagate non-timeout try_wait errors");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

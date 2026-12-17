@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -47,9 +48,23 @@ use tofu_media_studio::slides::deck_composer;
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
+use super::media_provider_exec::{ensure_regular_file_nofollow, open_regular_file_nofollow};
 use super::tool_role_policy::SessionRole;
 use super::MediaGenTool;
 use crate::engine::types::MessageImage;
+
+fn confined_segment_wav_path(tmp_seg_dir: &Path, seg_id: &str) -> Result<PathBuf, String> {
+    if seg_id.is_empty()
+        || seg_id == "."
+        || seg_id.contains("..")
+        || seg_id.contains('/')
+        || seg_id.contains('\\')
+        || seg_id.bytes().any(|b| b == 0)
+    {
+        return Err(format!("invalid TTS segment id {seg_id:?}"));
+    }
+    resolve_confined_path(tmp_seg_dir, &format!("{seg_id}.wav"))
+}
 
 /// Normalize relative file path fields in a cinema tool payload against `workspace`
 /// while preserving workspace confinement.
@@ -427,8 +442,9 @@ pub fn run_slides_to_video_with_context(
                     text: &str|
      -> Result<SynthesizedClip, String> {
         let provider = media_provider.ok_or_else(|| "no TTS provider configured".to_string())?;
-        let _ = std::fs::create_dir_all(&tmp_seg_dir);
-        let seg_out = tmp_seg_dir.join(format!("{seg_id}.wav"));
+        std::fs::create_dir_all(&tmp_seg_dir)
+            .map_err(|e| format!("failed to create TTS temp dir: {e}"))?;
+        let seg_out = confined_segment_wav_path(&tmp_seg_dir, seg_id)?;
         let mut tts_args = json!({
             "text": text,
             "voice": voice,
@@ -1703,27 +1719,27 @@ pub fn run_paid_media_generation_with_context(
     if let Some(ff) = args
         .get("first_frame_path")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         let resolved_ff = resolve_confined_path(workspace, ff)?;
-        if !resolved_ff.is_file() {
-            return Err(format!(
-                "generate_video first_frame_path not found: {}",
-                resolved_ff.display()
-            ));
-        }
         if let Some(expected_sha) = args
             .get("expected_first_frame_sha256")
             .and_then(Value::as_str)
         {
-            let bytes = std::fs::read(&resolved_ff)
+            let (mut file, _) =
+                open_regular_file_nofollow(&resolved_ff, "generate_video first_frame_path")?;
+            let mut hasher = Sha256::new();
+            io::copy(&mut file, &mut hasher)
                 .map_err(|e| format!("failed to read first_frame_path: {e}"))?;
-            let actual = hex::encode(Sha256::digest(&bytes));
+            let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(expected_sha) {
                 return Err(format!(
                     "first_frame_path SHA-256 mismatch (expected {expected_sha}, got {actual}); re-run cinema_prepare_first_frame"
                 ));
             }
+        } else {
+            ensure_regular_file_nofollow(&resolved_ff, "generate_video first_frame_path")?;
         }
         forwarded.insert(
             "first_frame_path".into(),
@@ -1733,25 +1749,49 @@ pub fn run_paid_media_generation_with_context(
     if let Some(lf) = args
         .get("last_frame_path")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         let resolved_lf = resolve_confined_path(workspace, lf)?;
-        if !resolved_lf.is_file() {
-            return Err(format!(
-                "generate_video last_frame_path not found: {}",
-                resolved_lf.display()
-            ));
-        }
+        ensure_regular_file_nofollow(&resolved_lf, "generate_video last_frame_path")?;
         forwarded.insert(
             "last_frame_path".into(),
             json!(resolved_lf.to_string_lossy()),
         );
     }
+    if let Some(refs_val) = args.get("reference_images").filter(|v| !v.is_null()) {
+        let refs = refs_val
+            .as_array()
+            .ok_or_else(|| format!("{tool_name} reference_images must be an array of strings"))?;
+        let mut confined_refs = Vec::with_capacity(refs.len());
+        for (idx, item) in refs.iter().enumerate() {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| format!("{tool_name} reference_images[{idx}] must be a string"))?;
+            let trimmed = raw.trim();
+            if trimmed.starts_with("data:")
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("masset_")
+            {
+                confined_refs.push(Value::String(raw.to_owned()));
+            } else {
+                let resolved_ref = resolve_confined_path(workspace, trimmed)?;
+                ensure_regular_file_nofollow(
+                    &resolved_ref,
+                    &format!("{tool_name} reference_images[{idx}]"),
+                )?;
+                confined_refs.push(json!(resolved_ref.to_string_lossy()));
+            }
+        }
+        forwarded.insert("reference_images".into(), Value::Array(confined_refs));
+    }
     for out_key in ["output_path", "srt_path", "vtt_path"] {
         if let Some(out) = args
             .get(out_key)
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             let resolved_out = resolve_confined_path(workspace, out)?;
             forwarded.insert(out_key.into(), json!(resolved_out.to_string_lossy()));
@@ -2436,5 +2476,173 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn paid_media_generation_confines_reference_images_and_streams_first_frame_sha256() {
+        use sha2::{Digest, Sha256};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+
+        let root = temp_ws("ref-confinement");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        std::fs::create_dir_all(ws.join("subdir")).expect("create subdir");
+        let outside = root.join("outside.png");
+        std::fs::write(&outside, b"\x89PNG\r\n\x1a\noutside").expect("write outside");
+        let in_ws = ws.join("in_ws.png");
+        let in_ws_bytes = b"\x89PNG\r\n\x1a\ninside-workspace-plate";
+        std::fs::write(&in_ws, in_ws_bytes).expect("write in_ws");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape_link.png"))
+                .expect("create escape symlink");
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_args = Arc::new(Mutex::new(serde_json::Value::Null));
+        let calls_c = Arc::clone(&calls);
+        let last_args_c = Arc::clone(&last_args);
+        let provider: Arc<crate::engine::tools::MediaGenTool> =
+            Arc::new(move |tool_name, _owner_id, args| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                *last_args_c.lock().unwrap_or_else(|e| e.into_inner()) = args.clone();
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool_name,
+                    "cost_usd": 0.01,
+                    "request_id": "mock-ref-req"
+                }))
+            });
+
+        let qhash = "qhash-ref-confinement";
+        let token = issue_approval_token(qhash, "owner-1", 10.0);
+        let base_args = |refs: serde_json::Value| {
+            json!({
+                "prompt": "test prompt",
+                "quote_hash": qhash,
+                "approval_token": token,
+                "estimated_cost_usd": 0.01,
+                "reference_images": refs
+            })
+        };
+
+        let mut rejected_cases: Vec<(&str, serde_json::Value)> = vec![
+            ("abs_outside", json!(["/etc/passwd"])),
+            ("parent_traversal", json!(["../outside.png"])),
+            ("padded_abs_outside", json!(["  /etc/passwd  "])),
+            ("non_array", json!("in_ws.png")),
+            ("non_string", json!([42])),
+            ("null_entry", json!([null])),
+            ("directory", json!(["subdir"])),
+            ("empty_entry", json!([""])),
+        ];
+        #[cfg(unix)]
+        rejected_cases.push(("escaping_symlink", json!(["escape_link.png"])));
+
+        for (label, refs) in rejected_cases {
+            let res = super::run_paid_media_generation(
+                &ws,
+                1,
+                "generate_image",
+                &base_args(refs),
+                Some(provider.as_ref()),
+            );
+            assert!(
+                res.is_err(),
+                "case '{label}' should be rejected before invoking media_provider, got: {res:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "case '{label}' must not invoke media_provider"
+            );
+        }
+
+        let valid_refs = json!([
+            "in_ws.png",
+            "https://example.com/a.png",
+            "http://example.com/b.png",
+            "data:image/png;base64,iVBORw0=",
+            "masset_abc123"
+        ]);
+        let expected_sha = hex::encode(Sha256::digest(in_ws_bytes));
+        let ok_res = super::run_paid_media_generation(
+            &ws,
+            1,
+            "generate_video",
+            &json!({
+                "prompt": "animate plate",
+                "quote_hash": qhash,
+                "approval_token": token,
+                "estimated_cost_usd": 0.01,
+                "first_frame_path": "in_ws.png",
+                "expected_first_frame_sha256": expected_sha,
+                "reference_images": valid_refs
+            }),
+            Some(provider.as_ref()),
+        );
+        assert!(ok_res.is_ok(), "valid refs should succeed, got: {ok_res:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let forwarded = last_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let canonical_in_ws = std::fs::canonicalize(&in_ws)
+            .expect("canonicalize in_ws")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            forwarded["reference_images"],
+            json!([
+                canonical_in_ws,
+                "https://example.com/a.png",
+                "http://example.com/b.png",
+                "data:image/png;base64,iVBORw0=",
+                "masset_abc123"
+            ])
+        );
+
+        let bad_sha = super::run_paid_media_generation(
+            &ws,
+            1,
+            "generate_video",
+            &json!({
+                "prompt": "animate plate",
+                "quote_hash": qhash,
+                "approval_token": token,
+                "estimated_cost_usd": 0.01,
+                "first_frame_path": "in_ws.png",
+                "expected_first_frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+            Some(provider.as_ref()),
+        );
+        assert!(bad_sha.is_err(), "mismatched sha256 must fail");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confined_segment_wav_path_rejects_traversal_and_separators() {
+        let dir = temp_ws("seg-id-confinement");
+        for bad in [
+            "../escape",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            "a\0b",
+            "",
+            "sub/../x",
+        ] {
+            let res = super::confined_segment_wav_path(&dir, bad);
+            assert!(res.is_err(), "seg_id {bad:?} must be rejected, got {res:?}");
+        }
+        let ok = super::confined_segment_wav_path(&dir, "seg-01").expect("valid seg_id");
+        let canon_dir = std::fs::canonicalize(&dir).expect("canonicalize dir");
+        assert_eq!(ok, canon_dir.join("seg-01.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

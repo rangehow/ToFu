@@ -290,6 +290,7 @@ fn make_resilient_provider(
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     }
 }
 

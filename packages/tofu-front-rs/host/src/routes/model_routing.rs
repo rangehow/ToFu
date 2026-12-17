@@ -1040,24 +1040,61 @@ async fn handle_get_model_routing(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    handle_get_model_routing_inner(routes, method, headers, principal, request_id, false)
+        .await
+        .0
+}
+
+/// Serve `GET` / `HEAD /api/v4/model-routing` and also return the minimal
+/// `offerings` / `subscription_accounts` snapshot when `load_model_routing_row`
+/// runs with an empty `tenant_id` (including on a projected-payload cache hit,
+/// because `load_model_routing_row` runs before the cache lookup and
+/// `server_config` needs `subscription_accounts`, which projection strips).
+/// Returns `None` for non-empty tenants or when loading/validation fails.
+pub(super) async fn handle_get_model_routing_with_raw(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> (Option<Response<BoxBody>>, Option<Value>) {
+    handle_get_model_routing_inner(routes, method, headers, principal, request_id, true).await
+}
+
+async fn handle_get_model_routing_inner(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+    capture_raw: bool,
+) -> (Option<Response<BoxBody>>, Option<Value>) {
     let instance = "/api/v4/model-routing";
     let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_not_found(
-            method,
-            "Model routing authority not found",
-            instance,
-            request_id,
-        ));
+        return (
+            Some(v4_not_found(
+                method,
+                "Model routing authority not found",
+                instance,
+                request_id,
+            )),
+            None,
+        );
     };
     let tenant_id = tenant_id_str(principal);
     let mut row = match load_model_routing_row(routes, principal, owner_id, &tenant_id).await {
         Ok(val) => val,
         Err(_) => {
-            return Some(model_routing_unavailable_response(
-                method, instance, request_id,
-            ));
+            return (
+                Some(model_routing_unavailable_response(
+                    method, instance, request_id,
+                )),
+                None,
+            );
         }
     };
+    let captured_raw =
+        (capture_raw && tenant_id.is_empty()).then(|| super::oauth::minimal_routing_snapshot(&row));
     if row.is_null() {
         let data = json!({
             "metadata_inheritance_supported": true,
@@ -1065,15 +1102,21 @@ async fn handle_get_model_routing(
             "reasoning_controls": [],
             "revision": 0,
         });
-        return Some(v4_conditional_read_response(
-            method, headers, &data, request_id,
-        ));
+        return (
+            Some(v4_conditional_read_response(
+                method, headers, &data, request_id,
+            )),
+            captured_raw,
+        );
     }
 
     let Some((revision, doc)) = validate_stored_document(&row) else {
-        return Some(model_routing_unavailable_response(
-            method, instance, request_id,
-        ));
+        return (
+            Some(model_routing_unavailable_response(
+                method, instance, request_id,
+            )),
+            None,
+        );
     };
     let excluded = unavailable_local_cli_connections(routes, principal, &row, doc).await;
     let project_root = routes.project_root();
@@ -1100,17 +1143,23 @@ async fn handle_get_model_routing(
                     .store(next_cache_access_seq(), Ordering::Relaxed);
                 let cached = Arc::clone(&entry.payload);
                 drop(guard);
-                return Some(cached_v4_conditional_read_response(
-                    method, headers, &cached, request_id,
-                ));
+                return (
+                    Some(cached_v4_conditional_read_response(
+                        method, headers, &cached, request_id,
+                    )),
+                    captured_raw,
+                );
             }
         }
     }
 
     let Some(doc_value) = row.as_object_mut().and_then(|obj| obj.remove("document")) else {
-        return Some(model_routing_unavailable_response(
-            method, instance, request_id,
-        ));
+        return (
+            Some(model_routing_unavailable_response(
+                method, instance, request_id,
+            )),
+            None,
+        );
     };
     #[cfg(test)]
     record_projection_run(store_ptr, owner_id, &tenant_id);
@@ -1135,14 +1184,20 @@ async fn handle_get_model_routing(
         })
         .await
     else {
-        return Some(model_routing_unavailable_response(
-            method, instance, request_id,
-        ));
+        return (
+            Some(model_routing_unavailable_response(
+                method, instance, request_id,
+            )),
+            None,
+        );
     };
     let Some(cached_payload) = extract_cached_v4_payload(template_response).await else {
-        return Some(model_routing_unavailable_response(
-            method, instance, request_id,
-        ));
+        return (
+            Some(model_routing_unavailable_response(
+                method, instance, request_id,
+            )),
+            None,
+        );
     };
     let cached = Arc::new(cached_payload);
     if actual_inputs_key.overlay_version == overlay_after
@@ -1176,9 +1231,12 @@ async fn handle_get_model_routing(
             },
         );
     }
-    Some(cached_v4_conditional_read_response(
-        method, headers, &cached, request_id,
-    ))
+    (
+        Some(cached_v4_conditional_read_response(
+            method, headers, &cached, request_id,
+        )),
+        captured_raw,
+    )
 }
 
 async fn handle_list_providers(
@@ -2094,5 +2152,82 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(store.get_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn handle_get_model_routing_with_raw_returns_snapshot_for_empty_tenant_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(RecordingRoutingStore::new());
+        let owner = 9_100_051;
+        let owner_empty = 9_100_052;
+        store.set_row(owner, "", sample_routing_row(1, "Alpha Raw", true));
+        store.set_row(
+            owner,
+            "tenant-x",
+            sample_routing_row(1, "Alpha TenantX", true),
+        );
+
+        let routes = NativeRoutes::with_store(store)
+            .with_project_root(tmp.path().to_path_buf())
+            .with_data_dir(data_dir);
+        let personal = test_principal(owner, None);
+        let tenant = test_principal(owner, Some("tenant-x"));
+        let missing = test_principal(owner_empty, None);
+
+        // Cache miss with empty tenant returns minimal snapshot (offerings + accounts, no credentials).
+        let (resp_miss, raw_miss) = handle_get_model_routing_with_raw(
+            &routes,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&personal),
+            "req-raw-miss",
+        )
+        .await;
+        assert_eq!(resp_miss.unwrap().status(), StatusCode::OK);
+        assert_eq!(projection_run_count(&routes, owner, ""), 1);
+        let raw_miss = raw_miss.unwrap();
+        assert!(raw_miss["document"]["offerings"].is_array());
+        assert!(raw_miss["document"]["subscription_accounts"].is_array());
+        assert!(raw_miss["document"].get("credentials").is_none());
+
+        // Projection-cache hit with empty tenant still returns the snapshot because
+        // `load_model_routing_row` runs before the cache lookup.
+        let (resp_hit, raw_hit) = handle_get_model_routing_with_raw(
+            &routes,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&personal),
+            "req-raw-hit",
+        )
+        .await;
+        assert_eq!(resp_hit.unwrap().status(), StatusCode::OK);
+        assert_eq!(projection_run_count(&routes, owner, ""), 1);
+        assert_eq!(raw_hit.unwrap(), raw_miss);
+
+        // Non-empty tenant skips raw snapshot capture.
+        let (resp_tenant, raw_tenant) = handle_get_model_routing_with_raw(
+            &routes,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&tenant),
+            "req-raw-tenant",
+        )
+        .await;
+        assert_eq!(resp_tenant.unwrap().status(), StatusCode::OK);
+        assert!(raw_tenant.is_none());
+
+        // Absent stored row with empty tenant returns Some(Value::Null).
+        let (resp_null, raw_null) = handle_get_model_routing_with_raw(
+            &routes,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&missing),
+            "req-raw-null",
+        )
+        .await;
+        assert_eq!(resp_null.unwrap().status(), StatusCode::OK);
+        assert_eq!(raw_null, Some(Value::Null));
     }
 }

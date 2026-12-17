@@ -10,7 +10,7 @@ use std::{
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -74,9 +74,16 @@ fn asset_for(os: &str, arch: &str, musl: bool, avx2: bool) -> Option<&'static st
     }
 }
 
+fn is_musl_host() -> bool {
+    static IS_MUSL: OnceLock<bool> = OnceLock::new();
+    *IS_MUSL.get_or_init(|| {
+        Path::new("/lib/libc.musl-x86_64.so.1").exists()
+            || Path::new("/lib/libc.musl-aarch64.so.1").exists()
+    })
+}
+
 fn host_asset() -> Option<&'static str> {
-    let musl = Path::new("/lib/libc.musl-x86_64.so.1").exists()
-        || Path::new("/lib/libc.musl-aarch64.so.1").exists();
+    let musl = is_musl_host();
     #[cfg(target_arch = "x86_64")]
     let avx2 = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
@@ -85,19 +92,24 @@ fn host_asset() -> Option<&'static str> {
 }
 
 pub(crate) async fn install(data_dir: PathBuf, network: Arc<ResourceNetwork>, owner: u64) -> Value {
-    if host_asset().is_none() {
-        return json!({"provider":"opencode","status":"unsupported"});
-    }
     let install = tokio::spawn(async move {
-        let prepared = tokio::task::spawn_blocking(move || prepare(&data_dir))
-            .await
-            .map_err(|_| "install_failed")??;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let Some(asset_name) = host_asset() else {
+                return Ok(None);
+            };
+            prepare(&data_dir).map(|prep| Some((asset_name, prep)))
+        })
+        .await
+        .map_err(|_| "install_failed")??;
+        let Some((asset_name, prepared)) = prepared else {
+            return Ok(json!({"provider":"opencode","status":"unsupported"}));
+        };
         match prepared {
             Preparation::Existing(executable) => {
                 Ok(json!({"provider":"opencode","status":"already","executable":executable}))
             }
             Preparation::Ready(staging) => {
-                fetch_and_publish(staging, |url| {
+                fetch_and_publish(asset_name, staging, |url| {
                     let network = Arc::clone(&network);
                     Box::pin(async move {
                         let client = network
@@ -194,11 +206,11 @@ struct ReleaseAsset {
 }
 
 async fn fetch_and_publish(
+    asset_name: &str,
     staging: Staging,
     fetch: impl Fn(String) -> FetchResponse,
 ) -> InstallResult<Value> {
     let deadline = Instant::now() + INSTALL_DEADLINE;
-    let asset_name = host_asset().ok_or("unsupported")?;
     let release_doc = staging.scratch.path().join("release.json");
     download(
         &fetch,
@@ -480,6 +492,7 @@ mod tests {
             Some("opencode-darwin-x64-baseline.zip")
         );
         assert_eq!(asset_for("windows", "x86_64", false, true), None);
+        assert_eq!(host_asset(), host_asset());
     }
 
     #[test]

@@ -42,7 +42,7 @@ use super::provider_routing::{
     StorageProviderResolver,
 };
 use super::provider_wire::{
-    HttpStreamingTransport, OwnerProviderNetwork, ProviderCircuitBreaker,
+    HttpStreamingTransport, OwnerProviderNetwork, ProviderCircuitBreaker, QuotaExhaustedObserver,
     ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use super::recovery::{
@@ -891,32 +891,21 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 }
             }
         }
-        // Persist every future quota exhaustion to the owner's durable SupplyHealthLedger.
-        let obs_client = Arc::clone(&authority.client);
-        // TODO(enterprise): `ProviderCircuitBreaker` is shared process-wide and
-        // `QuotaExhaustedObserver` in `provider_wire.rs` does not carry a per-attempt
-        // `owner_user_id` (only OAuth targets carry `oauth_context.owner_user_id`),
-        // so quota exhaustion currently persists under `authority.owner_user_id`.
-        let obs_owner = authority.owner_user_id;
-        circuit_breaker.set_quota_observer(Some(Arc::new(
-            move |target, reset_until_ms, detail| {
-                let supply_id = target.credential_scope_key();
-                if supply_id.is_empty() {
-                    return;
-                }
-                let now_ms = now_unix_ms() as i64;
-                let reset_i64 = i64::try_from(reset_until_ms).ok();
-                super::tools::resource_brief::record_supply_quota_exhausted(
-                    &obs_client,
-                    obs_owner,
-                    &supply_id,
-                    detail,
-                    reset_i64,
-                    now_ms,
-                );
-            },
-        )));
     }
+    // Persist every future quota exhaustion to the attributed owner's durable SupplyHealthLedger.
+    let obs_client = Arc::clone(&authority.client);
+    circuit_breaker.set_quota_observer(Some(quota_exhausted_observer_with(
+        move |owner_user_id, supply_id, detail, exact_reset_at_ms, now_ms| {
+            super::tools::resource_brief::record_supply_quota_exhausted(
+                &obs_client,
+                owner_user_id,
+                supply_id,
+                detail,
+                exact_reset_at_ms,
+                now_ms,
+            );
+        },
+    )));
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client =
         McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), config.data_root.parent())
@@ -2270,6 +2259,24 @@ fn advertised_durable_job_kinds(
     kinds
 }
 
+fn quota_exhausted_observer_with<F>(persist: F) -> QuotaExhaustedObserver
+where
+    F: Fn(u64, &str, &str, Option<i64>, i64) + Send + Sync + 'static,
+{
+    Arc::new(move |owner_user_id, target, reset_until_ms, detail| {
+        if owner_user_id == 0 {
+            return;
+        }
+        let supply_id = target.credential_scope_key();
+        if supply_id.is_empty() {
+            return;
+        }
+        let now_ms = now_unix_ms() as i64;
+        let reset_i64 = i64::try_from(reset_until_ms).ok();
+        persist(owner_user_id, &supply_id, detail, reset_i64, now_ms);
+    })
+}
+
 #[cfg(test)]
 mod restart_guard_tests {
     use super::*;
@@ -3163,5 +3170,75 @@ mod restart_guard_tests {
         assert_eq!(clean.detached, 0);
         assert!(clean.detached_threads.is_empty());
         assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn quota_exhausted_observer_skips_zero_owner_and_persists_exact_owner() {
+        let now_ms = 1_800_000_000_000u64;
+        let reset_a = now_ms + 3_600_000;
+        let reset_b = now_ms + 7_200_000;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let persisted = Arc::new(Mutex::new(Vec::<(u64, String, String, Option<i64>)>::new()));
+        let sink = Arc::clone(&persisted);
+        cb.set_quota_observer(Some(quota_exhausted_observer_with(
+            move |owner_user_id, supply_id, detail, exact_reset_at_ms, _now_ms| {
+                sink.lock().unwrap().push((
+                    owner_user_id,
+                    supply_id.to_owned(),
+                    detail.to_owned(),
+                    exact_reset_at_ms,
+                ));
+            },
+        )));
+
+        let target_a = WireEndpointTarget {
+            provider_id: "openai".into(),
+            credential_id: "cred-1".into(),
+            account_id: "acct-1".into(),
+            ..WireEndpointTarget::default()
+        };
+        let target_b = WireEndpointTarget {
+            provider_id: "anthropic".into(),
+            credential_id: "cred-2".into(),
+            account_id: String::new(),
+            ..WireEndpointTarget::default()
+        };
+
+        // Unattributed owner (0) and empty credential scope are skipped.
+        cb.record_quota_exhausted(0, &target_a, Some(reset_a), "ignored zero owner", None);
+        cb.record_quota_exhausted(
+            42,
+            &WireEndpointTarget::default(),
+            Some(reset_a),
+            "ignored empty scope",
+            None,
+        );
+        assert!(persisted.lock().unwrap().is_empty());
+
+        // Distinct non-zero owners persist under their exact owner_user_id.
+        cb.record_quota_exhausted(42, &target_a, Some(reset_a), "quota gone a", None);
+        cb.record_quota_exhausted(99, &target_b, Some(reset_b), "quota gone b", None);
+
+        assert_eq!(
+            *persisted.lock().unwrap(),
+            vec![
+                (
+                    42,
+                    "cred:openai:cred-1:acct-1".to_owned(),
+                    "quota gone a".to_owned(),
+                    Some(reset_a as i64),
+                ),
+                (
+                    99,
+                    "cred:anthropic:cred-2:".to_owned(),
+                    "quota gone b".to_owned(),
+                    Some(reset_b as i64),
+                ),
+            ]
+        );
     }
 }

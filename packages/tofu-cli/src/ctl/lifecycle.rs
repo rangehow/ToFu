@@ -14,6 +14,10 @@ use super::config::*;
 use super::ensure::*;
 use super::status::*;
 
+fn start_is_ready(status: &Value) -> bool {
+    status_is_ready(status) && status.get("storageReady").and_then(Value::as_bool) == Some(true)
+}
+
 pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
     let mut wait_secs: f64 = 0.0;
     let mut wait_explicit = false;
@@ -62,6 +66,7 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
             }
             "-h" | "--help" => {
                 println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--ensure] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
+                println!("--wait waits for both application and storage readiness.");
                 return 0;
             }
             other => {
@@ -134,13 +139,13 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
     let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
         || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
+    let wait_for_start = wait_explicit && wait_secs > 0.0;
 
-    let final_status =
-        if maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json) {
-            resp.json
-        } else {
-            poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json)
-        };
+    let mut final_status = if maintenance || !wait_for_start || start_is_ready(&resp.json) {
+        resp.json
+    } else {
+        poll_until_ready(config, &project_text, wait_secs, start_is_ready).unwrap_or(resp.json)
+    };
 
     if final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
         || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true))
@@ -154,7 +159,7 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
         return 0;
     }
 
-    let ready = !wait_explicit || wait_secs <= 0.0 || status_is_ready(&final_status);
+    let ready = !wait_for_start || start_is_ready(&final_status);
     if status_is_ready(&final_status) && already_running {
         if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
             let actual_port = final_status
@@ -187,6 +192,9 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
     }
 
     if config.json {
+        if let Some(output) = final_status.as_object_mut().filter(|_| !ready) {
+            output.insert("ok".into(), json!(false));
+        }
         println!("{}", python_pretty(&final_status));
     } else if ready {
         let label = if already_running {
@@ -204,6 +212,15 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
         }
     } else {
         eprintln!("Tofu was launched but did not become ready within {wait_secs:.0}s.");
+        if let Some(detail) = final_status
+            .get("storageError")
+            .and_then(Value::as_str)
+            .filter(|error| !error.is_empty())
+        {
+            eprintln!("Storage: {detail}");
+        } else if status_is_ready(&final_status) {
+            eprintln!("Storage: the supervisor has yet to confirm readiness.");
+        }
         print_status_human(&final_status, true);
     }
     if ready {
@@ -663,7 +680,8 @@ pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[St
         return 0;
     }
 
-    let final_status = poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json);
+    let final_status =
+        poll_until_ready(config, &project_text, wait_secs, status_is_ready).unwrap_or(resp.json);
     let ready = status_is_ready(&final_status)
         || final_status.get("observed").and_then(Value::as_str) == Some("maintenance");
     if approval_id.is_some() {

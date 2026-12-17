@@ -1560,6 +1560,8 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
 
     let poll_count = Arc::new(AtomicU64::new(0));
     let poll_count_srv = poll_count.clone();
+    let allow_storage_ready = Arc::new(AtomicBool::new(true));
+    let allow_storage_ready_srv = Arc::clone(&allow_storage_ready);
     let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/start") => (
             200,
@@ -1590,6 +1592,7 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
                     }),
                 )
             } else {
+                let storage_ready = n >= 2 && allow_storage_ready_srv.load(Ordering::SeqCst);
                 (
                     200,
                     json!({
@@ -1599,6 +1602,9 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
                         "running": true,
                         "liveness": true,
                         "ready": true,
+                        "storageReady": storage_ready,
+                        "storageState": if storage_ready { "ready" } else { "unavailable" },
+                        "storageError": if storage_ready { "" } else { "authority is still starting" },
                         "pid": 8080,
                         "port": 15888,
                         "scheme": "http",
@@ -1609,22 +1615,25 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
         _ => (404, json!({"ok": false})),
     });
 
-    let out = Command::new(tofu_bin())
-        .args([
-            "ctl",
-            "start",
-            "--wait",
-            "5",
-            "--project",
-            &project_str,
-            "--supervisor-port",
-            &server.port.to_string(),
-            "--json",
-        ])
-        .env_remove("PORT")
-        .env_remove("BIND_HOST")
-        .output()
-        .unwrap();
+    let start = |wait| {
+        Command::new(tofu_bin())
+            .args([
+                "ctl",
+                "start",
+                "--wait",
+                wait,
+                "--project",
+                &project_str,
+                "--supervisor-port",
+                &server.port.to_string(),
+                "--json",
+            ])
+            .env_remove("PORT")
+            .env_remove("BIND_HOST")
+            .output()
+            .unwrap()
+    };
+    let out = start("5");
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -1632,8 +1641,18 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
     );
     let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(payload["ready"], json!(true));
+    assert_eq!(payload["storageReady"], true);
     assert_eq!(payload["observed"], json!("running"));
-    assert!(poll_count.load(Ordering::SeqCst) >= 2);
+    assert!(poll_count.load(Ordering::SeqCst) >= 3);
+
+    allow_storage_ready.store(false, Ordering::SeqCst);
+    let timed_out = start("0.5");
+    assert_eq!(timed_out.status.code(), Some(1));
+    let payload: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["ready"], true);
+    assert_eq!(payload["storageReady"], false);
+    assert_eq!(payload["storageError"], "authority is still starting");
 
     let reqs = server.requests();
     let start_req = reqs.iter().find(|r| r.path == "/start").unwrap();

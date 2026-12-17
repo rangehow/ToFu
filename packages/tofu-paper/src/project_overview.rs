@@ -32,7 +32,8 @@ use crate::tex_diagnostics::{
 };
 
 /// Directories skipped during manuscript source discovery (matching
-/// `paper/documents.rs` + common language build/env directories).
+/// `paper/documents.rs` + common language build/env directories and ToFu
+/// operational trees).
 const SOURCE_SKIP_DIRS: &[&str] = &[
     ".git",
     ".hg",
@@ -52,6 +53,34 @@ const SOURCE_SKIP_DIRS: &[&str] = &[
     ".pytest_cache",
     ".next",
     ".nuxt",
+    "data",
+    "worktrees",
+    "shadow-checkpoints",
+    "backups",
+    "logs",
+    "uploads",
+];
+
+/// Git pathspecs used to discover manuscript sources, outputs, and review receipts.
+pub const PAPER_GIT_PATHSPECS: &[&str] = &[
+    "*.tex",
+    "*.ltx",
+    "*.bib",
+    "*.pdf",
+    "*paper_review*",
+    "*paper_check*",
+    "*review.md",
+];
+
+const FLOAT_ENVS: &[&str] = &[
+    "figure",
+    "figure*",
+    "wrapfigure",
+    "table",
+    "table*",
+    "wraptable",
+    "sidewaystable",
+    "longtable",
 ];
 
 /// Subdirectories considered test/fixture trees that alone must not falsely
@@ -144,6 +173,179 @@ const GRAPHICS_SEARCH_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg", "pd
 
 /// Protocol limit shared with `packages/tofu-front-rs/host/src/routes/paper/synctex.rs`.
 const MAX_SYNCTEX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Exact filesystem metadata stamp used by callers for TTL-free cache invalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PaperFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(not(unix))]
+    modified_ns: Option<u128>,
+    is_dir: bool,
+    is_file: bool,
+    is_symlink: bool,
+}
+
+impl PaperFileStamp {
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        let ft = meta.file_type();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                is_dir: ft.is_dir(),
+                is_file: ft.is_file(),
+                is_symlink: ft.is_symlink(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos());
+            Self {
+                len: meta.len(),
+                modified_ns,
+                is_dir: ft.is_dir(),
+                is_file: ft.is_file(),
+                is_symlink: ft.is_symlink(),
+            }
+        }
+    }
+
+    pub fn from_symlink_path(path: &Path) -> Option<Self> {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| Self::from_metadata(&meta))
+    }
+
+    fn feed_hasher(&self, hasher: &mut Sha256) {
+        #[cfg(unix)]
+        {
+            hasher.update(self.dev.to_le_bytes());
+            hasher.update(self.ino.to_le_bytes());
+            hasher.update(self.mtime_sec.to_le_bytes());
+            hasher.update(self.mtime_nsec.to_le_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            match self.modified_ns {
+                Some(ns) => {
+                    hasher.update([1u8]);
+                    hasher.update(ns.to_le_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+        hasher.update(self.len.to_le_bytes());
+        hasher.update([
+            u8::from(self.is_dir),
+            u8::from(self.is_file),
+            u8::from(self.is_symlink),
+        ]);
+    }
+}
+
+/// Exact set of filesystem paths and pre-read stamps observed during one
+/// [`analyze_paper_project_with_manifest`] or [`analyze_paper_project_summary_with_manifest`] run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectWatchManifest {
+    pub used_git: bool,
+    pub captured_git_snapshot: bool,
+    pub watched_dirs: Vec<(PathBuf, Option<PaperFileStamp>)>,
+    pub watched_files: Vec<(PathBuf, Option<PaperFileStamp>)>,
+    pub nested_git_markers: Vec<(PathBuf, Option<PaperFileStamp>)>,
+    pub primary_pdf: Option<PathBuf>,
+}
+
+/// Hash a sorted list of `(path, Option<PaperFileStamp>)` entries into a SHA-256 digest.
+pub fn digest_watched_stamps(entries: &[(PathBuf, Option<PaperFileStamp>)]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for (path, stamp) in entries {
+        let raw = path.as_os_str().as_encoded_bytes();
+        hasher.update((raw.len() as u64).to_le_bytes());
+        hasher.update(raw);
+        match stamp {
+            Some(s) => {
+                hasher.update([1u8]);
+                s.feed_hasher(&mut hasher);
+            }
+            None => hasher.update([0u8]),
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Return `true` iff every path's current `symlink_metadata` stamp matches `entries`.
+pub fn watched_stamps_unchanged(entries: &[(PathBuf, Option<PaperFileStamp>)]) -> bool {
+    entries
+        .iter()
+        .all(|(path, expected)| PaperFileStamp::from_symlink_path(path) == *expected)
+}
+
+#[derive(Default)]
+struct WatchRecorder {
+    used_git: bool,
+    captured_git_snapshot: bool,
+    dirs: BTreeMap<PathBuf, Option<PaperFileStamp>>,
+    files: BTreeMap<PathBuf, Option<PaperFileStamp>>,
+    nested_git_markers: BTreeMap<PathBuf, Option<PaperFileStamp>>,
+    primary_pdf: Option<PathBuf>,
+}
+
+impl WatchRecorder {
+    fn record_dir(&mut self, dir: &Path) {
+        if !self.dirs.contains_key(dir) {
+            self.dirs
+                .insert(dir.to_path_buf(), PaperFileStamp::from_symlink_path(dir));
+        }
+    }
+
+    fn record_file(&mut self, file: &Path) {
+        if !self.files.contains_key(file) {
+            self.files
+                .insert(file.to_path_buf(), PaperFileStamp::from_symlink_path(file));
+        }
+    }
+
+    fn record_file_with_stamp(&mut self, file: &Path, stamp: PaperFileStamp) {
+        self.files.entry(file.to_path_buf()).or_insert(Some(stamp));
+    }
+
+    fn record_nested_git(&mut self, marker: &Path) {
+        if !self.nested_git_markers.contains_key(marker) {
+            self.nested_git_markers.insert(
+                marker.to_path_buf(),
+                PaperFileStamp::from_symlink_path(marker),
+            );
+        }
+    }
+
+    fn finish(self) -> ProjectWatchManifest {
+        ProjectWatchManifest {
+            used_git: self.used_git,
+            captured_git_snapshot: self.captured_git_snapshot,
+            watched_dirs: self.dirs.into_iter().collect(),
+            watched_files: self.files.into_iter().collect(),
+            nested_git_markers: self.nested_git_markers.into_iter().collect(),
+            primary_pdf: self.primary_pdf,
+        }
+    }
+}
 
 /// Optional retained build metadata provided by the HTTP host when storage
 /// holds an active or completed `paper_build` receipt for this project.
@@ -311,6 +513,10 @@ pub struct PaperCheckHealth {
     pub warning_count: usize,
     pub passed_checks: bool,
     pub issues: Vec<PaperCheckIssue>,
+    #[serde(skip, default)]
+    has_local_review_venue: bool,
+    #[serde(skip, default)]
+    has_local_review_issues: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -520,38 +726,51 @@ fn file_mtime_ms(path: &Path) -> Option<i64> {
     i64::try_from(dur.as_millis()).ok()
 }
 
-fn safe_read_file_inside(root: &Path, target: &Path) -> Option<Vec<u8>> {
-    let canon_root = fs::canonicalize(root).ok()?;
-    let canon_target = fs::canonicalize(target).ok()?;
-    if !canon_target.starts_with(&canon_root) {
+fn file_mtime_ms_from_meta(meta: &fs::Metadata) -> Option<i64> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let rel = canon_target.strip_prefix(&canon_root).ok()?;
-    let mut cursor = canon_root;
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            cursor.push(seg);
-            let meta = fs::symlink_metadata(&cursor).ok()?;
-            if meta.file_type().is_symlink() {
-                return None;
-            }
-        }
-    }
-    let meta = fs::symlink_metadata(&canon_target).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    fs::read(&canon_target).ok()
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
 }
 
-fn safe_read_file_prefix_inside(root: &Path, target: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let canon_root = fs::canonicalize(root).ok()?;
+/// Resolve `target` against a pre-canonicalized `canon_root` without following
+/// symlinks or escaping `canon_root`. Avoids calling `fs::canonicalize` on the
+/// common path where `target` is already lexically inside `canon_root`.
+fn resolve_safe_regular_file(canon_root: &Path, target: &Path) -> Option<(PathBuf, fs::Metadata)> {
+    if let Ok(rel) = target.strip_prefix(canon_root) {
+        let mut lexical_only = true;
+        let mut cursor = canon_root.to_path_buf();
+        let mut last_meta: Option<fs::Metadata> = None;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cursor.push(seg);
+                    let meta = fs::symlink_metadata(&cursor).ok()?;
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    last_meta = Some(meta);
+                }
+                Component::CurDir => {}
+                _ => {
+                    lexical_only = false;
+                    break;
+                }
+            }
+        }
+        if lexical_only {
+            let meta = last_meta?;
+            return meta.file_type().is_file().then_some((cursor, meta));
+        }
+    }
     let canon_target = fs::canonicalize(target).ok()?;
-    if !canon_target.starts_with(&canon_root) {
+    if !canon_target.starts_with(canon_root) {
         return None;
     }
-    let rel = canon_target.strip_prefix(&canon_root).ok()?;
-    let mut cursor = canon_root;
+    let rel = canon_target.strip_prefix(canon_root).ok()?;
+    let mut cursor = canon_root.to_path_buf();
+    let mut last_meta: Option<fs::Metadata> = None;
     for comp in rel.components() {
         if let Component::Normal(seg) = comp {
             cursor.push(seg);
@@ -559,13 +778,25 @@ fn safe_read_file_prefix_inside(root: &Path, target: &Path, max_bytes: usize) ->
             if meta.file_type().is_symlink() {
                 return None;
             }
+            last_meta = Some(meta);
         }
     }
-    let meta = fs::symlink_metadata(&canon_target).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let file = fs::File::open(&canon_target).ok()?;
+    let meta = last_meta?;
+    meta.file_type().is_file().then_some((canon_target, meta))
+}
+
+fn safe_read_file_inside(canon_root: &Path, target: &Path) -> Option<Vec<u8>> {
+    let (resolved, _) = resolve_safe_regular_file(canon_root, target)?;
+    fs::read(&resolved).ok()
+}
+
+fn safe_read_file_prefix_inside(
+    canon_root: &Path,
+    target: &Path,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let (resolved, meta) = resolve_safe_regular_file(canon_root, target)?;
+    let file = fs::File::open(&resolved).ok()?;
     let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take(max_bytes as u64).read_to_end(&mut out).ok()?;
     Some(out)
@@ -1251,29 +1482,26 @@ fn classify_project_file(
     }
 }
 
-fn is_safe_regular_file_under(root: &Path, path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    let Ok(canon) = fs::canonicalize(path) else {
-        return false;
-    };
-    canon.starts_with(root)
+fn is_safe_regular_file_under(canon_root: &Path, path: &Path) -> bool {
+    resolve_safe_regular_file(canon_root, path).is_some()
 }
 
-fn scan_tofu_review_receipts(root: &Path, review_files: &mut Vec<PathBuf>) {
-    let tofu_dir = root.join(".tofu");
+fn scan_tofu_review_receipts(
+    canon_root: &Path,
+    review_files: &mut Vec<PathBuf>,
+    recorder: &mut WatchRecorder,
+) {
+    let tofu_dir = canon_root.join(".tofu");
     let Ok(meta) = fs::symlink_metadata(&tofu_dir) else {
         return;
     };
     if !meta.file_type().is_dir() {
         return;
     }
+    recorder.record_dir(&tofu_dir);
     let mut stack = vec![tofu_dir];
     while let Some(dir) = stack.pop() {
+        recorder.record_dir(&dir);
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1301,12 +1529,13 @@ fn scan_tofu_review_receipts(root: &Path, review_files: &mut Vec<PathBuf>) {
 }
 
 fn scan_gitignored_pdfs_in_build_dirs(
-    root: &Path,
+    canon_root: &Path,
     tex_files: &[PathBuf],
     pdf_files: &mut Vec<PathBuf>,
+    recorder: &mut WatchRecorder,
 ) {
     let mut base_dirs: HashSet<PathBuf> = HashSet::new();
-    base_dirs.insert(root.to_path_buf());
+    base_dirs.insert(canon_root.to_path_buf());
     for tex in tex_files {
         if let Some(parent) = tex.parent() {
             base_dirs.insert(parent.to_path_buf());
@@ -1326,6 +1555,7 @@ fn scan_gitignored_pdfs_in_build_dirs(
             if !meta.file_type().is_dir() {
                 continue;
             }
+            recorder.record_dir(&dir);
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -1339,7 +1569,8 @@ fn scan_gitignored_pdfs_in_build_dirs(
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.to_ascii_lowercase().ends_with(".pdf") {
                     let path = entry.path();
-                    if is_safe_regular_file_under(root, &path) && seen.insert(path.clone()) {
+                    if is_safe_regular_file_under(canon_root, &path) && seen.insert(path.clone()) {
+                        recorder.record_file(&path);
                         pdf_files.push(path);
                     }
                 }
@@ -1349,14 +1580,15 @@ fn scan_gitignored_pdfs_in_build_dirs(
 }
 
 fn collect_project_files_via_git(
-    root: &Path,
+    canon_root: &Path,
+    recorder: &mut WatchRecorder,
 ) -> Option<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
-    if !root.join(".git").exists() {
+    if !canon_root.join(".git").exists() {
         return None;
     }
     let output = Command::new("git")
         .arg("-C")
-        .arg(root)
+        .arg(canon_root)
         .args([
             "ls-files",
             "-z",
@@ -1364,20 +1596,16 @@ fn collect_project_files_via_git(
             "--others",
             "--exclude-standard",
             "--",
-            "*.tex",
-            "*.ltx",
-            "*.bib",
-            "*.pdf",
-            "*paper_review*",
-            "*paper_check*",
-            "*review.md",
         ])
+        .args(PAPER_GIT_PATHSPECS)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
 
+    recorder.used_git = true;
+    recorder.record_dir(canon_root);
     let mut tex_files = Vec::new();
     let mut bib_files = Vec::new();
     let mut pdf_files = Vec::new();
@@ -1394,12 +1622,19 @@ fn collect_project_files_via_git(
         if rel.starts_with(".tofu/") || is_source_skip_rel_path(rel) {
             continue;
         }
-        let full = root.join(rel);
-        if !seen.insert(full.clone()) || !is_safe_regular_file_under(root, &full) {
+        let full = canon_root.join(rel);
+        if !seen.insert(full.clone()) {
             continue;
         }
+        let Some((resolved, meta)) = resolve_safe_regular_file(canon_root, &full) else {
+            continue;
+        };
+        if let Some(parent) = resolved.parent() {
+            recorder.record_dir(parent);
+        }
+        recorder.record_file_with_stamp(&resolved, PaperFileStamp::from_metadata(&meta));
         classify_project_file(
-            full,
+            resolved,
             &mut tex_files,
             &mut bib_files,
             &mut pdf_files,
@@ -1407,8 +1642,11 @@ fn collect_project_files_via_git(
         );
     }
 
-    scan_gitignored_pdfs_in_build_dirs(root, &tex_files, &mut pdf_files);
-    scan_tofu_review_receipts(root, &mut review_files);
+    scan_gitignored_pdfs_in_build_dirs(canon_root, &tex_files, &mut pdf_files, recorder);
+    scan_tofu_review_receipts(canon_root, &mut review_files, recorder);
+    for file in &review_files {
+        recorder.record_file(file);
+    }
 
     tex_files.sort();
     tex_files.dedup();
@@ -1421,8 +1659,11 @@ fn collect_project_files_via_git(
     Some((tex_files, bib_files, pdf_files, review_files))
 }
 
-fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    if let Some(git_files) = collect_project_files_via_git(root) {
+fn collect_project_files(
+    canon_root: &Path,
+    recorder: &mut WatchRecorder,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    if let Some(git_files) = collect_project_files_via_git(canon_root, recorder) {
         return git_files;
     }
 
@@ -1430,9 +1671,10 @@ fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBu
     let mut bib_files = Vec::new();
     let mut pdf_files = Vec::new();
     let mut review_files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![canon_root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        recorder.record_dir(&dir);
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1460,11 +1702,16 @@ fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBu
                 }
                 // Never cross into nested independent Git repositories from a parent
                 // workspace directory; each repo owns its own manuscripts.
-                if path.join(".git").exists() {
+                let nested_git = path.join(".git");
+                if nested_git.exists() {
+                    recorder.record_nested_git(&nested_git);
                     continue;
                 }
                 stack.push(path);
             } else if ft.is_file() {
+                let before_total =
+                    tex_files.len() + bib_files.len() + pdf_files.len() + review_files.len();
+                let path_for_stamp = path.clone();
                 classify_project_file(
                     path,
                     &mut tex_files,
@@ -1472,11 +1719,19 @@ fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBu
                     &mut pdf_files,
                     &mut review_files,
                 );
+                let after_total =
+                    tex_files.len() + bib_files.len() + pdf_files.len() + review_files.len();
+                if after_total > before_total {
+                    recorder.record_file(&path_for_stamp);
+                }
             }
         }
     }
 
-    scan_tofu_review_receipts(root, &mut review_files);
+    scan_tofu_review_receipts(canon_root, &mut review_files, recorder);
+    for file in &review_files {
+        recorder.record_file(file);
+    }
 
     tex_files.sort();
     tex_files.dedup();
@@ -1489,7 +1744,7 @@ fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBu
     (tex_files, bib_files, pdf_files, review_files)
 }
 
-fn resolve_tex_input_path(root: &Path, base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
+fn resolve_tex_input_path(canon_root: &Path, base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
     let trimmed = raw_ref.trim().trim_matches('"');
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
         return None;
@@ -1497,20 +1752,17 @@ fn resolve_tex_input_path(root: &Path, base_dir: &Path, raw_ref: &str) -> Option
     let candidates = if trimmed.to_ascii_lowercase().ends_with(".tex")
         || trimmed.to_ascii_lowercase().ends_with(".ltx")
     {
-        vec![base_dir.join(trimmed), root.join(trimmed)]
+        vec![base_dir.join(trimmed), canon_root.join(trimmed)]
     } else {
         vec![
             base_dir.join(format!("{trimmed}.tex")),
             base_dir.join(trimmed),
-            root.join(format!("{trimmed}.tex")),
+            canon_root.join(format!("{trimmed}.tex")),
         ]
     };
-    let canon_root = fs::canonicalize(root).ok()?;
     for cand in candidates {
-        if let Ok(canon) = fs::canonicalize(&cand) {
-            if canon.starts_with(&canon_root) && canon.is_file() {
-                return Some(canon);
-            }
+        if let Some((resolved, _)) = resolve_safe_regular_file(canon_root, &cand) {
+            return Some(resolved);
         }
     }
     None
@@ -1518,32 +1770,38 @@ fn resolve_tex_input_path(root: &Path, base_dir: &Path, raw_ref: &str) -> Option
 
 /// Expand the manuscript's `\input`/`\include`/`\subfile` tree in exact document
 /// reading order, preserving `(rel_posix, raw_text, mtime_ms)` per file.
-fn expand_manuscript_sources(root: &Path, main_file: &Path) -> Vec<(String, String, Option<i64>)> {
+fn expand_manuscript_sources(
+    canon_root: &Path,
+    main_file: &Path,
+    recorder: &mut WatchRecorder,
+) -> Vec<(String, String, Option<i64>)> {
     let mut ordered = Vec::new();
     let mut visited = HashSet::new();
-    let main_dir = main_file.parent().unwrap_or(root);
+    let main_dir = main_file.parent().unwrap_or(canon_root);
 
     fn walk(
-        root: &Path,
+        canon_root: &Path,
         main_dir: &Path,
         current: &Path,
         visited: &mut HashSet<PathBuf>,
         ordered: &mut Vec<(String, String, Option<i64>)>,
+        recorder: &mut WatchRecorder,
     ) {
-        let Ok(canon) = fs::canonicalize(current) else {
+        let Some((resolved, meta)) = resolve_safe_regular_file(canon_root, current) else {
             return;
         };
-        if !visited.insert(canon.clone()) {
+        if !visited.insert(resolved.clone()) {
             return;
         }
-        let Some(bytes) = safe_read_file_inside(root, &canon) else {
+        recorder.record_file_with_stamp(&resolved, PaperFileStamp::from_metadata(&meta));
+        let Ok(bytes) = fs::read(&resolved) else {
             return;
         };
         let raw = String::from_utf8_lossy(&bytes).into_owned();
-        let Some(rel) = path_to_posix(root, &canon) else {
+        let Some(rel) = path_to_posix(canon_root, &resolved) else {
             return;
         };
-        let mtime = file_mtime_ms(&canon);
+        let mtime = file_mtime_ms_from_meta(&meta);
         let stripped = strip_tex_comments(&raw);
         let mut child_refs = Vec::new();
         if let Some(re) = re_input_cmd() {
@@ -1554,17 +1812,31 @@ fn expand_manuscript_sources(root: &Path, main_file: &Path) -> Vec<(String, Stri
             }
         }
         ordered.push((rel, raw, mtime));
-        let cur_dir = canon.parent().unwrap_or(main_dir);
+        let cur_dir = resolved.parent().unwrap_or(main_dir);
         for child_ref in child_refs {
-            let resolved = resolve_tex_input_path(root, cur_dir, &child_ref)
-                .or_else(|| resolve_tex_input_path(root, main_dir, &child_ref));
-            if let Some(child_path) = resolved {
-                walk(root, main_dir, &child_path, visited, ordered);
+            let resolved_child = resolve_tex_input_path(canon_root, cur_dir, &child_ref)
+                .or_else(|| resolve_tex_input_path(canon_root, main_dir, &child_ref));
+            if let Some(child_path) = resolved_child {
+                walk(
+                    canon_root,
+                    main_dir,
+                    &child_path,
+                    visited,
+                    ordered,
+                    recorder,
+                );
             }
         }
     }
 
-    walk(root, main_dir, main_file, &mut visited, &mut ordered);
+    walk(
+        canon_root,
+        main_dir,
+        main_file,
+        &mut visited,
+        &mut ordered,
+        recorder,
+    );
     ordered
 }
 
@@ -1595,8 +1867,34 @@ fn parse_graphicspaths(tex_sources: &[(String, String, Option<i64>)]) -> Vec<Str
     paths
 }
 
+fn parse_graphicspaths_stripped(stripped_sources: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let Some(re) = re_graphicspath() else {
+        return paths;
+    };
+    for stripped in stripped_sources {
+        for cap in re.captures_iter(stripped) {
+            if let Some(inner) = cap.get(1) {
+                let mut rest = inner.as_str();
+                while let Some(open) = rest.find('{') {
+                    let (dir_str, end) = balanced_braces(rest, open);
+                    let cleaned = dir_str.trim().trim_matches('/');
+                    if !cleaned.is_empty() && !cleaned.contains("..") {
+                        paths.push(cleaned.to_owned());
+                    }
+                    if end <= open || end >= rest.len() {
+                        break;
+                    }
+                    rest = &rest[end..];
+                }
+            }
+        }
+    }
+    paths
+}
+
 fn resolve_graphic_asset(
-    root: &Path,
+    canon_root: &Path,
     manuscript_dir: &Path,
     graphicspaths: &[String],
     raw_target: &str,
@@ -1611,7 +1909,6 @@ fn resolve_graphic_asset(
     {
         return None;
     }
-    let canon_root = fs::canonicalize(root).ok()?;
     let mut search_bases: Vec<PathBuf> = vec![manuscript_dir.to_path_buf()];
     for gp in graphicspaths {
         search_bases.push(manuscript_dir.join(gp));
@@ -1619,35 +1916,31 @@ fn resolve_graphic_asset(
     for sub in FIGURE_SUBDIRS {
         search_bases.push(manuscript_dir.join(sub));
     }
-    if manuscript_dir != root {
-        search_bases.push(root.to_path_buf());
+    if manuscript_dir != canon_root {
+        search_bases.push(canon_root.to_path_buf());
     }
 
     let has_ext = Path::new(cleaned).extension().is_some();
     for base in search_bases {
         if has_ext {
             let cand = base.join(cleaned);
-            if let Ok(canon) = fs::canonicalize(&cand) {
-                if canon.starts_with(&canon_root) && canon.is_file() {
-                    let rel = path_to_posix(&canon_root, &canon)?;
-                    let ext = canon
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(str::to_ascii_lowercase)
-                        .unwrap_or_default();
-                    let previewable = PREVIEWABLE_IMAGE_EXTS.contains(&ext.as_str());
-                    return Some((rel, previewable));
-                }
+            if let Some((resolved, _)) = resolve_safe_regular_file(canon_root, &cand) {
+                let rel = path_to_posix(canon_root, &resolved)?;
+                let ext = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let previewable = PREVIEWABLE_IMAGE_EXTS.contains(&ext.as_str());
+                return Some((rel, previewable));
             }
         } else {
             for ext in GRAPHICS_SEARCH_EXTS {
                 let cand = base.join(format!("{cleaned}.{ext}"));
-                if let Ok(canon) = fs::canonicalize(&cand) {
-                    if canon.starts_with(&canon_root) && canon.is_file() {
-                        let rel = path_to_posix(&canon_root, &canon)?;
-                        let previewable = PREVIEWABLE_IMAGE_EXTS.contains(ext);
-                        return Some((rel, previewable));
-                    }
+                if let Some((resolved, _)) = resolve_safe_regular_file(canon_root, &cand) {
+                    let rel = path_to_posix(canon_root, &resolved)?;
+                    let previewable = PREVIEWABLE_IMAGE_EXTS.contains(ext);
+                    return Some((rel, previewable));
                 }
             }
         }
@@ -1934,8 +2227,98 @@ fn enclosing_section_title(
     best.map(|s| s.title.clone()).unwrap_or_default()
 }
 
+fn collect_standalone_figure_images(
+    canon_root: &Path,
+    manuscript_dir: &Path,
+    recorder: &mut WatchRecorder,
+) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for sub in FIGURE_SUBDIRS {
+        let fig_dir = manuscript_dir.join(sub);
+        let Ok(entries) = fs::read_dir(&fig_dir) else {
+            continue;
+        };
+        recorder.record_dir(&fig_dir);
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+            })
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        for p in paths {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if !PREVIEWABLE_IMAGE_EXTS.contains(&ext.as_str()) {
+                continue;
+            }
+            let Some((resolved, _)) = resolve_safe_regular_file(canon_root, &p) else {
+                continue;
+            };
+            let Some(rel) = path_to_posix(canon_root, &resolved) else {
+                continue;
+            };
+            out.push((p, rel));
+        }
+    }
+    out
+}
+
+fn count_figures_and_tables_summary(
+    canon_root: &Path,
+    manuscript_dir: &Path,
+    stripped_sources: &[String],
+    graphicspaths: &[String],
+    recorder: &mut WatchRecorder,
+) -> (usize, usize) {
+    let standalone = collect_standalone_figure_images(canon_root, manuscript_dir, recorder);
+    let need_ref_dedup = !standalone.is_empty();
+    let mut referenced_assets: HashSet<String> = HashSet::new();
+    let mut fig_count = 0usize;
+    let mut tab_count = 0usize;
+    let re_img = if need_ref_dedup {
+        re_includegraphics()
+    } else {
+        None
+    };
+
+    for stripped in stripped_sources {
+        for (env_name, _, body) in iter_latex_environments(stripped, FLOAT_ENVS) {
+            if env_name.contains("table") {
+                tab_count += 1;
+            } else {
+                fig_count += 1;
+            }
+            if let Some(re_img) = re_img {
+                if let Some(target) = re_img.captures(body).and_then(|c| c.get(1)) {
+                    if let Some((resolved_rel, _)) = resolve_graphic_asset(
+                        canon_root,
+                        manuscript_dir,
+                        graphicspaths,
+                        target.as_str(),
+                    ) {
+                        referenced_assets.insert(resolved_rel);
+                    }
+                }
+            }
+        }
+    }
+    for (_, rel) in standalone {
+        if referenced_assets.insert(rel) {
+            fig_count += 1;
+        }
+    }
+    (fig_count, tab_count)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_figures_and_tables(
-    root: &Path,
+    canon_root: &Path,
     manuscript_dir: &Path,
     sources: &[(String, String, Option<i64>)],
     sections: &[PaperSectionItem],
@@ -1943,27 +2326,18 @@ fn extract_figures_and_tables(
     asset_url_prefix: &str,
     synctex: Option<&ParsedSyncTex>,
     total_pages: usize,
+    recorder: &mut WatchRecorder,
 ) -> Vec<PaperVisualAsset> {
     let mut visuals = Vec::new();
     let mut fig_idx = 0usize;
     let mut tab_idx = 0usize;
     let mut referenced_assets: HashSet<String> = HashSet::new();
 
-    let float_envs = [
-        "figure",
-        "figure*",
-        "wrapfigure",
-        "table",
-        "table*",
-        "wraptable",
-        "sidewaystable",
-        "longtable",
-    ];
     let total_files = sources.len().max(1);
     for (file_idx, (rel, raw, _)) in sources.iter().enumerate() {
         let stripped = strip_tex_comments(raw);
         let total_bytes = stripped.len().max(1);
-        for (env_name, start_byte, body) in iter_latex_environments(&stripped, &float_envs) {
+        for (env_name, start_byte, body) in iter_latex_environments(&stripped, FLOAT_ENVS) {
             let is_table = env_name.contains("table");
             let kind = if is_table { "table" } else { "figure" };
             let ordinal = if is_table {
@@ -1989,7 +2363,7 @@ fn extract_figures_and_tables(
                 if let Some(img_cap) = re_img.captures(body) {
                     if let Some(target) = img_cap.get(1) {
                         if let Some((resolved_rel, is_prev)) = resolve_graphic_asset(
-                            root,
+                            canon_root,
                             manuscript_dir,
                             graphicspaths,
                             target.as_str(),
@@ -2027,65 +2401,51 @@ fn extract_figures_and_tables(
 
     // Also surface standalone figure images in `figures/` / `figs/` directories that were
     // generated by agents/scripts even before being wired into `\includegraphics`.
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    for sub in FIGURE_SUBDIRS {
-        let fig_dir = manuscript_dir.join(sub);
-        let Ok(entries) = fs::read_dir(&fig_dir) else {
+    for (p, rel) in collect_standalone_figure_images(canon_root, manuscript_dir, recorder) {
+        if !referenced_assets.insert(rel.clone()) {
             continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|e| {
-                e.file_type()
-                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
-            })
-            .map(|e| e.path())
-            .collect();
-        paths.sort();
-        for p in paths {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            if !PREVIEWABLE_IMAGE_EXTS.contains(&ext.as_str()) {
-                continue;
-            }
-            let Ok(canon) = fs::canonicalize(&p) else {
-                continue;
-            };
-            if !canon.starts_with(&canon_root) {
-                continue;
-            }
-            let Some(rel) = path_to_posix(&canon_root, &canon) else {
-                continue;
-            };
-            if !referenced_assets.insert(rel.clone()) {
-                continue;
-            }
-            fig_idx += 1;
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("figure")
-                .replace(['_', '-'], " ");
-            visuals.push(PaperVisualAsset {
-                kind: "figure".to_owned(),
-                index: fig_idx,
-                label: String::new(),
-                caption: stem,
-                section: String::new(),
-                file_url: Some(build_asset_url(asset_url_prefix, &rel)),
-                asset_rel_path: Some(rel.clone()),
-                previewable: true,
-                source_file: rel,
-                line: None,
-                page_hint: None,
-            });
         }
+        fig_idx += 1;
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("figure")
+            .replace(['_', '-'], " ");
+        visuals.push(PaperVisualAsset {
+            kind: "figure".to_owned(),
+            index: fig_idx,
+            label: String::new(),
+            caption: stem,
+            section: String::new(),
+            file_url: Some(build_asset_url(asset_url_prefix, &rel)),
+            asset_rel_path: Some(rel.clone()),
+            previewable: true,
+            source_file: rel,
+            line: None,
+            page_hint: None,
+        });
     }
 
     visuals
+}
+
+fn count_unique_citations(stripped_sources: &[String]) -> usize {
+    let mut cited_keys = HashSet::new();
+    if let Some(re_cite) = re_cite_cmd() {
+        for stripped in stripped_sources {
+            for cap in re_cite.captures_iter(stripped) {
+                if let Some(keys) = cap.get(1) {
+                    for k in keys.as_str().split(',') {
+                        let clean = k.trim();
+                        if !clean.is_empty() {
+                            cited_keys.insert(clean.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cited_keys.len()
 }
 
 fn collect_bibliography_and_citations(
@@ -2126,9 +2486,9 @@ fn collect_bibliography_and_citations(
                             format!("{clean}.bib")
                         };
                         for cand in [manuscript_dir.join(&with_ext), root.join(&with_ext)] {
-                            if let Ok(canon) = fs::canonicalize(&cand) {
-                                if canon.is_file() && seen_bibs.insert(canon.clone()) {
-                                    declared_bibs.push(canon);
+                            if let Some((resolved, _)) = resolve_safe_regular_file(root, &cand) {
+                                if seen_bibs.insert(resolved.clone()) {
+                                    declared_bibs.push(resolved);
                                 }
                             }
                         }
@@ -2141,9 +2501,9 @@ fn collect_bibliography_and_citations(
     if declared_bibs.is_empty() {
         for bib in all_bibs {
             if bib.starts_with(manuscript_dir) {
-                if let Ok(canon) = fs::canonicalize(bib) {
-                    if seen_bibs.insert(canon.clone()) {
-                        declared_bibs.push(canon);
+                if let Some((resolved, _)) = resolve_safe_regular_file(root, bib) {
+                    if seen_bibs.insert(resolved.clone()) {
+                        declared_bibs.push(resolved);
                     }
                 }
             }
@@ -2167,16 +2527,63 @@ fn collect_bibliography_and_citations(
     (cited_keys.len(), bib_entry_keys.len(), bib_texts)
 }
 
-fn parse_review_receipts(
-    root: &Path,
-    review_files: &[PathBuf],
-    cached_review: Option<&CachedReviewHint>,
+struct ParsedReviewReceipts {
+    review_score: Option<String>,
+    review_venue: Option<String>,
+    review_summary: Option<String>,
+    issues: Vec<PaperCheckIssue>,
+    has_local_review_venue: bool,
+    has_local_review_issues: bool,
+}
+
+fn extract_cached_review_fields(
+    cached: &CachedReviewHint,
 ) -> (
     Option<String>,
     Option<String>,
     Option<String>,
     Vec<PaperCheckIssue>,
 ) {
+    let extracted = extract_review_values(&cached.review_body, "");
+    let score = extracted
+        .get("rating")
+        .or_else(|| extracted.get("overall"))
+        .or_else(|| extracted.get("recommendation"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let summary = extracted
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| first_sentences(s, 2));
+    let mut weakness_issues = Vec::new();
+    if let Some(weaknesses) = extracted.get("weaknesses").and_then(Value::as_str) {
+        for line in weaknesses.lines() {
+            let clean = line.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
+            if clean.len() >= 12 {
+                weakness_issues.push(PaperCheckIssue {
+                    severity: "warning".to_owned(),
+                    code: "review_weakness".to_owned(),
+                    message: clean.to_owned(),
+                    source_file: String::new(),
+                    line: None,
+                    page_hint: None,
+                    source: "paper_review".to_owned(),
+                });
+            }
+        }
+    }
+    (score, cached.venue.clone(), summary, weakness_issues)
+}
+
+fn parse_review_receipts(
+    root: &Path,
+    review_files: &[PathBuf],
+    cached_review: Option<&CachedReviewHint>,
+) -> ParsedReviewReceipts {
     let mut review_score: Option<String> = None;
     let mut review_venue: Option<String> = None;
     let mut review_summary: Option<String> = None;
@@ -2329,51 +2736,35 @@ fn parse_review_receipts(
         }
     }
 
+    let has_local_review_venue = review_venue.is_some();
+    let has_local_review_issues = !issues.is_empty();
+
     // 2. Merge optional cached Paper Mode peer review from storage.
     if let Some(cached) = cached_review {
-        let extracted = extract_review_values(&cached.review_body, "");
+        let (cached_score, cached_venue, cached_summary, cached_issues) =
+            extract_cached_review_fields(cached);
         if review_score.is_none() {
-            review_score = extracted
-                .get("rating")
-                .or_else(|| extracted.get("overall"))
-                .or_else(|| extracted.get("recommendation"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            review_score = cached_score;
         }
         if review_venue.is_none() {
-            review_venue = cached.venue.clone();
+            review_venue = cached_venue;
         }
         if review_summary.is_none() {
-            review_summary = extracted
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| first_sentences(s, 2));
+            review_summary = cached_summary;
         }
         if issues.is_empty() {
-            if let Some(weaknesses) = extracted.get("weaknesses").and_then(Value::as_str) {
-                for line in weaknesses.lines() {
-                    let clean = line.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
-                    if clean.len() >= 12 {
-                        issues.push(PaperCheckIssue {
-                            severity: "warning".to_owned(),
-                            code: "review_weakness".to_owned(),
-                            message: clean.to_owned(),
-                            source_file: String::new(),
-                            line: None,
-                            page_hint: None,
-                            source: "paper_review".to_owned(),
-                        });
-                    }
-                }
-            }
+            issues.extend(cached_issues);
         }
     }
 
-    (review_score, review_venue, review_summary, issues)
+    ParsedReviewReceipts {
+        review_score,
+        review_venue,
+        review_summary,
+        issues,
+        has_local_review_venue,
+        has_local_review_issues,
+    }
 }
 
 fn is_manuscript_relevant_path(rel: &str) -> bool {
@@ -2943,6 +3334,15 @@ fn build_reading_guide(
         },
     };
 
+    let step5 = build_reading_guide_step5(main_tex_rel, check_health);
+
+    vec![step1, step2, step3, step4, step5]
+}
+
+fn build_reading_guide_step5(
+    main_tex_rel: &str,
+    check_health: &PaperCheckHealth,
+) -> ReadingGuideStep {
     // Step 5: Open Review & Paper Check Items
     let issue_bullets: Vec<String> = check_health
         .issues
@@ -2973,7 +3373,7 @@ fn build_reading_guide(
     } else {
         check_health.review_summary.clone().unwrap_or_default()
     };
-    let step5 = ReadingGuideStep {
+    ReadingGuideStep {
         step: 5,
         id: "open_review_items".to_owned(),
         title: "Open Review & Check Items".to_owned(),
@@ -2995,9 +3395,69 @@ fn build_reading_guide(
         } else {
             "clean".to_owned()
         },
-    };
+    }
+}
 
-    vec![step1, step2, step3, step4, step5]
+/// Patch a storage-backed [`CachedReviewHint`] directly into an overview produced
+/// with `cached_review: None`, matching a full second [`analyze_paper_project`] pass
+/// without re-reading the filesystem or re-running TeX/SyncTeX/Git analysis.
+pub fn apply_cached_review_hint(overview: &mut PaperProjectOverview, hint: &CachedReviewHint) {
+    let (cached_score, cached_venue, cached_summary, cached_issues) =
+        extract_cached_review_fields(hint);
+    for ms in &mut overview.manuscripts {
+        if ms.check_health.review_score.is_none() {
+            ms.check_health.review_score = cached_score.clone();
+        }
+        if !ms.check_health.has_local_review_venue {
+            if let Some(venue) = cached_venue.clone() {
+                ms.check_health.review_venue = Some(venue);
+            }
+        }
+        if ms.check_health.review_summary.is_none() {
+            ms.check_health.review_summary = cached_summary.clone();
+        }
+        if !ms.check_health.has_local_review_issues && !cached_issues.is_empty() {
+            ms.check_health.issues.extend(cached_issues.iter().cloned());
+            ms.check_health.has_local_review_issues = true;
+            if ms.main_tex_path.is_some() {
+                ms.check_health
+                    .issues
+                    .sort_by_key(|iss| match iss.severity.as_str() {
+                        "error" => 0u8,
+                        "warning" => 1u8,
+                        _ => 2u8,
+                    });
+            }
+        }
+        ms.check_health.open_blocker_count = ms
+            .check_health
+            .issues
+            .iter()
+            .filter(|i| i.severity == "error")
+            .count();
+        ms.check_health.warning_count = ms
+            .check_health
+            .issues
+            .iter()
+            .filter(|i| i.severity == "warning")
+            .count();
+        if ms.main_tex_path.is_some() {
+            ms.check_health.passed_checks =
+                ms.check_health.open_blocker_count == 0 && ms.compile_status != "error";
+        }
+        if let Some(step5) = ms
+            .reading_guide
+            .iter_mut()
+            .find(|step| step.id == "open_review_items")
+        {
+            let rel = ms
+                .main_tex_path
+                .as_deref()
+                .or(ms.pdf_rel_path.as_deref())
+                .unwrap_or("");
+            *step5 = build_reading_guide_step5(rel, &ms.check_health);
+        }
+    }
 }
 
 fn is_valid_pdf_header_inside(root: &Path, pdf_path: &Path) -> bool {
@@ -3069,19 +3529,287 @@ fn pdf_page_count_from_objstm(bytes: &[u8]) -> Option<usize> {
     (best > 0).then_some(best)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_compile_status_and_pages(
+    asset_url_prefix: &str,
+    retained: Option<&RetainedBuildHint>,
+    workspace_pdf_rel: Option<&str>,
+    workspace_pdf_mtime: Option<i64>,
+    workspace_pdf_pages: Option<usize>,
+    workspace_log: Option<&Path>,
+    log_text: Option<&str>,
+    log_errors: &[String],
+    synctex: Option<&ParsedSyncTex>,
+) -> (Option<String>, String, Option<i64>, usize) {
+    match retained {
+        Some(ret)
+            if ret.status == "building" || ret.status == "running" || ret.status == "queued" =>
+        {
+            let fallback_url = ret
+                .pdf_url
+                .clone()
+                .or_else(|| workspace_pdf_rel.map(|r| build_asset_url(asset_url_prefix, r)));
+            let pages = ret
+                .page_count
+                .or_else(|| synctex.and_then(|s| usize::try_from(s.max_page).ok()))
+                .or(workspace_pdf_pages)
+                .unwrap_or(0);
+            (
+                fallback_url,
+                "building".to_owned(),
+                ret.compiled_at_ms.or(workspace_pdf_mtime),
+                pages,
+            )
+        }
+        Some(ret) if ret.status == "success" && ret.pdf_url.is_some() => {
+            let use_workspace = match (workspace_pdf_mtime, ret.compiled_at_ms) {
+                (Some(ws), Some(r_ms)) => ws > r_ms && workspace_pdf_pages.is_some(),
+                _ => false,
+            };
+            if use_workspace {
+                let url = workspace_pdf_rel.map(|r| build_asset_url(asset_url_prefix, r));
+                let pages = synctex
+                    .and_then(|s| usize::try_from(s.max_page).ok())
+                    .filter(|&p| p > 0)
+                    .or_else(|| pages_from_log_text(log_text).and_then(|n| usize::try_from(n).ok()))
+                    .or(workspace_pdf_pages)
+                    .unwrap_or(0);
+                let status = if !log_errors.is_empty() {
+                    "error"
+                } else {
+                    "compiled"
+                };
+                (url, status.to_owned(), workspace_pdf_mtime, pages)
+            } else {
+                let pages = ret
+                    .page_count
+                    .or_else(|| synctex.and_then(|s| usize::try_from(s.max_page).ok()))
+                    .or(workspace_pdf_pages)
+                    .unwrap_or(0);
+                (
+                    ret.pdf_url.clone(),
+                    "compiled".to_owned(),
+                    ret.compiled_at_ms,
+                    pages,
+                )
+            }
+        }
+        Some(ret) if ret.status == "failed" || ret.status == "error" => {
+            let fallback_url = workspace_pdf_rel
+                .filter(|_| workspace_pdf_pages.is_some())
+                .map(|r| build_asset_url(asset_url_prefix, r));
+            (
+                fallback_url,
+                "error".to_owned(),
+                ret.compiled_at_ms.or(workspace_pdf_mtime),
+                workspace_pdf_pages.unwrap_or(0),
+            )
+        }
+        _ => {
+            if let (Some(rel), Some(pdf_pages)) = (workspace_pdf_rel, workspace_pdf_pages) {
+                let pages = synctex
+                    .and_then(|s| usize::try_from(s.max_page).ok())
+                    .filter(|&p| p > 0)
+                    .or_else(|| pages_from_log_text(log_text).and_then(|n| usize::try_from(n).ok()))
+                    .unwrap_or(pdf_pages);
+                let status = if !log_errors.is_empty() {
+                    "error"
+                } else {
+                    "compiled"
+                };
+                (
+                    Some(build_asset_url(asset_url_prefix, rel)),
+                    status.to_owned(),
+                    workspace_pdf_mtime,
+                    pages,
+                )
+            } else if !log_errors.is_empty() {
+                (
+                    None,
+                    "error".to_owned(),
+                    workspace_log.and_then(file_mtime_ms),
+                    0,
+                )
+            } else {
+                (None, "source_only".to_owned(), None, 0)
+            }
+        }
+    }
+}
+
+fn read_workspace_pdf_pages(
+    canon_root: &Path,
+    workspace_pdf: Option<&Path>,
+    known_pages_from_aux: Option<usize>,
+) -> Option<usize> {
+    let p = workspace_pdf?;
+    if let Some(pages) = known_pages_from_aux {
+        return is_valid_pdf_header_inside(canon_root, p).then_some(pages);
+    }
+    let bytes = safe_read_file_inside(canon_root, p)?;
+    if bytes.starts_with(b"%PDF-") {
+        let pages = extract_pdf_text(&bytes).0;
+        if pages <= 1 {
+            Some(pdf_page_count_from_objstm(&bytes).unwrap_or(pages))
+        } else {
+            Some(pages)
+        }
+    } else {
+        None
+    }
+}
+
+fn record_build_dirs(canon_root: &Path, main_dir: &Path, recorder: &mut WatchRecorder) {
+    recorder.record_dir(main_dir);
+    for sub in BUILD_OUTPUT_SUBDIRS {
+        if sub.is_empty() {
+            continue;
+        }
+        let d = main_dir.join(sub);
+        if fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_dir()) {
+            recorder.record_dir(&d);
+        }
+        if main_dir != canon_root {
+            let rd = canon_root.join(sub);
+            if fs::symlink_metadata(&rd).is_ok_and(|m| m.file_type().is_dir()) {
+                recorder.record_dir(&rd);
+            }
+        }
+    }
+}
+
+struct SummaryTexCandidate {
+    brief: PaperBriefSummary,
+    compiled_at_ms: Option<i64>,
+    pdf_is_stale: bool,
+    main_dir: PathBuf,
+    sources: Vec<(String, String, Option<i64>)>,
+    retained_error_count: usize,
+    log_error_count: usize,
+    workspace_pdf: Option<PathBuf>,
+}
+
+fn analyze_tex_manuscript_summary_brief(
+    input: &PaperOverviewInput,
+    canon_root: &Path,
+    main_file: &Path,
+    artifacts: &(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
+    recorder: &mut WatchRecorder,
+) -> Option<SummaryTexCandidate> {
+    let main_rel = path_to_posix(canon_root, main_file)?;
+    let main_dir = main_file.parent().unwrap_or(canon_root).to_path_buf();
+    record_build_dirs(canon_root, &main_dir, recorder);
+    let sources = expand_manuscript_sources(canon_root, main_file, recorder);
+    if sources.is_empty() {
+        return None;
+    }
+
+    let main_raw = &sources[0].1;
+    let combined_raw_owned = (sources.len() > 1).then(|| {
+        sources
+            .iter()
+            .map(|(_, raw, _)| raw.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let title = extract_manuscript_title(
+        main_raw,
+        Some(combined_raw_owned.as_deref().unwrap_or(main_raw)),
+    )
+    .unwrap_or_else(|| {
+        if main_rel.contains('/') {
+            main_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&input.project_name)
+                .to_owned()
+        } else {
+            input.project_name.clone()
+        }
+    });
+    let venue_hint = detect_venue_hint(main_raw);
+    let retained = input
+        .retained_builds
+        .iter()
+        .find(|b| b.main_file == main_rel);
+    let (workspace_pdf, workspace_log, _) = artifacts;
+    if let Some(p) = workspace_pdf.as_deref() {
+        recorder.record_file(p);
+    }
+    if let Some(l) = workspace_log.as_deref() {
+        recorder.record_file(l);
+    }
+    // Skip `.synctex.gz` decompression and `overfull_boxes` in summary mode.
+    let log_text = workspace_log
+        .as_deref()
+        .and_then(|p| safe_read_file_inside(canon_root, p))
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let log_errors = log_text
+        .as_deref()
+        .map(|t| extract_latex_errors(t, 12))
+        .unwrap_or_default();
+    let workspace_pdf_rel = workspace_pdf
+        .as_deref()
+        .and_then(|p| path_to_posix(canon_root, p));
+    let workspace_pdf_mtime = workspace_pdf.as_deref().and_then(file_mtime_ms);
+    let known_pages_from_aux = pages_from_log_text(log_text.as_deref())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&p| p > 0);
+    let workspace_pdf_pages =
+        read_workspace_pdf_pages(canon_root, workspace_pdf.as_deref(), known_pages_from_aux);
+    let newest_source_mtime = sources.iter().filter_map(|(_, _, m)| *m).max();
+    let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
+        &input.asset_url_prefix,
+        retained,
+        workspace_pdf_rel.as_deref(),
+        workspace_pdf_mtime,
+        workspace_pdf_pages,
+        workspace_log.as_deref(),
+        log_text.as_deref(),
+        &log_errors,
+        None,
+    );
+    let pdf_is_stale = match (newest_source_mtime, compiled_at_ms) {
+        (Some(src_ms), Some(pdf_ms)) => src_ms > pdf_ms + 1_000,
+        _ => false,
+    };
+    Some(SummaryTexCandidate {
+        brief: PaperBriefSummary {
+            id: stable_manuscript_id(&main_rel),
+            title,
+            venue_hint,
+            compile_status,
+            page_count,
+            main_tex_path: Some(main_rel),
+            pdf_url,
+        },
+        compiled_at_ms,
+        pdf_is_stale,
+        main_dir,
+        sources,
+        retained_error_count: retained.map_or(0, |r| r.error_messages.len()),
+        log_error_count: log_errors.len(),
+        workspace_pdf: workspace_pdf.clone(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_tex_manuscript(
     input: &PaperOverviewInput,
     root: &Path,
     main_file: &Path,
     all_bibs: &[PathBuf],
     all_pdfs: &[PathBuf],
+    precomputed_artifacts: Option<&(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>)>,
     review_files: &[PathBuf],
     git_snapshot: Option<&GitRepoSnapshot>,
     include_recent_changes: bool,
+    recorder: &mut WatchRecorder,
 ) -> Option<PaperManuscriptOverview> {
     let main_rel = path_to_posix(root, main_file)?;
     let main_dir = main_file.parent().unwrap_or(root);
-    let sources = expand_manuscript_sources(root, main_file);
+    record_build_dirs(root, main_dir, recorder);
+    let sources = expand_manuscript_sources(root, main_file, recorder);
     if sources.is_empty() {
         return None;
     }
@@ -3118,8 +3846,23 @@ fn analyze_tex_manuscript(
         .retained_builds
         .iter()
         .find(|b| b.main_file == main_rel);
-    let (workspace_pdf, workspace_log, workspace_synctex) =
-        find_compiled_artifacts(root, main_file, all_pdfs);
+    let owned_artifacts;
+    let (workspace_pdf, workspace_log, workspace_synctex) = match precomputed_artifacts {
+        Some(a) => a,
+        None => {
+            owned_artifacts = find_compiled_artifacts(root, main_file, all_pdfs);
+            &owned_artifacts
+        }
+    };
+    if let Some(p) = workspace_pdf.as_deref() {
+        recorder.record_file(p);
+    }
+    if let Some(l) = workspace_log.as_deref() {
+        recorder.record_file(l);
+    }
+    if let Some(s) = workspace_synctex.as_deref() {
+        recorder.record_file(s);
+    }
     let synctex = workspace_synctex
         .as_deref()
         .and_then(|p| load_synctex(root, p));
@@ -3147,140 +3890,23 @@ fn analyze_tex_manuscript(
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|&p| p > 0)
         });
-    let workspace_pdf_pages = workspace_pdf.as_deref().and_then(|p| {
-        if let Some(pages) = known_pages_from_aux {
-            return is_valid_pdf_header_inside(root, p).then_some(pages);
-        }
-        let bytes = safe_read_file_inside(root, p)?;
-        if bytes.starts_with(b"%PDF-") {
-            let pages = extract_pdf_text(&bytes).0;
-            if pages <= 1 {
-                Some(pdf_page_count_from_objstm(&bytes).unwrap_or(pages))
-            } else {
-                Some(pages)
-            }
-        } else {
-            None
-        }
-    });
+    let workspace_pdf_pages =
+        read_workspace_pdf_pages(root, workspace_pdf.as_deref(), known_pages_from_aux);
 
     let newest_source_mtime = sources.iter().filter_map(|(_, _, m)| *m).max();
 
     // Decide authoritative PDF URL, compile status, timestamp, and page count.
-    let (pdf_url, compile_status, compiled_at_ms, page_count) = match retained {
-        Some(ret)
-            if ret.status == "building" || ret.status == "running" || ret.status == "queued" =>
-        {
-            let fallback_url = ret.pdf_url.clone().or_else(|| {
-                workspace_pdf_rel
-                    .as_deref()
-                    .map(|r| build_asset_url(&input.asset_url_prefix, r))
-            });
-            let pages = ret
-                .page_count
-                .or_else(|| {
-                    synctex
-                        .as_ref()
-                        .and_then(|s| usize::try_from(s.max_page).ok())
-                })
-                .or(workspace_pdf_pages)
-                .unwrap_or(0);
-            (
-                fallback_url,
-                "building".to_owned(),
-                ret.compiled_at_ms.or(workspace_pdf_mtime),
-                pages,
-            )
-        }
-        Some(ret) if ret.status == "success" && ret.pdf_url.is_some() => {
-            let use_workspace = match (workspace_pdf_mtime, ret.compiled_at_ms) {
-                (Some(ws), Some(r_ms)) => ws > r_ms && workspace_pdf_pages.is_some(),
-                _ => false,
-            };
-            if use_workspace {
-                let url = workspace_pdf_rel
-                    .as_deref()
-                    .map(|r| build_asset_url(&input.asset_url_prefix, r));
-                let pages = synctex
-                    .as_ref()
-                    .and_then(|s| usize::try_from(s.max_page).ok())
-                    .filter(|&p| p > 0)
-                    .or_else(|| {
-                        pages_from_log_text(log_text.as_deref())
-                            .and_then(|n| usize::try_from(n).ok())
-                    })
-                    .or(workspace_pdf_pages)
-                    .unwrap_or(0);
-                let status = if !log_errors.is_empty() {
-                    "error"
-                } else {
-                    "compiled"
-                };
-                (url, status.to_owned(), workspace_pdf_mtime, pages)
-            } else {
-                let pages = ret
-                    .page_count
-                    .or_else(|| {
-                        synctex
-                            .as_ref()
-                            .and_then(|s| usize::try_from(s.max_page).ok())
-                    })
-                    .or(workspace_pdf_pages)
-                    .unwrap_or(0);
-                (
-                    ret.pdf_url.clone(),
-                    "compiled".to_owned(),
-                    ret.compiled_at_ms,
-                    pages,
-                )
-            }
-        }
-        Some(ret) if ret.status == "failed" || ret.status == "error" => {
-            let fallback_url = workspace_pdf_rel
-                .as_deref()
-                .filter(|_| workspace_pdf_pages.is_some())
-                .map(|r| build_asset_url(&input.asset_url_prefix, r));
-            (
-                fallback_url,
-                "error".to_owned(),
-                ret.compiled_at_ms.or(workspace_pdf_mtime),
-                workspace_pdf_pages.unwrap_or(0),
-            )
-        }
-        _ => {
-            if let (Some(rel), Some(pdf_pages)) = (&workspace_pdf_rel, workspace_pdf_pages) {
-                let pages = synctex
-                    .as_ref()
-                    .and_then(|s| usize::try_from(s.max_page).ok())
-                    .filter(|&p| p > 0)
-                    .or_else(|| {
-                        pages_from_log_text(log_text.as_deref())
-                            .and_then(|n| usize::try_from(n).ok())
-                    })
-                    .unwrap_or(pdf_pages);
-                let status = if !log_errors.is_empty() {
-                    "error"
-                } else {
-                    "compiled"
-                };
-                (
-                    Some(build_asset_url(&input.asset_url_prefix, rel)),
-                    status.to_owned(),
-                    workspace_pdf_mtime,
-                    pages,
-                )
-            } else if !log_errors.is_empty() {
-                (
-                    None,
-                    "error".to_owned(),
-                    workspace_log.as_deref().and_then(file_mtime_ms),
-                    0,
-                )
-            } else {
-                (None, "source_only".to_owned(), None, 0)
-            }
-        }
-    };
+    let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
+        &input.asset_url_prefix,
+        retained,
+        workspace_pdf_rel.as_deref(),
+        workspace_pdf_mtime,
+        workspace_pdf_pages,
+        workspace_log.as_deref(),
+        log_text.as_deref(),
+        &log_errors,
+        synctex.as_ref(),
+    );
 
     let pdf_is_stale = match (newest_source_mtime, compiled_at_ms) {
         (Some(src_ms), Some(pdf_ms)) => src_ms > pdf_ms + 1_000,
@@ -3300,6 +3926,7 @@ fn analyze_tex_manuscript(
         &input.asset_url_prefix,
         synctex.as_ref(),
         page_count,
+        recorder,
     );
     let figure_count = figures.iter().filter(|f| f.kind == "figure").count();
     let table_count = figures.iter().filter(|f| f.kind == "table").count();
@@ -3424,9 +4051,8 @@ fn analyze_tex_manuscript(
         }
     }
 
-    let (review_score, review_venue, review_summary, review_issues) =
-        parse_review_receipts(root, review_files, input.cached_review.as_ref());
-    issues.extend(review_issues);
+    let parsed_review = parse_review_receipts(root, review_files, input.cached_review.as_ref());
+    issues.extend(parsed_review.issues);
 
     // Sort blockers (`error`) ahead of `warning` and `info`.
     issues.sort_by_key(|iss| match iss.severity.as_str() {
@@ -3438,13 +4064,15 @@ fn analyze_tex_manuscript(
     let open_blocker_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
     let check_health = PaperCheckHealth {
-        review_score,
-        review_venue: review_venue.or_else(|| venue_hint.clone()),
-        review_summary,
+        review_score: parsed_review.review_score,
+        review_venue: parsed_review.review_venue.or_else(|| venue_hint.clone()),
+        review_summary: parsed_review.review_summary,
         open_blocker_count,
         warning_count,
         passed_checks: open_blocker_count == 0 && compile_status != "error",
         issues,
+        has_local_review_venue: parsed_review.has_local_review_venue,
+        has_local_review_issues: parsed_review.has_local_review_issues,
     };
 
     let recent_changes = if include_recent_changes {
@@ -3484,12 +4112,14 @@ fn analyze_tex_manuscript(
         .collect();
     for (bib_rel, bib_text) in &bib_texts {
         if !bib_rel.is_empty() {
+            let bib_path = root.join(bib_rel);
+            recorder.record_file(&bib_path);
             source_files.push(PaperSourceFileInfo {
                 path: bib_rel.clone(),
                 role: "bibliography".to_owned(),
                 line_count: bib_text.lines().count(),
                 word_count: 0,
-                modified_at_ms: file_mtime_ms(&root.join(bib_rel)),
+                modified_at_ms: file_mtime_ms(&bib_path),
             });
         }
     }
@@ -3555,25 +4185,28 @@ fn analyze_pdf_only_manuscript(
         }
     }
 
-    let (review_score, review_venue, review_summary, review_issues) =
-        parse_review_receipts(root, review_files, input.cached_review.as_ref());
-    let open_blocker_count = review_issues
+    let parsed_review = parse_review_receipts(root, review_files, input.cached_review.as_ref());
+    let open_blocker_count = parsed_review
+        .issues
         .iter()
         .filter(|i| i.severity == "error")
         .count();
-    let warning_count = review_issues
+    let warning_count = parsed_review
+        .issues
         .iter()
         .filter(|i| i.severity == "warning")
         .count();
     let check_health = PaperCheckHealth {
-        review_score,
-        review_venue,
-        review_summary,
+        review_score: parsed_review.review_score,
+        review_venue: parsed_review.review_venue,
+        review_summary: parsed_review.review_summary,
         open_blocker_count,
         warning_count,
         // A PDF and even a reviewer rating cannot establish source checks.
         passed_checks: false,
-        issues: review_issues,
+        issues: parsed_review.issues,
+        has_local_review_venue: parsed_review.has_local_review_venue,
+        has_local_review_issues: parsed_review.has_local_review_issues,
     };
 
     let recent_changes = if include_recent_changes {
@@ -3626,48 +4259,297 @@ fn analyze_pdf_only_manuscript(
 /// Automatically detect whether a project is paper-centric and extract its
 /// complete showcase + 5-step Fast-Read Guide overview.
 pub fn analyze_paper_project(input: &PaperOverviewInput) -> PaperProjectOverview {
-    analyze_paper_project_inner(input, true)
+    analyze_paper_project_with_manifest(input).0
 }
 
-/// Fast project summary scan for `/api/v4/paper/projects` that skips unused
-/// per-project git-history (`git status` / `git log`) and reading-guide synthesis.
-pub fn analyze_paper_project_summary(input: &PaperOverviewInput) -> Option<PaperProjectSummary> {
-    let overview = analyze_paper_project_inner(input, false);
-    summarize_paper_project(&overview)
-}
-
-fn analyze_paper_project_inner(
+/// Same as [`analyze_paper_project`], also returning the exact filesystem watch
+/// manifest observed during analysis for TTL-free caller caching.
+pub fn analyze_paper_project_with_manifest(
     input: &PaperOverviewInput,
-    include_recent_changes: bool,
-) -> PaperProjectOverview {
-    let project_path_str = input.project_path.to_string_lossy().into_owned();
-    let Ok(canon_root) = fs::canonicalize(&input.project_path) else {
-        return PaperProjectOverview {
-            project_id: input.project_id.clone(),
-            project_path: project_path_str,
-            project_name: input.project_name.clone(),
-            is_paper_project: false,
-            primary_manuscript_id: None,
-            manuscripts: Vec::new(),
-            excluded_aux_count: 0,
-            scanned_at_ms: input.now_ms,
-        };
-    };
+) -> (PaperProjectOverview, ProjectWatchManifest) {
+    let mut recorder = WatchRecorder::default();
+    let overview = analyze_paper_project_inner(input, true, &mut recorder);
+    if let Some(rel) = overview
+        .manuscripts
+        .first()
+        .and_then(|m| m.pdf_rel_path.as_deref())
+    {
+        let primary_pdf = PathBuf::from(&overview.project_path).join(rel);
+        recorder.record_file(&primary_pdf);
+        recorder.primary_pdf = Some(primary_pdf);
+    }
+    (overview, recorder.finish())
+}
 
+/// Fast project summary scan for `/api/v4/paper/projects` that preserves every
+/// [`PaperProjectSummary`] field while skipping unused work (`.synctex.gz`
+/// decompression, `overfull_boxes`, section-tree/word-count/reading-guide
+/// extraction, `.bib` parsing and `audit_citations_from_texts` for TeX papers,
+/// git history, and primary-only metrics on secondary manuscripts).
+pub fn analyze_paper_project_summary(input: &PaperOverviewInput) -> Option<PaperProjectSummary> {
+    analyze_paper_project_summary_with_manifest(input).0
+}
+
+/// Same as [`analyze_paper_project_summary`], also returning the exact
+/// filesystem watch manifest observed during analysis for TTL-free caller caching.
+pub fn analyze_paper_project_summary_with_manifest(
+    input: &PaperOverviewInput,
+) -> (Option<PaperProjectSummary>, ProjectWatchManifest) {
+    let mut recorder = WatchRecorder::default();
+    let Ok(canon_root) = fs::canonicalize(&input.project_path) else {
+        return (None, recorder.finish());
+    };
     if !canon_root.is_dir() {
-        return PaperProjectOverview {
-            project_id: input.project_id.clone(),
-            project_path: project_path_str,
-            project_name: input.project_name.clone(),
-            is_paper_project: false,
-            primary_manuscript_id: None,
-            manuscripts: Vec::new(),
-            excluded_aux_count: 0,
-            scanned_at_ms: input.now_ms,
-        };
+        return (None, recorder.finish());
+    }
+    let discovered = discover_paper_candidates(input, &canon_root, &mut recorder);
+    let project_path_str = canon_root.to_string_lossy().into_owned();
+
+    let mut tex_candidates: Vec<SummaryTexCandidate> = Vec::new();
+    for cand in &discovered.main_tex_candidates {
+        if let Some(ms) = analyze_tex_manuscript_summary_brief(
+            input,
+            &canon_root,
+            &cand.path,
+            &cand.artifacts,
+            &mut recorder,
+        ) {
+            tex_candidates.push(ms);
+        }
     }
 
-    let (tex_files, bib_files, pdf_files, review_files) = collect_project_files(&canon_root);
+    if !tex_candidates.is_empty() {
+        tex_candidates.sort_by_key(|m| {
+            (
+                compile_status_rank(&m.brief.compile_status),
+                std::cmp::Reverse(m.compiled_at_ms.unwrap_or(0)),
+            )
+        });
+        let papers: Vec<PaperBriefSummary> =
+            tex_candidates.iter().map(|c| c.brief.clone()).collect();
+        let manuscript_count = tex_candidates.len();
+        let primary = &tex_candidates[0];
+        if let Some(pdf) = &primary.workspace_pdf {
+            recorder.record_file(pdf);
+            recorder.primary_pdf = Some(pdf.clone());
+        }
+        let stripped_sources: Vec<String> = primary
+            .sources
+            .iter()
+            .map(|(_, raw, _)| strip_tex_comments(raw))
+            .collect();
+        let graphicspaths = parse_graphicspaths_stripped(&stripped_sources);
+        let (figure_count, table_count) = count_figures_and_tables_summary(
+            &canon_root,
+            &primary.main_dir,
+            &stripped_sources,
+            &graphicspaths,
+            &mut recorder,
+        );
+        let citation_count = count_unique_citations(&stripped_sources);
+        // `audit_citations_from_texts` only emits warnings for `undefined_citation` /
+        // `undefined_reference`, and `run_pure_source_checks` sorts errors ahead of
+        // warnings before truncating, so skipping citation audit preserves `open_blocker_count`.
+        let tex_pairs: Vec<(String, String)> = primary
+            .sources
+            .iter()
+            .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
+            .collect();
+        let check_val = run_pure_source_checks(&tex_pairs, &[]);
+        let pure_check_errors = check_val
+            .get("rows")
+            .and_then(Value::as_array)
+            .map_or(0, |rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("severity")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                            && row
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .is_some_and(|m| !m.trim().is_empty())
+                    })
+                    .count()
+            });
+        let parsed_review = parse_review_receipts(
+            &canon_root,
+            &discovered.review_files,
+            input.cached_review.as_ref(),
+        );
+        let review_errors = parsed_review
+            .issues
+            .iter()
+            .filter(|i| i.severity == "error")
+            .count();
+        let open_blocker_count = primary.retained_error_count
+            + primary.log_error_count
+            + pure_check_errors
+            + review_errors;
+        let summary = PaperProjectSummary {
+            project_id: input.project_id.clone(),
+            project_path: project_path_str,
+            project_name: input.project_name.clone(),
+            manuscript_id: primary.brief.id.clone(),
+            title: primary.brief.title.clone(),
+            venue_hint: primary.brief.venue_hint.clone(),
+            compile_status: primary.brief.compile_status.clone(),
+            compiled_at_ms: primary.compiled_at_ms,
+            pdf_is_stale: primary.pdf_is_stale,
+            pdf_url: primary.brief.pdf_url.clone(),
+            page_count: primary.brief.page_count,
+            figure_count,
+            table_count,
+            citation_count,
+            review_score: parsed_review.review_score,
+            open_blocker_count,
+            manuscript_count,
+            excluded_aux_count: discovered.excluded_aux_count,
+            papers,
+        };
+        return (Some(summary), recorder.finish());
+    }
+
+    // PDF-only fallback when no `.tex` with `\documentclass` was found.
+    let non_fixture_bibs_present = discovered
+        .bib_files
+        .iter()
+        .any(|p| path_to_posix(&canon_root, p).is_some_and(|rel| !is_fixture_rel_path(&rel)));
+    let has_academic_signal = non_fixture_bibs_present
+        || !discovered.review_files.is_empty()
+        || !input.retained_builds.is_empty();
+    if !has_academic_signal {
+        return (None, recorder.finish());
+    }
+    let mut candidate_pdfs: Vec<PathBuf> = discovered
+        .pdf_files
+        .iter()
+        .filter(|p| {
+            path_to_posix(&canon_root, p).is_some_and(|rel| {
+                let lower = rel.to_ascii_lowercase();
+                !is_fixture_rel_path(&rel)
+                    && !lower.contains("figures/")
+                    && !lower.contains("figs/")
+            })
+        })
+        .cloned()
+        .collect();
+    candidate_pdfs.sort_by_key(|p| std::cmp::Reverse(file_mtime_ms(p).unwrap_or(0)));
+    let mut pdf_entries: Vec<(PaperBriefSummary, Option<i64>, PathBuf)> = Vec::new();
+    for pdf in candidate_pdfs.into_iter().take(3) {
+        recorder.record_file(&pdf);
+        let Some(bytes) = safe_read_file_inside(&canon_root, &pdf) else {
+            continue;
+        };
+        if !bytes.starts_with(b"%PDF-") {
+            continue;
+        }
+        let Some(rel) = path_to_posix(&canon_root, &pdf) else {
+            continue;
+        };
+        let (pages, _) = extract_pdf_text(&bytes);
+        let mtime = file_mtime_ms(&pdf);
+        let title = pdf
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.replace(['_', '-'], " "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| input.project_name.clone());
+        let brief = PaperBriefSummary {
+            id: stable_manuscript_id(&rel),
+            title,
+            venue_hint: None,
+            compile_status: "compiled".to_owned(),
+            page_count: pages,
+            main_tex_path: None,
+            pdf_url: Some(build_asset_url(&input.asset_url_prefix, &rel)),
+        };
+        pdf_entries.push((brief, mtime, pdf));
+    }
+    if pdf_entries.is_empty() {
+        return (None, recorder.finish());
+    }
+    pdf_entries.sort_by_key(|(b, mtime, _)| {
+        (
+            compile_status_rank(&b.compile_status),
+            std::cmp::Reverse(mtime.unwrap_or(0)),
+        )
+    });
+    let mut bib_entries = 0usize;
+    for bib in &discovered.bib_files {
+        if let Some(b_bytes) = safe_read_file_inside(&canon_root, bib) {
+            let text = String::from_utf8_lossy(&b_bytes);
+            let (entries, _) = parse_bib_entries(&text, MAX_BIB_ENTRIES);
+            bib_entries += entries.len();
+        }
+    }
+    let parsed_review = parse_review_receipts(
+        &canon_root,
+        &discovered.review_files,
+        input.cached_review.as_ref(),
+    );
+    let open_blocker_count = parsed_review
+        .issues
+        .iter()
+        .filter(|i| i.severity == "error")
+        .count();
+    let papers: Vec<PaperBriefSummary> = pdf_entries.iter().map(|(b, _, _)| b.clone()).collect();
+    let manuscript_count = pdf_entries.len();
+    let (primary_brief, primary_mtime, primary_pdf) = &pdf_entries[0];
+    recorder.primary_pdf = Some(primary_pdf.clone());
+    let summary = PaperProjectSummary {
+        project_id: input.project_id.clone(),
+        project_path: project_path_str,
+        project_name: input.project_name.clone(),
+        manuscript_id: primary_brief.id.clone(),
+        title: primary_brief.title.clone(),
+        venue_hint: None,
+        compile_status: primary_brief.compile_status.clone(),
+        compiled_at_ms: *primary_mtime,
+        pdf_is_stale: false,
+        pdf_url: primary_brief.pdf_url.clone(),
+        page_count: primary_brief.page_count,
+        figure_count: 0,
+        table_count: 0,
+        citation_count: bib_entries,
+        review_score: parsed_review.review_score,
+        open_blocker_count,
+        manuscript_count,
+        excluded_aux_count: discovered.excluded_aux_count,
+        papers,
+    };
+    (Some(summary), recorder.finish())
+}
+
+fn compile_status_rank(status: &str) -> u8 {
+    match status {
+        "compiled" => 0,
+        "building" => 1,
+        "error" => 2,
+        _ => 3,
+    }
+}
+
+struct KeptTexCandidate {
+    path: PathBuf,
+    artifacts: (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
+}
+
+struct DiscoveredPaperCandidates {
+    bib_files: Vec<PathBuf>,
+    pdf_files: Vec<PathBuf>,
+    review_files: Vec<PathBuf>,
+    main_tex_candidates: Vec<KeptTexCandidate>,
+    excluded_aux_count: usize,
+}
+
+fn discover_paper_candidates(
+    input: &PaperOverviewInput,
+    canon_root: &Path,
+    recorder: &mut WatchRecorder,
+) -> DiscoveredPaperCandidates {
+    let (tex_files, bib_files, pdf_files, review_files) =
+        collect_project_files(canon_root, recorder);
 
     // 1. Identify real LaTeX entrypoints (`\documentclass`) via bounded header reads,
     //    filtering out fixtures, standalone figure classes, auxiliary/template/backup
@@ -3681,15 +4563,16 @@ fn analyze_paper_project_inner(
         has_pdf: bool,
         pdf_mtime_ms: i64,
         is_copy_dir: bool,
+        artifacts: (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
     }
 
     let mut raw_candidates: Vec<TexCandidate> = Vec::new();
     let mut excluded_aux_count: usize = 0;
     for tex in &tex_files {
-        let Some(rel) = path_to_posix(&canon_root, tex) else {
+        let Some(rel) = path_to_posix(canon_root, tex) else {
             continue;
         };
-        let Some(bytes) = safe_read_file_prefix_inside(&canon_root, tex, MAX_TEX_HEADER_BYTES)
+        let Some(bytes) = safe_read_file_prefix_inside(canon_root, tex, MAX_TEX_HEADER_BYTES)
         else {
             continue;
         };
@@ -3709,8 +4592,8 @@ fn analyze_paper_project_inner(
         let retained_ok = input.retained_builds.iter().any(|b| {
             b.main_file == rel && matches!(b.status.as_str(), "success" | "building" | "running")
         });
-        let (ws_pdf, _, _) = find_compiled_artifacts(&canon_root, tex, &pdf_files);
-        let ws_mtime = ws_pdf.as_deref().and_then(file_mtime_ms).unwrap_or(0);
+        let artifacts = find_compiled_artifacts(canon_root, tex, &pdf_files);
+        let ws_mtime = artifacts.0.as_deref().and_then(file_mtime_ms).unwrap_or(0);
         let parent_rel = rel
             .rsplit_once('/')
             .map(|(dir, _)| dir.to_owned())
@@ -3727,8 +4610,9 @@ fn analyze_paper_project_inner(
             parent_rel,
             norm_title,
             venue_key,
-            has_pdf: retained_ok || ws_pdf.is_some(),
+            has_pdf: retained_ok || artifacts.0.is_some(),
             pdf_mtime_ms: ws_mtime,
+            artifacts,
         });
     }
 
@@ -3819,33 +4703,90 @@ fn analyze_paper_project_inner(
         }
     }
 
-    let main_tex_candidates: Vec<(PathBuf, String)> = kept_candidates
-        .into_iter()
-        .map(|c| (c.path, c.rel))
-        .collect();
+    DiscoveredPaperCandidates {
+        bib_files,
+        pdf_files,
+        review_files,
+        main_tex_candidates: kept_candidates
+            .into_iter()
+            .map(|c| KeptTexCandidate {
+                path: c.path,
+                artifacts: c.artifacts,
+            })
+            .collect(),
+        excluded_aux_count,
+    }
+}
+
+fn analyze_paper_project_inner(
+    input: &PaperOverviewInput,
+    include_recent_changes: bool,
+    recorder: &mut WatchRecorder,
+) -> PaperProjectOverview {
+    let project_path_str = input.project_path.to_string_lossy().into_owned();
+    let Ok(canon_root) = fs::canonicalize(&input.project_path) else {
+        return PaperProjectOverview {
+            project_id: input.project_id.clone(),
+            project_path: project_path_str,
+            project_name: input.project_name.clone(),
+            is_paper_project: false,
+            primary_manuscript_id: None,
+            manuscripts: Vec::new(),
+            excluded_aux_count: 0,
+            scanned_at_ms: input.now_ms,
+        };
+    };
+
+    if !canon_root.is_dir() {
+        return PaperProjectOverview {
+            project_id: input.project_id.clone(),
+            project_path: project_path_str,
+            project_name: input.project_name.clone(),
+            is_paper_project: false,
+            primary_manuscript_id: None,
+            manuscripts: Vec::new(),
+            excluded_aux_count: 0,
+            scanned_at_ms: input.now_ms,
+        };
+    }
+
+    let discovered = discover_paper_candidates(input, &canon_root, recorder);
+    let bib_files = discovered.bib_files;
+    let pdf_files = discovered.pdf_files;
+    let review_files = discovered.review_files;
+    let excluded_aux_count = discovered.excluded_aux_count;
 
     let git_snapshot = if include_recent_changes
-        && (!main_tex_candidates.is_empty()
+        && (!discovered.main_tex_candidates.is_empty()
             || !bib_files.is_empty()
             || !review_files.is_empty()
             || !input.retained_builds.is_empty())
     {
-        capture_git_repo_snapshot(&canon_root)
+        let snap = capture_git_repo_snapshot(&canon_root);
+        if let Some(ref s) = snap {
+            recorder.captured_git_snapshot = true;
+            for (rel, _, _) in &s.changed {
+                recorder.record_file(&canon_root.join(rel));
+            }
+        }
+        snap
     } else {
         None
     };
 
     let mut manuscripts: Vec<PaperManuscriptOverview> = Vec::new();
-    for (main_path, _) in &main_tex_candidates {
+    for cand in &discovered.main_tex_candidates {
         if let Some(ms) = analyze_tex_manuscript(
             input,
             &canon_root,
-            main_path,
+            &cand.path,
             &bib_files,
             &pdf_files,
+            Some(&cand.artifacts),
             &review_files,
             git_snapshot.as_ref(),
             include_recent_changes,
+            recorder,
         ) {
             manuscripts.push(ms);
         }
@@ -3893,14 +4834,8 @@ fn analyze_paper_project_inner(
 
     // Prefer a compiled manuscript as primary when multiple manuscripts exist.
     manuscripts.sort_by_key(|m| {
-        let status_rank = match m.compile_status.as_str() {
-            "compiled" => 0u8,
-            "building" => 1u8,
-            "error" => 2u8,
-            _ => 3u8,
-        };
         (
-            status_rank,
+            compile_status_rank(&m.compile_status),
             std::cmp::Reverse(m.compiled_at_ms.unwrap_or(0)),
         )
     });
@@ -4585,6 +5520,182 @@ Body text that must never be swallowed into the title.
         assert!(!is_manuscript_relevant_path("paper3/acl2027/"));
         assert!(!is_manuscript_relevant_path("paper/main.log"));
         assert!(is_manuscript_relevant_path("paper/main.tex"));
+    }
+
+    #[test]
+    fn skips_operational_directories_in_non_git_walk() {
+        let tmp = TempDir::new().expect("tempdir");
+        for dir in [
+            "data",
+            "worktrees",
+            "shadow-checkpoints",
+            "backups",
+            "logs",
+            "uploads",
+        ] {
+            fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+            fs::write(
+                tmp.path().join(dir).join("main.tex"),
+                "\\documentclass{article}\n\\title{Operational Noise}\n\\begin{document}x\\end{document}\n",
+            )
+            .expect("write");
+        }
+        let input = PaperOverviewInput {
+            project_id: "ops".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "ops".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        };
+        let ov = analyze_paper_project(&input);
+        assert!(!ov.is_paper_project);
+        assert!(ov.manuscripts.is_empty());
+        assert!(analyze_paper_project_summary(&input).is_none());
+    }
+
+    #[test]
+    fn summary_mode_matches_full_mode_fields_and_skips_synctex() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::create_dir_all(tmp.path().join("sections")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join("figures")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join("workshop")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join(".tofu")).expect("mkdir");
+
+        fs::write(
+            tmp.path().join("main.tex"),
+            r#"\documentclass{article}
+\usepackage{neurips_2026}
+\title{Summary Parity Paper}
+\begin{document}
+\section{Intro} Hello \cite{a2025,b2025}.
+\input{sections/body}
+\bibliography{refs}
+\end{document}
+"#,
+        )
+        .expect("write");
+        fs::write(
+            tmp.path().join("sections/body.tex"),
+            r#"\begin{figure}\includegraphics{arch}\caption{Arch}\label{fig:a}\end{figure}
+\begin{table}\caption{Res}\label{tab:r}\end{table}
+"#,
+        )
+        .expect("write");
+        fs::write(tmp.path().join("figures/arch.png"), b"\x89PNG\r\n\x1a\n").expect("write");
+        fs::write(tmp.path().join("figures/extra.png"), b"\x89PNG\r\n\x1a\n").expect("write");
+        fs::write(tmp.path().join("refs.bib"), "@article{a2025, title={A}}\n").expect("write");
+        fs::write(tmp.path().join("main.pdf"), sample_pdf_bytes(7)).expect("write");
+        fs::write(
+            tmp.path().join("main.log"),
+            "Output written on main.pdf (7 pages, 12345 bytes).\n",
+        )
+        .expect("write");
+        let synctex_raw = "SyncTeX Version:1\nInput:1:main.tex\n{7\nh1,1:0,0:10,10,0\n}\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(synctex_raw.as_bytes()).expect("gz");
+        fs::write(
+            tmp.path().join("main.synctex.gz"),
+            enc.finish().expect("fin"),
+        )
+        .expect("write");
+        fs::write(
+            tmp.path().join(".tofu/paper_review.json"),
+            r#"{"venue":"NeurIPS","overall_rating":"8/10","summary":"Great.","blockers":["Add ablation study."]}"#,
+        )
+        .expect("write");
+        fs::write(
+            tmp.path().join("workshop/short.tex"),
+            "\\documentclass{article}\n\\title{Companion Note}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .expect("write");
+
+        let input = PaperOverviewInput {
+            project_id: "par".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "parity".to_owned(),
+            asset_url_prefix: "/asset?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 42,
+        };
+        let full = analyze_paper_project(&input);
+        let from_full = summarize_paper_project(&full).expect("from_full");
+        let fast = analyze_paper_project_summary(&input).expect("fast");
+        assert_eq!(
+            serde_json::to_value(&fast).expect("json fast"),
+            serde_json::to_value(&from_full).expect("json full")
+        );
+        assert_eq!(fast.figure_count, 2);
+        assert_eq!(fast.table_count, 1);
+        assert_eq!(fast.citation_count, 2);
+        assert_eq!(fast.open_blocker_count, 1);
+        assert_eq!(fast.page_count, 7);
+
+        // Replacing `.synctex.gz` with a mismatched page count proves summary mode does not
+        // decompress `.synctex.gz` (it relies on `.log` / `.pdf` instead).
+        let synctex_diff = "SyncTeX Version:1\nInput:1:main.tex\n{99\nh1,1:0,0:10,10,0\n}\n";
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(synctex_diff.as_bytes()).expect("gz2");
+        fs::write(
+            tmp.path().join("main.synctex.gz"),
+            enc2.finish().expect("fin2"),
+        )
+        .expect("write");
+        let fast_after = analyze_paper_project_summary(&input).expect("fast_after");
+        assert_eq!(fast_after.page_count, 7);
+    }
+
+    #[test]
+    fn apply_cached_review_hint_matches_second_full_analysis() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(
+            tmp.path().join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{icml2027}\n\\title{Patch Test}\n\\begin{document}\n\\section{Intro} Body.\n\\begin{figure}\\caption{Missing label}\\end{figure}\n\\end{document}\n",
+        )
+        .expect("write");
+        fs::write(tmp.path().join("main.pdf"), sample_pdf_bytes(5)).expect("write");
+        let hint = CachedReviewHint {
+            venue: Some("ICLR".to_owned()),
+            review_body: format!(
+                "# Review\n\n## Summary\nCrisp methodology and strong empirical gains.\n\n{}\n\n## Quantitative Scores\n- **Overall Rating**: 7\n- **Confidence**: 4\n",
+                crate::review::SCORECARD_SEPARATOR_EN
+            ),
+        };
+        let base_input = PaperOverviewInput {
+            project_id: "patch".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "patch".to_owned(),
+            asset_url_prefix: "/asset?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 10,
+        };
+        let mut first_pass = analyze_paper_project(&base_input);
+        apply_cached_review_hint(&mut first_pass, &hint);
+        assert_eq!(
+            first_pass.manuscripts[0]
+                .check_health
+                .review_score
+                .as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            first_pass.manuscripts[0]
+                .check_health
+                .review_venue
+                .as_deref(),
+            Some("ICLR")
+        );
+
+        let mut enriched_input = base_input;
+        enriched_input.cached_review = Some(hint);
+        let second_pass = analyze_paper_project(&enriched_input);
+        assert_eq!(
+            serde_json::to_value(&first_pass).expect("patched json"),
+            serde_json::to_value(&second_pass).expect("second pass json")
+        );
     }
 
     #[test]

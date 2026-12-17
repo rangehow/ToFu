@@ -186,55 +186,68 @@ export function normalizeSwarmAgent(agent: Row): Row {
 
 function mergeTimeline(base: Row[], next: Row[], baseOmitted = 0, nextOmitted = 0,
   nextIsWindow = false): { calls: Row[]; omitted: number } {
-  const calls = base.map(call => ({ ...call }));
-  const baseIds = new Set(base.map(call => call.callId).filter(Boolean));
+  // Keep positions stable when a later update replaces the same call's contents.
+  const slots = base.map(call => ({ call }));
+  const byId = new Map<string, { call: Row }>();
+  for (const slot of slots) {
+    const id = slot.call.callId;
+    if (id && !byId.has(id)) byId.set(id, slot);
+  }
   // Without a shared occurrence, joining two windows would create a hidden
   // gap and make omitted + length cease to describe the newest position.
   // Keep the newer complete window; repeated/older windows (including legacy
   // id-less rows) cannot append stale calls or invent occurrence identities.
   if (nextIsWindow && base.length && next.length
-      && !next.some(call => call.callId && baseIds.has(call.callId))) {
+      && !next.some(call => call.callId && byId.has(call.callId))) {
     if (nextOmitted + next.length <= baseOmitted + base.length) next = [];
     else {
-      calls.length = 0;
+      slots.length = 0;
+      byId.clear();
       base = [];
       baseOmitted = 0;
     }
   }
-  let beforeBase = 0, firstNext: Row | undefined;
-  for (let n = 0; n < next.length; n += 1) {
-    const call = next[n];
-    const index = call.callId ? calls.findIndex(old => old.callId === call.callId) : -1;
-    if (index >= 0) {
-      calls[index] = evidenceMerge(calls[index], call);
-      if (!firstNext) firstNext = calls[index];
+  let beforeBase = 0, firstNext: { call: Row } | undefined;
+  for (const [n, call] of next.entries()) {
+    let slot = call.callId && byId.get(call.callId);
+    if (slot) {
+      slot.call = evidenceMerge(slot.call, call);
     } else {
-      // Insert an older prefix before its next shared occurrence, not after
-      // the latest live call. Unanchored new delta events still append.
-      const anchor = next.slice(n + 1).find(candidate => candidate.callId
-        && calls.some(old => old.callId === candidate.callId));
-      const at = anchor ? calls.findIndex(old => old.callId === anchor.callId) : calls.length;
-      const copy = { ...call };
-      calls.splice(at, 0, copy);
+      // Insert an older prefix before its next shared occurrence. Unanchored
+      // delta events still append. An ID-less call is its own occurrence.
+      let anchor;
+      for (let i = n + 1; i < next.length && !anchor; i += 1) anchor = byId.get(next[i].callId);
+      const at = anchor ? slots.indexOf(anchor) : slots.length;
+      slot = { call };
+      slots.splice(at, 0, slot);
+      if (call.callId) byId.set(call.callId, slot);
       if (at <= beforeBase && base.length) beforeBase += 1;
-      if (!firstNext) firstNext = copy;
     }
+    firstNext ??= slot;
   }
-  const beforeNext = firstNext ? calls.indexOf(firstNext) : 0;
+  const beforeNext = firstNext ? slots.indexOf(firstNext) : 0;
   const knownOmitted = Math.max(0, baseOmitted - beforeBase,
     next.length ? nextOmitted - beforeNext : 0);
-  // Match the backend panel budget (JSON is conservatively ASCII-escaped).
-  for (const call of calls) for (const key of ['preview', 'error']) {
-    if (typeof call[key] !== 'string' || call[key].length <= 2000) continue;
-    call[`${key}FullChars`] = Math.max(Number(call[`${key}FullChars`] || 0), call[key].length);
-    call[`${key}Truncated`] = true;
-    call[key] = call[key].slice(0, 2000);
+
+  // The panel keeps the newest contiguous suffix. Count brackets, commas
+  // and escaped UTF-16 units exactly once per candidate, from newest to oldest.
+  const calls: Row[] = [];
+  let bytes = 2;
+  for (let i = slots.length - 1; i >= 0 && calls.length < 30; i -= 1) {
+    const call = { ...slots[i].call };
+    for (const key of ['preview', 'error']) {
+      if (typeof call[key] !== 'string' || call[key].length <= 2000) continue;
+      call[key + 'FullChars'] = Math.max(Number(call[key + 'FullChars'] || 0), call[key].length);
+      call[key + 'Truncated'] = true;
+      call[key] = call[key].slice(0, 2000);
+    }
+    const json = JSON.stringify(call);
+    bytes += json.length + (calls.length ? 1 : 0);
+    for (let j = 0; j < json.length; j += 1) if (json.charCodeAt(j) > 127) bytes += 5;
+    if (bytes > 32768) break;
+    calls.push(call);
   }
-  let omitted = Math.max(0, calls.length - 30);
-  if (omitted) calls.splice(0, omitted);
-  const bytes = () => JSON.stringify(calls).replace(/[^\x00-\x7f]/g, '\\u0000').length;
-  while (calls.length && bytes() > 32768) { calls.shift(); omitted += 1; }
-  return { calls, omitted: knownOmitted + omitted };
+  return { calls: calls.reverse(), omitted: knownOmitted + slots.length - calls.length };
 }
 
 export function mergeSwarmAgent(base: Row, next: Row): Row {

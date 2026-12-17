@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import en from '../../i18n/locales/en.json';
 import zh from '../../i18n/locales/zh.json';
 import {
+  mergeSwarmAgent,
   swarmAgentPhaseLabel,
   swarmRoundIsActive,
   swarmRoundStatusIsActive,
@@ -10,6 +11,38 @@ import {
 
 const EN = en as Record<string, string>;
 const ZH = zh as Record<string, string>;
+
+describe('swarm tool timeline', () => {
+  it('keeps the newest suffix within the escaped JSON budget, including commas and brackets', () => {
+    const size = (calls: unknown[]) => JSON.stringify(calls).replace(/[^\x00-\x7f]/g, '\\u0000').length;
+    const old = { callId: 'old', error: '中文🙂"\n\\', detail: '' };
+    const latest = { callId: 'latest', preview: '好' };
+    const room = 32768 - size([old, latest]);
+    for (const extra of [0, 1]) {
+      const toolCalls = [{ ...old, detail: 'x'.repeat(room + extra) }, latest];
+      const agent = mergeSwarmAgent({}, { toolCalls, toolCallsOmitted: 3 });
+      expect(agent._toolCalls).toEqual(toolCalls.slice(extra));
+      expect(agent._toolCallsOmitted).toBe(3 + extra);
+    }
+  });
+
+  it('counts dropped rows once and applies preview truncation before measuring each row', () => {
+    const toolCalls = Array.from({ length: 41 }, (_, i) => ({ callId: String(i), preview: '🙂'.repeat(1500) }));
+    const agent = mergeSwarmAgent({}, { toolCalls, toolCallsOmitted: 7 });
+    expect(agent._toolCalls.map((call: { callId: string }) => call.callId)).toEqual(['39', '40']);
+    expect(agent._toolCallsOmitted).toBe(46);
+    expect(agent._toolCalls[0]).toMatchObject({ previewFullChars: 3000, previewTruncated: true });
+    expect(toolCalls[39].preview.length).toBe(3000);
+  });
+
+  it('keeps the first shared position when a delta updates the same call twice', () => {
+    const agent = mergeSwarmAgent({ toolCalls: [{ callId: 'a' }, { callId: 'b' }] },
+      { toolCalls: [{ callId: 'b', preview: 'text' }, { callId: 'b', status: 'done' }], toolCallsOmitted: 1 });
+    expect(agent._toolCalls).toEqual([{ callId: 'a' }, { callId: 'b', preview: 'text', status: 'done' }]);
+    expect(agent._toolCallsOmitted).toBe(0);
+  });
+});
+
 const localized = (messages: Record<string, string>): SwarmLabelText => (key, _fallback, args) => {
   const template = messages[key];
   if (template === undefined) throw new Error(`missing locale key ${key}`);

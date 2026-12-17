@@ -162,6 +162,13 @@ absent, not stale.
 **Alternatives considered:** Patching only the `1056 px` container breakpoint kept telemetry, deliverables, artifacts, and Inspector fragmented and offered no discoverable toggle; importing the dock statically in `main.ts` would have pulled `lit-html` into the startup entry and breached the 628 KiB gzip budget; adding independent `/api` polls inside the dock would have duplicated traffic and violated Principle 4.
 
 ### Background agent dock (retained inline fallback)
+
+In `swarm-agent-presentation.ts`, updates to the same tool call reuse its
+position when overlapping windows merge. Replacing a position along with its
+contents lost the first shared occurrence and inflated the omitted count.
+The newest contiguous suffix is measured from the end, including array
+punctuation and escaped UTF-16 units, so each candidate is encoded once.
+
 **Decision:** `agent-sidebar-dock.ts` renders conversation-level background activity inside
 the current main round input's existing information column, below model/tools/workspace.
 Round inputs are the user-role Turns the round directory counts (human, critic and

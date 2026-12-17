@@ -12,12 +12,13 @@ use super::codecs::{
     decode_task_event_payload, encode_task_event_payload, execution_event_time_ms, project_request_inspector_event,
     project_usage_container, stamp_event_format_envelope, REQUEST_INSPECTOR_PROJECTION,
 };
-use super::invocations::{require_conversation_publication_claim, starts_tool_effect, worker_root_for_event_stream};
+use super::invocations::worker_root_for_event_stream;
 use super::py::{eq_str, get, str_or_empty, truncate};
 use super::records::{column_str, now_ms};
 use crate::codec::{dump, load};
 use crate::error::{fail, Failure, OpResult};
 use crate::json::{self, truthy};
+use crate::ops::worker_jobs::{starts_tool_effect, AfterCancel, Publication};
 use crate::params;
 use crate::payload::{integer, required_text, required_text_512, Payload};
 use crate::session::{Session, SqlValue};
@@ -117,15 +118,14 @@ fn append_event_row(
             let owner = if !worker_claim.is_null() { integer(payload, "user_id", None, Some(1), None)? } else { 0 };
             let root = worker_root.unwrap_or_else(|| task_id.clone());
             let attempt_id = root.strip_prefix("conversation-attempt:").unwrap_or(&root).to_owned();
-            require_conversation_publication_claim(
-                session,
-                &attempt_id,
-                &root,
-                owner,
-                worker_claim,
-                ["done", "error", "aborted"].contains(&event_type.as_str()),
-                !starts_tool_effect(&event),
-            )?;
+            let after_cancel = if ["done", "error", "aborted"].contains(&event_type.as_str()) {
+                AfterCancel::Settle
+            } else if starts_tool_effect(&event) {
+                AfterCancel::Deny
+            } else {
+                AfterCancel::DrainEntered
+            };
+            Publication::Record.check(session, &attempt_id, &root, owner, worker_claim, after_cancel)?;
         }
         Ok(())
     })();

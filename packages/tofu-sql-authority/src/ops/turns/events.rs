@@ -18,12 +18,12 @@ use super::patch::{apply_projection_patch, build_projection_patch, is_text_proje
 use super::segments::projection_with_stable_segments;
 use super::taskevents::append_event_row;
 use super::trace::merge_client_trace_evidence;
-use super::worker::{require_publication_claim, starts_tool_effect};
 use super::write::{model_projection_for_context, preserve_guidance_answers};
 use crate::attempt_event_metrics;
 use crate::codec::{dump, dump_param, load, py_eq};
 use crate::error::{fail, Failure, OpResult};
 use crate::json::truthy;
+use crate::ops::worker_jobs::{starts_tool_effect, AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
@@ -236,15 +236,23 @@ fn record_with_scope(
     {
         return fail("database_conflict", "Steer delivery requires its live main-lane Worker");
     }
-    require_publication_claim(
+    let scope = if owner_only { Publication::OwnerTurn } else { Publication::Turn };
+    let after_cancel = if starts_effect {
+        AfterCancel::Deny
+    } else if terminal {
+        AfterCancel::Settle
+    } else if steer_delivery.is_none() {
+        AfterCancel::DrainEntered
+    } else {
+        AfterCancel::Deny
+    };
+    scope.check(
         session,
         if flow_root.is_empty() { &attempt_id } else { &flow_root },
         &claim_task,
         user_id,
         get(payload, "worker_claim"),
-        terminal && !starts_effect,
-        !starts_effect && steer_delivery.is_none(),
-        owner_only,
+        after_cancel,
     )?;
     let now = payload_now(payload)?;
     let old_revision = turn.int("projection_revision")?;

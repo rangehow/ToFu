@@ -33,8 +33,8 @@ PostgreSQL backends.
     `router_report_notice`).
 - **Execution, workflow & scheduling domains**:
   - `archives.rs` + `archives/` (`continuation`, `invocations`,
-    `task_result_codec`, `worker_process`), `worker_jobs.rs` + `worker_jobs/process.rs`,
-    `queue.rs`.
+    `task_result_codec`), `worker_jobs.rs` + `worker_jobs/` (shared process
+    liveness in `process.rs`, publication checks in `publication.rs`), `queue.rs`.
   - `workflows.rs` + `workflows/` (8 modules: `definitions`, `goal`, `runs`,
     `swarm`, `swarm_admission`, `swarm_native`, `swarm_teardown`, `text_role`).
   - `automations.rs` + `automations/` (10 modules: `agent`, `approval`,

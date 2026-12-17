@@ -1787,6 +1787,103 @@ fn ctl_start_wait_rejects_readiness_after_its_deadline() {
 }
 
 #[test]
+fn ctl_start_reports_a_launcher_or_scheduled_retry_without_claiming_readiness() {
+    let project = TempDir::new("start-admission");
+    init_fake_project(project.path());
+    let retry_reason = "native storage authority is missing";
+    for retrying in [false, true] {
+        let server = MockHttpServer::start(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/start") => {
+                    if retrying {
+                        (
+                            200,
+                            json!({
+                                "ok": true, "retrying": true, "launcherPid": null,
+                                "message": format!("replacement start failed; the manager retries in 2s: {retry_reason}")
+                            }),
+                        )
+                    } else {
+                        (200, json!({"ok": true, "launcherPid": 8080}))
+                    }
+                }
+                ("GET", "/status") => (503, json!({"ok": false})),
+                _ => (404, json!({"ok": false})),
+            }
+        });
+        let start = |args: &[&str]| {
+            Command::new(tofu_bin())
+                .args(["ctl", "start", "--project"])
+                .arg(project.path())
+                .args(["--supervisor-host", "127.0.0.1", "--supervisor-port"])
+                .arg(server.port.to_string())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        let accepted = start(&["--no-wait"]);
+        assert!(accepted.status.success(), "{accepted:?}");
+        let stdout = String::from_utf8_lossy(&accepted.stdout);
+        assert!(stdout.contains("Tofu start accepted"), "{stdout}");
+        if retrying {
+            assert!(stdout.contains(retry_reason), "{stdout}");
+            let expired = start(&["--wait", "0.2"]);
+            assert_eq!(expired.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&expired.stderr);
+            assert!(stderr.contains(retry_reason), "{stderr}");
+        } else {
+            assert!(stdout.contains("launcher PID 8080"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn ctl_start_wait_finishes_when_the_manager_confirms_the_start_was_stopped() {
+    let project = TempDir::new("start-stopped");
+    init_fake_project(project.path());
+    let polls = Arc::new(AtomicU64::new(0));
+    let server = MockHttpServer::start({
+        let polls = Arc::clone(&polls);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/start") => (200, json!({"ok": true, "launcherPid": 8080})),
+            ("GET", "/status") => {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        200,
+                        json!({
+                            "ok": true, "desired": "stopped", "observed": "stopped", "running": false
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "ok": true, "desired": "running", "observed": "running", "running": true,
+                            "pid": 9090, "liveness": true, "ready": true, "storageReady": true
+                        }),
+                    )
+                }
+            }
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let result = Command::new(tofu_bin())
+        .args(["ctl", "start", "--wait", "3", "--json", "--project"])
+        .arg(project.path())
+        .args(["--supervisor-host", "127.0.0.1", "--supervisor-port"])
+        .arg(server.port.to_string())
+        .output()
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["observed"], "stopped");
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn help_and_human_output_and_invalid_cli_arguments() {
     let help = Command::new(tofu_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());

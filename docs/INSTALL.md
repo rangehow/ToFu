@@ -136,6 +136,13 @@ and honor shell overrides. The launcher passes the resolved absolute data
 directory to the server so provider templates and staged model configuration
 are available when it starts.
 
+For a project managed by the local supervisor, `tofu doctor`, `tofu ctl status`
+and `tofu healthcheck --runtime` inspect the manager's selected data directory.
+Runtime healthcheck also uses the reported server port by default. An explicit
+`--port` selects the endpoint, and a different port uses the local project
+configuration for filesystem diagnostics. With the supervisor offline, the
+commands resolve paths from the local project and environment.
+
 `--prebuilt-only` fails instead of building when no bundle exists for this
 platform; `--source-only` skips the download. Without `--version`, the latest
 published release is used; a pin selects that tag.

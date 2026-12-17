@@ -6,8 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tofu_manager::datapaths;
-use tofu_manager::envpolicy::{self, Env};
+use tofu_manager::envpolicy;
 use tofu_manager::json::{python_pretty, ObjectExt};
 use tofu_manager::lockstatus;
 use tofu_manager::resource_policy;
@@ -133,28 +132,22 @@ pub(super) fn cmd_status(config: &CtlConfig, args: &[String]) -> i32 {
     }
 
     let project = config.canonical_project();
-    let project_text = project.to_string_lossy().into_owned();
     let dotenv = resource_policy::read_project_dotenv(&project);
-    let ambient = envpolicy::process_environment();
-    let empty = Env::new();
-    let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty);
-    let low_lock = lockstatus::read_lock_status(&project, &worker_data_dir);
-    let query = format!(
-        "/status?projectPath={}&probe={}",
-        percent_encode(&project_text),
-        if probe { "1" } else { "0" }
-    );
     let timeout = config
         .timeout_override
         .unwrap_or(DEFAULT_STATUS_TIMEOUT_SECS);
 
-    match http_client::get_json(
+    match doctor::supervisor_project_status(
+        &project,
         &config.supervisor_host,
         config.supervisor_port,
-        &query,
+        probe,
         timeout,
     ) {
         Ok(resp) if resp.status == 200 => {
+            let local_status = doctor::local_project_status(&project, &resp);
+            let worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, local_status);
+            let low_lock = lockstatus::read_lock_status(&project, &worker_data_dir);
             let port_drift = doctor::worker_port_drift(Some(&resp.json), &low_lock);
             let obs = resp
                 .json
@@ -238,9 +231,10 @@ pub(super) fn cmd_status(config: &CtlConfig, args: &[String]) -> i32 {
             }
         }
         Err(_) => {
-            let storage_data_dir = datapaths::storage_data_directory(&project, &empty);
-            let mut merged = low_lock;
-            let storage_lease = lockstatus::read_storage_lease_status(&storage_data_dir);
+            let data_dir = doctor::diagnostic_data_dir(&project, &dotenv, None);
+            let mut merged = lockstatus::read_lock_status(&project, &data_dir);
+            let storage_lease = lockstatus::read_storage_lease_status(&data_dir);
+            let ambient = envpolicy::process_environment();
             let port_cfg = doctor::configured_port_snapshot(&project, &ambient);
             let port = port_cfg["port"]
                 .as_u64()

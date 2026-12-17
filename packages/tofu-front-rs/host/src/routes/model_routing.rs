@@ -1741,6 +1741,9 @@ mod tests {
 
     #[tokio::test]
     async fn model_routing_cache_hits_and_exact_invalidations() {
+        let _catalog = crate::routes::model_catalog_sync::CATALOG_TEST_LOCK
+            .lock()
+            .await;
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let model_info_dir = tmp.path().join("lib/model_info");

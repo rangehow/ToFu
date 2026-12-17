@@ -1,8 +1,5 @@
-import {
-  featureRegistry,
-  readLiveRuntimeBinding,
-  writeLiveRuntimeBinding,
-} from '../../feature-registry';
+import { featureRegistry } from '../../feature-registry';
+import { activePaperHash, setActivePaperHash } from './report-preferences';
 import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
 import type { PaperSaveScope } from './library';
@@ -79,7 +76,6 @@ type PaperQAWindow = Window & {
   _paperQAHistory?: QAMessage[];
   _paperQAStreaming?: boolean;
   _paperQAAbort?: AbortController | null;
-  _paperQAAbortRequested?: boolean;
   _paperParsedText?: string;
   _activePaperId?: string;
   _paperHash?: string;
@@ -116,14 +112,6 @@ function api(): PaperQAApi {
 
 function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function activePaperHash(): string {
-  return stringValue(readLiveRuntimeBinding('_paperHash')).trim();
-}
-
-function setActivePaperHash(value: unknown): void {
-  writeLiveRuntimeBinding('_paperHash', stringValue(value));
 }
 
 function translate(key: I18nKey, fallback: string = key): string {
@@ -333,7 +321,6 @@ export async function pollQATask(
   assistant: QAMessage,
   startPaperId: string,
 ): Promise<void> {
-  const state = globals();
   assistant._qaTaskId = taskId;
   activeMessages.add(assistant);
   const convId = paperSessionConversationId(activePaperHash() || startPaperId);
@@ -345,13 +332,7 @@ export async function pollQATask(
       conversationId: convId || undefined,
       state: assistant,
       fallbackIntervalMs: 700,
-      isCurrent: () => {
-        if (state._paperQAAbortRequested) {
-          state._paperQAAbortRequested = false;
-          return false;
-        }
-        return true;
-      },
+      isCurrent: () => activeMessages.has(assistant),
       registerWake: (wake) => {
         assistant._qaWake = wake;
       },
@@ -432,9 +413,11 @@ export async function sendPaperQuestion(): Promise<void> {
   const question = input?.value.trim() ?? '';
   const state = globals();
   if (!question || state._paperQAStreaming) return;
+  const messages = history();
   const paperHash = canonicalPaperHash(activePaperHash());
   if (!paperHash && !state._paperParsedText) {
     const available = await state._ensurePaperText?.();
+    if (messages !== history() || state._paperQAStreaming) return;
     if (!available) {
       state.debugLog?.(
         'No paper text available — PDF may be scanned or parsing failed',
@@ -445,7 +428,6 @@ export async function sendPaperQuestion(): Promise<void> {
   }
   let paperText = stringValue(state._paperParsedText);
 
-  const messages = history();
   const recent = messages.slice(-10).map((message) => ({
     role: message.role,
     content: message.content,
@@ -515,6 +497,7 @@ export async function sendPaperQuestion(): Promise<void> {
     }
     await pollQATask(taskId, assistant, startPaperId);
   } catch (error: unknown) {
+    if (messages !== history()) return;
     assistant.status = 'error';
     assistant.content += '\n\n' + icon('alertTriangle', 14) + ' '
       + `${translate('paper.qaError', 'Error')}: `
@@ -522,9 +505,11 @@ export async function sendPaperQuestion(): Promise<void> {
     renderPaperQA();
     console.warn('[Paper:QA] failed:', error);
   } finally {
-    state._paperQAStreaming = false;
-    state._paperQAAbort = null;
-    state._saveActivePaperState?.('qa');
+    if (messages === history()) {
+      state._paperQAStreaming = false;
+      state._paperQAAbort = null;
+      state._saveActivePaperState?.('qa');
+    }
   }
 }
 
@@ -624,7 +609,9 @@ export function destroyPaperQA(): void {
   const state = globals();
   const snapshot = [...activeMessages];
   activeMessages.clear();
-  state._paperQAAbortRequested = snapshot.length > 0;
+  state._paperQAAbort?.abort();
+  state._paperQAAbort = null;
+  state._paperQAStreaming = false;
   for (const message of snapshot) {
     paperDetachPush(message);
     message._qaWake?.();

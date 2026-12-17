@@ -10,7 +10,6 @@ import {
   type ProjectPaperHandoff,
 } from './project-bridge';
 import {
-  buildManuscriptContextText,
   fetchProjectPaperOverview,
   type PaperManuscriptOverview,
 } from './project-overview-client';
@@ -19,7 +18,7 @@ import {
   formatManuscriptDisplay,
   isInspectableSourceFile,
 } from './project-paper-presenter';
-import { loadPaperProjects } from './library';
+import { bindProjectManuscript, loadPaperProjects } from './library';
 import { destroyPaperPdfViewer, loadPaperPdf, syncPageNavUI } from './pdf-viewer';
 
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
@@ -177,23 +176,7 @@ export async function applyProjectPaperHandoff(handoff: ProjectPaperHandoff): Pr
     ?? overview.manuscripts[0];
   if (!ms) return;
 
-  const display = formatManuscriptDisplay(ms, overview.project_name);
-  state._setActivePaperId?.('');
-  state._resetAllReportViews?.();
-  state._paperPdfUrl = ms.pdf_url || '';
-  state._paperPdfFilename = ms.pdf_rel_path || '';
-  state._paperFileName = display.title;
-  state._paperParsedText = buildManuscriptContextText(ms);
-  state._paperArxivId = '';
-  state._paperQAHistory = [];
-  state._paperReportCache = '';
-  state._paperReviewCache = '';
-  state._paperReviewVenue = '';
-  state._paperHash = '';
-  state._paperImages = [];
-  state._paperTotalPages = ms.page_count || 0;
-  state._updatePaperTitles?.();
-  state._renderPaperLibrary?.();
+  bindProjectManuscript(ms);
 
   if (ms.pdf_url) {
     void loadPaperPdf(ms.pdf_url, { initialPage: handoff.page ?? null });

@@ -270,6 +270,8 @@ pub(crate) mod packed_filter_counters {
 /// and verified, so an unlocated ID is in no catalogued segment.
 #[derive(Default)]
 pub(crate) struct CarriedRecoveryLookup {
+    /// Only for an exclusive open with neither payload nor history catalog.
+    loose: Option<Box<LooseReplay>>,
     /// Reused only during this open. The envelope bounds one carried
     /// payload independently of the number of records in the WAL.
     hash_input: Vec<u8>,
@@ -288,6 +290,13 @@ pub(crate) struct CarriedRecoveryLookup {
 }
 
 impl CarriedRecoveryLookup {
+    pub(crate) fn without_catalog() -> Self {
+        Self {
+            loose: Some(Box::default()),
+            ..Self::default()
+        }
+    }
+
     fn carried_id(&mut self, payload: &[u8]) -> BlockId {
         // A single contiguous hash lets BLAKE3 process independent chunks
         // together, even though the domain is shorter than one chunk.
@@ -761,6 +770,7 @@ impl<'a> PreparedBlockSource<'a> {
 /// Content identity is bound to this immutable allocation. Shared readers
 /// can clone the Arc; mutation of a clone creates a different allocation.
 /// Only PreparedBlockSource capture methods mint a payload for publication.
+#[derive(Clone)]
 pub(crate) struct PreparedBlockPayload {
     id: BlockId,
     bytes: Arc<Vec<u8>>,
@@ -847,7 +857,52 @@ struct PendingBlocks {
     staged_bytes: u64,
 }
 
+/// During an exclusive open no other reader can observe the pending set.
+/// Keep the final indexes here and move them into the fresh store once.
+/// Only the current record needs an undo list for an ambiguous suffix.
+#[derive(Default)]
+struct LooseReplay {
+    pending: PendingBlocks,
+    new_payloads: Vec<BlockId>,
+    loose_files: Vec<BlockId>,
+}
+
+impl LooseReplay {
+    fn stage(&mut self, id: BlockId, payload: &[u8]) {
+        let input = DeferredBlockInput::Bytes(Cow::Borrowed(payload));
+        if self.pending.insert_staged(id, input) {
+            self.new_payloads.push(id);
+        }
+    }
+
+    fn admit(&mut self) {
+        // A carried payload can also have a pre-crash loose file. Preserve
+        // that file's barrier even if the bytes were recovered from the WAL.
+        self.pending.sync_only.extend(self.new_payloads.drain(..));
+        self.pending.sync_only.extend(self.loose_files.drain(..));
+    }
+
+    fn into_admitted(mut self) -> PendingBlocks {
+        // A later missing reference can reject a whole unconfirmed record.
+        // Keep any earlier identifier-only sync mark for the same block.
+        for id in self.new_payloads {
+            self.pending.undo_replay_insert(id);
+        }
+        self.pending
+    }
+}
+
 impl PendingBlocks {
+    /// Only undo a tentative insertion. An earlier identifier-only reference
+    /// to this ID may already have an admitted sync obligation.
+    fn undo_replay_insert(&mut self, id: BlockId) -> u64 {
+        let payload = self.payloads.remove(&id).expect("newly staged payload");
+        self.staged_bytes -= payload.len() as u64;
+        self.staged_order.remove(&id);
+        self.next_stage_seq -= 1;
+        (HEADER_BYTES + payload.len() + FOOTER_BYTES) as u64
+    }
+
     /// Current staged (not-yet-durable) payload bytes, including the
     /// rotation-draining prefix. Feeds the packer's defer-under-load gate.
     fn total_staged_bytes(&self) -> u64 {
@@ -1012,11 +1067,68 @@ impl Drop for BackgroundPackerRegistration {
 
 #[derive(Clone, Copy)]
 enum HistoryRead<'a> {
-    /// Only ordinary point reads may populate the shared chunk cache.
+    /// Foreground reads may populate the shared chunk cache.
     Point,
+    Scan(&'a HistoryBatch),
     /// Bulk maintenance and dedup probes preserve foreground cache residency.
     Uncached,
     Recovery(&'a CarriedRecoveryLookup),
+}
+
+type SiblingRanges = Vec<(BlockId, std::ops::Range<usize>)>;
+
+/// Physical hints for one leaf parent. The batch owns no payloads, handles
+/// or cache budget. A frame is consumed on its first demanded read.
+#[derive(Default)]
+pub(crate) struct HistoryBatch {
+    frames: std::cell::RefCell<HashMap<BlockCacheKey, SiblingRanges>>,
+}
+
+impl HistoryBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.borrow().is_empty()
+    }
+
+    fn admit_siblings(
+        &self,
+        requested: BlockId,
+        frame: HistoryFrame,
+        cache: &RwLock<BlockPayloadCache>,
+    ) {
+        let Some(siblings) = self.frames.borrow_mut().remove(&frame.key) else {
+            return;
+        };
+        let chunk = &frame.bytes[..frame.decoded_len];
+        for (id, range) in siblings {
+            if id == requested {
+                continue;
+            }
+            let Some(bytes) = chunk.get(range) else {
+                continue;
+            };
+            let mut input = Vec::with_capacity(BlockId::DOMAIN.len() + bytes.len());
+            input.extend_from_slice(BlockId::DOMAIN);
+            input.extend_from_slice(bytes);
+            // A failed sibling is never admitted. If demanded later it
+            // follows the normal verified lookup and alternative copies.
+            if let Some(payload) = verified_history_payload(id, input) {
+                if let Ok(mut cache) = cache.write() {
+                    cache.insert_shared(id, Arc::new(payload));
+                }
+            }
+        }
+    }
+}
+
+fn verified_history_payload(id: BlockId, mut input: Vec<u8>) -> Option<Vec<u8>> {
+    let _verify =
+        crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY);
+    if blake3::hash(&input).as_bytes() != &id.0 {
+        return None;
+    }
+    input.copy_within(BlockId::DOMAIN.len().., 0);
+    input.truncate(input.len() - BlockId::DOMAIN.len());
+    Some(input)
 }
 
 enum HistorySourceEncoding {
@@ -1032,6 +1144,11 @@ struct HistorySourceHandle {
     source_bytes: u32,
     encoding: HistorySourceEncoding,
 }
+struct HistoryFrame {
+    key: BlockCacheKey,
+    decoded_len: usize,
+    bytes: Arc<Vec<u8>>,
+}
 impl HistorySourceHandle {
     fn read_payload_slice(
         &self,
@@ -1039,13 +1156,15 @@ impl HistorySourceHandle {
         offset: u32,
         bytes: &mut [u8],
         cache: Option<&RwLock<BlockPayloadCache>>,
-    ) -> io::Result<()> {
+        capture_frame: bool,
+    ) -> io::Result<Option<HistoryFrame>> {
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         match &self.encoding {
             HistorySourceEncoding::Raw => {
-                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)
+                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)?;
+                Ok(None)
             }
             HistorySourceEncoding::ChunkedZstd { chunk_ends } => {
                 let start = offset as usize;
@@ -1065,6 +1184,8 @@ impl HistorySourceHandle {
                     &mut comp_buf,
                 )?;
                 let mut dest_pos = 0usize;
+                let mut frame = None;
+                let capture = capture_frame && first_chunk == last_chunk;
                 for chunk_idx in first_chunk..=last_chunk {
                     let c_start = if chunk_idx == 0 {
                         0usize
@@ -1102,6 +1223,13 @@ impl HistorySourceHandle {
                         cached.filter(|chunk| chunk.get(expected_chunk_len..) == Some(compressed))
                     {
                         target.copy_from_slice(&chunk[slice_start..slice_end]);
+                        if capture {
+                            frame = Some(HistoryFrame {
+                                key,
+                                decoded_len: expected_chunk_len,
+                                bytes: chunk,
+                            });
+                        }
                     } else {
                         let mut chunk = decompress_block_chunk(compressed, expected_chunk_len)?;
                         target.copy_from_slice(&chunk[slice_start..slice_end]);
@@ -1111,14 +1239,22 @@ impl HistorySourceHandle {
                         if let Some(cache) = cache.filter(|_| admit) {
                             chunk.reserve_exact(compressed.len());
                             chunk.extend_from_slice(compressed);
+                            let chunk = Arc::new(chunk);
+                            if capture {
+                                frame = Some(HistoryFrame {
+                                    key,
+                                    decoded_len: expected_chunk_len,
+                                    bytes: Arc::clone(&chunk),
+                                });
+                            }
                             if let Ok(mut cache) = cache.write() {
-                                cache.insert_key(key, Arc::new(chunk));
+                                cache.insert_key(key, chunk);
                             }
                         }
                     }
                     dest_pos += copy_len;
                 }
-                Ok(())
+                Ok(frame)
             }
         }
     }
@@ -1961,7 +2097,7 @@ fn decompress_block_chunk(compressed: &[u8], expected_len: usize) -> io::Result<
     Ok(decompressed)
 }
 
-fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> {
+fn try_encode_v2_seekable_block(payload: &[u8], bytes: &mut Vec<u8>) -> Option<()> {
     let should_compress = (payload.starts_with(b"TDBHIS01") && payload.len() >= 256)
         || (payload.len() >= V2_CHUNK_BYTES
             && !payload.starts_with(b"TDBHLP01")
@@ -1970,40 +2106,41 @@ fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> 
         return None;
     }
     let chunk_count = payload.len().div_ceil(V2_CHUNK_BYTES);
-    let mut comp_buf = Vec::with_capacity(payload.len() / 2);
+    let frame_bytes: usize = payload
+        .chunks(V2_CHUNK_BYTES)
+        .map(|chunk| zstd::zstd_safe::compress_bound(chunk.len()))
+        .sum();
+    let table_bytes = chunk_count * size_of::<u32>();
+    bytes.reserve_exact(V2_HEADER_BYTES + frame_bytes + table_bytes + FOOTER_BYTES);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
     let mut chunk_ends = Vec::with_capacity(chunk_count);
-    let ok = BLOCK_COMPRESSOR.with(|cell| {
+    BLOCK_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = zstd::bulk::Compressor::new(1).ok();
         }
         let comp = slot.as_mut()?;
         for chunk in payload.chunks(V2_CHUNK_BYTES) {
-            let compressed = comp.compress(chunk).ok()?;
-            comp_buf.extend_from_slice(&compressed);
-            chunk_ends.push(u32::try_from(comp_buf.len()).ok()?);
+            // Cursor exposes only the unfilled tail of the final file
+            // allocation, including room for a frame that expands.
+            let start = bytes.len();
+            let mut output = io::Cursor::new(&mut *bytes);
+            output.set_position(start as u64);
+            comp.compress_to_buffer(chunk, &mut output).ok()?;
+            if bytes.len() + table_bytes >= HEADER_BYTES + payload.len() {
+                return None;
+            }
+            chunk_ends.push(u32::try_from(bytes.len() - V2_HEADER_BYTES).ok()?);
         }
         Some(())
-    });
-    ok?;
-    let v2_total = V2_HEADER_BYTES + comp_buf.len() + chunk_count * 4 + FOOTER_BYTES;
-    let v1_total = HEADER_BYTES + payload.len() + FOOTER_BYTES;
-    if v2_total >= v1_total {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(v2_total);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
-    bytes.extend_from_slice(&comp_buf);
+    })?;
     for end in chunk_ends {
         bytes.extend_from_slice(&end.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&bytes);
-    bytes.extend_from_slice(&crc.to_le_bytes());
-    bytes.extend_from_slice(&id.0);
-    Some(bytes)
+    Some(())
 }
 
 fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -2013,20 +2150,21 @@ fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
             "block exceeds 4 MiB",
         ));
     }
-    if let Some(compressed) = try_encode_v2_seekable_block(id, payload) {
-        return Ok(compressed);
+    let mut bytes = Vec::new();
+    if try_encode_v2_seekable_block(payload, &mut bytes).is_none() {
+        // Reuse the attempted v2 allocation on expansion or encoder error.
+        bytes.clear();
+        bytes.reserve_exact(HEADER_BYTES + payload.len() + FOOTER_BYTES);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
     }
-    let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len() + FOOTER_BYTES);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(payload);
     let crc = crc32c::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&id.0);
     Ok(bytes)
 }
-
 /// Staged-payload snapshot for checkpoint materialization: every staged
 /// payload paired with its block ID, plus the fsync-only recovery marks.
 type PendingCheckpointSnapshot = (Vec<(BlockId, Arc<Vec<u8>>)>, Vec<BlockId>);
@@ -2860,26 +2998,17 @@ impl BlockStore {
     /// a segment. Register the entire set before any worker can rename a file.
     /// On failure all pending copies stay available. A retry verifies any
     /// surviving names and repeats their directory barriers.
-    pub(crate) fn put_loose_batch(&self, inputs: &[(BlockId, Arc<Vec<u8>>)]) -> io::Result<()> {
+    pub(crate) fn put_loose_batch(&self, inputs: &[PreparedBlockPayload]) -> io::Result<()> {
         if inputs.is_empty() {
             return Ok(());
         }
+        // Capture binds length and hash to the same immutable allocation
+        // used by all shard workers. Existing files still need verification.
         let mut unique = BTreeMap::new();
-        for (id, payload) in inputs {
-            if payload.len() > MAX_BLOCK_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "block exceeds 4 MiB",
-                ));
-            }
-            if BlockId::for_payload(payload) != *id {
-                return Err(invalid_data(
-                    "loose batch payload does not match its block ID",
-                ));
-            }
+        for input in inputs {
             if unique
-                .insert(*id, payload)
-                .is_some_and(|prior| prior != payload)
+                .insert(input.id, &input.bytes)
+                .is_some_and(|prior| prior != &input.bytes)
             {
                 return Err(invalid_data("content-addressed block collision"));
             }
@@ -2911,7 +3040,14 @@ impl BlockStore {
         payload: &[u8],
         notify_gc: bool,
     ) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        self.publish_loose(BlockId::for_payload(payload), payload, notify_gc)
+    }
+
+    pub(crate) fn put_prepared_loose(&self, payload: &PreparedBlockPayload) -> io::Result<BlockId> {
+        self.publish_loose(payload.id, &payload.bytes, true)
+    }
+
+    fn publish_loose(&self, id: BlockId, payload: &[u8], notify_gc: bool) -> io::Result<BlockId> {
         // Before the file can appear, so no scan lists an unregistered one.
         self.note_publication_window_writes(std::iter::once(id));
         match self.loose_metadata(id)? {
@@ -3252,6 +3388,7 @@ impl BlockStore {
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<CarriedRecoveryLookup> {
         let mut lookup = CarriedRecoveryLookup {
+            loose: None,
             hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: true,
@@ -3361,6 +3498,7 @@ impl BlockStore {
         ids: BTreeSet<BlockId>,
     ) -> CarriedRecoveryLookup {
         CarriedRecoveryLookup {
+            loose: None,
             hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: false,
@@ -3407,6 +3545,12 @@ impl BlockStore {
         lookup: &mut CarriedRecoveryLookup,
     ) -> io::Result<BlockId> {
         let id = lookup.carried_id(payload);
+        if let Some(loose) = &mut lookup.loose {
+            // Compute the content ID even for repeats. The caller compares
+            // it to this slot's authenticated reference before admission.
+            loose.stage(id, payload);
+            return Ok(id);
+        }
         // This proof is scoped to the exclusive open and to content bytes,
         // including verified historical copies. Check it before consulting
         // history: that lookup can read cold routing pages and source files.
@@ -3528,6 +3672,99 @@ impl BlockStore {
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
             .insert(id, &payload);
         Ok(payload)
+    }
+
+    pub(crate) fn verify_wal_reference(
+        &self,
+        id: BlockId,
+        lookup: &mut CarriedRecoveryLookup,
+    ) -> io::Result<()> {
+        // Includes a root carried in an earlier slot of the same record.
+        // Its content was already verified; there is no need to clone it.
+        if lookup
+            .loose
+            .as_ref()
+            .is_some_and(|loose| loose.pending.staged_order.contains_key(&id))
+        {
+            return Ok(());
+        }
+        self.get_for_recovery(id, lookup)?;
+        if let Some(loose) = &mut lookup.loose {
+            loose.loose_files.push(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_recovery_references(
+        &self,
+        ids: &[BlockId],
+        root: Option<BlockId>,
+        lookup: &mut CarriedRecoveryLookup,
+    ) -> io::Result<()> {
+        if let Some(loose) = &mut lookup.loose {
+            loose.admit();
+            return Ok(());
+        }
+        for id in root.into_iter().chain(ids.iter().copied()) {
+            self.stage_pending_sync_for_recovery(id, lookup)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recovery_stage_sequence(&self) -> io::Result<u64> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?
+            .next_stage_seq)
+    }
+
+    /// Catalogued replay can also stage carried bytes when an indexed copy
+    /// is absent. The opener is exclusive and staging is append-only. A
+    /// rejected record has no sync marks yet and its missing root (if any)
+    /// cannot itself have carried bytes, so only its ordinary slots can undo
+    /// insertions. A repeated slot or an earlier staged ID is left intact.
+    pub(crate) fn discard_recovery_record(&self, before: u64, ids: &[BlockId]) -> io::Result<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        let mut bytes = 0;
+        let count = pending.next_stage_seq - before;
+        for id in ids {
+            if pending
+                .staged_order
+                .get(id)
+                .is_some_and(|seq| *seq > before)
+            {
+                bytes += pending.undo_replay_insert(*id);
+            }
+        }
+        debug_assert_eq!(pending.next_stage_seq, before);
+        self.sync_pending_count(&pending);
+        self.blocks_staged.fetch_sub(count, Ordering::Relaxed);
+        self.bytes_staged.fetch_sub(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn finish_carried_recovery(&self, lookup: CarriedRecoveryLookup) -> io::Result<()> {
+        let Some(loose) = lookup.loose else {
+            return Ok(());
+        };
+        let admitted = loose.into_admitted();
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        debug_assert_eq!(pending.payload_count(), 0);
+        debug_assert!(pending.sync_only.is_empty());
+        let count = admitted.payloads.len() as u64;
+        let bytes = admitted.staged_bytes + count * (HEADER_BYTES + FOOTER_BYTES) as u64;
+        *pending = admitted;
+        self.sync_pending_count(&pending);
+        self.blocks_staged.fetch_add(count, Ordering::Relaxed);
+        self.bytes_staged.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     fn stage_pending_payload(&self, id: BlockId, payload: Cow<'_, [u8]>) -> io::Result<()> {
@@ -4911,21 +5148,75 @@ impl BlockStore {
     #[inline]
     pub(crate) fn get_shared(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         if crate::request_profile::enabled() {
-            self.get_shared_profiled(id)
+            self.get_shared_profiled(id, HistoryRead::Point)
         } else {
-            self.get_shared_measured::<false>(id)
+            self.get_shared_measured::<false>(id, HistoryRead::Point)
+        }
+    }
+
+    pub(crate) fn history_batch(&self, ids: impl IntoIterator<Item = BlockId>) -> HistoryBatch {
+        let mut batch = HistoryBatch::default();
+        let Some(catalog) = self
+            .history_payloads
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+        else {
+            return batch;
+        };
+        for id in ids {
+            let Some(location) = catalog.verified_location(id) else {
+                continue;
+            };
+            let offset = location.offset as usize;
+            let start = offset % V2_CHUNK_BYTES;
+            let end = start + location.length as usize;
+            if end > V2_CHUNK_BYTES {
+                continue;
+            }
+            let key = BlockCacheKey::HistoryChunk {
+                source: location.source,
+                source_bytes: location.source_bytes,
+                index: (offset / V2_CHUNK_BYTES) as u32,
+            };
+            batch
+                .frames
+                .get_mut()
+                .entry(key)
+                .or_default()
+                .push((id, start..end));
+        }
+        batch
+    }
+
+    pub(crate) fn get_shared_scan(
+        &self,
+        id: BlockId,
+        batch: &HistoryBatch,
+    ) -> io::Result<Arc<Vec<u8>>> {
+        if batch.is_empty() {
+            return self.get_shared(id);
+        }
+        if crate::request_profile::enabled() {
+            self.get_shared_profiled(id, HistoryRead::Scan(batch))
+        } else {
+            self.get_shared_measured::<false>(id, HistoryRead::Scan(batch))
         }
     }
 
     // Keep measured timer frames out of callers on the ordinary read path.
     #[cold]
     #[inline(never)]
-    fn get_shared_profiled(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
-        self.get_shared_measured::<true>(id)
+    fn get_shared_profiled(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Arc<Vec<u8>>> {
+        self.get_shared_measured::<true>(id, read)
     }
 
     #[inline(always)]
-    fn get_shared_measured<const MEASURE: bool>(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
+    fn get_shared_measured<const MEASURE: bool>(
+        &self,
+        id: BlockId,
+        read: HistoryRead<'_>,
+    ) -> io::Result<Arc<Vec<u8>>> {
         let _read = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_SHARED_READ,
         );
@@ -4954,7 +5245,7 @@ impl BlockStore {
                 return Ok(payload);
             }
         }
-        let payload = self.get_uncached(id, HistoryRead::Point)?;
+        let payload = self.get_uncached(id, read)?;
         let shared = Arc::new(payload);
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
@@ -5425,13 +5716,15 @@ impl BlockStore {
             );
             self.open_history_source(location.source, location.source_bytes)
         };
-        match opened {
+        let frame = match opened {
             Ok(handle) => {
                 let result = handle.read_payload_slice(
                     location.source,
                     location.offset,
                     payload,
-                    matches!(read, HistoryRead::Point).then_some(&self.cache),
+                    matches!(read, HistoryRead::Point | HistoryRead::Scan(_))
+                        .then_some(&self.cache),
+                    matches!(read, HistoryRead::Scan(_)),
                 );
                 if let Err(error) = result {
                     self.invalidate_history_source(location.source, location.source_bytes)?;
@@ -5441,6 +5734,7 @@ impl BlockStore {
                         error
                     });
                 }
+                result?
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let source = self.get_materialized_shared(location.source)?;
@@ -5450,19 +5744,19 @@ impl BlockStore {
                 payload.copy_from_slice(
                     &source[location.offset as usize..(location.offset + location.length) as usize],
                 );
+                None
             }
             Err(error) => return Err(error),
-        }
-        let _verify = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
-        );
-        if blake3::hash(&input).as_bytes() != &id.0 {
+        };
+        if let Some(payload) = verified_history_payload(id, input) {
+            if let (HistoryRead::Scan(batch), Some(frame)) = (read, frame) {
+                batch.admit_siblings(id, frame, &self.cache);
+            }
+            Ok(payload)
+        } else {
             self.invalidate_history_source(location.source, location.source_bytes)?;
-            return Err(invalid_data("history payload content hash mismatch"));
+            Err(invalid_data("history payload content hash mismatch"))
         }
-        input.copy_within(prefix.., 0);
-        input.truncate(location.length as usize);
-        Ok(input)
     }
 
     pub fn get(&self, id: BlockId) -> io::Result<Vec<u8>> {
@@ -5989,7 +6283,9 @@ impl BlockStore {
     fn get_uncached(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
         let mut hint_checked = false;
         let mut cold_loose_checked = false;
-        if matches!(read, HistoryRead::Point) && !self.has_published_catalog_locations() {
+        if matches!(read, HistoryRead::Point | HistoryRead::Scan(_))
+            && !self.has_published_catalog_locations()
+        {
             let has_history = self
                 .history_payloads
                 .read()

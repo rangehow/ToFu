@@ -85,6 +85,28 @@ references and stages every loose-file sync obligation. The pending map
 allocates bytes only for a vacant content ID. Entity overlay replay loads and
 verifies the root once through the new page cache, including complete roots.
 
+With neither catalog selected, the exclusive opener builds the final pending
+maps locally and installs them once. Looking for a historical or packed copy
+at each carried slot would acquire shared locks for two absent catalogs.
+Hash every occurrence before comparing its reference. The pending staging
+order map proves when a later identifier-only slot or authority root already
+has verified bytes, including earlier slots of the same transaction. Other
+identifier-only slots still use the verified store read. No later slot can
+satisfy an earlier missing reference.
+
+Keep only the current transaction's newly staged IDs and loose-file checks
+in reusable lists. Admit their sync obligations together, including carried
+blocks that might already have loose files. If a missing reference truncates
+an unconfirmed suffix, remove its tentative payloads and keep any sync
+obligation the admitted prefix had for those IDs. The pending counters then
+cover the same unique payloads as the admitted transactions. Catalogued and
+witnessed opens can use catalog presence proofs for identifier-only slots
+only through CONTROL's durable sequence. Later valid frames still need a
+verified lookup before recovery can advance CONTROL. Catalogued opens can
+also stage fallback payloads. For an unconfirmed record only, remember the
+staging sequence at entry and remove just that record's new insertions if
+an identifier-only slot or root rejects it.
+
 Carried block IDs cover the same domain prefix and bytes as regular writes.
 The recovery lookup reuses one contiguous hash input so BLAKE3 can process
 independent chunks together. Feeding the short prefix separately forces

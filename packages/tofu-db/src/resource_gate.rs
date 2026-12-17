@@ -24,7 +24,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
 use crate::generated_tofudb_ir::{
-    RESOURCE_GATE_BLOCK_BYTES, RESOURCE_GATE_COMMIT_BLOCK_OPS, RESOURCE_GATE_COMMIT_INLINE_OPS,
-    RESOURCE_GATE_FORMAT, RESOURCE_GATE_MAX_INLINE_BYTES,
+    MAX_INLINE_RECEIPT_BYTES, RESOURCE_GATE_BLOCK_BYTES, RESOURCE_GATE_COMMIT_BLOCK_OPS,
+    RESOURCE_GATE_COMMIT_INLINE_OPS, RESOURCE_GATE_FORMAT, RESOURCE_GATE_MAX_INLINE_BYTES,
     RESOURCE_GATE_REFERENCE_COMMIT_MEAN_MICROS, RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES,
     RESOURCE_GATE_REFERENCE_RETAINED_BYTES, RESOURCE_GATE_REFERENCE_TOTAL_MICROS,
     RESOURCE_GATE_REFERENCE_VOLUME_BYTES,
@@ -244,8 +244,10 @@ fn write_attribution(data_dir: &Path, name: &str, stages: &[usize; 4]) -> io::Re
 
 fn read_attribution(data_dir: &Path, name: &str) -> io::Result<StageAttribution> {
     let path = data_dir.join(name);
-    let mut encoded = String::new();
-    fs::File::open(&path)?.read_to_string(&mut encoded)?;
+    let encoded = crate::wal_shipper::read_regular_nofollow_to_string_bounded(
+        &path,
+        MAX_INLINE_RECEIPT_BYTES,
+    )?;
     fs::remove_file(&path)?;
     let fields = encoded
         .split(':')
@@ -455,4 +457,86 @@ pub fn format_gate_report(report: &ResourceGateReport, data_dir: &Path) -> Strin
         retained_exceeded,
         any_exceeded,
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_attribution_rejects_symlink_fifo_and_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // Exact MAX_INLINE_RECEIPT_BYTES succeeds (leading zeros are valid u64).
+        let suffix = "1:2:3:4";
+        let exact = format!(
+            "{}{suffix}",
+            "0".repeat(MAX_INLINE_RECEIPT_BYTES - suffix.len())
+        );
+        assert_eq!(exact.len(), MAX_INLINE_RECEIPT_BYTES);
+        fs::write(dir.path().join("exact"), &exact).unwrap();
+        assert_eq!(
+            read_attribution(dir.path(), "exact").unwrap(),
+            StageAttribution {
+                first_nanos: 1,
+                second_nanos: 2,
+                third_nanos: 3,
+                fourth_nanos: 4,
+            }
+        );
+
+        // Oversize (MAX_INLINE_RECEIPT_BYTES + 1) rejected with InvalidData.
+        let oversize = format!("0{exact}");
+        assert_eq!(oversize.len(), MAX_INLINE_RECEIPT_BYTES + 1);
+        let oversize_path = dir.path().join("oversize");
+        fs::write(&oversize_path, &oversize).unwrap();
+        let err = read_attribution(dir.path(), "oversize").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(oversize_path.exists());
+
+        // Oversize invalid UTF-8 rejected with InvalidData before UTF-8 decode.
+        fs::write(
+            dir.path().join("oversize_bin"),
+            vec![0xFFu8; MAX_INLINE_RECEIPT_BYTES + 1],
+        )
+        .unwrap();
+        let bin_err = read_attribution(dir.path(), "oversize_bin").unwrap_err();
+        assert_eq!(bin_err.kind(), io::ErrorKind::InvalidData);
+        assert!(bin_err.to_string().contains("maximum size"), "{bin_err}");
+
+        // Symlink rejected without deleting link or target.
+        let real = outside.path().join("real");
+        fs::write(&real, "9:8:7:6").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_attribution(dir.path(), "link").is_err());
+        assert!(real.exists());
+        assert!(fs::symlink_metadata(&link).is_ok());
+
+        // FIFO rejected without blocking.
+        let fifo = dir.path().join("pipe");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let dir_path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_attribution(&dir_path, "pipe").map_err(|e| e.kind()));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => {
+                handle.join().expect("worker panicked");
+                val
+            }
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("read_attribution blocked on FIFO");
+            }
+        };
+        assert!(res.is_err());
+    }
 }

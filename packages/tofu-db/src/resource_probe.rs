@@ -583,22 +583,48 @@ fn host_memory_observation() -> Option<(u64, u64)> {
     Some((capacity, headroom))
 }
 
+/// Spawns `command` with null stdin/stderr and reads at most `max_bytes` from
+/// stdout before waiting on exit status. Kills and reaps the child immediately
+/// on read error or overflow so stdout is never buffered unboundedly.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_bounded_child_output(
+    command: &mut std::process::Command,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let mut bytes = Vec::new();
+    let read_result = stdout
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes);
+    if read_result.is_err() || bytes.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Runs `sysctl -n <name>` and parses a single bounded unsigned scalar.
 #[cfg(target_os = "macos")]
 fn sysctl_scalar(name: &str) -> Option<u64> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .arg("-n")
-        .arg(name)
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.len() as u64 > MAX_SYSTEM_FILE_BYTES {
-        return None;
-    }
-    std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let mut command = std::process::Command::new("/usr/sbin/sysctl");
+    command.arg("-n").arg(name);
+    let stdout = read_bounded_child_output(&mut command, MAX_SYSTEM_FILE_BYTES)?;
+    std::str::from_utf8(&stdout).ok()?.trim().parse().ok()
 }
 
 /// Windows host memory via `GlobalMemoryStatusEx`. The struct is
@@ -810,3 +836,54 @@ fn read_bounded(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 #[path = "resource_probe_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod bounded_child_output_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn bounded_child_output_accepts_exact_limit_and_rejects_overflow() {
+        let exact_len = MAX_SYSTEM_FILE_BYTES.to_string();
+        let mut exact_cmd = Command::new("head");
+        exact_cmd.args(["-c", &exact_len, "/dev/zero"]);
+        let exact = read_bounded_child_output(&mut exact_cmd, MAX_SYSTEM_FILE_BYTES);
+        assert_eq!(
+            exact.as_ref().map(Vec::len),
+            Some(MAX_SYSTEM_FILE_BYTES as usize)
+        );
+
+        let over_len = (MAX_SYSTEM_FILE_BYTES + 1).to_string();
+        let mut over_cmd = Command::new("head");
+        over_cmd.args(["-c", &over_len, "/dev/zero"]);
+        assert_eq!(
+            read_bounded_child_output(&mut over_cmd, MAX_SYSTEM_FILE_BYTES),
+            None
+        );
+
+        // Unbounded producer terminates promptly via kill + wait without OOM.
+        let mut infinite_cmd = Command::new("cat");
+        infinite_cmd.arg("/dev/zero");
+        assert_eq!(
+            read_bounded_child_output(&mut infinite_cmd, MAX_SYSTEM_FILE_BYTES),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_child_output_discards_stderr_and_rejects_nonzero_exit() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 42; printf noise >&2"]);
+        assert_eq!(
+            read_bounded_child_output(&mut ok_cmd, MAX_SYSTEM_FILE_BYTES),
+            Some(b"42".to_vec())
+        );
+
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "printf 42; exit 1"]);
+        assert_eq!(
+            read_bounded_child_output(&mut fail_cmd, MAX_SYSTEM_FILE_BYTES),
+            None
+        );
+    }
+}

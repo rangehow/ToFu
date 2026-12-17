@@ -193,8 +193,11 @@ pub(crate) fn audit_citations(
     let mut labels = HashSet::new();
     let mut bib_keys: HashMap<String, (String, i64)> = HashMap::new();
     let mut duplicates: Vec<(String, String, i64)> = Vec::new();
+    let mut tex_pairs: Vec<(String, String)> = Vec::with_capacity(tex_paths.len());
     for path in &tex_paths {
-        let text = without_comments(&read(path)?);
+        let raw = read(path)?;
+        let text = without_comments(&raw);
+        tex_pairs.push(((*path).clone(), raw));
         for capture in cite_pattern().captures_iter(&text) {
             let start = capture.get(0).map_or(0, |m| m.start());
             for key in keys(&capture[1]) {
@@ -232,68 +235,75 @@ pub(crate) fn audit_citations(
             duplicates.push((key, file, line));
         }
     }
-    if cites.is_empty() && refs.is_empty() && bib_paths.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut rows = Vec::new();
-    if !bib_paths.is_empty() {
-        for (key, (path, line)) in &cites {
-            if !bib_keys.contains_key(key) && key != "*" && !reported.contains(key) {
+    if !cites.is_empty() || !refs.is_empty() || !bib_paths.is_empty() {
+        if !bib_paths.is_empty() {
+            for (key, (path, line)) in &cites {
+                if !bib_keys.contains_key(key) && key != "*" && !reported.contains(key) {
+                    rows.push(row(
+                        "undefined_citation",
+                        &format!("Citation '{key}' has no entry in any .bib file"),
+                        path,
+                        Some(*line),
+                    ));
+                }
+            }
+            for (key, path, line) in duplicates.iter().take(8) {
                 rows.push(row(
-                    "undefined_citation",
-                    &format!("Citation '{key}' has no entry in any .bib file"),
+                    "duplicate_bib_key",
+                    &format!("BibTeX key '{key}' is defined more than once"),
                     path,
-                    Some(*line),
+                    (*line != 0).then_some(*line),
                 ));
             }
-        }
-        for (key, path, line) in duplicates.iter().take(8) {
+            let unused = if cites.contains_key("*") {
+                0
+            } else {
+                bib_keys
+                    .keys()
+                    .filter(|key| !cites.contains_key(*key))
+                    .count()
+            };
+            if unused > 0 {
+                rows.push(row(
+                    "unused_bib_entries",
+                    &format!(
+                        "{unused} of {} .bib entries are never cited",
+                        bib_keys.len()
+                    ),
+                    "",
+                    None,
+                ));
+            }
+        } else if !cites.is_empty() {
             rows.push(row(
-                "duplicate_bib_key",
-                &format!("BibTeX key '{key}' is defined more than once"),
-                path,
-                (*line != 0).then_some(*line),
-            ));
-        }
-        let unused = if cites.contains_key("*") {
-            0
-        } else {
-            bib_keys
-                .keys()
-                .filter(|key| !cites.contains_key(*key))
-                .count()
-        };
-        if unused > 0 {
-            rows.push(row(
-                "unused_bib_entries",
+                "missing_bibliography",
                 &format!(
-                    "{unused} of {} .bib entries are never cited",
-                    bib_keys.len()
+                    "Sources cite {} key(s) but no .bib file is part of the project",
+                    cites.len()
                 ),
                 "",
                 None,
             ));
         }
-    } else if !cites.is_empty() {
-        rows.push(row(
-            "missing_bibliography",
-            &format!(
-                "Sources cite {} key(s) but no .bib file is part of the project",
-                cites.len()
-            ),
-            "",
-            None,
-        ));
-    }
-    for (key, (path, line)) in &refs {
-        if !labels.contains(key) && !reported.contains(key) {
-            rows.push(row(
-                "undefined_reference",
-                &format!("Reference '{key}' has no matching \\label"),
-                path,
-                Some(*line),
-            ));
+        for (key, (path, line)) in &refs {
+            if !labels.contains(key) && !reported.contains(key) {
+                rows.push(row(
+                    "undefined_reference",
+                    &format!("Reference '{key}' has no matching \\label"),
+                    path,
+                    Some(*line),
+                ));
+            }
         }
+    }
+    // Append advisory layout warnings (downgrading `error` to `warning` so an
+    // advisory source audit never fails compilation of an in-progress draft).
+    for mut finding in crate::tex_diagnostics::layout_quality_rows(&tex_pairs) {
+        if let Some(obj) = finding.as_object_mut() {
+            obj.insert("severity".into(), Value::String("warning".into()));
+        }
+        rows.push(finding);
     }
     rows.truncate(MAX_ROWS);
     Ok(rows)
@@ -309,5 +319,22 @@ mod tests {
             parse_entries("@article{a,\n title={x}}\n@misc{b,}\n@string{s = 1}\n@book{a,}\n");
         assert_eq!(entries, vec![("a".to_string(), 1), ("b".to_string(), 3)]);
         assert_eq!(duplicates, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn audit_citations_appends_advisory_layout_warnings_without_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tex = "\\documentclass{article}\\begin{document}\\section{Intro}Hi\\appendix\\begin{figure}\\includegraphics{a}\\end{figure}\\end{document}";
+        std::fs::write(dir.path().join("main.tex"), tex).expect("write");
+        let rows = audit_citations(dir.path(), &["main.tex".to_string()], &[]).expect("audit");
+        assert!(
+            rows.iter()
+                .any(|r| r["code"] == "main_body_zero_figures" && r["severity"] == "warning"),
+            "expected advisory warning, got {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| r["severity"] != "error"),
+            "advisory build audit must never emit error rows: {rows:?}"
+        );
     }
 }

@@ -1071,7 +1071,7 @@ pub fn frame_main_tex(
                  \\usepackage[utf8]{{inputenc}}\n\
                  \\usepackage{{microtype}}\n\
                  \\usepackage{{inconsolata}}\n\
-                 {COMMON_CCFA_PKGS}{extra}"
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}"
             );
             Ok(format!(
                 "{pre}{}",
@@ -1095,7 +1095,7 @@ pub fn frame_main_tex(
                  \\usepackage{{{style},times}}\n\
                  {math_cmd}\
                  \\usepackage{{microtype}}\n\
-                 {COMMON_CCFA_PKGS}{extra}\
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
                  \\definecolor{{tofuLinkBlue}}{{HTML}}{{0071BC}}\n\
                  \\usepackage[colorlinks=true,citecolor=tofuLinkBlue,linkcolor=tofuLinkBlue,urlcolor=tofuLinkBlue]{{hyperref}}\n\
                  \\usepackage{{url}}\n\
@@ -1116,7 +1116,7 @@ pub fn frame_main_tex(
                  \\usepackage{{hyperref}}\n\
                  \\usepackage{{url}}\n\
                  \\usepackage{{lineno}}\n\
-                 {COMMON_CCFA_PKGS}{extra}"
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}"
             );
             Ok(format!(
                 "{pre}{}",
@@ -1140,7 +1140,7 @@ pub fn frame_main_tex(
                  \\usepackage[utf8]{{inputenc}}\n\
                  \\usepackage[T1]{{fontenc}}\n\
                  \\usepackage{{microtype}}\n\
-                 {COMMON_CCFA_PKGS}{extra}\
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
                  \\definecolor{{tofuLinkBlue}}{{HTML}}{{0071BC}}\n\
                  \\usepackage[colorlinks=true,citecolor=tofuLinkBlue,linkcolor=tofuLinkBlue,urlcolor=tofuLinkBlue]{{hyperref}}\n\
                  \\usepackage{{url}}\n"
@@ -1159,7 +1159,7 @@ pub fn frame_main_tex(
                  \\usepackage{{microtype}}\n\
                  \\usepackage{{hyperref}}\n\
                  \\usepackage{opt}{{{style}}}\n\
-                 {COMMON_CCFA_PKGS}{extra}\
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
                  \\icmltitlerunning{{{title}}}\n\
                  \\begin{{document}}\n\
                  \\twocolumn[\n\
@@ -1193,7 +1193,7 @@ pub fn frame_main_tex(
                  \\usepackage{{natbib}}\n\
                  \\usepackage{{caption}}\n\
                  \\frenchspacing\n\
-                 {COMMON_CCFA_PKGS}{extra}\
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
                  \\title{{{title}}}\n\
                  \\author{{{authors}}}\n\
                  \\affiliations{{}}\n\
@@ -1226,7 +1226,7 @@ pub fn frame_main_tex(
                 "\\documentclass[10pt,twocolumn,letterpaper]{{article}}\n\
                  \\usepackage{opt}{{cvpr}}\n\
                  {preamble_input}\
-                 {COMMON_CCFA_PKGS}{extra}\
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
                  \\definecolor{{cvprblue}}{{rgb}}{{0.21,0.49,0.74}}\n\
                  \\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{{hyperref}}\n\
                  \\def\\confName{{CVPR}}\n\
@@ -1254,7 +1254,7 @@ pub fn frame_main_tex(
                  \\usepackage[hidelinks]{{hyperref}}\n\
                  \\usepackage[utf8]{{inputenc}}\n\
                  \\usepackage[small]{{caption}}\n\
-                 {COMMON_CCFA_PKGS}{extra}"
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}"
             );
             Ok(format!(
                 "{pre}{}",
@@ -2049,6 +2049,60 @@ mod tests {
         assert!(fallback.contains("twocolumn"));
         assert!(fallback.contains("microtype"));
         assert!(fallback.contains(BODY_END_LABEL));
+    }
+
+    #[test]
+    fn frame_main_tex_emits_float_hygiene_without_touching_geometry() {
+        let icml_kit = json!({
+            "stage": "submission",
+            "files": { "icml2027.sty": "abc" }
+        });
+        let icml = frame_main_tex(
+            "icml",
+            &icml_kit,
+            "ICML Title",
+            "Anonymous",
+            "Abstract.",
+            "\\section{Intro}\nHi.",
+            "refs",
+            "",
+        )
+        .expect("icml kit frames");
+        assert!(
+            icml.contains("\\renewcommand{\\dbltopfraction}{0.9}"),
+            "{icml}"
+        );
+        assert!(
+            icml.contains("\\renewcommand{\\floatpagefraction}{0.85}"),
+            "{icml}"
+        );
+        assert!(!icml.contains("\\geometry"), "{icml}");
+        assert!(!icml.contains("\\usepackage{geometry}"), "{icml}");
+
+        let acl_kit = json!({
+            "stage": "submission",
+            "files": { "acl.sty": "abc", "acl_natbib.bst": "def" }
+        });
+        let acl = frame_main_tex(
+            "acl",
+            &acl_kit,
+            "ACL Title",
+            "Anonymous",
+            "Abstract.",
+            "\\section{Intro}\nHi.",
+            "refs",
+            "",
+        )
+        .expect("acl kit frames");
+        assert!(
+            acl.contains("\\renewcommand{\\dbltopfraction}{0.9}"),
+            "{acl}"
+        );
+        assert!(
+            acl.contains("\\renewcommand{\\floatpagefraction}{0.85}"),
+            "{acl}"
+        );
+        assert!(!acl.contains("\\geometry"), "{acl}");
     }
 
     #[test]

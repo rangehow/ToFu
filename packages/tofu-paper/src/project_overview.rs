@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use flate2::read::GzDecoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,8 +26,9 @@ use crate::bib_citations::{
 use crate::pdf_text::extract_pdf_text;
 use crate::review::extract_review_values;
 use crate::tex_diagnostics::{
-    balanced_braces, extract_latex_errors, iter_section_headings, overfull_boxes,
-    pages_from_log_text, parse_synctex_struct, run_pure_source_checks, ParsedSyncTex,
+    balanced_braces, check_wide_figure_pdf_heights, extract_latex_errors, iter_section_headings,
+    overfull_boxes, pages_from_log_text, parse_synctex_struct, run_pure_source_checks,
+    ParsedSyncTex,
 };
 
 /// Directories skipped during manuscript source discovery (matching
@@ -65,6 +66,68 @@ const FIXTURE_DIR_NAMES: &[&str] = &[
     "golden",
     "examples",
 ];
+
+/// Subdirectories holding standalone figure compiles, venue style kits,
+/// templates, supplementary mirrors, backups, archives, or scratch outputs
+/// that must not appear as primary manuscripts.
+const AUX_MANUSCRIPT_DIR_NAMES: &[&str] = &[
+    "figures",
+    "figs",
+    "fig",
+    "style",
+    "styles",
+    "template",
+    "templates",
+    "supplementary",
+    "supplement",
+    "backup",
+    "backups",
+    "archive",
+    "archives",
+    "scratch",
+];
+
+/// Non-canonical copy/submission mirror directory segments demoted during
+/// duplicate-title resolution (when a canonical `paper/` entry exists).
+const COPY_MIRROR_DIR_NAMES: &[&str] = &[
+    "anonymous_submission",
+    "anon_submission",
+    "anonymous",
+    "anon",
+    "submission",
+    "submissions",
+    "supplementary",
+    "supplement",
+    "out",
+    "output",
+    "outputs",
+    "build",
+    "_build",
+];
+
+/// LaTeX document classes representing standalone figure/poster compiles rather
+/// than research manuscripts.
+const NON_MANUSCRIPT_DOC_CLASSES: &[&str] = &["standalone", "preview", "tikzposter"];
+
+/// Verbatim official venue style-guide template filenames bundled with ICML/ACL kits.
+const BUNDLED_TEMPLATE_FILENAMES: &[&str] = &[
+    "example_paper.tex",
+    "acl_latex.tex",
+    "emnlp_latex.tex",
+    "naacl_latex.tex",
+    "eacl_latex.tex",
+    "arr_latex.tex",
+    "icml_template.tex",
+    "sample-sigconf.tex",
+    "sample-acmsmall.tex",
+    "egpaper_for_review.tex",
+    "egpaper_final.tex",
+];
+
+/// Bounded header read size when scanning candidate `.tex` entrypoints for
+/// `\documentclass`, title, and venue hints so large generated tables are never
+/// slurped during discovery or `/api/v4/paper/projects` summary scans.
+const MAX_TEX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Candidate directories relative to a manuscript or project root where
 /// LaTeX build outputs (`.pdf`, `.log`, `.synctex.gz`) may live.
@@ -127,7 +190,25 @@ pub struct PaperProjectOverview {
     pub is_paper_project: bool,
     pub primary_manuscript_id: Option<String>,
     pub manuscripts: Vec<PaperManuscriptOverview>,
+    /// Number of `\documentclass` `.tex` files excluded as standalone figures,
+    /// style templates, auxiliary/supplementary/backup trees, fixtures, or
+    /// duplicate copies of a canonical manuscript.
+    #[serde(default)]
+    pub excluded_aux_count: usize,
     pub scanned_at_ms: i64,
+}
+
+/// Compact per-paper descriptor included inside [`PaperProjectSummary::papers`]
+/// for multi-paper project listings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaperBriefSummary {
+    pub id: String,
+    pub title: String,
+    pub venue_hint: Option<String>,
+    pub compile_status: String,
+    pub page_count: usize,
+    pub main_tex_path: Option<String>,
+    pub pdf_url: Option<String>,
 }
 
 /// Lightweight project-level summary for Paper Mode's "Project Papers" switcher.
@@ -150,6 +231,10 @@ pub struct PaperProjectSummary {
     pub review_score: Option<String>,
     pub open_blocker_count: usize,
     pub manuscript_count: usize,
+    #[serde(default)]
+    pub excluded_aux_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub papers: Vec<PaperBriefSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -370,6 +455,17 @@ fn re_remaining_cmd() -> Option<&'static Regex> {
         .as_ref()
 }
 
+fn re_linebreak_with_opt() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| compile_regex(r"\\\\\*?(?:\s*\[[^\]]*\])?"))
+        .as_ref()
+}
+
+fn re_empty_math() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| compile_regex(r"\$[\s,.;:]*\$")).as_ref()
+}
+
 fn iter_latex_environments<'a>(text: &'a str, names: &[&str]) -> Vec<(&'a str, usize, &'a str)> {
     let mut results = Vec::new();
     let mut cursor = 0usize;
@@ -448,6 +544,40 @@ fn safe_read_file_inside(root: &Path, target: &Path) -> Option<Vec<u8>> {
     fs::read(&canon_target).ok()
 }
 
+fn safe_read_file_prefix_inside(root: &Path, target: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let canon_root = fs::canonicalize(root).ok()?;
+    let canon_target = fs::canonicalize(target).ok()?;
+    if !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    let rel = canon_target.strip_prefix(&canon_root).ok()?;
+    let mut cursor = canon_root;
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            let meta = fs::symlink_metadata(&cursor).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+    }
+    let meta = fs::symlink_metadata(&canon_target).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = fs::File::open(&canon_target).ok()?;
+    let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn is_source_skip_rel_path(rel_posix: &str) -> bool {
+    rel_posix.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        SOURCE_SKIP_DIRS.contains(&lower.as_str())
+    })
+}
+
 fn is_fixture_rel_path(rel_posix: &str) -> bool {
     rel_posix.split('/').any(|seg| {
         let lower = seg.to_ascii_lowercase();
@@ -455,39 +585,243 @@ fn is_fixture_rel_path(rel_posix: &str) -> bool {
     })
 }
 
-fn tex_has_documentclass(raw: &str) -> bool {
+fn is_backup_or_archive_segment(lower: &str) -> bool {
+    lower.starts_with("backup_")
+        || lower.starts_with("backup-")
+        || lower.starts_with("backups_")
+        || lower.starts_with("backups-")
+        || lower.starts_with("archive_")
+        || lower.starts_with("archive-")
+}
+
+fn is_aux_manuscript_rel_path(rel_posix: &str) -> bool {
+    let parts: Vec<&str> = rel_posix.split('/').collect();
+    // Inspect parent directory segments (not the filename itself).
+    let dir_parts = if parts.len() > 1 {
+        &parts[..parts.len() - 1]
+    } else {
+        &[]
+    };
+    dir_parts.iter().any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        AUX_MANUSCRIPT_DIR_NAMES.contains(&lower.as_str())
+            || is_backup_or_archive_segment(&lower)
+            || lower.ends_with("_style")
+            || lower.ends_with("-style")
+            || lower.ends_with("_template")
+            || lower.ends_with("-template")
+    })
+}
+
+fn is_copy_mirror_rel_path(rel_posix: &str) -> bool {
+    let parts: Vec<&str> = rel_posix.split('/').collect();
+    let dir_parts = if parts.len() > 1 {
+        &parts[..parts.len() - 1]
+    } else {
+        &[]
+    };
+    dir_parts.iter().any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        COPY_MIRROR_DIR_NAMES.contains(&lower.as_str()) || is_backup_or_archive_segment(&lower)
+    })
+}
+
+fn is_escaped_by_backslash(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = pos;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn skip_balanced_brackets(text: &str, open_byte_pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_byte_pos).copied() != Some(b'[') {
+        return None;
+    }
+    let mut bracket_depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut pos = open_byte_pos;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        let escaped = is_escaped_by_backslash(bytes, pos);
+        if !escaped {
+            match b {
+                b'{' => brace_depth += 1,
+                b'}' if brace_depth > 0 => brace_depth -= 1,
+                b'[' if brace_depth == 0 => bracket_depth += 1,
+                b']' if brace_depth == 0 => {
+                    bracket_depth -= 1;
+                    if bracket_depth == 0 {
+                        return Some(pos + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn extract_documentclass(raw: &str) -> Option<String> {
     let stripped = strip_tex_comments(raw);
     let bytes = stripped.as_bytes();
     let needle = "\\documentclass";
     let mut pos = 0usize;
     while let Some(idx) = stripped[pos..].find(needle) {
-        let mut cursor = pos + idx + needle.len();
+        let abs_idx = pos + idx;
+        if abs_idx > 0 && bytes[abs_idx - 1] == b'\\' {
+            pos = abs_idx + needle.len();
+            continue;
+        }
+        let mut cursor = abs_idx + needle.len();
+        if stripped[cursor..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            pos = cursor;
+            continue;
+        }
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
         if cursor < bytes.len() && bytes[cursor] == b'[' {
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor] != b']' {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() {
+            let Some(after_opt) = skip_balanced_brackets(&stripped, cursor) else {
                 break;
-            }
-            cursor += 1;
+            };
+            cursor = after_opt;
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
         }
         if cursor < bytes.len() && bytes[cursor] == b'{' {
+            let (inner, _) = balanced_braces(&stripped, cursor);
+            let cls = inner.trim().to_ascii_lowercase();
+            return Some(cls);
+        }
+        pos = abs_idx + needle.len();
+    }
+    None
+}
+
+fn is_bundled_template_tex(rel_posix: &str, extracted_title: Option<&str>) -> bool {
+    let base = rel_posix
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_posix)
+        .to_ascii_lowercase();
+    if BUNDLED_TEMPLATE_FILENAMES.contains(&base.as_str())
+        || base.starts_with("example_paper")
+        || base.ends_with("_template.tex")
+        || base.ends_with("-template.tex")
+        || base.ends_with("_style.tex")
+        || base.ends_with("-style.tex")
+    {
+        return true;
+    }
+    if let Some(title) = extracted_title {
+        let norm = normalize_title_key(title);
+        let is_instruction_title = norm.starts_with("submission and formatting instructions for ")
+            || norm.starts_with("formatting instructions for ")
+            || norm.starts_with("instructions for acl proceedings")
+            || norm.starts_with("instructions for emnlp proceedings")
+            || norm.starts_with("instructions for naacl proceedings");
+        let stem = base
+            .strip_suffix(".tex")
+            .or_else(|| base.strip_suffix(".ltx"))
+            .unwrap_or(&base);
+        let looks_template_stem = stem.contains("example")
+            || stem.contains("template")
+            || stem.contains("sample")
+            || stem.contains("style")
+            || stem.contains("instruction")
+            || stem.contains("guide")
+            || stem.starts_with("icml")
+            || stem.starts_with("acl_")
+            || stem.starts_with("neurips")
+            || stem.starts_with("iclr");
+        if is_instruction_title && looks_template_stem {
             return true;
         }
-        pos = pos + idx + needle.len();
     }
     false
 }
 
+fn normalize_title_key(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut prev_space = true;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn unwrap_texorpdfstring(input: &str) -> String {
+    let cmd = "\\texorpdfstring";
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel_idx) = input[cursor..].find(cmd) {
+        let abs_idx = cursor + rel_idx;
+        let after_cmd = abs_idx + cmd.len();
+        if input[after_cmd..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            out.push_str(&input[cursor..after_cmd]);
+            cursor = after_cmd;
+            continue;
+        }
+        let mut scan = after_cmd;
+        while let Some(ch) = input[scan..].chars().next() {
+            if ch.is_ascii_whitespace() {
+                scan += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !input[scan..].starts_with('{') {
+            out.push_str(&input[cursor..after_cmd]);
+            cursor = after_cmd;
+            continue;
+        }
+        let (_, after_first) = balanced_braces(input, scan);
+        let mut scan2 = after_first;
+        while let Some(ch) = input[scan2..].chars().next() {
+            if ch.is_ascii_whitespace() {
+                scan2 += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !input[scan2..].starts_with('{') {
+            out.push_str(&input[cursor..after_cmd]);
+            cursor = after_cmd;
+            continue;
+        }
+        let (pdf_str, after_second) = balanced_braces(input, scan2);
+        out.push_str(&input[cursor..abs_idx]);
+        out.push_str(&pdf_str);
+        cursor = after_second;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 fn clean_latex_prose(raw: &str) -> String {
-    let mut text = strip_tex_comments(raw);
+    let mut text = unwrap_texorpdfstring(&strip_tex_comments(raw));
     // Remove \thanks{...}, \footnote{...}, \label{...}, \vspace{...}, \hspace{...}
     for cmd in [
         "\\thanks",
@@ -503,7 +837,7 @@ fn clean_latex_prose(raw: &str) -> String {
     }
     // Replace inline formatting macros iteratively
     if let Some(re) = re_inline_macro() {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let next = re.replace_all(&text, "$1").into_owned();
             if next == text {
                 break;
@@ -511,8 +845,10 @@ fn clean_latex_prose(raw: &str) -> String {
             text = next;
         }
     }
+    if let Some(re) = re_linebreak_with_opt() {
+        text = re.replace_all(&text, " ").into_owned();
+    }
     text = text
-        .replace("\\\\", " ")
         .replace("\\newline", " ")
         .replace("\\par", "\n")
         .replace('~', " ")
@@ -528,6 +864,9 @@ fn clean_latex_prose(raw: &str) -> String {
         text = re.replace_all(&text, " ").into_owned();
     }
     text = text.replace(['{', '}'], "");
+    if let Some(re) = re_empty_math() {
+        text = re.replace_all(&text, " ").into_owned();
+    }
     collapse_whitespace(&text)
 }
 
@@ -580,12 +919,40 @@ fn collapse_whitespace(input: &str) -> String {
     out.trim().to_owned()
 }
 
+fn is_preceded_by_macro_def(stripped: &str, cmd_start: usize) -> bool {
+    let before = stripped[..cmd_start].trim_end();
+    if before.ends_with("\\def")
+        || before.ends_with("\\gdef")
+        || before.ends_with("\\edef")
+        || before.ends_with("\\xdef")
+        || before.ends_with("\\let")
+    {
+        return true;
+    }
+    if let Some(without_brace) = before.strip_suffix('{') {
+        let head = without_brace.trim_end().trim_end_matches('*').trim_end();
+        return head.ends_with("\\newcommand")
+            || head.ends_with("\\renewcommand")
+            || head.ends_with("\\providecommand")
+            || head.ends_with("\\DeclareRobustCommand");
+    }
+    false
+}
+
 fn extract_braced_command_arg(text: &str, command: &str) -> Option<String> {
     let stripped = strip_tex_comments(text);
     let mut cursor = 0usize;
     while let Some(rel_idx) = stripped[cursor..].find(command) {
         let abs_idx = cursor + rel_idx;
         let after_cmd = abs_idx + command.len();
+        if is_escaped_by_backslash(stripped.as_bytes(), abs_idx) {
+            cursor = after_cmd;
+            continue;
+        }
+        if is_preceded_by_macro_def(&stripped, abs_idx) {
+            cursor = after_cmd;
+            continue;
+        }
         if stripped[after_cmd..]
             .chars()
             .next()
@@ -602,10 +969,10 @@ fn extract_braced_command_arg(text: &str, command: &str) -> Option<String> {
                 break;
             }
         }
-        // Optional short argument [...] before {...}
+        // Optional short argument [...] before {...} (balanced for nested brackets/braces).
         if stripped[scan..].starts_with('[') {
-            if let Some(close_bracket) = stripped[scan..].find(']') {
-                scan += close_bracket + 1;
+            if let Some(after_opt) = skip_balanced_brackets(&stripped, scan) {
+                scan = after_opt;
                 while let Some(ch) = stripped[scan..].chars().next() {
                     if ch.is_ascii_whitespace() {
                         scan += ch.len_utf8();
@@ -613,6 +980,9 @@ fn extract_braced_command_arg(text: &str, command: &str) -> Option<String> {
                         break;
                     }
                 }
+            } else {
+                cursor = after_cmd;
+                continue;
             }
         }
         if stripped[scan..].starts_with('{') {
@@ -620,6 +990,32 @@ fn extract_braced_command_arg(text: &str, command: &str) -> Option<String> {
             return Some(inner);
         }
         cursor = after_cmd;
+    }
+    None
+}
+
+/// Extract a clean single-line manuscript title across `\icmltitle{...}`
+/// (including multi-line definitions inside `\twocolumn[...]`), `\title{...}` /
+/// `\title[short]{...}`, and `\icmltitlerunning{...}` fallback.
+pub fn extract_manuscript_title(main_raw: &str, combined_raw: Option<&str>) -> Option<String> {
+    let commands = ["\\icmltitle", "\\title", "\\icmltitlerunning"];
+    for cmd in commands {
+        if let Some(raw) = extract_braced_command_arg(main_raw, cmd) {
+            let cleaned = clean_latex_prose(&raw);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    if let Some(combined) = combined_raw {
+        for cmd in commands {
+            if let Some(raw) = extract_braced_command_arg(combined, cmd) {
+                let cleaned = clean_latex_prose(&raw);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
     }
     None
 }
@@ -662,21 +1058,6 @@ fn extract_authors(tex: &str) -> Vec<String> {
 }
 
 fn detect_venue_hint(tex: &str) -> Option<String> {
-    let mut haystack = String::new();
-    if let Some(re) = re_documentclass_pkg() {
-        for cap in re.captures_iter(tex) {
-            if let Some(m) = cap.get(1) {
-                haystack.push_str(m.as_str());
-                haystack.push(' ');
-            }
-        }
-    }
-    // Also inspect top preamble lines for venue hints in comments/headers.
-    for line in tex.lines().take(60) {
-        haystack.push_str(line);
-        haystack.push(' ');
-    }
-    let lower = haystack.to_ascii_lowercase();
     let venues: &[(&str, &str)] = &[
         ("neurips", "NeurIPS"),
         ("nips", "NeurIPS"),
@@ -704,8 +1085,38 @@ fn detect_venue_hint(tex: &str) -> Option<String> {
         ("llncs", "Springer LNCS"),
         ("arxiv", "arXiv"),
     ];
+    let stripped = strip_tex_comments(tex);
+    let mut pkg_haystack = String::new();
+    if let Some(re) = re_documentclass_pkg() {
+        for cap in re.captures_iter(&stripped) {
+            if let Some(m) = cap.get(1) {
+                pkg_haystack.push_str(m.as_str());
+                pkg_haystack.push(' ');
+            }
+        }
+    }
+    let pkg_lower = pkg_haystack.to_ascii_lowercase();
     for (needle, label) in venues {
-        if lower.contains(needle) {
+        if pkg_lower.contains(needle) {
+            return Some((*label).to_owned());
+        }
+    }
+    if stripped.contains("\\icmltitle") {
+        return Some("ICML".to_owned());
+    }
+    // Fallback: inspect top preamble comment lines only when no package/class matched
+    // (skipping negative disclaimers like "template (ICML 2027) is NOT applied").
+    let mut comment_haystack = String::new();
+    for line in tex.lines().take(60) {
+        let lower_line = line.to_ascii_lowercase();
+        if lower_line.contains("not applied") || lower_line.contains("without ") {
+            continue;
+        }
+        comment_haystack.push_str(&lower_line);
+        comment_haystack.push(' ');
+    }
+    for (needle, label) in venues {
+        if comment_haystack.contains(needle) {
             return Some((*label).to_owned());
         }
     }
@@ -980,7 +1391,7 @@ fn collect_project_files_via_git(
         let Ok(rel) = std::str::from_utf8(raw) else {
             continue;
         };
-        if rel.starts_with(".tofu/") {
+        if rel.starts_with(".tofu/") || is_source_skip_rel_path(rel) {
             continue;
         }
         let full = root.join(rel);
@@ -1966,7 +2377,18 @@ fn parse_review_receipts(
 }
 
 fn is_manuscript_relevant_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.ends_with('/') {
+        return false;
+    }
     let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".log")
+        || lower.ends_with(".aux")
+        || lower.ends_with(".out")
+        || lower.ends_with(".fls")
+        || lower.ends_with(".fdb_latexmk")
+    {
+        return false;
+    }
     lower.ends_with(".tex")
         || lower.ends_with(".ltx")
         || lower.ends_with(".bib")
@@ -2030,6 +2452,20 @@ fn capture_git_repo_snapshot(root: &Path) -> Option<GitRepoSnapshot> {
             }
         }
     }
+
+    // Prefer editable LaTeX/BibTeX sources ahead of compiled/binary artifacts.
+    changed.sort_by_key(|(rel, _, _)| {
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".tex") || lower.ends_with(".ltx") {
+            0u8
+        } else if lower.ends_with(".bib") || lower.ends_with(".sty") || lower.ends_with(".cls") {
+            1u8
+        } else if lower.ends_with(".pdf") {
+            2u8
+        } else {
+            3u8
+        }
+    });
 
     let mut recent_commits: Vec<PaperRecentCommit> = Vec::new();
     if let Ok(log_out) = Command::new("git")
@@ -2573,6 +3009,64 @@ fn is_valid_pdf_header_inside(root: &Path, pdf_path: &Path) -> bool {
     file.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
 }
 
+fn find_bytes_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack
+        .get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|rel| from + rel)
+}
+
+/// Pure-Rust fallback page-count extractor for PDF 1.5+ files whose `/Type /Pages`
+/// object lives inside a FlateDecode `/ObjStm` compressed object stream (where raw
+/// `/Type /Page` scanning returns 0/1). Bounded by `MAX_SYNCTEX_DECOMPRESSED_BYTES`.
+fn pdf_page_count_from_objstm(bytes: &[u8]) -> Option<usize> {
+    static PAGES_DICT_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static COUNT_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let pages_dict_re = PAGES_DICT_RE
+        .get_or_init(|| compile_regex(r"<<[^<>]*/Type\s*/Pages\b[^<>]*>>"))
+        .as_ref()?;
+    let count_re = COUNT_RE
+        .get_or_init(|| compile_regex(r"/Count\s+(\d+)"))
+        .as_ref()?;
+    let mut best: usize = 0;
+    let mut pos = 0usize;
+    let mut total_decoded = 0usize;
+    while let Some(objstm) = find_bytes_subslice(bytes, b"/ObjStm", pos) {
+        let Some(stream_kw) = find_bytes_subslice(bytes, b"stream", objstm) else {
+            break;
+        };
+        let mut ds = stream_kw + b"stream".len();
+        if bytes.get(ds) == Some(&b'\r') && bytes.get(ds + 1) == Some(&b'\n') {
+            ds += 2;
+        } else if matches!(bytes.get(ds), Some(b'\n' | b'\r')) {
+            ds += 1;
+        }
+        let Some(end_kw) = find_bytes_subslice(bytes, b"endstream", ds) else {
+            break;
+        };
+        let budget = MAX_SYNCTEX_DECOMPRESSED_BYTES.saturating_sub(total_decoded);
+        if budget == 0 {
+            break;
+        }
+        let mut decoder = ZlibDecoder::new(&bytes[ds..end_kw]).take(budget as u64);
+        let mut decoded = Vec::new();
+        if decoder.read_to_end(&mut decoded).is_ok() {
+            total_decoded += decoded.len();
+            let text = String::from_utf8_lossy(&decoded);
+            for m in pages_dict_re.find_iter(&text) {
+                for cap in count_re.captures_iter(m.as_str()) {
+                    if let Ok(n) = cap[1].parse::<usize>() {
+                        best = best.max(n);
+                    }
+                }
+            }
+        }
+        pos = end_kw + b"endstream".len();
+    }
+    (best > 0).then_some(best)
+}
+
 fn analyze_tex_manuscript(
     input: &PaperOverviewInput,
     root: &Path,
@@ -2597,21 +3091,17 @@ fn analyze_tex_manuscript(
         .join("\n");
     let main_raw = &sources[0].1;
 
-    let title = extract_braced_command_arg(main_raw, "\\title")
-        .or_else(|| extract_braced_command_arg(&combined_raw, "\\title"))
-        .map(|t| clean_latex_prose(&t))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| {
-            if main_rel.contains('/') {
-                main_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&input.project_name)
-                    .to_owned()
-            } else {
-                input.project_name.clone()
-            }
-        });
+    let title = extract_manuscript_title(main_raw, Some(&combined_raw)).unwrap_or_else(|| {
+        if main_rel.contains('/') {
+            main_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&input.project_name)
+                .to_owned()
+        } else {
+            input.project_name.clone()
+        }
+    });
     let authors = extract_authors(main_raw);
     let venue_hint = detect_venue_hint(main_raw);
 
@@ -2661,7 +3151,12 @@ fn analyze_tex_manuscript(
         }
         let bytes = safe_read_file_inside(root, p)?;
         if bytes.starts_with(b"%PDF-") {
-            Some(extract_pdf_text(&bytes).0)
+            let pages = extract_pdf_text(&bytes).0;
+            if pages <= 1 {
+                Some(pdf_page_count_from_objstm(&bytes).unwrap_or(pages))
+            } else {
+                Some(pages)
+            }
         } else {
             None
         }
@@ -2822,6 +3317,16 @@ fn analyze_tex_manuscript(
         if matches!(code, "undefined_citation" | "undefined_reference") {
             extra_rows.push(f.clone());
         }
+    }
+    if include_recent_changes {
+        let mut fig_dirs = vec![main_dir.to_path_buf(), root.to_path_buf()];
+        for gp in &graphicspaths {
+            fig_dirs.push(main_dir.join(gp));
+        }
+        for sub in FIGURE_SUBDIRS {
+            fig_dirs.push(main_dir.join(sub));
+        }
+        extra_rows.extend(check_wide_figure_pdf_heights(root, &tex_pairs, &fig_dirs));
     }
     let check_val = run_pure_source_checks(&tex_pairs, &extra_rows);
     let mut issues: Vec<PaperCheckIssue> = Vec::new();
@@ -3141,6 +3646,7 @@ fn analyze_paper_project_inner(
             is_paper_project: false,
             primary_manuscript_id: None,
             manuscripts: Vec::new(),
+            excluded_aux_count: 0,
             scanned_at_ms: input.now_ms,
         };
     };
@@ -3153,42 +3659,167 @@ fn analyze_paper_project_inner(
             is_paper_project: false,
             primary_manuscript_id: None,
             manuscripts: Vec::new(),
+            excluded_aux_count: 0,
             scanned_at_ms: input.now_ms,
         };
     }
 
     let (tex_files, bib_files, pdf_files, review_files) = collect_project_files(&canon_root);
 
-    // 1. Identify real LaTeX entrypoints (`\documentclass`) excluding test fixture dirs.
-    let mut main_tex_candidates: Vec<(PathBuf, String)> = Vec::new();
+    // 1. Identify real LaTeX entrypoints (`\documentclass`) via bounded header reads,
+    //    filtering out fixtures, standalone figure classes, auxiliary/template/backup
+    //    trees, and bundled venue style-guide examples.
+    struct TexCandidate {
+        path: PathBuf,
+        rel: String,
+        parent_rel: String,
+        norm_title: Option<String>,
+        venue_key: Option<String>,
+        has_pdf: bool,
+        pdf_mtime_ms: i64,
+        is_copy_dir: bool,
+    }
+
+    let mut raw_candidates: Vec<TexCandidate> = Vec::new();
+    let mut excluded_aux_count: usize = 0;
     for tex in &tex_files {
         let Some(rel) = path_to_posix(&canon_root, tex) else {
             continue;
         };
-        if is_fixture_rel_path(&rel) {
-            continue;
-        }
-        let Some(bytes) = safe_read_file_inside(&canon_root, tex) else {
+        let Some(bytes) = safe_read_file_prefix_inside(&canon_root, tex, MAX_TEX_HEADER_BYTES)
+        else {
             continue;
         };
-        let raw = String::from_utf8_lossy(&bytes);
-        if tex_has_documentclass(&raw) {
-            main_tex_candidates.push((tex.clone(), rel));
+        let header = String::from_utf8_lossy(&bytes);
+        let Some(doc_class) = extract_documentclass(&header) else {
+            continue;
+        };
+        let extracted_title = extract_manuscript_title(&header, None);
+        if is_fixture_rel_path(&rel)
+            || is_aux_manuscript_rel_path(&rel)
+            || NON_MANUSCRIPT_DOC_CLASSES.contains(&doc_class.as_str())
+            || is_bundled_template_tex(&rel, extracted_title.as_deref())
+        {
+            excluded_aux_count += 1;
+            continue;
         }
+        let retained_ok = input.retained_builds.iter().any(|b| {
+            b.main_file == rel && matches!(b.status.as_str(), "success" | "building" | "running")
+        });
+        let (ws_pdf, _, _) = find_compiled_artifacts(&canon_root, tex, &pdf_files);
+        let ws_mtime = ws_pdf.as_deref().and_then(file_mtime_ms).unwrap_or(0);
+        let parent_rel = rel
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_owned())
+            .unwrap_or_default();
+        let norm_title = extracted_title
+            .as_deref()
+            .map(normalize_title_key)
+            .filter(|s| !s.is_empty());
+        let venue_key = detect_venue_hint(&header).map(|v| v.to_ascii_lowercase());
+        raw_candidates.push(TexCandidate {
+            path: tex.clone(),
+            is_copy_dir: is_copy_mirror_rel_path(&rel),
+            rel,
+            parent_rel,
+            norm_title,
+            venue_key,
+            has_pdf: retained_ok || ws_pdf.is_some(),
+            pdf_mtime_ms: ws_mtime,
+        });
     }
 
-    // Prioritize top-level / `main.tex` / `paper.tex` manuscripts first.
-    fn manuscript_rank(rel: &str) -> (usize, usize, &str) {
-        let depth = rel.matches('/').count();
-        let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    // Rank canonical manuscript paths ahead of mirrors, variant backups, and source-only copies.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct CandidateRank<'a> {
+        compiled_rank: u8,
+        copy_rank: u8,
+        paper_dir_rank: u8,
+        variant_rank: u8,
+        name_rank: u8,
+        venue_rank: u8,
+        depth: usize,
+        pdf_mtime_desc: std::cmp::Reverse<i64>,
+        rel: &'a str,
+    }
+
+    fn canonical_candidate_rank(c: &TexCandidate) -> CandidateRank<'_> {
+        let compiled_rank = u8::from(!c.has_pdf);
+        let copy_rank = u8::from(c.is_copy_dir);
+        let paper_dir_rank = u8::from(
+            c.rel.contains('/')
+                && !c.rel.starts_with("paper/")
+                && !c.rel.starts_with("papers/")
+                && !c.rel.contains("/paper/"),
+        );
+        let base = c
+            .rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&c.rel)
+            .to_ascii_lowercase();
+        let variant_rank = u8::from(
+            base.contains("_baseline")
+                || base.contains("_old")
+                || base.contains("_copy")
+                || base.contains("_bak")
+                || base.contains("_tmp"),
+        );
         let name_rank = match base.as_str() {
             "main.tex" => 0,
             "paper.tex" | "manuscript.tex" => 1,
             _ => 2,
         };
-        (name_rank, depth, rel)
+        let venue_rank = u8::from(c.venue_key.is_none());
+        let depth = c.rel.matches('/').count();
+        CandidateRank {
+            compiled_rank,
+            copy_rank,
+            paper_dir_rank,
+            variant_rank,
+            name_rank,
+            venue_rank,
+            depth,
+            pdf_mtime_desc: std::cmp::Reverse(c.pdf_mtime_ms),
+            rel: c.rel.as_str(),
+        }
     }
-    main_tex_candidates.sort_by(|(_, a), (_, b)| manuscript_rank(a).cmp(&manuscript_rank(b)));
+
+    raw_candidates.sort_by(|a, b| canonical_candidate_rank(a).cmp(&canonical_candidate_rank(b)));
+
+    // Deduplicate copies sharing the exact same normalized title while preserving
+    // distinct explicit-venue editions (e.g., ICML `paper/main.tex` alongside
+    // ACL `paper/acl2027/main.tex`) in separate canonical directories.
+    let mut kept_candidates: Vec<TexCandidate> = Vec::with_capacity(raw_candidates.len());
+    for cand in raw_candidates {
+        let is_dup = if let Some(ref nt) = cand.norm_title {
+            kept_candidates.iter().any(|prev| {
+                if prev.norm_title.as_deref() != Some(nt.as_str()) {
+                    return false;
+                }
+                let same_or_untagged_venue = match (&prev.venue_key, &cand.venue_key) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                same_or_untagged_venue
+                    || prev.parent_rel == cand.parent_rel
+                    || prev.is_copy_dir
+                    || cand.is_copy_dir
+            })
+        } else {
+            false
+        };
+        if is_dup {
+            excluded_aux_count += 1;
+        } else {
+            kept_candidates.push(cand);
+        }
+    }
+
+    let main_tex_candidates: Vec<(PathBuf, String)> = kept_candidates
+        .into_iter()
+        .map(|c| (c.path, c.rel))
+        .collect();
 
     let git_snapshot = if include_recent_changes
         && (!main_tex_candidates.is_empty()
@@ -3304,6 +3935,7 @@ fn analyze_paper_project_inner(
         is_paper_project,
         primary_manuscript_id,
         manuscripts,
+        excluded_aux_count,
         scanned_at_ms: latest_content_ms,
     }
 }
@@ -3315,6 +3947,19 @@ pub fn summarize_paper_project(overview: &PaperProjectOverview) -> Option<PaperP
         return None;
     }
     let primary = overview.manuscripts.first()?;
+    let papers = overview
+        .manuscripts
+        .iter()
+        .map(|m| PaperBriefSummary {
+            id: m.id.clone(),
+            title: m.title.clone(),
+            venue_hint: m.venue_hint.clone(),
+            compile_status: m.compile_status.clone(),
+            page_count: m.page_count,
+            main_tex_path: m.main_tex_path.clone(),
+            pdf_url: m.pdf_url.clone(),
+        })
+        .collect();
     Some(PaperProjectSummary {
         project_id: overview.project_id.clone(),
         project_path: overview.project_path.clone(),
@@ -3333,6 +3978,8 @@ pub fn summarize_paper_project(overview: &PaperProjectOverview) -> Option<PaperP
         review_score: primary.check_health.review_score.clone(),
         open_blocker_count: primary.check_health.open_blocker_count,
         manuscript_count: overview.manuscripts.len(),
+        excluded_aux_count: overview.excluded_aux_count,
+        papers,
     })
 }
 
@@ -3661,5 +4308,286 @@ FlashPaper & 2.8 min \\
         assert_eq!(fast.title, from_full.title);
         assert_eq!(fast.manuscript_count, from_full.manuscript_count);
         assert_eq!(fast.review_score, from_full.review_score);
+    }
+
+    #[test]
+    fn extracts_multiline_icmltitle_and_formatted_title_variants() {
+        let icml = r#"
+\documentclass{article}
+% \icmltitle{Commented Out Template Title}
+\renewcommand{\icmltitle}[1]{#1}
+\icmltitlerunning{Short Running Title}
+\begin{document}
+\twocolumn[
+  \icmltitle{Documents or Questions? An Exploratory Out-of-Sample Test\\[2pt]
+  of a \textbf{Pre-Registered} \emph{Token-Budget} Allocation Rule\thanks{Equal contribution.} % trailing note
+  }
+]
+\end{document}
+"#;
+        assert_eq!(
+            extract_manuscript_title(icml, None).as_deref(),
+            Some("Documents or Questions? An Exploratory Out-of-Sample Test of a Pre-Registered Token-Budget Allocation Rule")
+        );
+
+        let with_short = r#"
+\documentclass[11pt]{article}
+\title[Short {[}v2{]}]{Stored but Not Extractable:\\
+\textit{How \textbf{bf16} Rounding} Decouples Storage\footnote{Code attached.}}
+\begin{document}\maketitle\end{document}
+"#;
+        assert_eq!(
+            extract_manuscript_title(with_short, None).as_deref(),
+            Some("Stored but Not Extractable: How bf16 Rounding Decouples Storage")
+        );
+
+        let running_only = r#"
+\documentclass{article}
+\icmltitlerunning{Fallback Running Headline}
+\begin{document}Hello\end{document}
+"#;
+        assert_eq!(
+            extract_manuscript_title(running_only, None).as_deref(),
+            Some("Fallback Running Headline")
+        );
+
+        // Regression: `\texorpdfstring{\\}{ }` contains `\\}` where the closing brace is NOT escaped.
+        let texorpdf = r#"
+\documentclass{article}
+\begin{document}
+\twocolumn[
+  \icmltitle{Documents or Questions? An Exploratory Out-of-Sample Test\texorpdfstring{\\}{ }of a Pre-Registered Token-Budget Allocation Rule}
+  \begin{icmlauthorlist}\icmlauthor{Anonymous}{a}\end{icmlauthorlist}
+]
+Body text that must never be swallowed into the title.
+\end{document}
+"#;
+        assert_eq!(
+            extract_manuscript_title(texorpdf, None).as_deref(),
+            Some("Documents or Questions? An Exploratory Out-of-Sample Test of a Pre-Registered Token-Budget Allocation Rule")
+        );
+    }
+
+    #[test]
+    fn filters_standalone_templates_aux_and_dedups_while_keeping_five_distinct_papers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let write = |rel: &str, content: &str| {
+            let p = tmp.path().join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(p, content).expect("write");
+        };
+        let write_pdf = |rel: &str, pages: usize| {
+            let p = tmp.path().join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(p, sample_pdf_bytes(pages)).expect("write pdf");
+        };
+
+        // 5 genuine distinct papers (including ICML + ACL venue editions sharing the exact same title).
+        let icml_main = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\n\\twocolumn[\n  \\icmltitle{Answer Containment Is Not Faithful Recitation: Storage, Routing,\n  and the Limits of Parametric Document Memory}\n]\n\\section{Intro}Body.\\end{document}\n";
+        let acl_main = "\\documentclass[11pt]{article}\n\\usepackage[review]{acl}\n\\title{Answer Containment Is Not Faithful Recitation:\\\\\nStorage, Routing, and the Limits of Parametric Document Memory}\n\\begin{document}\\maketitle\\section{Intro}Body.\\end{document}\n";
+        let alloc = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\n\\twocolumn[\n  \\icmltitle{Documents or Questions? An Exploratory Out-of-Sample Test\\\\\n  of a Pre-Registered Token-Budget Allocation Rule}\n]\n\\section{Intro}Body.\\end{document}\n";
+        let mech_icml = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\n\\twocolumn[\n  \\icmltitle{Stored but Not Extractable: A 0.6B--3B Study\\\\\n  of bf16 Master-Weight Rounding in Knowledge Injection}\n]\n\\section{Intro}Body.\\end{document}\n";
+        let mech_acl = "\\documentclass[11pt]{article}\n\\usepackage[review]{acl}\n\\title{Stored but Not Extractable: How bf16 Master-Weight Rounding\\\\\nDecouples Factual Storage from Question Answering}\n\\begin{document}\\maketitle\\section{Intro}Body.\\end{document}\n";
+
+        write("paper/main.tex", icml_main);
+        write_pdf("paper/main.pdf", 48);
+        write("paper/acl2027/main.tex", acl_main);
+        write_pdf("paper/acl2027/main.pdf", 13);
+        write("paper/allocation/main.tex", alloc);
+        write_pdf("paper/allocation/main.pdf", 21);
+        write("paper/mechanism/main.tex", mech_icml);
+        write_pdf("paper/mechanism/main.pdf", 23);
+        write("paper/mechanism/acl2027/main.tex", mech_acl);
+        write_pdf("paper/mechanism/acl2027/main.pdf", 15);
+
+        // Standalone figures, preview, tikzposter (must be excluded).
+        write(
+            "paper/acl2027/figures/fig1.tex",
+            "\\documentclass[tikz,border=2pt]{standalone}\n\\begin{document}fig\\end{document}\n",
+        );
+        write(
+            "paper/standalone_root.tex",
+            "\\documentclass{standalone}\n\\begin{document}x\\end{document}\n",
+        );
+        write(
+            "paper/preview_root.tex",
+            "\\documentclass{preview}\n\\begin{document}x\\end{document}\n",
+        );
+        write(
+            "paper/poster_root.tex",
+            "\\documentclass{tikzposter}\n\\begin{document}x\\end{document}\n",
+        );
+
+        // Style guides and bundled venue templates (must be excluded).
+        let icml_tpl = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\\twocolumn[\\icmltitle{Submission and Formatting Instructions for \\\\ International Conference on Machine Learning (ICML 2027)}]\\end{document}\n";
+        write("docs/vendor/icml2027/example_paper.tex", icml_tpl);
+        write("paper/style/example_paper.tex", icml_tpl);
+        write("paper/icml2027_style/guide.tex", icml_tpl);
+        write("paper/acl_latex.tex", "\\documentclass{article}\n\\usepackage{acl}\n\\title{Instructions for ACL Proceedings}\\begin{document}x\\end{document}\n");
+
+        // Supplementary, backup, archive, scratch, and anonymous/same-dir duplicates.
+        write("supplementary/out/analysis/allocation/main.tex", alloc);
+        write("supplementary/out/analysis/mechanism/main.tex", mech_icml);
+        write("backup_20261215/main.tex", icml_main);
+        write("archive/old.tex", icml_main);
+        write("paper/anonymous_submission/main.tex", icml_main);
+        write("paper/allocation/main_baseline.tex", alloc);
+
+        let input = PaperOverviewInput {
+            project_id: "kr".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "knowledge-restored".to_owned(),
+            asset_url_prefix: "/api/v4/paper/project-asset?project=kr&file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1_700_000_000_000,
+        };
+        let overview = analyze_paper_project(&input);
+        assert_eq!(
+            overview.manuscripts.len(),
+            5,
+            "got: {:#?}",
+            overview
+                .manuscripts
+                .iter()
+                .map(|m| (&m.main_tex_path, &m.title, &m.venue_hint))
+                .collect::<Vec<_>>()
+        );
+        assert!(overview.excluded_aux_count >= 12);
+
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "paper/acl2027/main.tex",
+                "paper/allocation/main.tex",
+                "paper/main.tex",
+                "paper/mechanism/acl2027/main.tex",
+                "paper/mechanism/main.tex",
+            ])
+        );
+        for m in &overview.manuscripts {
+            assert!(
+                !matches!(
+                    m.title.as_str(),
+                    "paper" | "allocation" | "mechanism" | "figures" | "style" | "icml2027"
+                ),
+                "fallback dir title leaked: {} -> {}",
+                m.main_tex_path.as_deref().unwrap_or(""),
+                m.title
+            );
+        }
+
+        let summary = analyze_paper_project_summary(&input).expect("summary");
+        assert_eq!(summary.manuscript_count, 5);
+        assert_eq!(summary.excluded_aux_count, overview.excluded_aux_count);
+        assert_eq!(summary.papers.len(), 5);
+    }
+
+    #[test]
+    fn duplicate_prefers_compiled_canonical_paper_over_source_only_or_mirror() {
+        let tmp = TempDir::new().expect("tempdir");
+        let tex = "\\documentclass{article}\n\\title{Shared Paper Title}\n\\begin{document}\\section{Intro}Hi\\end{document}\n";
+        fs::create_dir_all(tmp.path().join("paper")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join("anonymous_submission")).expect("mkdir");
+        fs::write(tmp.path().join("paper/main.tex"), tex).expect("write");
+        fs::write(tmp.path().join("anonymous_submission/main.tex"), tex).expect("write");
+        fs::write(tmp.path().join("paper/main.pdf"), sample_pdf_bytes(4)).expect("pdf");
+        fs::write(
+            tmp.path().join("anonymous_submission/main.pdf"),
+            sample_pdf_bytes(4),
+        )
+        .expect("pdf");
+
+        let ov = analyze_paper_project(&PaperOverviewInput {
+            project_id: "d".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "d".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        });
+        assert_eq!(ov.manuscripts.len(), 1);
+        assert_eq!(
+            ov.manuscripts[0].main_tex_path.as_deref(),
+            Some("paper/main.tex")
+        );
+        assert_eq!(ov.excluded_aux_count, 1);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(b"1 0 <</Type /Pages /Count 12 /Kids []>>")
+            .expect("zlib write");
+        let compressed = z.finish().expect("zlib finish");
+        let mut pdf =
+            b"%PDF-1.5\n1 0 obj <</Type /ObjStm /Filter /FlateDecode>>\nstream\n".to_vec();
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        assert_eq!(pdf_page_count_from_objstm(&pdf), Some(12));
+
+        assert_eq!(
+            clean_latex_prose(r"Gain $\Delta$ and $9\times 10^4$"),
+            "Gain and $9 10^4$"
+        );
+        assert!(!is_manuscript_relevant_path("paper3/acl2027/"));
+        assert!(!is_manuscript_relevant_path("paper/main.log"));
+        assert!(is_manuscript_relevant_path("paper/main.tex"));
+    }
+
+    #[test]
+    #[ignore = "opt-in read-only check when TOFU_PAPER_CORPUS_DIR is set"]
+    fn inspect_local_paper_corpus_dir() {
+        let dir = std::env::var("TOFU_PAPER_CORPUS_DIR").expect("TOFU_PAPER_CORPUS_DIR");
+        let ov = analyze_paper_project(&PaperOverviewInput {
+            project_id: "corpus".to_owned(),
+            project_path: PathBuf::from(&dir),
+            project_name: Path::new(&dir)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("corpus")
+                .to_owned(),
+            asset_url_prefix: "/asset?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        });
+        eprintln!(
+            "CORPUS {} -> {} manuscripts (excluded_aux={})",
+            dir,
+            ov.manuscripts.len(),
+            ov.excluded_aux_count
+        );
+        for m in &ov.manuscripts {
+            eprintln!(
+                "  - [{}] ({:?}, {}p) {} :: {}",
+                m.compile_status,
+                m.venue_hint,
+                m.page_count,
+                m.main_tex_path.as_deref().unwrap_or("<pdf>"),
+                m.title
+            );
+            for iss in &m.check_health.issues {
+                if matches!(
+                    iss.code.as_str(),
+                    "main_body_zero_figures"
+                        | "appendix_figure_dump"
+                        | "skinny_table_layout"
+                        | "consecutive_skinny_tables"
+                        | "oversized_double_column_float"
+                ) {
+                    eprintln!(
+                        "      [{} {}] {}: {}",
+                        iss.severity, iss.code, iss.source_file, iss.message
+                    );
+                }
+            }
+        }
     }
 }

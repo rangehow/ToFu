@@ -556,14 +556,21 @@ pub fn wrap_standalone_tex(tikz_body: &str, palette: PalettePreset) -> String {
 }
 
 /// Wrap a standalone figure `.tex` path in a clean publication float with automatic
-/// shrink-only `adjustbox{max width=\linewidth}` so wide diagrams/charts NEVER overflow
-/// single-column or two-column margins and NEVER scale up small charts.
+/// shrink-only `adjustbox{max width=\linewidth,max totalheight=...}` so wide
+/// diagrams/charts NEVER overflow margins, NEVER upscale small charts, and NEVER
+/// exceed LaTeX's default `\dbltopfraction` (0.70) / `\topfraction` (0.70) minus
+/// caption overhead (preventing a single tall `figure*[t]` from stalling the entire
+/// double-column float queue until `\clearpage` / end-of-document).
 pub fn wrap_figure_float(rel_path: &str, caption: &str, label: &str, wide: bool) -> String {
-    let env = if wide { "figure*" } else { "figure" };
+    let (env, max_height_frac) = if wide {
+        ("figure*", "0.58")
+    } else {
+        ("figure", "0.62")
+    };
     format!(
         "\\begin{{{env}}}[t]\n\
          \\centering\n\
-         \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+         \\begin{{adjustbox}}{{max width=\\linewidth,max totalheight={max_height_frac}\\textheight,keepaspectratio}}\n\
          \\input{{{rel_path}}}\n\
          \\end{{adjustbox}}\n\
          \\caption{{{}}}\n\
@@ -4305,7 +4312,16 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
         best_second.push(best.map(|b| (b, second)));
     }
 
-    let env = if spec.wide { "table*" } else { "table" };
+    // Never emit a skinny centered pole in full-width `table*` when total columns
+    // (row label + metrics) are <= 4 (the `booktabs_table_quality_audit` wide-table
+    // threshold is 5); keep `table` (single-column in two-column venues, full-width
+    // in single-column venues) so `\rowcolor` stays slit-free and margins stay tight.
+    let total_cols = 1 + n_cols;
+    let env = if spec.wide && total_cols >= 5 {
+        "table*"
+    } else {
+        "table"
+    };
     let col_spec = format!("l{}", "c".repeat(n_cols));
     let caption_esc = tex_escape_math_aware(spec.caption.trim());
     let mut lines = Vec::new();
@@ -4963,6 +4979,55 @@ mod tests {
             !tex.contains("\\textbf{95.0}"),
             "oracle must not steal bold rank: {tex}"
         );
+        // 3 total columns (method + 2 metrics) stays single-column even when `wide: true`.
+        assert!(tex.contains("\\begin{table}[t]"), "{tex}");
+        assert!(!tex.contains("\\begin{table*}"), "{tex}");
+    }
+
+    #[test]
+    fn wrap_figure_float_caps_height_and_wide_table_requires_five_columns() {
+        let wide_fig = wrap_figure_float("figures/f1", "Cap.", "fig:1", true);
+        assert!(wide_fig.contains("\\begin{figure*}[t]"), "{wide_fig}");
+        assert!(
+            wide_fig.contains("max totalheight=0.58\\textheight,keepaspectratio"),
+            "{wide_fig}"
+        );
+        let narrow_fig = wrap_figure_float("figures/f2", "Cap.", "fig:2", false);
+        assert!(narrow_fig.contains("\\begin{figure}[t]"), "{narrow_fig}");
+        assert!(
+            narrow_fig.contains("max totalheight=0.62\\textheight,keepaspectratio"),
+            "{narrow_fig}"
+        );
+
+        let make_spec = |n_metrics: usize| TableSpec {
+            caption: "Comparison.".into(),
+            label: "tab:cmp".into(),
+            wide: true,
+            caption_below: false,
+            footnote: None,
+            column_groups: Vec::new(),
+            columns: (0..n_metrics)
+                .map(|i| TableColumn {
+                    name: format!("M{i}"),
+                    higher_is_better: Some(true),
+                    decimals: Some(1),
+                })
+                .collect(),
+            rows: vec![TableRow {
+                method: "Ours".into(),
+                citation: None,
+                is_ours: true,
+                is_oracle: false,
+                rule_before: false,
+                group_header: None,
+                cells: (0..n_metrics).map(|_| TableCell::Number(1.0)).collect(),
+            }],
+        };
+        let four_col = render_booktabs_table_tex(&make_spec(3));
+        assert!(four_col.contains("\\begin{table}[t]"), "{four_col}");
+        assert!(!four_col.contains("\\begin{table*}"), "{four_col}");
+        let five_col = render_booktabs_table_tex(&make_spec(4));
+        assert!(five_col.contains("\\begin{table*}[t]"), "{five_col}");
     }
 
     #[test]

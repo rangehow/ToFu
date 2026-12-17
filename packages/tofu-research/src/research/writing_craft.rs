@@ -220,6 +220,49 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         }
     }
 
+    // 5b. Bureaucratic audit-log / checkout-bookkeeping prose inside main-body narrative
+    // (exempting appendix, reproducibility, limitations, ethics, and broader-impact sections).
+    let is_bookkeeping_exempt = sid.contains("appendix")
+        || sid.starts_with("app_")
+        || sid.starts_with("app-")
+        || sid.contains("reproducib")
+        || matches!(
+            sid.as_str(),
+            "limitations"
+                | "limitation"
+                | "ethics"
+                | "ethics_statement"
+                | "ethical_considerations"
+                | "broader_impact"
+                | "supplementary"
+                | "artifacts"
+        );
+    if !is_bookkeeping_exempt {
+        const AUDIT_LOG_PHRASES: &[&str] = &[
+            "generated from data/",
+            "committed snapshot",
+            "snapshot sha256",
+            "sha256 manifest",
+            "macro invocations",
+            "number checker",
+            "table generator",
+            "in this checkout",
+            "absent from the checkout",
+            "re-derivable from the checkout",
+            "dated provenance audit",
+            "source artifact survives",
+            "pending-citation marker",
+            "not in this repository",
+        ];
+        for phrase in AUDIT_LOG_PHRASES {
+            if lower.contains(phrase) {
+                findings.push(format!(
+                    "audit-log bookkeeping phrase {phrase:?} in main-body narrative; write for human reviewers and move file/checkout provenance notes to a concise reproducibility statement or appendix"
+                ));
+            }
+        }
+    }
+
     // 6. Unfinished placeholders.
     static RE_PLACEHOLDER: OnceLock<Regex> = OnceLock::new();
     let re_ph = RE_PLACEHOLDER.get_or_init(|| {
@@ -275,6 +318,425 @@ pub fn count_prose_words(latex: &str) -> usize {
         .split_whitespace()
         .filter(|tok| tok.chars().any(|c| c.is_ascii_alphanumeric()))
         .count()
+}
+
+/// Empirical & LaTeX-kernel bounds for deterministic manuscript layout QA
+/// (calibrated against `docs/CCFA_CORPUS_ANALYSIS.md`: median 8 body figures, IQR 5–9;
+/// median sentence length 24.8 words; and `tofu-paper`'s `>= 5` wide-table column bound).
+const CCFA_BODY_FIGURES_IQR_LOW: usize = 5;
+const APPENDIX_FIGURE_DUMP_RATIO: usize = 3;
+const WIDE_TABLE_MIN_COLS: usize = 5;
+const CCFA_MEDIAN_SENTENCE_WORDS: usize = 25;
+
+fn opt_re(pattern: &str) -> Option<Regex> {
+    Regex::new(pattern).ok()
+}
+
+fn strip_tex_comments_only(latex: &str) -> String {
+    let mut out = String::with_capacity(latex.len());
+    for line in latex.lines() {
+        let bytes = line.as_bytes();
+        let mut cut = bytes.len();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
+                cut = i;
+                break;
+            }
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+fn balanced_brace_slice(text: &str, open_pos: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_pos).copied() != Some(b'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut pos = open_pos;
+    while pos < bytes.len() {
+        let mut backslashes = 0usize;
+        let mut k = pos;
+        while k > 0 && bytes[k - 1] == b'\\' {
+            backslashes += 1;
+            k -= 1;
+        }
+        let escaped = backslashes % 2 == 1;
+        if !escaped {
+            if bytes[pos] == b'{' {
+                depth += 1;
+            } else if bytes[pos] == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[open_pos + 1..pos], pos + 1));
+                }
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn next_brace_arg(text: &str, mut pos: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos).copied() == Some(b'[') {
+            if let Some(rel) = text[pos..].find(']') {
+                pos += rel + 1;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    balanced_brace_slice(text, pos)
+}
+
+fn count_tabular_columns(spec: &str, depth: usize) -> (usize, usize, bool) {
+    if depth > 4 {
+        return (0, 0, false);
+    }
+    let bytes = spec.as_bytes();
+    let mut pos = 0usize;
+    let mut narrow = 0usize;
+    let mut wide = 0usize;
+    let mut has_fill = false;
+    while pos < bytes.len() {
+        let ch = bytes[pos] as char;
+        match ch {
+            '@' | '!' | '>' | '<' => {
+                if let Some((arg, end)) = next_brace_arg(spec, pos + 1) {
+                    if arg.contains("\\extracolsep") && arg.contains("\\fill") {
+                        has_fill = true;
+                    }
+                    pos = end;
+                } else {
+                    pos += 1;
+                }
+            }
+            '*' => {
+                if let Some((cnt, after_cnt)) = next_brace_arg(spec, pos + 1) {
+                    if let Some((inner, after_inner)) = next_brace_arg(spec, after_cnt) {
+                        let rep = cnt.trim().parse::<usize>().unwrap_or(1).min(64);
+                        let (dn, dw, df) = count_tabular_columns(inner, depth + 1);
+                        narrow += dn * rep;
+                        wide += dw * rep;
+                        has_fill |= df;
+                        pos = after_inner;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+            'p' | 'm' | 'b' => {
+                wide += 1;
+                pos = next_brace_arg(spec, pos + 1).map_or(pos + 1, |(_, e)| e);
+            }
+            'w' | 'W' => {
+                wide += 1;
+                pos += 1;
+                for _ in 0..2 {
+                    if let Some((_, e)) = next_brace_arg(spec, pos) {
+                        pos = e;
+                    }
+                }
+            }
+            'X' | 'Y' | 'L' | 'C' | 'R' => {
+                wide += 1;
+                pos += 1;
+            }
+            'l' | 'c' | 'r' | 'S' | 's' | 'd' => {
+                narrow += 1;
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    (narrow, wide, has_fill)
+}
+
+fn is_appendix_section_id(sid: &str) -> bool {
+    sid == "appendix"
+        || sid.starts_with("appendix")
+        || sid.contains("_appendix")
+        || sid.starts_with("app_")
+        || sid.starts_with("app-")
+        || sid == "supplementary"
+}
+
+fn count_figures_in_slice(stripped: &str) -> usize {
+    static RE_FIG_ENV: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_FIG_ITEM: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_FIG_INPUT: OnceLock<Option<Regex>> = OnceLock::new();
+    let re_env = RE_FIG_ENV
+        .get_or_init(|| opt_re(r"(?s)\\begin\s*\{figure\*?\}(.*?)\\end\s*\{figure\*?\}"))
+        .as_ref();
+    let re_item = RE_FIG_ITEM
+        .get_or_init(|| {
+            opt_re(r"\\includegraphics\*?\s*(?:\[[^\]]{0,400}\])?\s*\{|\\begin\s*\{tikzpicture\}")
+        })
+        .as_ref();
+    let re_in = RE_FIG_INPUT
+        .get_or_init(|| opt_re(r"\\(?:input|include|subfile)\s*\{([^{}]+)\}"))
+        .as_ref();
+
+    let mut total = re_item.map_or(0, |re| re.find_iter(stripped).count());
+    if let Some(re) = re_env {
+        for cap in re.captures_iter(stripped) {
+            let body = &cap[1];
+            let direct = re_item.map_or(0, |r| r.find_iter(body).count());
+            if direct == 0 && re_in.is_some_and(|r| r.is_match(body)) {
+                total += 1;
+            }
+        }
+    }
+    // Also count standalone `\input{figures/...}` / `\input{figs/...}` outside figure envs.
+    let without_envs = re_env.map_or_else(
+        || stripped.to_owned(),
+        |re| re.replace_all(stripped, " ").into_owned(),
+    );
+    if let Some(re) = re_in {
+        for cap in re.captures_iter(&without_envs) {
+            let target = cap[1].to_ascii_lowercase();
+            if target.contains("figures/") || target.contains("figs/") {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+/// Deterministic layout audit over ordered/keyed manuscript sections:
+/// returns `(main_body_figures, appendix_figures, findings)`.
+/// Checks `main_body_zero_figures`, `appendix_figure_dump`, `skinny_table_layout`,
+/// and `consecutive_skinny_tables`.
+pub fn audit_manuscript_layout(
+    sections: &[Value],
+    page_limit: u64,
+    total_body_words: usize,
+) -> (usize, usize, Vec<Value>) {
+    static RE_APP_SPLIT: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_TABLE_ENV: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_TABULAR: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_SPAN: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_SIDE: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_BREAK: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_LBL: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let re_app = RE_APP_SPLIT
+        .get_or_init(|| {
+            opt_re(r"\\appendix\b|\\begin\s*\{appendix\}|\\label\s*\{tofu-pipeline-body-end\}")
+        })
+        .as_ref();
+    let re_table = RE_TABLE_ENV
+        .get_or_init(|| opt_re(r"\\begin\s*\{(table\*?)\}"))
+        .as_ref();
+    let re_tabular = RE_TABULAR
+        .get_or_init(|| opt_re(r"\\begin\s*\{(tabular\*|tabularx|tabulary|tabular|longtable\*?)\}"))
+        .as_ref();
+    let re_span = RE_SPAN
+        .get_or_init(|| {
+            opt_re(concat!(
+                r"\\resizebox\*?\s*\{[^{}]*(?:\\textwidth|\\linewidth)[^{}]*\}|",
+                r"\\begin\s*\{(?:tabularx|tabular\*|tabulary)\}\s*\{[^{}]*(?:\\textwidth|\\linewidth)[^{}]*\}|",
+                r"\\extracolsep\s*\{\s*\\fill\s*\}|",
+                r"\\begin\s*\{adjustbox\}\s*\{[^{}]*(?:^|[^a-zA-Z])width\s*=[^{}]*(?:\\textwidth|\\linewidth)[^{}]*\}"
+            ))
+        })
+        .as_ref();
+    let re_side = RE_SIDE
+        .get_or_init(|| opt_re(r"\\begin\s*\{(?:minipage|subtable)\}|\\parbox\b"))
+        .as_ref();
+    let re_break = RE_BREAK
+        .get_or_init(|| {
+            opt_re(r"\\(?:section|subsection|subsubsection|chapter|appendix|bibliography)\b|\\begin\s*\{(?:figure\*?|appendix)\}")
+        })
+        .as_ref();
+    let re_lbl = RE_LBL
+        .get_or_init(|| opt_re(r"\\label\s*\{([^{}\s]+)\}"))
+        .as_ref();
+
+    let mut main_figs = 0usize;
+    let mut app_figs = 0usize;
+    let mut issues: Vec<Value> = Vec::new();
+    let mut has_explicit_onecolumn_in_two_col = false;
+    for sec in sections {
+        let latex = sec["latex"].as_str().unwrap_or("");
+        if latex.contains("\\twocolumn")
+            || latex.contains("icml")
+            || latex.contains("{acl")
+            || latex.contains("emnlp")
+            || latex.contains("cvpr")
+        {
+            has_explicit_onecolumn_in_two_col = true;
+            break;
+        }
+    }
+
+    for sec in sections {
+        let sid = sec["id"].as_str().unwrap_or("").trim().to_lowercase();
+        let latex = sec["latex"].as_str().unwrap_or("");
+        let stripped = strip_tex_comments_only(latex);
+
+        if is_appendix_section_id(&sid) {
+            app_figs += count_figures_in_slice(&stripped);
+        } else if let Some(m) = re_app.and_then(|re| re.find(&stripped)) {
+            main_figs += count_figures_in_slice(&stripped[..m.start()]);
+            app_figs += count_figures_in_slice(&stripped[m.end()..]);
+        } else if sid != "abstract" {
+            main_figs += count_figures_in_slice(&stripped);
+        }
+
+        let Some(rt) = re_table else {
+            continue;
+        };
+        let mut cursor = 0usize;
+        let mut prev_narrow: Option<(String, usize, usize)> = None; // (tag, cols, end_byte)
+        while cursor < stripped.len() {
+            let Some(caps) = rt.captures(&stripped[cursor..]) else {
+                break;
+            };
+            let full = caps.get_match();
+            let start = cursor + full.start();
+            let body_start = cursor + full.end();
+            let env = &caps[1];
+            let end_tag = format!("\\end{{{env}}}");
+            let Some(rel_end) = stripped[body_start..].find(&end_tag) else {
+                cursor = body_start;
+                continue;
+            };
+            let body = &stripped[body_start..body_start + rel_end];
+            let end = body_start + rel_end + end_tag.len();
+
+            let mut narrow_cols = 0usize;
+            let mut wide_cols = 0usize;
+            let mut spans_full = re_span.is_some_and(|re| re.is_match(body));
+            let mut tab_count = 0usize;
+            if let Some(rtab) = re_tabular {
+                for tc in rtab.captures_iter(body) {
+                    tab_count += 1;
+                    let tenv = &tc[1];
+                    let mut pos = tc.get_match().end();
+                    if matches!(tenv, "tabular*" | "tabularx" | "tabulary") {
+                        let Some((w, we)) = next_brace_arg(body, pos) else {
+                            continue;
+                        };
+                        if w.contains("\\textwidth") || w.contains("\\linewidth") {
+                            spans_full = true;
+                        }
+                        pos = we;
+                    }
+                    if let Some((spec, _)) = next_brace_arg(body, pos) {
+                        let (n, w, fill) = count_tabular_columns(spec, 0);
+                        narrow_cols += n;
+                        wide_cols += w;
+                        spans_full |= fill;
+                    }
+                }
+            }
+            let side_by_side =
+                re_side.map_or(0, |re| re.find_iter(body).count()) >= 2 || tab_count >= 2;
+            let is_narrow = tab_count > 0
+                && narrow_cols > 0
+                && narrow_cols < WIDE_TABLE_MIN_COLS
+                && wide_cols == 0
+                && !spans_full
+                && !side_by_side;
+
+            let tag = re_lbl
+                .and_then(|re| re.captures(body))
+                .map(|c| c[1].trim().to_owned())
+                .unwrap_or_else(|| env.to_owned());
+
+            let in_onecol = has_explicit_onecolumn_in_two_col
+                && stripped[..start].rfind("\\onecolumn").is_some_and(|op| {
+                    stripped[..start]
+                        .rfind("\\twocolumn")
+                        .is_none_or(|tp| op > tp)
+                });
+
+            if is_narrow && (env == "table*" || in_onecol) {
+                issues.push(json!({
+                    "code": "skinny_table_layout",
+                    "severity": "warning",
+                    "section": sid,
+                    "message": format!(
+                        "{sid}: full-width \\begin{{{env}}} ({tag}) has only {narrow_cols} narrow column(s) with no wide (p/m/b/X) column or width span; convert to single-column \\begin{{table}}, pair two narrow tables side-by-side in minipages, or use tabularx/tabular* + \\extracolsep{{\\fill}}"
+                    ),
+                }));
+            }
+
+            if is_narrow {
+                if let Some((ref prev_tag, prev_cols, prev_end)) = prev_narrow {
+                    let gap = &stripped[prev_end..start];
+                    let has_break = re_break.is_some_and(|re| re.is_match(gap));
+                    let gap_words = count_prose_words(gap);
+                    if !has_break && gap_words <= CCFA_MEDIAN_SENTENCE_WORDS {
+                        issues.push(json!({
+                            "code": "consecutive_skinny_tables",
+                            "severity": "warning",
+                            "section": sid,
+                            "message": format!(
+                                "{sid}: consecutive narrow tables '{prev_tag}' ({prev_cols} cols) and '{tag}' ({narrow_cols} cols) are separated by only {gap_words} word(s); pair side-by-side in one table* with minipages or merge into a unified comparison table"
+                            ),
+                        }));
+                        prev_narrow = None;
+                    } else {
+                        prev_narrow = Some((tag, narrow_cols, end));
+                    }
+                } else {
+                    prev_narrow = Some((tag, narrow_cols, end));
+                }
+            } else {
+                prev_narrow = None;
+            }
+            cursor = end;
+        }
+    }
+
+    let min_words_for_fig = ((page_limit.clamp(4, 12) as usize) * 320).min(1_280);
+    if main_figs == 0 && (app_figs > 0 || total_body_words >= min_words_for_fig) {
+        let detail = if app_figs > 0 {
+            format!("main body has 0 figures while the appendix contains {app_figs}")
+        } else {
+            format!(
+                "main body has 0 figures across {total_body_words} words (Best Paper median: 8)"
+            )
+        };
+        issues.insert(
+            0,
+            json!({
+                "code": "main_body_zero_figures",
+                "severity": "error",
+                "section": "main",
+                "message": format!(
+                    "{detail}; promote a flagship overview, method, or headline result figure into the main body"
+                ),
+            }),
+        );
+    } else if main_figs > 0
+        && main_figs < CCFA_BODY_FIGURES_IQR_LOW
+        && app_figs >= APPENDIX_FIGURE_DUMP_RATIO * main_figs
+    {
+        issues.insert(
+            0,
+            json!({
+                "code": "appendix_figure_dump",
+                "severity": "warning",
+                "section": "main",
+                "message": format!(
+                    "main body contains only {main_figs} figure(s) (CCF-A Best Paper IQR: 5–9) while appendix holds {app_figs} (>= {APPENDIX_FIGURE_DUMP_RATIO}x main body); move key result figures into the main narrative"
+                ),
+            }),
+        );
+    }
+
+    (main_figs, app_figs, issues)
 }
 
 /// Audit whole-manuscript depth, cross-reference coverage, mathematical formalism,
@@ -388,6 +850,15 @@ pub fn audit_manuscript_depth(
         ));
     }
 
+    let (main_body_figures, appendix_figures, layout_issues) =
+        audit_manuscript_layout(sections, page_limit, total_body_words);
+    for iss in &layout_issues {
+        let code = iss["code"].as_str().unwrap_or("layout");
+        if let Some(msg) = iss["message"].as_str() {
+            warnings.push(format!("[layout:{code}] {msg}"));
+        }
+    }
+
     json!({
         "passed": warnings.is_empty(),
         "total_body_words": total_body_words,
@@ -397,6 +868,9 @@ pub fn audit_manuscript_depth(
         "citations_per_1k": (cite_per_1k * 10.0).round() / 10.0,
         "causal_markers_per_1k": (causal_per_1k * 10.0).round() / 10.0,
         "unreferenced_labels": unreferenced_labels,
+        "main_body_figures": main_body_figures,
+        "appendix_figures": appendix_figures,
+        "layout_issues": layout_issues,
         "warnings": warnings,
     })
 }
@@ -473,7 +947,11 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
     } else {
         ""
     };
-    format!("Target venue: {venue}.\n{body}{acl_note}")
+    let human_layout_note = "\nHuman-reader narrative & layout discipline:\n\
+         - Lead every section with the intuitive reader takeaway, crisp topic sentences, and clean visual hierarchy; never read like a bureaucratic audit log (move file paths, SHA256 hashes, macro counts, and checkout inventories into a concise reproducibility note or appendix).\n\
+         - Keep flagship conceptual, method, and headline result figures inside the main body (never banish all figures to the appendix); size wide `figure*` floats to share a page with text (`[t]`/`[tb]`, height compact enough for `\\dbltopfraction`) so LaTeX does not defer them past References.\n\
+         - Avoid lonely single-float pages (avoid bare `[p]`, pair complementary floats, tune `\\floatpagefraction`/`\\dbltopfraction`) and avoid isolated skinny tables surrounded by whitespace (use single-column `table`, pair consecutive narrow tables side-by-side in `minipage`s inside one `table*`, or use `tabularx`/`tabular*` with `\\extracolsep{\\fill}`).";
+    format!("Target venue: {venue}.\n{body}{acl_note}{human_layout_note}")
 }
 
 /// Eight substantive CCF-A review criteria used in the critique stage.
@@ -501,11 +979,11 @@ pub fn ccfa_critique_checklist() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "visual_table_quality",
-            "Every referenced figure, table, and citation is discussed with explicit analytical takeaways rather than passive restatement",
+            "Flagship figures live inside the main body (never banished to the appendix or deferred past References), pages avoid lonely single-float `[p]` gaps and isolated skinny tables with huge margins (pair narrow tables in minipages or use single-column/tabularx), and every figure/table/citation is discussed with explicit analytical takeaways rather than passive restatement",
         ),
         (
             "calibrated_human_prose",
-            "Prose reads like a top human CCF-A author: direct, well-signposted, free of AI-slop clichés, defensive fences, and universal overclaims",
+            "Prose reads like a top human CCF-A author writing for human reviewers: intuitive lead takeaways, crisp topic sentences, free of bureaucratic audit-log bookkeeping (move file/SHA256/checkout provenance to a reproducibility note or appendix), AI-slop clichés, defensive fences, and universal overclaims",
         ),
         (
             "honest_limitations",
@@ -701,5 +1179,49 @@ mod tests {
             acl_bp.contains("\\section*{Limitations}") && acl_bp.contains("Conclusion"),
             "ACL blueprint must encode mandatory unnumbered Limitations placement: {acl_bp}"
         );
+    }
+
+    #[test]
+    fn lint_catches_audit_log_bookkeeping_in_body_only() {
+        let audit_prose = "Every number comes from the committed snapshot and snapshot sha256 manifest in this checkout via 541 macro invocations.";
+        let body_issues = lint_academic_prose("results", audit_prose);
+        assert!(
+            body_issues
+                .iter()
+                .any(|s| s.contains("audit-log bookkeeping phrase \"committed snapshot\"")),
+            "{body_issues:?}"
+        );
+        assert!(lint_academic_prose("appendix", audit_prose).is_empty());
+        assert!(lint_academic_prose("reproducibility", audit_prose).is_empty());
+    }
+
+    #[test]
+    fn layout_audit_catches_zero_main_figures_appendix_dump_and_skinny_tables() {
+        // Note: `appendix` placed BEFORE `method` (matching alphabetical `BTreeMap` order).
+        let secs = vec![
+            json!({"id": "appendix", "latex": "\\begin{figure}\\includegraphics{a1.pdf}\\end{figure}"}),
+            json!({"id": "method", "latex": "\\begin{equation}x=1\\end{equation} We compute $x$.\n\\begin{table*}\\label{tab:s}\\begin{tabular}{lcc}a&b&c\\end{tabular}\\end{table*}\n\\begin{table}\\label{tab:n1}\\begin{tabular}{lc}1&2\\end{tabular}\\end{table}\n\\begin{table}\\label{tab:n2}\\begin{tabular}{lc}3&4\\end{tabular}\\end{table}"}),
+        ];
+        let audit = audit_manuscript_depth(&secs, 8, &[]);
+        assert_eq!(audit["main_body_figures"], 0);
+        assert_eq!(audit["appendix_figures"], 1);
+        let codes: Vec<&str> = audit["layout_issues"]
+            .as_array()
+            .expect("layout_issues")
+            .iter()
+            .filter_map(|v| v["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"main_body_zero_figures"), "{codes:?}");
+        assert!(codes.contains(&"skinny_table_layout"), "{codes:?}");
+        assert!(codes.contains(&"consecutive_skinny_tables"), "{codes:?}");
+
+        let bp = section_writing_blueprint("introduction", "ICML 2027");
+        assert!(bp.contains("main body"));
+        assert!(bp.contains("lonely single-float"));
+        assert!(bp.contains("audit log"));
+        let checklist = ccfa_critique_checklist();
+        assert!(checklist
+            .iter()
+            .any(|(k, d)| *k == "visual_table_quality" && d.contains("skinny tables")));
     }
 }

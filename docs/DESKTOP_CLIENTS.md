@@ -121,6 +121,9 @@ and removal while retaining user data. The EXE is unsigned. The optional
 `--portable-zip` path remains for manual deployments. Both paths check each
 staged executable's PE signature, 64-bit optional header, executable flags
 and machine type. The installer loader itself may be 32-bit.
+The installer explicitly includes the hidden `.tofu-prebuilt` marker. During
+first launch, storage preparation preserves the Windows drive or UNC share
+when resolving paths whose final components do not exist yet.
 
 The macOS builder reads the architecture from the staged launcher with
 `lipo`. It calls `scripts/verify_macos_dmg.sh` on the final DMG before

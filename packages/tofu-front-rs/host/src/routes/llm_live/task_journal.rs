@@ -285,7 +285,7 @@ impl TaskJournal {
 
     fn advance(&mut self) {
         self.next_sequence += 1;
-        wake_task_stream(&self.task_id);
+        wake_task_stream(self.user_id, &self.task_id);
     }
 
     async fn command(

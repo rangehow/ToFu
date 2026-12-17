@@ -25,7 +25,7 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     civil_from_unix_secs, local_iso_now, local_now, percent_decode_segment, query_param,
-    random_hex, require_owner_id, unix_secs_from_civil, v4_bad_request,
+    random_hex, require_owner_id, sorted_json_sha256_hex, unix_secs_from_civil, v4_bad_request,
     v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
     v4_problem, v4_problem_with_code, v4_storage_problem, v4_unauthorized, CivilDateTime,
     NativeRoutes, RouteStorageError,
@@ -49,6 +49,40 @@ const TIMER_LIST_PAGE_SIZE: usize = 50;
 /// does not depend on `tofu-core-rs`).
 const FAILURE_BACKOFF_MS: u64 = 1_000;
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn scheduler_command_id(
+    operation: &str,
+    kind: &str,
+    owner_user_id: i64,
+    task_id: &str,
+    suffix: &str,
+) -> String {
+    let mut envelope = Map::with_capacity(4);
+    envelope.insert("operation".to_owned(), Value::String(operation.to_owned()));
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("suffix".to_owned(), Value::String(suffix.to_owned()));
+    envelope.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    let digest = sorted_json_sha256_hex(&Value::Object(envelope));
+    let candidate = format!("{kind}:{task_id}:{suffix}:{}", &digest[..16]);
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    let fallback = format!("{kind}:{owner_user_id}:{digest}");
+    if fallback.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !fallback.bytes().any(|b| b.is_ascii_control())
+    {
+        fallback
+    } else {
+        let scope_digest =
+            sorted_json_sha256_hex(&json!([kind, operation, owner_user_id, task_id, suffix]));
+        format!("scheduler:{owner_user_id}:{scope_digest}:{digest}")
+    }
+}
 
 enum SchedulerRoute {
     ListTasks,
@@ -706,7 +740,13 @@ async fn handle_control_task(
         .command(
             "scheduler.task.update",
             updates,
-            Some(format!("scheduler.update:{task_id}:{suffix}")),
+            Some(scheduler_command_id(
+                "scheduler.task.update",
+                "scheduler.update",
+                owner_id,
+                task_id,
+                &suffix,
+            )),
         )
         .await
     {
@@ -744,7 +784,13 @@ async fn handle_delete_task(
         .command(
             "scheduler.task.delete",
             del_payload,
-            Some(format!("scheduler.delete:{task_id}:{suffix}")),
+            Some(scheduler_command_id(
+                "scheduler.task.delete",
+                "scheduler.delete",
+                owner_id,
+                task_id,
+                &suffix,
+            )),
         )
         .await
     {
@@ -1011,7 +1057,13 @@ async fn trigger_command_task(
         .unwrap_or(60)
         .clamp(5, 300);
     let now_iso = local_iso_now();
-    let suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let suffix = match random_hex(16) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
     let exec_task_id = format!("sched-cmd-manual:{task_id}:{suffix}");
 
     let (ok, output) = crate::project_dispatch_service::run_bounded_scheduler_shell(
@@ -1031,7 +1083,13 @@ async fn trigger_command_task(
         .command(
             "scheduler.task.record_result",
             record_payload,
-            Some(format!("scheduler.manual.result:{task_id}:{suffix}")),
+            Some(scheduler_command_id(
+                "scheduler.task.record_result",
+                "scheduler.manual.result",
+                owner_id,
+                task_id,
+                &suffix,
+            )),
         )
         .await;
 
@@ -1059,7 +1117,13 @@ async fn trigger_command_task(
         .command(
             "scheduler.task.update",
             update_payload,
-            Some(format!("scheduler.manual.meta:{task_id}:{suffix}")),
+            Some(scheduler_command_id(
+                "scheduler.task.update",
+                "scheduler.manual.meta",
+                owner_id,
+                task_id,
+                &suffix,
+            )),
         )
         .await;
 
@@ -2163,5 +2227,223 @@ mod tests {
             .expect("short recurring retry");
         let after = now_u64();
         assert!(due >= before.saturating_add(250) && due <= after.saturating_add(250));
+    }
+
+    #[tokio::test]
+    async fn scheduler_command_ids_are_bounded_canonical_and_control_free() {
+        #[derive(Default)]
+        struct RecordingCmdStore {
+            commands: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        }
+
+        impl crate::routes::ApiStoragePort for RecordingCmdStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push((operation.to_owned(), command_id.map(str::to_owned)));
+                Ok(json!({"changed": true, "deleted": true}))
+            }
+        }
+
+        let store = Arc::new(RecordingCmdStore::default());
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = AuthContext {
+            key_id: "k-sched".into(),
+            name: "sched-admin".into(),
+            scopes: ["admin"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+        .validate()
+        .unwrap();
+
+        let long_id = "t".repeat(250);
+        let ctrl_id = "bad\r\nid";
+        for task_id in ["daily-job", long_id.as_str(), ctrl_id] {
+            let _ = handle_control_task(
+                &routes,
+                &Method::POST,
+                "/api/v4/scheduler/tasks/x/pause",
+                task_id,
+                false,
+                Some(&principal),
+                "req-ctrl",
+            )
+            .await;
+            let _ = handle_delete_task(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/scheduler/tasks/x",
+                task_id,
+                Some(&principal),
+                "req-del",
+            )
+            .await;
+        }
+        let mut task = Map::new();
+        task.insert("task_type".into(), json!("command"));
+        task.insert("command".into(), json!("true"));
+        let _ = trigger_command_task(
+            &routes,
+            &task,
+            7,
+            &long_id,
+            &Method::POST,
+            "/api/v4/scheduler/tasks/x/trigger",
+            "req-trig",
+        )
+        .await;
+        let _ = trigger_command_task(
+            &routes,
+            &task,
+            7,
+            "daily-job",
+            &Method::POST,
+            "/api/v4/scheduler/tasks/x/trigger",
+            "req-trig-ok",
+        )
+        .await;
+
+        let recorded = store.commands.lock().unwrap();
+        assert_eq!(recorded.len(), 10);
+        for (op, maybe_id) in recorded.iter() {
+            let cmd_id = maybe_id.as_deref().expect("command_id present");
+            assert!(
+                cmd_id.len() <= 200,
+                "{op} command_id exceeded 200 bytes: len={} ({cmd_id:?})",
+                cmd_id.len()
+            );
+            assert!(
+                !cmd_id.bytes().any(|b| b.is_ascii_control()),
+                "{op} command_id contains ASCII control byte: {cmd_id:?}"
+            );
+        }
+        // Normal `daily-job` update and manual trigger command_ids append `:{16-hex}`
+        // and use 16-byte (32-hex) random suffixes.
+        let update_id = recorded[0].1.as_deref().unwrap();
+        let update_parts: Vec<&str> = update_id.split(':').collect();
+        assert_eq!(update_parts.len(), 4, "unexpected update id: {update_id}");
+        assert_eq!(update_parts[0], "scheduler.update");
+        assert_eq!(update_parts[1], "daily-job");
+        assert_eq!(update_parts[2].len(), 32);
+        assert_eq!(update_parts[3].len(), 16);
+
+        let manual_result_id = recorded[8].1.as_deref().unwrap();
+        let manual_parts: Vec<&str> = manual_result_id.split(':').collect();
+        assert_eq!(
+            manual_parts.len(),
+            4,
+            "unexpected manual id: {manual_result_id}"
+        );
+        assert_eq!(manual_parts[0], "scheduler.manual.result");
+        assert_eq!(manual_parts[1], "daily-job");
+        assert_eq!(
+            manual_parts[2].len(),
+            32,
+            "manual trigger suffix must be random_hex(16)"
+        );
+        assert_eq!(manual_parts[3].len(), 16);
+    }
+
+    #[test]
+    fn scheduler_command_id_matches_canonical_sha256_and_enforces_boundaries() {
+        let op = "scheduler.task.update";
+        let kind = "scheduler.update";
+        let owner = 42_i64;
+        let task_id = "task-alpha";
+        let suffix = "0123456789abcdef0123456789abcdef";
+
+        let mut canonical = json!({
+            "task_id": task_id,
+            "suffix": suffix,
+            "owner_user_id": owner,
+            "operation": op,
+        });
+        canonical.sort_all_objects();
+        let expected_digest =
+            crate::routes::sha256_hex(serde_json::to_string(&canonical).unwrap().as_bytes());
+        let expected = format!("{kind}:{task_id}:{suffix}:{}", &expected_digest[..16]);
+
+        let actual = scheduler_command_id(op, kind, owner, task_id, suffix);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            scheduler_command_id(op, kind, owner, task_id, suffix)
+        );
+
+        // Exact 200 UTF-8 byte boundary retains candidate; 201 bytes switches to `<kind>:<owner>:<64-hex>`.
+        let overhead = kind.len() + 1 + 1 + suffix.len() + 1 + 16;
+        let exact_id = "a".repeat(MAX_RECEIPT_COMMAND_ID_BYTES - overhead);
+        let at_200 = scheduler_command_id(op, kind, owner, &exact_id, suffix);
+        assert_eq!(at_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_200.starts_with(&format!("{kind}:{exact_id}:{suffix}:")));
+
+        let over_id = "a".repeat(MAX_RECEIPT_COMMAND_ID_BYTES - overhead + 1);
+        let at_201 = scheduler_command_id(op, kind, owner, &over_id, suffix);
+        assert!(at_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        let fb_parts: Vec<&str> = at_201.split(':').collect();
+        assert_eq!(fb_parts.len(), 3);
+        assert_eq!(fb_parts[0], kind);
+        assert_eq!(fb_parts[1], "42");
+        assert_eq!(fb_parts[2].len(), 64);
+
+        // Multi-byte UTF-8 uses UTF-8 byte length, not char count.
+        let utf8_id = "中".repeat(60); // 180 bytes -> exceeds 200 with overhead.
+        let utf8_cmd = scheduler_command_id(op, kind, owner, &utf8_id, suffix);
+        assert!(utf8_cmd.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(utf8_cmd.starts_with(&format!("{kind}:{owner}:")));
+
+        // ASCII control bytes (including CR, LF, NUL, DEL) trigger fallback.
+        for bad in ["bad\rid", "bad\nid", "bad\0id", "bad\x7fid", "bad\tid"] {
+            let cmd = scheduler_command_id(op, kind, owner, bad, suffix);
+            assert!(cmd.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
+            assert!(cmd.starts_with(&format!("{kind}:{owner}:")));
+            assert_eq!(cmd.rsplit(':').next().unwrap().len(), 64);
+        }
+
+        // Different owners/ops/suffixes/task_ids produce distinct digests.
+        assert_ne!(
+            scheduler_command_id(op, kind, 1, &over_id, suffix),
+            scheduler_command_id(op, kind, 2, &over_id, suffix)
+        );
+        assert_ne!(
+            scheduler_command_id("scheduler.task.update", kind, owner, &over_id, suffix),
+            scheduler_command_id("scheduler.task.delete", kind, owner, &over_id, suffix)
+        );
+        assert_ne!(
+            scheduler_command_id(op, kind, owner, &over_id, suffix),
+            scheduler_command_id(
+                op,
+                kind,
+                owner,
+                &over_id,
+                "fedcba9876543210fedcba9876543210"
+            )
+        );
+
+        // Even an oversized or control-bearing `kind` stays strictly bounded and control-free.
+        let huge_kind = "k".repeat(220);
+        let extreme = scheduler_command_id(op, &huge_kind, i64::MIN, task_id, suffix);
+        assert!(extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!extreme.bytes().any(|b| b.is_ascii_control()));
     }
 }

@@ -20,7 +20,9 @@ use tofu_conversation_sync::workspace::resolve_workspace_config;
 
 use super::turn_references::owned_references;
 use super::*;
-use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code, RouteStorageError};
+use crate::routes::{
+    read_json_file_bounded, sha256_hex, v4_json_response, v4_problem_with_code, RouteStorageError,
+};
 use tofu_oauth::antigravity;
 
 /// A validated external-runtime Turn selection admitted by turn submit.
@@ -107,13 +109,15 @@ fn defaults_file_stamp(path: &Path) -> DefaultsFileStamp {
     #[cfg(unix)]
     let meta = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path)
+        std::fs::symlink_metadata(path)
             .ok()
+            .filter(|m| m.file_type().is_file())
             .map(|m| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
     };
     #[cfg(not(unix))]
-    let meta = std::fs::metadata(path)
+    let meta = std::fs::symlink_metadata(path)
         .ok()
+        .filter(|m| m.file_type().is_file())
         .map(|m| (m.len(), m.modified().ok()));
     DefaultsFileStamp {
         path: path.to_path_buf(),
@@ -139,7 +143,7 @@ fn cached_model_defaults(
         }
     }
     let loaded = Arc::new(
-        std::fs::read_to_string(&stamp.path)
+        read_json_file_bounded(&stamp.path)
             .ok()
             .and_then(|text| {
                 tofu_model_routing::model_defaults::ModelDefaultsTable::parse(&text).ok()
@@ -3972,5 +3976,68 @@ mod tests {
         assert!(auth_cache
             .entries
             .contains_key(&(format!("tenant-{TURN_SUBMIT_CACHE_CAP}"), 1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_model_defaults_rejects_symlink_and_oversized_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-defaults.json");
+        let valid_json = serde_json::json!({
+            "contract_version": "tofu.model-inference-defaults/v1",
+            "groups": [{
+                "creator_id": "test-creator",
+                "model_ids": ["test-model"],
+                "inference_profile": {
+                    "source": "official",
+                    "sampling": {"omit": ["temperature"]}
+                }
+            }]
+        })
+        .to_string();
+        std::fs::write(&real, &valid_json).unwrap();
+        let real_stamp = defaults_file_stamp(&real);
+        assert!(real_stamp.meta.is_some());
+        assert_eq!(cached_model_defaults(&real_stamp).exact.len(), 1);
+
+        let link = tmp.path().join("link-defaults.json");
+        symlink(&real, &link).unwrap();
+        let link_stamp = defaults_file_stamp(&link);
+        assert!(
+            link_stamp.meta.is_none(),
+            "defaults_file_stamp must not follow symlinks"
+        );
+        assert!(
+            cached_model_defaults(&link_stamp).exact.is_empty(),
+            "cached_model_defaults must reject symlinked defaults file"
+        );
+        assert!(
+            read_json_file_bounded(&link).is_err(),
+            "bounded reader must reject symlink"
+        );
+        // Even with a stale regular-file stamp (TOCTOU swap), open must fail closed via O_NOFOLLOW.
+        let toctou_stamp = DefaultsFileStamp {
+            path: link,
+            meta: real_stamp.meta,
+        };
+        assert!(
+            cached_model_defaults(&toctou_stamp).exact.is_empty(),
+            "cached_model_defaults must reject symlink on TOCTOU cache miss"
+        );
+
+        let oversized = tmp.path().join("oversized-defaults.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(crate::MAX_NATIVE_JSON_BODY_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        assert!(
+            read_json_file_bounded(&oversized)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::InvalidData),
+            "bounded reader must reject file exceeding MAX_NATIVE_JSON_BODY_BYTES"
+        );
+        let oversized_stamp = defaults_file_stamp(&oversized);
+        assert!(cached_model_defaults(&oversized_stamp).exact.is_empty());
     }
 }

@@ -808,7 +808,7 @@ pub(in crate::routes) async fn handle_task_stream(
 
         impl TaskNotifierGuard {
             fn new(task_id: String, owner: i64, conv_id: String) -> Self {
-                let notifier = task_notifier(&task_id);
+                let notifier = task_notifier(owner, &task_id);
                 crate::routes::register_scoped_task_notifier(owner, &conv_id, &notifier);
                 Self {
                     task_id,
@@ -826,7 +826,7 @@ pub(in crate::routes) async fn handle_task_stream(
         impl Drop for TaskNotifierGuard {
             fn drop(&mut self) {
                 self.notifier.take();
-                prune_dead_task_notifier(&self.task_id);
+                prune_dead_task_notifier(self.owner, &self.task_id);
                 crate::routes::prune_scoped_task_notifier(self.owner, &self.conv_id);
             }
         }

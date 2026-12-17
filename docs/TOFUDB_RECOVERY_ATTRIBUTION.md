@@ -104,6 +104,23 @@ The `startup_integrity` integration suite with `recovery-profile` checks
 catalog selection. WAL framing tests cover checksum-valid malformed headers,
 bad trailers and preservation of acknowledged bytes.
 
+## WAL frame validation
+
+Recovery used to split every frame into header, payload and trailer before
+feeding the checksum and hash incrementally. The on-disk bytes already place
+both inputs consecutively. Recovery now checks CRC32C over the header and
+payload and BLAKE3 over those same bytes plus the stored CRC, borrowing the
+read-ahead window when the entire frame after the prefix is present. A split
+frame is read completely into one bounded allocation before classifying any
+metadata error. Its payload moves to the front of that allocation, retaining
+only the fixed framing overhead as spare capacity. The WAL format and write
+path are unchanged.
+
+Always allocating the framing overhead would penalize small records.
+Validating a partial header early could misclassify a later read error as
+a torn suffix. Tests split the prefix, header, payload, CRC, hash and final
+length across the read-ahead boundary and recover the following empty record.
+
 ## Replay buffer ownership
 
 Problem: recovery retained every scanned WAL frame while cloning each admitted

@@ -138,6 +138,39 @@ A chunk containing only obsolete positions still publishes coverage atomically;
 it does not confuse zero physical keys with no progress. The existing version-2
 root/WAL format remains sufficient and older readers replay the same suffix.
 
+### Embedded append batches
+
+For ordered, disjoint inserts an overlay delta and its later materialized
+pages can keep two copies of every value in retained history. Simply
+inserting into the current rightmost leaf also carries its existing values
+again whenever a batch ends on a partially filled page.
+
+`EntityDatabase::commit` can publish fresh leaves directly for a put-only
+batch at the current snapshot. The ordinary delta must fit its envelope
+and its encoded size after compression must exceed the entity page target.
+The batch must also split a leaf under the actual codec, including its
+expanded-size check. The writer checks that the first encoded key sorts
+strictly after the last key of the tree, including any tombstone. On an
+empty tree the first batch can start with an empty user key. The writer
+keeps the previous leaves immutable and repacks only the rightmost path
+of internal pages. Before staging new leaves it verifies the level and
+lower bound of every rightmost child against its parent, using the same
+witness check as the reachability walk. Left sibling separators are
+copied only after the batch proves it splits a leaf.
+
+This path requires an empty overlay, no live drain driver and no directory
+root, staged references or structural changes. Smaller encoded deltas,
+overlapping updates, deletes and stale transactions keep their existing
+validation and publication paths. The authority transaction builder is
+unchanged. Each append publishes one complete root through the existing
+atomic WAL and query publication path, with the same acknowledgement
+barrier, version stamps and block references as other tree commits.
+
+[Append tests](../packages/tofu-db/src/entity_append_tests.rs) count each
+carried key and value across internal splits and exercise empty keys,
+partial deletes, stale range witnesses, pinned readers, acknowledgement,
+WAL faults and recovery after a checkpoint.
+
 ### Exclusive full drain
 
 Embedded writers can call `EntityDatabase::checkpoint()` to perform this

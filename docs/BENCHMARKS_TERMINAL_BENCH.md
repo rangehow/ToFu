@@ -657,3 +657,36 @@ There is no sweep. Five replacement attempts had HTTP 502 errors. A third restar
 In the supplemental sample only 2 of 21 DeepSeek candidate edit replies contain a subsequent command, compared with 0 of 24 for the baseline. Muse uses this order in 0 of 20 candidate and 0 of 50 baseline edit replies. Excluding any group with a timeout or missing receipt, median elapsed time outside the union of gateway intervals is 6.4 versus 2.3 seconds on DeepSeek and 7.9 versus 1.9 on Muse for ToFu versus pi. It includes startup, tool execution, checkpointing, scheduling and teardown.
 
 The original JS assertions remain binding. Of 81 observed failing Jest cases for the candidate, 57 report an expected and received error message with the expected text absent verbatim from the instructions and starter. This diagnostic counts cases, which can share one root cause. It awards no partial credit. Avoid optimizing for private assertions.
+
+## 13. Same-base implementation and HumanEvalFix cohorts on OpenCode Go (2026-12-17)
+
+The implementation cohort samples positions 12–15 per JS source and 5–8 from the Rust ranking in Section 12. The independent repair cohort uses [HumanEvalPack](https://github.com/bigcode-project/octopack/tree/e17a8f6470264286bc6a52eb8263582083bf3bf6/evaluation/create/humaneval-x/data). Exclude the 15 previously tested HumanEval numbers. Select four JS functions and then four Rust functions with different numbers by ascending SHA-256 of upstream task ID. Append the upstream assertions in isolation. JS console.assert throws on failure. Rust removes the same three unused external imports for all entrants and controls. Both starter-negative and positive controls must pass before scoring.
+
+The baseline is 2a3f4e77726f. The measured candidate includes cold checkpoint synchronization, invalid-history handling and revised direct-read guidance. It predates the later buffer-edit optimization. The other versions are pi 1.10.0 and [OpenCode 2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0). Use the same model settings as Section 12. Rotate all four positions and directed predecessor pairs within each model and four-task family. Each version runs once per task per model, with no replacement attempts. The shared relay produces buffered responses. Native tools, prompts, persistence defaults and cold starts remain part of each harness.
+
+All four repair arms completed 13 of 16 over the two models. The main cohort recorded 24 of 32 for the candidate, 27 for the base, 25 for pi and 20 for OpenCode. Full counts retain transport failures, timeouts and nonzero exits. A solve requires a valid run and passing code. The last four columns use only groups where all four versions returned complete Go metering. Per-solve allowance includes failures. Lower total or median time can reflect early exits.
+
+| Cohort | Model | Harness | All solves | All seconds | Fully metered solves | Allowance / solve | Total seconds | Median seconds |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Implementation | DeepSeek | Base | 12/16 | 556.0 | 9/12 | 0.004981 | 393.0 | 25.8 |
+| Implementation | DeepSeek | Candidate | 11/16 | 628.6 | 10/12 | 0.005324 | 439.9 | 23.8 |
+| Implementation | DeepSeek | pi | 12/16 | 391.0 | 9/12 | 0.004756 | 241.8 | 14.0 |
+| Implementation | DeepSeek | OpenCode | 10/16 | 639.7 | 9/12 | 0.008438 | 481.8 | 29.0 |
+| Implementation | Muse | Base | 15/16 | 691.6 | 13/14 | 0.003130 | 560.7 | 28.9 |
+| Implementation | Muse | Candidate | 13/16 | 708.5 | 13/14 | 0.003820 | 655.1 | 26.2 |
+| Implementation | Muse | pi | 13/16 | 754.7 | 12/14 | 0.004190 | 677.8 | 20.1 |
+| Implementation | Muse | OpenCode | 10/16 | 884.4 | 10/14 | 0.003979 | 699.6 | 38.6 |
+| Repair | DeepSeek | Base | 6/8 | 276.4 | 4/4 | 0.003732 | 137.0 | 32.1 |
+| Repair | DeepSeek | Candidate | 6/8 | 251.1 | 4/4 | 0.002170 | 96.9 | 21.6 |
+| Repair | DeepSeek | pi | 6/8 | 133.2 | 4/4 | 0.001868 | 63.6 | 16.1 |
+| Repair | DeepSeek | OpenCode | 6/8 | 197.3 | 4/4 | 0.003353 | 101.9 | 25.3 |
+| Repair | Muse | Base | 7/8 | 234.4 | 7/8 | 0.001955 | 234.4 | 30.4 |
+| Repair | Muse | Candidate | 7/8 | 212.6 | 7/8 | 0.001823 | 212.6 | 25.5 |
+| Repair | Muse | pi | 7/8 | 215.9 | 7/8 | 0.002068 | 215.9 | 24.8 |
+| Repair | Muse | OpenCode | 7/8 | 337.7 | 7/8 | 0.001850 | 337.7 | 42.1 |
+
+There are 1100 observed receipts for 1119 requests across 192 attempts. HTTP 429 responses and a shared gateway restart left gaps. DeepSeek queues were staggered during independent grading. This timed out 1 initial judge waits after the measured process closed. Regrading every unchanged submission under the same tests changed 1 completion verdict (candidate JavaScript 114, from judge timeout to pass). The archive preserves both evaluations. No model answers were regenerated. Missing usage precludes a complete victory claim under the predeclared rule of more solves and lower allowance per solve, total time and median time against both peers on both models.
+
+The fixed tool replay sends one read, one edit and one verification command in separate local responses. Four rotated rounds give median cold times of 4.986 s for the candidate, 6.931 s for the base, 1.289 s for pi and 7.634 s for OpenCode. In a separate 12-pair CLI replay, the medians are 5.472 s versus 6.203 s. Both save the same two Git trees. One independent trace per binary observed ten fsync calls each, with peak overlap rising from one to three. These local probes do not establish a provider speedup.
+
+The report and audit bundle live under the local output directory named harness-advance-20261217. They include the frozen patch, pinned input hashes, ordering, unchanged submissions, structured receipts, regrading checks, per-task costs and the tests for the separate buffer microbenchmark.

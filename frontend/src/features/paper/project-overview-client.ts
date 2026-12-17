@@ -181,6 +181,7 @@ interface SharedFlight<T> {
 
 const overviewCache = new Map<string, PaperProjectOverview>();
 const overviewInflight = new Map<string, SharedFlight<PaperOverviewFetchResult>>();
+const sourceTextInflight = new Map<string, SharedFlight<string | null>>();
 const thumbnailCache = new Map<string, string>();
 const thumbnailInflight = new Map<string, SharedFlight<string | null>>();
 let cachedProjectList: PaperProjectSummary[] | null = null;
@@ -251,12 +252,16 @@ export function clearPaperProjectOverviewCaches(): void {
   for (const flight of overviewInflight.values()) {
     try { flight.controller.abort(); } catch { /* ignore */ }
   }
+  for (const flight of sourceTextInflight.values()) {
+    try { flight.controller.abort(); } catch { /* ignore */ }
+  }
   for (const flight of thumbnailInflight.values()) {
     try { flight.controller.abort(); } catch { /* ignore */ }
   }
   try { inflightProjectList?.controller.abort(); } catch { /* ignore */ }
   overviewCache.clear();
   overviewInflight.clear();
+  sourceTextInflight.clear();
   thumbnailCache.clear();
   thumbnailInflight.clear();
   cachedProjectList = null;
@@ -395,27 +400,55 @@ export async function fetchProjectPaperSourceText(
   signal?: AbortSignal,
 ): Promise<string | null> {
   const key = normalizeKey(projectPathOrId);
-  if (!key || !relFile.trim()) return null;
+  const trimmedFile = relFile.trim();
+  if (!key || !trimmedFile || signal?.aborted) return null;
+  const flightKey = JSON.stringify([key, trimmedFile]);
+  const existing = sourceTextInflight.get(flightKey);
+  if (existing && !existing.controller.signal.aborted) {
+    return awaitSharedFlight(existing, signal, null, () => {
+      if (sourceTextInflight.get(flightKey) === existing) sourceTextInflight.delete(flightKey);
+    });
+  }
+
   const isHexId = /^[0-9a-f]{16}$/i.test(key);
   const query: Record<string, string> = isHexId
-    ? { project: key, file: relFile.trim() }
-    : { project: encodeProjectIdSegment(key), path: key, file: relFile.trim() };
-  try {
-    const resp = await transportRequest<Response | null>(
-      '/api/v4/paper/project-asset',
-      {
-        method: 'GET',
-        query,
-        parse: 'response',
-        signal,
-        onError: 'null',
-      },
-    );
-    if (!resp || !resp.ok) return null;
-    return await resp.text();
-  } catch {
-    return null;
-  }
+    ? { project: key, file: trimmedFile }
+    : { project: encodeProjectIdSegment(key), path: key, file: trimmedFile };
+  const controller = new AbortController();
+  const flight: SharedFlight<string | null> = {
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: Promise.resolve(null),
+  };
+
+  flight.promise = (async (): Promise<string | null> => {
+    try {
+      const resp = await transportRequest<Response | null>(
+        '/api/v4/paper/project-asset',
+        {
+          method: 'GET',
+          query,
+          parse: 'response',
+          signal: controller.signal,
+          onError: 'null',
+        },
+      );
+      if (controller.signal.aborted || !resp || !resp.ok) return null;
+      const text = await resp.text();
+      return controller.signal.aborted ? null : text;
+    } catch {
+      return null;
+    } finally {
+      flight.settled = true;
+      if (sourceTextInflight.get(flightKey) === flight) sourceTextInflight.delete(flightKey);
+    }
+  })();
+
+  sourceTextInflight.set(flightKey, flight);
+  return awaitSharedFlight(flight, signal, null, () => {
+    if (sourceTextInflight.get(flightKey) === flight) sourceTextInflight.delete(flightKey);
+  });
 }
 
 export function resolvePaperAssetUrl(url: string | null | undefined): string {

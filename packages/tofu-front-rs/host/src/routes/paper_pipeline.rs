@@ -234,7 +234,7 @@ pub(super) async fn load_paper_task_record(
         return None;
     }
     let rec: PaperTaskRecord = serde_json::from_value(value).ok()?;
-    rec.is_owned_by(owner_id, tenant).then_some(rec)
+    (rec.task_id == task_id && rec.is_owned_by(owner_id, tenant)).then_some(rec)
 }
 
 pub(super) async fn list_owner_paper_tasks(
@@ -362,6 +362,18 @@ impl CancellablePaperKind {
             Self::Podcast => task.kind == "podcast" && task.podcast_scope.is_some(),
         }
     }
+
+    fn stop_result(self, task: &PaperTaskRecord) -> Option<PaperTaskStop> {
+        if !self.matches(task) {
+            Some(PaperTaskStop::NotFound)
+        } else if task.status == "aborted" && task.aborted {
+            Some(PaperTaskStop::Confirmed)
+        } else if !task.is_live() || (self == Self::Podcast && task.stage == "publishing") {
+            Some(PaperTaskStop::Terminal)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) async fn stop_paper_task(
@@ -374,36 +386,25 @@ pub(crate) async fn stop_paper_task(
     let Some(task) = load_paper_task_record(routes, owner_id, tenant, task_id).await else {
         return PaperTaskStop::NotFound;
     };
-    if !kind.matches(&task) {
-        return PaperTaskStop::NotFound;
-    }
-    if task.status == "aborted" {
-        return PaperTaskStop::Confirmed;
-    }
-    if !task.is_live() || (kind == CancellablePaperKind::Podcast && task.stage == "publishing") {
-        return PaperTaskStop::Terminal;
+    if let Some(result) = kind.stop_result(&task) {
+        return result;
     }
     let signal = active_paper_signals()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&(owner_id, task_id.to_owned()))
         .cloned();
-    let Some(signal) = signal else {
-        return PaperTaskStop::Unavailable;
-    };
-    signal.requested.send_replace(true);
-    let mut exited = signal.exited;
-    if exited.wait_for(|exited| *exited).await.is_err() {
-        return PaperTaskStop::Unavailable;
+    if let Some(mut signal) = signal {
+        signal.requested.send_replace(true);
+        let _ = signal.exited.wait_for(|exited| *exited).await;
     }
-    if load_paper_task_record(routes, owner_id, tenant, task_id)
+    // Another stop can win between the first read and signal lookup.
+    // Completion also unregisters its signal after committing the result.
+    // In either case only a fresh, scoped row can tell us which one won.
+    load_paper_task_record(routes, owner_id, tenant, task_id)
         .await
-        .is_some_and(|task| task.aborted && task.status == "aborted")
-    {
-        PaperTaskStop::Confirmed
-    } else {
-        PaperTaskStop::Unavailable
-    }
+        .and_then(|task| kind.stop_result(&task))
+        .unwrap_or(PaperTaskStop::Unavailable)
 }
 
 pub(super) async fn finish_paper_task(
@@ -2571,6 +2572,74 @@ mod tests {
 
     struct StubPaperStore {
         bound_tenant: Option<u64>,
+    }
+
+    #[tokio::test]
+    async fn stop_follows_the_durable_winner_when_the_signal_disappears_during_lookup() {
+        struct FinishingStore {
+            first: std::sync::atomic::AtomicBool,
+            last: Value,
+        }
+        impl crate::routes::ApiStoragePort for FinishingStore {
+            fn query(
+                &self,
+                op: &str,
+                _: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                assert_eq!(op, "record.get");
+                let mut task = json!({
+                    "task_id":"finishing", "kind":"report", "owner_user_id":7, "tenant":"scope",
+                    "paper_hash":"paper", "progress":0.0, "result":null, "created_at":1.0,
+                    "updated_at":1.0, "aborted":false, "stage":"running", "status":"running"
+                });
+                // First read captured a live row before the worker committed
+                // its terminal state and unregistered its signal.
+                if !self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    for (key, value) in self.last.as_object().unwrap() {
+                        task[key] = value.clone();
+                    }
+                }
+                Ok(json!({"value":task}))
+            }
+
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                panic!("a stop request must never overwrite the worker's terminal row");
+            }
+        }
+        async fn stop(last: Value) -> PaperTaskStop {
+            let routes = NativeRoutes::with_store(Arc::new(FinishingStore {
+                first: true.into(),
+                last,
+            }));
+            stop_paper_task(
+                &routes,
+                7,
+                "scope",
+                "finishing",
+                CancellablePaperKind::Report,
+            )
+            .await
+        }
+        let aborted = json!({"status":"aborted","aborted":true});
+        assert!(matches!(
+            stop(aborted.clone()).await,
+            PaperTaskStop::Confirmed
+        ));
+        assert!(matches!(
+            stop(json!({"status":"done"})).await,
+            PaperTaskStop::Terminal
+        ));
+        assert!(matches!(stop(json!({})).await, PaperTaskStop::Unavailable));
+        for field in ["tenant", "task_id", "kind"] {
+            let mut wrong = aborted.clone();
+            wrong[field] = json!("other");
+            assert!(!matches!(stop(wrong).await, PaperTaskStop::Confirmed));
+        }
     }
 
     impl crate::routes::ApiStoragePort for StubPaperStore {

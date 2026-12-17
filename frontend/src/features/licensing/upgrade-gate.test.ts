@@ -103,6 +103,24 @@ describe('studio commercial export gate', () => {
     expect(document.querySelector('.studio-gate-sheet')).toBeNull();
   });
 
+  it('keeps a denied export open after activation and leaves preview to the user', async () => {
+    const onProceed = vi.fn();
+    const pending = runStudioExportGate({
+      kind: 'pdf_translation', title: 'Test',
+      ports: { exportGate: vi.fn().mockResolvedValue(makeEval(false)), activate: vi.fn() },
+      onProceed,
+    });
+    await vi.waitFor(() => expect(document.querySelector('.studio-gate-sheet')).not.toBeNull());
+    document.querySelector<HTMLButtonElement>('[data-studio-gate-action="toggle-vault"]')!.click();
+    document.querySelector<HTMLTextAreaElement>('.studio-gate-vault-input')!.value = 'test';
+    document.querySelector<HTMLButtonElement>('[data-studio-gate-action="activate"]')!.click();
+    await vi.waitFor(() => expect(document.querySelector('.studio-gate-vault-msg')?.textContent).toContain('Upgrade'));
+    expect(onProceed).not.toHaveBeenCalled();
+    document.querySelector<HTMLButtonElement>('[data-studio-gate-action="preview"]')!.click();
+    await pending;
+    expect(onProceed).toHaveBeenCalledOnce();
+  });
+
   it('allows Community users to continue with free preview without blocking work', async () => {
     const onProceed = vi.fn();
     const ports: StudioExportGatePorts = {

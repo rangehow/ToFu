@@ -5,6 +5,7 @@ import {
   classifyDisabledRule,
   createConversationToolsController,
   isToolDisabledByRules,
+  type ToolProfile,
 } from './controller';
 import type { Translator } from '../../i18n';
 import type { ToolInventorySnapshot } from '../settings/tools-inventory';
@@ -136,5 +137,64 @@ describe('conversation-tools controller', () => {
 
     ctrl.destroy();
     expect(document.getElementById('convToolsPopover')).toBeNull();
+  });
+
+  it('toggles toolProfile between full and coding and reflects external changes without exposing minimal', async () => {
+    let profile: ToolProfile = 'full';
+    const profileListeners = new Set<(next: ToolProfile) => void>();
+    const setToolProfile = vi.fn((next: 'full' | 'coding') => {
+      profile = next;
+      for (const cb of [...profileListeners]) cb(profile);
+      return true;
+    });
+    const ctrl = createConversationToolsController({
+      document,
+      translate: ((key: string) => String(key)) as Translator,
+      fetchInventory: vi.fn(async () => SAMPLE_INVENTORY),
+      getDisabledTools: () => [],
+      setToolDisabled: () => true,
+      restoreAll: () => true,
+      getObservedTools: () => [],
+      getToolProfile: () => profile,
+      setToolProfile,
+      onToolProfileChanged: (cb) => {
+        profileListeners.add(cb);
+        return () => { profileListeners.delete(cb); };
+      },
+    });
+
+    await ctrl.open();
+    const panel = document.getElementById('convToolsPopover')!;
+    const buttons = Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-ct-profile]'));
+    expect(buttons.map((b) => b.dataset.ctProfile)).toEqual(['full', 'coding']);
+
+    const fullBtn = panel.querySelector<HTMLButtonElement>('[data-ct-profile="full"]')!;
+    const codingBtn = panel.querySelector<HTMLButtonElement>('[data-ct-profile="coding"]')!;
+    const note = panel.querySelector<HTMLElement>('[data-ct-profile-note]')!;
+    expect(fullBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(codingBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(note.hidden).toBe(true);
+
+    codingBtn.click();
+    expect(setToolProfile).toHaveBeenCalledWith('coding');
+    expect(fullBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(codingBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(codingBtn.classList.contains('is-active')).toBe(true);
+    expect(note.hidden).toBe(false);
+
+    // External CLI/API minimal profile stays unselected instead of adding a third button.
+    profile = 'minimal';
+    for (const cb of [...profileListeners]) cb(profile);
+    expect(fullBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(codingBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(note.hidden).toBe(false);
+
+    fullBtn.click();
+    expect(setToolProfile).toHaveBeenLastCalledWith('full');
+    expect(fullBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(note.hidden).toBe(true);
+
+    ctrl.destroy();
+    expect(profileListeners.size).toBe(0);
   });
 });

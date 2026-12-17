@@ -42,6 +42,10 @@ __pycache__/
 
 /// Canonical Git empty tree OID used as baseline when diffing the first checkpoint.
 pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// Sidecar metadata file recording the canonical workspace path owned by a
+/// shadow-checkpoint directory (`<data>/shadow-checkpoints/<sha256[..16]>/workspace.json`).
+/// Stored beside `checkpoints.json` so existing array-schema readers remain untouched.
+pub const WORKSPACE_META_FILE: &str = "workspace.json";
 
 /// Per-file diff summary attached to a [`CheckpointRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,7 +210,28 @@ fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, 
         }
     }
     sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
+    record_workspace_metadata(canonical_ws, store_dir)?;
     Ok(git_dir)
+}
+
+fn record_workspace_metadata(canonical_ws: &Path, store_dir: &Path) -> Result<(), String> {
+    let workspace_str = canonical_ws.to_string_lossy();
+    let meta_path = store_dir.join(WORKSPACE_META_FILE);
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            if parsed.get("workspace").and_then(Value::as_str) == Some(workspace_str.as_ref()) {
+                return Ok(());
+            }
+        }
+    }
+    let payload = json!({
+        "workspace": workspace_str,
+        "updated_at_ms": now_unix_ms(),
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|err| format!("failed serializing shadow workspace metadata: {err}"))?;
+    atomic_write_file(&meta_path, &bytes)
+        .map_err(|err| format!("failed writing shadow workspace metadata: {err}"))
 }
 
 fn sync_shadow_excludes(
@@ -2385,6 +2410,17 @@ mod tests {
         // Because the store excludes itself, the second capture sees an identical tree!
         assert_eq!(cp1.tree_oid, cp2.tree_oid);
         assert_eq!(cp1.id, cp2.id);
+
+        // `workspace.json` sidecar records the canonical workspace path for fail-closed GC.
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        let store_dir = shadow_store_dir(&canonical_ws, Some(&ws.join("data")));
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(store_dir.join(WORKSPACE_META_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(
+            meta["workspace"],
+            json!(canonical_ws.to_string_lossy().as_ref())
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

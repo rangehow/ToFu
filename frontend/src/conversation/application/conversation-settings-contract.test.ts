@@ -50,6 +50,7 @@ const storedComposerChoices: Settings = {
   imageGenProviderId: 'image-provider', imageGenCount: 3, imageGenAspect: '16:9',
   imageGenResolution: '2K', humanGuidanceEnabled: true, planMode: true, delegateMode: true,
   disabledTools: ['web_search', 'mcp__github__*'],
+  toolProfile: 'coding',
   projectPath: '/work', projectPaths: ['/work', '/work/lib'], readOnlyPaths: ['/work/lib'],
   autoTranslate: true, folderId: 'folder-a', autoApply: false,
 };

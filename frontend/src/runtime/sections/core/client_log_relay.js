@@ -27,22 +27,49 @@
     catch (e) { return true; }
   }
 
-  function _push(lv, args) {
-    var parts = [];
-    for (var i = 0; i < args.length; i++) {
-      var a = args[i];
-      if (typeof a === 'string') { parts.push(a); continue; }
-      if (a && typeof a === 'object' && typeof a.message === 'string') {
-        parts.push(String(a.stack || ((a.name || 'Error') + ': ' + a.message)));
-        continue;
-      }
-      try {
-        var encoded = JSON.stringify(a);
-        parts.push(encoded === undefined ? String(a) : encoded);
-      }
-      catch (e) { parts.push(String(a)); }
+  function _formatArg(a) {
+    if (typeof a === 'string') return a;
+    if (a && typeof a === 'object' && typeof a.message === 'string') {
+      return String(a.stack || ((a.name || 'Error') + ': ' + a.message));
     }
-    var msg = parts.join(' ');
+    try {
+      var encoded = JSON.stringify(a);
+      return encoded === undefined ? String(a) : encoded;
+    } catch (e) {
+      return String(a);
+    }
+  }
+
+  function _formatArgs(args) {
+    if (!args.length) return '';
+    var parts = [];
+    var start = 0;
+    if (typeof args[0] === 'string' && args.length > 1) {
+      var idx = 1;
+      parts.push(args[0].replace(/%([%sdifoOc])/g, function (match, spec) {
+        if (spec === '%') return '%';
+        if (idx >= args.length) return match;
+        var val = args[idx++];
+        if (spec === 'c') return '';
+        if (spec === 'd' || spec === 'i') {
+          if (typeof val === 'bigint') return String(val);
+          return typeof val === 'symbol' ? 'NaN' : String(parseInt(String(val), 10));
+        }
+        if (spec === 'f') {
+          return typeof val === 'symbol' ? 'NaN' : String(parseFloat(String(val)));
+        }
+        return _formatArg(val);
+      }));
+      start = idx;
+    }
+    for (var i = start; i < args.length; i++) {
+      parts.push(_formatArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function _push(lv, args) {
+    var msg = _formatArgs(args);
     if (!msg) return;
     // Recursion guard: transport.ts logs onError:'null' failures without the URL,
     // so filter both the endpoint path and the server's relay failure message.

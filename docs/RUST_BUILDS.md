@@ -97,6 +97,10 @@ For automated agent live verification and zero-friction local shipping, use
        binary digest. Missing evidence leaves the live digest empty. Hashing
        the build path alone cannot identify a running service.
      - **Active-at-HEAD literal verification** (`scripts/release_build_verify.cjs`):
+       Cargo compiles package-root `examples/` and `benches/` as separate
+       targets. Their strings cannot establish the identity of a shipped
+       binary. The verifier excludes those package-relative paths and still
+       checks runtime modules with the same names under `src/`.
        `deriveRoleLiterals` confirms that every literal derived from ancestor
        commits still appears in active compiled source at the target `revision`
        (never failing on code deleted or moved under `#[cfg(test)]` in later

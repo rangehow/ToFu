@@ -34,6 +34,32 @@ pub const VALID_ORIGIN_INITIATORS: [&str; 9] = [
     "channel",
 ];
 
+/// Declared properties of `ConversationSyncV3_TurnOrigin` (`contracts/conversation_sync_v3.yaml`).
+pub const VALID_ORIGIN_FIELDS: [&str; 10] = [
+    "blockId",
+    "initiator",
+    "sourceConversationId",
+    "peerHuman",
+    "brain",
+    "autopilotRunId",
+    "boardTaskId",
+    "scheduledTaskId",
+    "channel",
+    "forwardedFrom",
+];
+
+/// Declared properties of `ConversationSyncV3_TurnForwardedFrom`
+/// (`contracts/conversation_sync_v3.yaml`).
+pub const ORIGIN_FORWARDED_FIELDS: [&str; 7] = [
+    "conversationId",
+    "turnId",
+    "steerId",
+    "instructionId",
+    "questionId",
+    "question",
+    "excerpt",
+];
+
 /// Declared `ConversationSyncV3_TurnActor` vocabulary (`contracts/api_v1.yaml`).
 pub const VALID_TURN_ACTORS: [&str; 5] =
     ["human", "assistant", "planner", "critic", "virtual_user"];
@@ -174,8 +200,10 @@ pub fn normalize_origin_initiator(raw: &str) -> &'static str {
     "proactive"
 }
 
-/// Ensure a `TurnOrigin` object carries a non-empty `blockId` and a declared `initiator`.
+/// Ensure a `TurnOrigin` object retains only declared `VALID_ORIGIN_FIELDS`
+/// properties and carries a non-empty `blockId` and a declared `initiator`.
 pub fn normalize_origin_object(origin: &mut Map<String, Value>) {
+    origin.retain(|key, _| VALID_ORIGIN_FIELDS.contains(&key.as_str()));
     if origin
         .get("blockId")
         .and_then(Value::as_str)
@@ -450,6 +478,8 @@ pub fn normalize_patch_wire_hygiene(patch: &mut Value) {
                     if let Some(Value::Object(origin)) = op_obj.get_mut("value") {
                         normalize_origin_object(origin);
                     }
+                } else if path.len() >= 2 && !VALID_ORIGIN_FIELDS.contains(&path[1].as_str()) {
+                    return false;
                 } else if path.len() == 2 && path[1] == "initiator" {
                     if let Some(Value::String(raw)) = op_obj.get_mut("value") {
                         *raw = normalize_origin_initiator(raw).to_owned();
@@ -795,5 +825,124 @@ mod tests {
         let ops = patch["operations"].as_array().unwrap();
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0]["path"], json!(["content"]));
+    }
+
+    #[test]
+    fn normalize_origin_and_steer_author_strip_undeclared_keys_and_keep_all_ten_fields() {
+        assert_eq!(VALID_ORIGIN_FIELDS.len(), 10);
+        assert_eq!(ORIGIN_FORWARDED_FIELDS.len(), 7);
+
+        let full_valid = json!({
+            "blockId": "blk-1",
+            "initiator": "peer",
+            "sourceConversationId": "conv-src",
+            "peerHuman": true,
+            "brain": {"epicId": "e1", "answered": false},
+            "autopilotRunId": "ap-1",
+            "boardTaskId": "bt-1",
+            "scheduledTaskId": "st-1",
+            "channel": {"channel": "slack", "thread": "t-1"},
+            "forwardedFrom": {
+                "conversationId": "conv-root",
+                "turnId": "turn-1",
+                "steerId": "cmd-1",
+                "instructionId": "ins-1",
+                "questionId": "q-1",
+                "question": "Ship?",
+                "excerpt": "deadbeef"
+            }
+        });
+
+        let mut origin = full_valid.as_object().unwrap().clone();
+        origin.insert("sourceTurnId".to_owned(), json!("turn-leaked"));
+        origin.insert("unexpectedField".to_owned(), json!(123));
+        normalize_origin_object(&mut origin);
+        assert_eq!(Value::Object(origin), full_valid);
+
+        // `normalize_steer_author` sanitizes nested `origin` (for injection lanes).
+        let mut author = json!({
+            "actor": "human",
+            "text": "hello",
+            "extraAuthorKey": "drop-me",
+            "origin": {
+                "blockId": "blk-2",
+                "initiator": "human",
+                "sourceConversationId": "conv-src",
+                "sourceTurnId": "turn-leaked"
+            }
+        });
+        assert!(normalize_steer_author(&mut author, "fallback"));
+        assert_eq!(
+            author,
+            json!({
+                "actor": "human",
+                "text": "hello",
+                "origin": {
+                    "blockId": "blk-2",
+                    "initiator": "human",
+                    "sourceConversationId": "conv-src"
+                }
+            })
+        );
+
+        // Folding legacy `author.origin` when `projection.origin` is absent must also strip `sourceTurnId`.
+        let mut projection = json!({
+            "content": "folded",
+            "author": {
+                "actor": "virtual_user",
+                "origin": {
+                    "initiator": "swarm",
+                    "sourceTurnId": "turn-leaked",
+                    "sourceConversationId": "conv-parent"
+                }
+            },
+            "_inboxInjects": [{
+                "blockId": "inbox-1",
+                "author": {
+                    "actor": "peer_unknown",
+                    "text": "ping",
+                    "origin": {
+                        "initiator": "peer",
+                        "sourceTurnId": "turn-leaked-2"
+                    }
+                }
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        normalize_projection_wire_hygiene(&mut projection);
+        assert_eq!(
+            projection["origin"],
+            json!({
+                "blockId": "origin",
+                "initiator": "swarm",
+                "sourceConversationId": "conv-parent"
+            })
+        );
+        assert_eq!(
+            projection["_inboxInjects"][0]["author"]["origin"],
+            json!({
+                "blockId": "origin",
+                "initiator": "peer"
+            })
+        );
+
+        // Patch operations targeting undeclared `origin` subkeys are dropped.
+        let mut patch = json!({
+            "operations": [
+                {"op": "set", "path": ["origin", "sourceTurnId"], "value": "leak"},
+                {"op": "set", "path": ["origin", "boardTaskId"], "value": "bt-9"},
+                {"op": "set", "path": ["origin"], "value": {"initiator": "peer", "sourceTurnId": "leak"}}
+            ]
+        });
+        normalize_patch_wire_hygiene(&mut patch);
+        assert_eq!(
+            patch["operations"],
+            json!([
+                {"op": "set", "path": ["origin", "boardTaskId"], "value": "bt-9"},
+                {"op": "set", "path": ["origin"], "value": {"blockId": "origin", "initiator": "peer"}}
+            ])
+        );
     }
 }

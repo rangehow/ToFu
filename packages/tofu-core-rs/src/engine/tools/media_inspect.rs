@@ -22,9 +22,11 @@ use tofu_media_studio::motion::cinema::{
 use super::fs_ops::resolve_confined_path;
 use crate::engine::types::MessageImage;
 
-/// Wrap verified PNG/JPEG bytes produced by a workspace inspection tool into a
-/// `MessageImage::Verified` carrying a valid `ImageReference` (so it survives
-/// both `provider_wire::prepare` and context-ledger serialization).
+/// Wrap verified PNG/JPEG bytes produced by a workspace inspection tool into an
+/// ephemeral tool `MessageImage::Verified` carrying a valid `ImageReference`
+/// (so it survives both `provider_wire::prepare` and context-ledger
+/// serialization, and passes through `OwnedAttachmentProvider` without querying
+/// Knowledge storage).
 pub fn build_verified_tool_image(mime: &'static str, bytes: Vec<u8>) -> MessageImage {
     let digest = hex::encode(Sha256::digest(&bytes));
     let attachment_id = format!("tool_img_{}", &digest[..16]);
@@ -34,7 +36,7 @@ pub fn build_verified_tool_image(mime: &'static str, bytes: Vec<u8>) -> MessageI
         "imageDigest": digest,
     }))
     .expect("tool-generated image reference matches contract format");
-    MessageImage::verified(reference, mime, bytes)
+    MessageImage::verified_ephemeral_tool(reference, mime, bytes)
 }
 
 /// Normalize a vision-supported image MIME type into its canonical static slice.
@@ -311,4 +313,48 @@ pub fn load_sheet_as_verified_image(path: &Path) -> Option<MessageImage> {
         _ => "image/png",
     };
     Some(build_verified_tool_image(mime, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+
+    #[test]
+    fn tool_image_helpers_tag_ephemeral_origin_while_default_verified_stays_retained() {
+        let built = build_verified_tool_image("image/png", PNG.to_vec());
+        assert!(built.is_ephemeral_tool());
+        let expected_digest = hex::encode(Sha256::digest(PNG));
+        assert_eq!(built.reference().digest(), expected_digest);
+        assert_eq!(
+            built.reference().attachment_id(),
+            format!("tool_img_{}", &expected_digest[..16])
+        );
+
+        let b64 = STANDARD.encode(PNG);
+        let (staged, staged_len) =
+            decode_staged_image("image/png", &b64).expect("valid staged png");
+        assert_eq!(staged_len, PNG.len());
+        assert!(staged.is_ephemeral_tool());
+        assert_eq!(staged, built);
+
+        let (from_url, mime, url_len) =
+            decode_data_url_image(&format!("data:image/png;base64,{b64}"), "png")
+                .expect("valid data url");
+        assert_eq!(mime, "image/png");
+        assert_eq!(url_len, PNG.len());
+        assert!(from_url.is_ephemeral_tool());
+        assert_eq!(from_url, built);
+
+        let retained = MessageImage::verified(built.reference().clone(), "image/png", PNG.to_vec());
+        assert!(!retained.is_ephemeral_tool());
+        assert_ne!(
+            retained, built,
+            "Retained and EphemeralTool origins must remain distinct under PartialEq"
+        );
+        assert_eq!(built.clone(), built);
+    }
 }

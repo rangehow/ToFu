@@ -1981,9 +1981,25 @@ with zero external image dependencies).
   rate limit on `api.trycloudflare.com`, the supervisor kills that child
   immediately to stop blind retry storms and performs exactly one direct
   fallback attempt without proxy (`egress_mode: "direct_fallback"`). If direct
-  also hits `429` (or `direct_mode: true` hits `429`), it stops immediately with
-  structured `last_error_code: "quick_tunnel_rate_limited"` (zero arbitrary
-  retry loops or cooldown hyperparameters per Standing Principle 5).
+  also hits `429`, times out without connecting, or `direct_mode: true` hits
+  `429`, the fallback child is terminated and the supervisor transitions to
+  `TunnelState::Error` with structured
+  `last_error_code: "quick_tunnel_rate_limited"` (zero arbitrary retry loops or
+  cooldown hyperparameters per Standing Principle 5). Output reader tasks also
+  terminate the matching-generation `cloudflared` child immediately if a late
+  `429` arrives after the initial wait window.
+- **Serialized lifecycle, discovery & polling efficiency.**
+  `RemoteAccessSupervisor` serializes `start_with_config` and `stop` behind an
+  async `lifecycle_lock` (lock order `lifecycle_lock` -> `serve_lock` ->
+  `inner`, never holding `inner` across `.await`) paired with a monotonic
+  `lifecycle_epoch` so a concurrent `stop` or superseding `start` cancels and
+  reaps an in-flight start wait immediately. Binary lookup resolves
+  `std::env::consts::EXE_SUFFIX` via `find_binary_with_suffix` (supporting
+  `.exe` on Windows). Status and hub reads run `probe_tailscale` at most once
+  per request (reusing the probe from snapshot reconciliation) and cache static
+  app-store QR PNGs (`OnceLock`) plus active non-secret URL QR PNGs via
+  exact-invalidation single-slot caches (never caching plaintext mobile login
+  tokens).
 - **Multi-binary auto-install & zero-root userspace Tailscale.**
   `POST /api/v4/resources/remote-access/install` accepts optional
   `{"binary": "cloudflared" | "tailscale" | "frpc"}` (default `"cloudflared"`)
@@ -2004,7 +2020,20 @@ with zero external image dependencies).
   `https://login.tailscale.com/...` into `TunnelState::NeedsAuth` with a
   pure-Rust PNG QR (`auth_qr`) for phone scan authorization, and upon login
   runs `tailscale serve --bg --tcp=<port> tcp://127.0.0.1:<port>` while
-  registering both MagicDNS and Tailscale IP hosts.
+  registering both MagicDNS and Tailscale IP hosts. `tailscale_serve_configured`
+  and `TunnelState::Running` are set only when `tailscale serve` exits `0`; on
+  failure or timeout, the managed userspace daemon is stopped, state transitions
+  to `TunnelState::Error` (`tailscale_serve_not_enabled` /
+  `tailscale_serve_failed`), any `https://login.tailscale.com/f/serve...`
+  activation URL is surfaced in optional `runtime.serve_enable_url` (rendered
+  in the UI after origin validation), and no `connect` URL/QR is emitted.
+- **Mobile-link origin validation.** `POST /api/v4/resources/remote-access/mobile-link`
+  returns `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, and
+  validates any explicit `url` against the caller's request/forwarded origin,
+  loopback on `local_port`, detected LAN origin, active running tunnel URL,
+  configured public/FRP/`TOFU_PUBLIC_URL` origin, or running Tailscale node
+  origin, rejecting mismatches with `400 Bad Request`
+  (`mobile_link_origin_not_allowed`).
 - **Fail-closed host protection.** A shared `ProtectedHosts` registry wired into
   `AuthGate` (`packages/tofu-front-rs/host/src/storage_auth.rs`) refuses
   `AuthMode::Open` bypass and `local_first_run_token()` whenever

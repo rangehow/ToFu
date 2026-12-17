@@ -1002,23 +1002,55 @@ impl ForegroundWake {
             self.wait_change(seen_seq, Some(remaining));
         }
     }
+
+    fn wait_for_pipes_closed_or_cancel(
+        &self,
+        expected: u8,
+        bounded_after_cancel: bool,
+        cancel: &CancelToken,
+        grace: Duration,
+    ) -> bool {
+        if bounded_after_cancel || cancel.is_cancelled() {
+            return self.wait_for_pipes_closed(expected, grace);
+        }
+        loop {
+            let (seen_seq, pipes_closed) = self.snapshot_seq();
+            if pipes_closed >= expected {
+                return true;
+            }
+            if cancel.is_cancelled() {
+                return self.wait_for_pipes_closed(expected, grace);
+            }
+            self.wait_change(seen_seq, None);
+        }
+    }
 }
 
-/// Join stdout/stderr pipe drainers. On normal exit, waits unconditionally to
-/// EOF so output is never truncated. After cancellation (once `reap_now()` has
-/// run), bounds the wait on `wake` by `REAP_GRACE_MS` and detaches any reader
-/// still blocked because a detached descendant (e.g. `setsid()`) kept the pipe
-/// open.
+/// Join stdout/stderr pipe drainers. On normal exit, waits to EOF so output is
+/// never truncated while continuing to observe `cancel`. When cancelled before
+/// or during the wait (once `reap_now()` has run), bounds the wait on `wake` by
+/// `REAP_GRACE_MS` and detaches any reader still blocked because a detached
+/// descendant (e.g. `setsid()`) kept the pipe open.
 fn collect_pipe_outputs(
     stdout_handle: Option<JoinHandle<String>>,
     stderr_handle: Option<JoinHandle<String>>,
-    wake: &ForegroundWake,
+    wake: &Arc<ForegroundWake>,
     pipes_expected: u8,
     bounded_after_cancel: bool,
+    cancel: &CancelToken,
     pid: u32,
 ) -> (String, String) {
-    let all_closed = if bounded_after_cancel && pipes_expected > 0 {
-        wake.wait_for_pipes_closed(pipes_expected, Duration::from_millis(REAP_GRACE_MS))
+    let all_closed = if pipes_expected > 0 {
+        let _cancel_wake = (!bounded_after_cancel && !cancel.is_cancelled()).then(|| {
+            let wake_on_cancel = Arc::clone(wake);
+            cancel.on_cancel(move || wake_on_cancel.notify())
+        });
+        wake.wait_for_pipes_closed_or_cancel(
+            pipes_expected,
+            bounded_after_cancel,
+            cancel,
+            Duration::from_millis(REAP_GRACE_MS),
+        )
     } else {
         true
     };
@@ -2761,6 +2793,7 @@ fn execute_prepared_command_with_background(
                 &wake,
                 pipes_expected,
                 cancelled || cancel.is_cancelled(),
+                cancel,
                 pid,
             );
             return CommandOutcome {
@@ -2833,6 +2866,7 @@ fn execute_prepared_command_with_background(
                         &wake,
                         pipes_expected,
                         cancelled || cancel.is_cancelled(),
+                        cancel,
                         pid,
                     );
                     return CommandOutcome {
@@ -3082,6 +3116,7 @@ fn execute_prepared_command_with_background(
         &wake,
         pipes_expected,
         cancelled || cancel.is_cancelled(),
+        cancel,
         pid,
     );
 
@@ -4195,6 +4230,208 @@ mod tests {
                 elapsed >= Duration::from_millis(REAP_GRACE_MS / 2) && elapsed < bound,
                 "wait_for_exit_for elapsed {elapsed:?} outside expected bound"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_pipe_outputs_cancels_mid_wait_after_normal_exit() {
+        use std::sync::mpsc;
+
+        struct Cleanup {
+            dir: PathBuf,
+            gc_pid: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(raw) = std::fs::read_to_string(&self.gc_pid) {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 0 {
+                            // SAFETY: best-effort cleanup of test's setsid grandchild.
+                            unsafe {
+                                libc::kill(-pid, libc::SIGKILL);
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-midwait-pipe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cleanup = Cleanup {
+            gc_pid: dir.join("gc.pid"),
+            dir: dir.clone(),
+        };
+        let ready = dir.join("ready");
+        let parent_pid_file = dir.join("parent.pid");
+        let cmd = "echo $$ > parent.pid.tmp && mv parent.pid.tmp parent.pid; \
+                   printf 'err-before-exit\\n' >&2; \
+                   setsid sh -c 'echo $$ > gc.pid.tmp && mv gc.pid.tmp gc.pid && touch ready && exec sleep 10' 2>/dev/null & \
+                   while [ ! -f ready ]; do sleep 0.01; done; \
+                   exit 0";
+        let cancel = CancelToken::new();
+        let spec = CommandSpec {
+            command: cmd.to_owned(),
+            cwd: dir,
+            timeout: Some(Duration::from_secs(10)),
+            extra_env: BTreeMap::new(),
+            owner_user_id: 7,
+            task_id: "task-midwait-pipe".into(),
+            tool_call_id: "call-midwait-pipe".into(),
+            registry: None,
+        };
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let outcome = execute_command(&spec, &cancel_bg);
+            let _ = tx.send(outcome);
+        });
+
+        let wait_ready = Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() || !parent_pid_file.is_file() {
+            assert!(Instant::now() < wait_ready, "grandchild did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let parent_pid: i32 = std::fs::read_to_string(&parent_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        while unsafe { libc::kill(parent_pid, 0) } == 0 {
+            assert!(Instant::now() < wait_ready, "parent shell did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Let `execute_command` enter `collect_pipe_outputs` with `bounded_after_cancel = false`.
+        thread::sleep(Duration::from_millis(40));
+
+        let cancel_started = Instant::now();
+        assert!(cancel.cancel("planned_restart"));
+        let bound = Duration::from_millis(REAP_GRACE_MS * 10);
+        let outcome = rx.recv_timeout(bound);
+        let elapsed = cancel_started.elapsed();
+        drop(cleanup);
+        let outcome = match outcome {
+            Ok(outcome) => {
+                handle.join().unwrap();
+                outcome
+            }
+            Err(_) => {
+                handle.join().unwrap();
+                panic!(
+                    "collect_pipe_outputs blocked past {bound:?} ({elapsed:?}) after mid-wait cancel"
+                );
+            }
+        };
+        assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+        assert!(
+            outcome.stderr.contains("err-before-exit"),
+            "closed stderr must still be collected: {:?}",
+            outcome.stderr
+        );
+    }
+
+    #[test]
+    fn collect_pipe_outputs_direct_mid_wait_cancel_and_grace() {
+        use std::sync::mpsc;
+
+        let grace = Duration::from_millis(REAP_GRACE_MS);
+        let bound = Duration::from_millis(REAP_GRACE_MS * 10);
+
+        // 1. Mid-wait cancel detaches blocked stdout after REAP_GRACE_MS while keeping closed stderr.
+        {
+            let wake = Arc::new(ForegroundWake::default());
+            let (release_tx, release_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let stdout_handle = thread::spawn(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+                "late-stdout".to_owned()
+            });
+            let stderr_wake = Arc::clone(&wake);
+            let stderr_handle = thread::spawn(move || {
+                stderr_wake.notify_pipe_closed("stderr");
+                "stderr-ok".to_owned()
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let cancel = CancelToken::new();
+            let cancel_trigger = cancel.clone();
+            let canceller = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                let _ = cancel_trigger.cancel("planned_restart");
+            });
+            let started = Instant::now();
+            let (out, err) = collect_pipe_outputs(
+                Some(stdout_handle),
+                Some(stderr_handle),
+                &wake,
+                2,
+                false,
+                &cancel,
+                4242,
+            );
+            let elapsed = started.elapsed();
+            canceller.join().unwrap();
+            let _ = release_tx.send(());
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                elapsed >= grace / 2 && elapsed < bound,
+                "mid-wait cancel elapsed {elapsed:?} outside expected range"
+            );
+            assert_eq!(out, "");
+            assert_eq!(err, "stderr-ok");
+        }
+
+        // 2. Pipe closing within REAP_GRACE_MS after mid-wait cancel is still collected.
+        {
+            let wake = Arc::new(ForegroundWake::default());
+            let (release_tx, release_rx) = mpsc::channel();
+            let stdout_wake = Arc::clone(&wake);
+            let stdout_handle = thread::spawn(move || {
+                let _ = release_rx.recv();
+                stdout_wake.notify_pipe_closed("stdout");
+                "stdout-in-grace".to_owned()
+            });
+            let cancel = CancelToken::new();
+            let cancel_trigger = cancel.clone();
+            let driver = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                let _ = cancel_trigger.cancel("planned_restart");
+                thread::sleep(Duration::from_millis(20));
+                let _ = release_tx.send(());
+            });
+            let (out, err) =
+                collect_pipe_outputs(Some(stdout_handle), None, &wake, 1, false, &cancel, 4243);
+            driver.join().unwrap();
+            assert_eq!(out, "stdout-in-grace");
+            assert_eq!(err, "");
+        }
+
+        // 3. Without cancel, normal exit waits past REAP_GRACE_MS without truncating.
+        {
+            let wake = Arc::new(ForegroundWake::default());
+            let stdout_wake = Arc::clone(&wake);
+            let stdout_handle = thread::spawn(move || {
+                thread::sleep(grace + Duration::from_millis(60));
+                stdout_wake.notify_pipe_closed("stdout");
+                "stdout-after-grace".to_owned()
+            });
+            let cancel = CancelToken::new();
+            let (out, err) =
+                collect_pipe_outputs(Some(stdout_handle), None, &wake, 1, false, &cancel, 4244);
+            assert_eq!(out, "stdout-after-grace");
+            assert_eq!(err, "");
         }
     }
 }

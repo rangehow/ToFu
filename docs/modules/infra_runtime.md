@@ -1386,7 +1386,11 @@ but no Python application process runs from this repository.
 - **Owner-partitioned push, wake broker & event-driven streams (`packages/tofu-front-rs/host/`)**:
   `PushHub` (`packages/tofu-front-rs/host/src/push/hub.rs`) partitions sockets
   and subscriptions by `owner_user_id` with zero-allocation 0–1 target fast
-  paths; `coalesce_stream_snapshots`
+  paths and gates non-socket observers behind an atomic `active_observers`
+  count (with bounded `mpsc::Sender` queues reusing
+  `TOFU_PUSH_EVENT_QUEUE_CAPACITY` and dropping overflow with structured
+  warnings/counters) so zero-subscription webhook hosts keep `deliver_lazy`
+  allocation-free; `coalesce_stream_snapshots`
   (`packages/tofu-front-rs/host/src/push/commit_batch.rs`) runs in linear O(N)
   time; `ConversationWakeBroker`
   (`packages/tofu-front-rs/host/src/conversation_sse.rs`) partitions state by
@@ -1397,7 +1401,12 @@ but no Python application process runs from this repository.
   refresh asynchronously off Tokio workers, blocking filesystem routes offload
   via `spawn_blocking`, channel supervision
   (`packages/tofu-front-rs/host/src/routes/channels/supervisor.rs`) lists keys
-  without values and refreshes accounts only on reconcile triggers, live
+  without values, retains last-known accounts on transient discovery/read
+  failures (isolated per account key) instead of stopping live sessions,
+  reloads reaped accounts (failing closed on read error) before reconciling so
+  `needs_login` / `kicked` / `logged_out` bridges are never respawned, updates
+  in-memory account state to `needs_login` immediately on
+  `SendOutcome::AuthFailed`, and preserves `errorDetail` on deferred items, live
   translation tasks (`packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`)
   are never evicted by an artificial cap and route via `"cheap"` with usage
   accounting, and OpenAI streaming calls

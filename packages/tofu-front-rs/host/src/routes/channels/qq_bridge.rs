@@ -12,17 +12,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 use tofu_channels_router::channels::contracts::channels_contract;
 use tofu_channels_router::channels::{model, platforms, render};
+use tofu_storage_client::{transient_retry_backoff, DEFAULT_TRANSIENT_DELAYS_S};
 
 use crate::routes::{now_seconds, NativeRoutes};
 
-use super::egress::{connect_websocket, http_request as egress_http_request, EgressError};
+use super::egress::{
+    connect_websocket, http_request as egress_http_request, ws_close_bounded, ws_send_bounded,
+    EgressError, CONNECT_TIMEOUT,
+};
 use super::inbound_delivery::{
     account_binding, ingest_bot_batch, read_vault_secret, set_account_status_if_matches,
     InboundMessage, SendOutcome,
@@ -203,9 +207,39 @@ pub fn account_ready_for_session(account: &Map<String, Value>) -> bool {
     enabled && has_app_id && has_cred
 }
 
+fn reconnect_backoff(attempt: u32) -> Duration {
+    let fallback_s = DEFAULT_TRANSIENT_DELAYS_S.last().copied().unwrap_or(1.0);
+    let delay_s =
+        transient_retry_backoff(attempt, &DEFAULT_TRANSIENT_DELAYS_S, false).unwrap_or(fallback_s);
+    Duration::from_secs_f64(delay_s)
+}
+
 /// Run one QQ WebSocket gateway session (with automatic in-session Resume on
 /// `op: 7` reconnects) until stopped, auth-refused, or permanently closed.
 pub async fn run_session(
+    routes: Arc<NativeRoutes>,
+    owner: i64,
+    token_cache: QQTokenCache,
+    stop_rx: oneshot::Receiver<()>,
+    stop_flag: Arc<AtomicBool>,
+    endpoints_override: Option<QQEndpoints>,
+    heartbeat_override: Option<Duration>,
+) {
+    run_session_with_hello_timeout(
+        routes,
+        owner,
+        token_cache,
+        stop_rx,
+        stop_flag,
+        endpoints_override,
+        heartbeat_override,
+        CONNECT_TIMEOUT,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_with_hello_timeout(
     routes: Arc<NativeRoutes>,
     owner: i64,
     token_cache: QQTokenCache,
@@ -213,6 +247,7 @@ pub async fn run_session(
     stop_flag: Arc<AtomicBool>,
     endpoints_override: Option<QQEndpoints>,
     heartbeat_override: Option<Duration>,
+    hello_timeout: Duration,
 ) {
     let account_key = format!("u{owner}/account/qq");
     let account = match store_get_with(&routes.store, &account_key).await {
@@ -263,6 +298,7 @@ pub async fn run_session(
 
     let mut session_id: Option<String> = None;
     let mut seq: Option<i64> = None;
+    let mut reconnect_attempt: u32 = 0;
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -434,20 +470,33 @@ pub async fn run_session(
             }
         };
 
-        // Read op: 10 HELLO frame.
+        // Read op: 10 HELLO frame (bounded so a silent peer cannot wedge the session).
         let hello_msg = tokio::select! {
             biased;
             _ = &mut stop_rx => {
-                let _ = ws.close(None).await;
+                ws_close_bounded(&mut ws).await;
                 return;
             }
-            next = ws.next() => next,
+            next = tokio::time::timeout(hello_timeout, ws.next()) => next,
         };
         let hello_ms = match hello_msg {
-            Some(Ok(Message::Text(raw))) => serde_json::from_str::<Value>(&raw)
+            Ok(Some(Ok(Message::Text(raw)))) => serde_json::from_str::<Value>(&raw)
                 .ok()
                 .and_then(|v| v.pointer("/d/heartbeat_interval").and_then(Value::as_u64))
                 .unwrap_or(30_000),
+            Err(_) => {
+                ws_close_bounded(&mut ws).await;
+                set_account_status_if_matches(
+                    &routes.store,
+                    &account_key,
+                    Some(&binding),
+                    "disconnected",
+                    "QQ gateway timed out waiting for HELLO",
+                    false,
+                )
+                .await;
+                return;
+            }
             _ => {
                 set_account_status_if_matches(
                     &routes.store,
@@ -483,8 +532,7 @@ pub async fn run_session(
                 }
             })
         };
-        if ws
-            .send(Message::Text(auth_frame.to_string().into()))
+        if ws_send_bounded(&mut ws, Message::Text(auth_frame.to_string().into()))
             .await
             .is_err()
         {
@@ -515,7 +563,7 @@ pub async fn run_session(
             tokio::select! {
                 biased;
                 _ = &mut stop_rx => {
-                    let _ = ws.close(None).await;
+                    ws_close_bounded(&mut ws).await;
                     return;
                 }
                 incoming = ws.next() => {
@@ -579,14 +627,32 @@ pub async fn run_session(
                                     } else if data.is_object() {
                                         let normalized = platforms::qq_normalize(event_name, data);
                                         if let Some(inbound) = InboundMessage::from_qq_normalized(&normalized) {
-                                            let _ = ingest_bot_batch(
+                                            if let Err(err) = ingest_bot_batch(
                                                 &routes,
                                                 owner,
                                                 "qq",
                                                 &[inbound],
                                                 Some(Arc::clone(&stop_flag)),
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                let detail = format!("QQ inbound ingest failed: {err}");
+                                                eprintln!("[qq_bridge] owner={owner} {detail}");
+                                                ws_close_bounded(&mut ws).await;
+                                                set_account_status_if_matches(
+                                                    &routes.store,
+                                                    &account_key,
+                                                    Some(&binding),
+                                                    "disconnected",
+                                                    &detail,
+                                                    false,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                        if ready {
+                                            reconnect_attempt = 0;
                                         }
                                     }
                                 }
@@ -611,16 +677,21 @@ pub async fn run_session(
                                 11 => {
                                     // Heartbeat ACK (`op: 11`).
                                     awaiting_heartbeat_ack = false;
+                                    reconnect_attempt = 0;
                                 }
                                 _ => {}
                             }
                         }
                         Message::Ping(data) => {
                             awaiting_heartbeat_ack = false;
-                            let _ = ws.send(Message::Pong(data)).await;
+                            if ws_send_bounded(&mut ws, Message::Pong(data)).await.is_err() {
+                                should_reconnect = ready;
+                                break;
+                            }
                         }
                         Message::Pong(_) => {
                             awaiting_heartbeat_ack = false;
+                            reconnect_attempt = 0;
                         }
                         Message::Close(close_frame) => {
                             let code = close_frame.as_ref().map(|c| u16::from(c.code));
@@ -652,13 +723,16 @@ pub async fn run_session(
                 _ = heartbeat.tick() => {
                     if awaiting_heartbeat_ack {
                         // Missed `op: 11` Heartbeat ACK across a full gateway interval: zombie socket.
-                        let _ = ws.close(None).await;
+                        ws_close_bounded(&mut ws).await;
                         should_reconnect = ready;
                         break;
                     }
                     let hb = json!({"op": 1, "d": seq});
                     awaiting_heartbeat_ack = true;
-                    if ws.send(Message::Text(hb.to_string().into())).await.is_err() {
+                    if ws_send_bounded(&mut ws, Message::Text(hb.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         should_reconnect = ready;
                         break;
                     }
@@ -680,6 +754,13 @@ pub async fn run_session(
             )
             .await;
             return;
+        }
+        let delay = reconnect_backoff(reconnect_attempt);
+        reconnect_attempt = reconnect_attempt.saturating_add(1);
+        tokio::select! {
+            biased;
+            _ = &mut stop_rx => return,
+            _ = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -924,5 +1005,332 @@ pub async fn send_outbox_text(
         _ => SendOutcome::Unknown {
             detail: format!("HTTP {} {detail}", resp.status).trim().to_owned(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::channels::egress::tests::{
+        setup_test_routes, wait_status_until, TestChannelStore,
+    };
+    use crate::routes::fernet::vault_set_entry;
+    use futures_util::SinkExt;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    async fn spawn_qq_http_mock(ws_url: String) -> (QQEndpoints, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = crate::spawn_task(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_url = ws_url.clone();
+                crate::spawn_task(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => break,
+                        };
+                        let head = String::from_utf8_lossy(&buf[..n]);
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let body = if path == "/token" {
+                            r#"{"access_token":"qq-tok","expires_in":7200}"#.to_owned()
+                        } else if path == "/gateway" {
+                            json!({"url": ws_url}).to_string()
+                        } else {
+                            "{}".to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        (
+            QQEndpoints {
+                token_url: format!("{base}/token"),
+                api_base: base,
+            },
+            task,
+        )
+    }
+
+    fn seed_qq_account(store: &TestChannelStore, routes: &NativeRoutes) {
+        vault_set_entry(&routes.config_dir(), "qq_sec", "secret-val", None)
+            .ok()
+            .expect("vault_set_entry failed");
+        store.seed(
+            "u1/account/qq",
+            json!({
+                "channel": "qq",
+                "enabled": true,
+                "appId": "1020001",
+                "credential": { "name": "qq_sec", "managed": true },
+                "status": { "state": "disconnected", "detail": "" },
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_gateway_without_hello_times_out_and_marks_disconnected() {
+        let store = TestChannelStore::new();
+        let (_dir, routes) = setup_test_routes(Arc::clone(&store));
+        seed_qq_account(&store, &routes);
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let accepted = Arc::new(Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let release = Arc::new(Notify::new());
+        let release_srv = Arc::clone(&release);
+        let ws_task = crate::spawn_task(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            accepted_srv.notify_one();
+            // Intentionally stay silent and never send op: 10 HELLO.
+            release_srv.notified().await;
+        });
+
+        let (endpoints, http_task) = spawn_qq_http_mock(format!("ws://127.0.0.1:{ws_port}")).await;
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut session = crate::spawn_task(run_session_with_hello_timeout(
+            Arc::clone(&routes),
+            1,
+            QQTokenCache::default(),
+            stop_rx,
+            stop_flag,
+            Some(endpoints),
+            Some(Duration::from_secs(30)),
+            Duration::from_millis(80),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .expect("silent QQ WS listener never received connection");
+        let finished_early = tokio::time::timeout(Duration::from_secs(3), &mut session).await;
+        if finished_early.is_err() {
+            session.abort();
+            release.notify_one();
+            ws_task.abort();
+            http_task.abort();
+            panic!("qq_bridge hung waiting for op: 10 HELLO from silent gateway");
+        }
+        release.notify_one();
+        let _ = ws_task.await;
+        http_task.abort();
+
+        let saved = store.get("u1/account/qq").unwrap();
+        assert_eq!(saved["status"]["state"], "disconnected");
+        assert!(
+            saved["status"]["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("HELLO"),
+            "expected HELLO timeout detail, got {saved}"
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_reuses_default_transient_delays() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn op7_reconnect_applies_backoff_and_cancels_promptly_on_stop() {
+        let store = TestChannelStore::new();
+        let (_dir, routes) = setup_test_routes(Arc::clone(&store));
+        seed_qq_account(&store, &routes);
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_srv = Arc::clone(&connects);
+        let first_op7_sent = Arc::new(Notify::new());
+        let first_op7_srv = Arc::clone(&first_op7_sent);
+        let second_connected = Arc::new(Notify::new());
+        let second_conn_srv = Arc::clone(&second_connected);
+        let second_op7_sent = Arc::new(Notify::new());
+        let second_op7_srv = Arc::clone(&second_op7_sent);
+
+        let ws_task = crate::spawn_task(async move {
+            for idx in 0..2 {
+                let Ok((stream, _)) = ws_listener.accept().await else {
+                    break;
+                };
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                connects_srv.fetch_add(1, Ordering::AcqRel);
+                if idx == 1 {
+                    second_conn_srv.notify_one();
+                }
+                ws.send(Message::Text(
+                    json!({"op": 10, "d": {"heartbeat_interval": 30000}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // Identify or Resume
+                let evt = if idx == 0 { "READY" } else { "RESUMED" };
+                ws.send(Message::Text(
+                    json!({"op": 0, "s": idx + 1, "t": evt, "d": {"session_id": "s1"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(json!({"op": 7}).to_string().into()))
+                    .await
+                    .unwrap();
+                let _ = ws.close(None).await;
+                if idx == 0 {
+                    first_op7_srv.notify_one();
+                } else {
+                    second_op7_srv.notify_one();
+                }
+            }
+        });
+
+        let (endpoints, http_task) = spawn_qq_http_mock(format!("ws://127.0.0.1:{ws_port}")).await;
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut session = crate::spawn_task(run_session(
+            Arc::clone(&routes),
+            1,
+            QQTokenCache::default(),
+            stop_rx,
+            Arc::clone(&stop_flag),
+            Some(endpoints),
+            Some(Duration::from_secs(30)),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), first_op7_sent.notified())
+            .await
+            .expect("first op: 7 never sent");
+        // With DEFAULT_TRANSIENT_DELAYS_S[0] == 1.0s, no tight-spin reconnect may occur within 250ms.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            connects.load(Ordering::Acquire),
+            1,
+            "qq_bridge tight-spun reconnect without backoff after op: 7"
+        );
+
+        // Wait for the backed-off second connection and its op: 7.
+        tokio::time::timeout(Duration::from_secs(4), second_connected.notified())
+            .await
+            .expect("second QQ connection did not occur after backoff");
+        tokio::time::timeout(Duration::from_secs(5), second_op7_sent.notified())
+            .await
+            .expect("second op: 7 never sent");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Shutdown signal during the second backoff (2.0s) must abort run_session promptly.
+        stop_flag.store(true, Ordering::Release);
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_millis(500), &mut session)
+            .await
+            .expect("qq_bridge did not exit promptly on stop during reconnect backoff")
+            .unwrap();
+        assert_eq!(connects.load(Ordering::Acquire), 2);
+        let _ = ws_task.await;
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn inbound_ingest_error_surfaces_disconnected_instead_of_silent_drop() {
+        let store = TestChannelStore::new();
+        let (_dir, routes) = setup_test_routes(Arc::clone(&store));
+        seed_qq_account(&store, &routes);
+        store.set_fail_get_contains(Some("/thread/"));
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_task = crate::spawn_task(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 30000}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // Identify
+            ws.send(Message::Text(
+                json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "s1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 2,
+                    "t": "C2C_MESSAGE_CREATE",
+                    "d": {
+                        "id": "msg-fail-1",
+                        "content": "hello",
+                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                        "author": { "user_openid": "qq-user-1" }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+        });
+
+        let (endpoints, http_task) = spawn_qq_http_mock(format!("ws://127.0.0.1:{ws_port}")).await;
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let session = crate::spawn_task(run_session(
+            Arc::clone(&routes),
+            1,
+            QQTokenCache::default(),
+            stop_rx,
+            Arc::clone(&stop_flag),
+            Some(endpoints),
+            Some(Duration::from_secs(30)),
+        ));
+
+        wait_status_until(&store.changed, Duration::from_secs(5), || {
+            store.get("u1/account/qq").is_some_and(|v| {
+                v["status"]["state"] == "disconnected"
+                    && v["status"]["detail"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("simulated thread read failure")
+            })
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("qq_bridge did not exit after ingest error")
+            .unwrap();
+        drop(stop_tx);
+        ws_task.abort();
+        http_task.abort();
     }
 }

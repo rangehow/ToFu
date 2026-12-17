@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tofu_node::commands::exec::set_supervisor_program;
 use tofu_node::commands::paper::{resolve, PaperBuildWorker};
@@ -40,6 +40,9 @@ struct Fixture {
     root: PathBuf,
     pidfile: PathBuf,
     temporary: PathBuf,
+    // Builds share TMPDIR and may run together. Only a directory-wide
+    // cleanup check needs every build to have dropped its temporary tree.
+    builds: RwLock<()>,
 }
 
 fn fixture() -> &'static Fixture {
@@ -81,6 +84,7 @@ fn fixture() -> &'static Fixture {
             root,
             pidfile,
             temporary,
+            builds: RwLock::new(()),
         }
     })
 }
@@ -111,7 +115,10 @@ fn run(worker: &PaperBuildWorker, id: &str, params: &Value) -> (Result<Value, St
         Ok(())
     };
     assert!(worker.admit(id));
-    let outcome = worker.execute(id, params, &emit);
+    let outcome = {
+        let _building = fixture().builds.read().unwrap();
+        worker.execute(id, params, &emit)
+    };
     (outcome, frames)
 }
 
@@ -140,6 +147,7 @@ fn pid_alive(pid: i32) -> bool {
 }
 
 fn leftovers(prefix: &str) -> Vec<String> {
+    let _idle = fixture().builds.write().unwrap();
     std::fs::read_dir(&fixture().temporary)
         .unwrap()
         .flatten()

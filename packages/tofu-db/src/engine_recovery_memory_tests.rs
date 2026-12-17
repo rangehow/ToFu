@@ -101,10 +101,17 @@ fn uncatalogued_carried_replay_skips_history_and_accounts_each_unique_block_once
 }
 
 #[test]
-fn uncatalogued_replay_stages_only_the_verified_prefix_and_checks_every_copy() {
-    for mismatch in [false, true] {
+fn recovery_stages_only_the_verified_prefix_and_checks_every_copy() {
+    for (catalogued, mismatch) in [(false, false), (false, true), (true, false), (true, true)] {
         let directory = tempfile::tempdir().unwrap();
         let mut engine = Engine::initialize(directory.path()).unwrap();
+        if catalogued {
+            engine.commit(b"history").unwrap();
+            engine.checkpoint().unwrap();
+            assert!(engine.state().history_manifest_block_id.is_some());
+        }
+        let generation = engine.state().active_log_generation;
+        let checkpoint = engine.state().checkpoint_sequence;
         let first = b"carried twice and then referenced";
         let id = engine.write_block(first).unwrap();
         let loose = b"already loose";
@@ -114,7 +121,12 @@ fn uncatalogued_replay_stages_only_the_verified_prefix_and_checks_every_copy() {
             .unwrap();
         let parent_hash = engine.committed_transactions()[0].record_hash;
         drop(engine);
-        let mut wal = ActiveLog::open(directory.path()).unwrap();
+        let mut wal = ActiveLog::open_generation_with_vfs(
+            directory.path(),
+            generation,
+            Arc::new(crate::vfs::RealVfs),
+        )
+        .unwrap();
         let repeated = TransactionEnvelope {
             block_ids: vec![id, id, loose_id],
             inline_payload: b"second".to_vec(),
@@ -122,7 +134,7 @@ fn uncatalogued_replay_stages_only_the_verified_prefix_and_checks_every_copy() {
         }
         .encode_with_carried(&[Some(first), None, None], None)
         .unwrap();
-        let hash = wal.append(2, parent_hash, &repeated).unwrap();
+        let hash = wal.append(checkpoint + 2, parent_hash, &repeated).unwrap();
         let orphan = b"belongs to the discarded suffix";
         let orphan_id = BlockId::for_payload(orphan);
         let missing = BlockId::for_payload(b"not on disk");
@@ -140,9 +152,9 @@ fn uncatalogued_replay_stages_only_the_verified_prefix_and_checks_every_copy() {
             None,
         )
         .unwrap();
-        wal.append(3, hash, &tail).unwrap();
+        wal.append(checkpoint + 3, hash, &tail).unwrap();
         drop(wal);
-        let wal_path = directory.path().join("active.wal");
+        let wal_path = crate::wal::active_log_path(directory.path(), generation).unwrap();
         if mismatch {
             let before = std::fs::read(&wal_path).unwrap();
             let error = Engine::open(directory.path()).err().unwrap();
@@ -154,7 +166,7 @@ fn uncatalogued_replay_stages_only_the_verified_prefix_and_checks_every_copy() {
             continue;
         }
         let reopened = Engine::open(directory.path()).unwrap();
-        assert_eq!(reopened.state().durable_sequence, 2);
+        assert_eq!(reopened.state().durable_sequence, checkpoint + 2);
         assert_eq!(
             reopened.committed_transactions()[1].encoded_envelope,
             repeated

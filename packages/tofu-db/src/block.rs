@@ -885,16 +885,23 @@ impl LooseReplay {
         // A later missing reference can reject a whole unconfirmed record.
         // Keep any earlier identifier-only sync mark for the same block.
         for id in self.new_payloads {
-            let payload = self.pending.payloads.remove(&id).unwrap();
-            self.pending.staged_bytes -= payload.len() as u64;
-            self.pending.staged_order.remove(&id);
-            self.pending.next_stage_seq -= 1;
+            self.pending.undo_replay_insert(id);
         }
         self.pending
     }
 }
 
 impl PendingBlocks {
+    /// Only undo a tentative insertion. An earlier identifier-only reference
+    /// to this ID may already have an admitted sync obligation.
+    fn undo_replay_insert(&mut self, id: BlockId) -> u64 {
+        let payload = self.payloads.remove(&id).expect("newly staged payload");
+        self.staged_bytes -= payload.len() as u64;
+        self.staged_order.remove(&id);
+        self.next_stage_seq -= 1;
+        (HEADER_BYTES + payload.len() + FOOTER_BYTES) as u64
+    }
+
     /// Current staged (not-yet-durable) payload bytes, including the
     /// rotation-draining prefix. Feeds the packer's defer-under-load gate.
     fn total_staged_bytes(&self) -> u64 {
@@ -3619,6 +3626,42 @@ impl BlockStore {
         for id in root.into_iter().chain(ids.iter().copied()) {
             self.stage_pending_sync_for_recovery(id, lookup)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn recovery_stage_sequence(&self) -> io::Result<u64> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?
+            .next_stage_seq)
+    }
+
+    /// Catalogued replay can also stage carried bytes when an indexed copy
+    /// is absent. The opener is exclusive and staging is append-only. A
+    /// rejected record has no sync marks yet and its missing root (if any)
+    /// cannot itself have carried bytes, so only its ordinary slots can undo
+    /// insertions. A repeated slot or an earlier staged ID is left intact.
+    pub(crate) fn discard_recovery_record(&self, before: u64, ids: &[BlockId]) -> io::Result<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        let mut bytes = 0;
+        let count = pending.next_stage_seq - before;
+        for id in ids {
+            if pending
+                .staged_order
+                .get(id)
+                .is_some_and(|seq| *seq > before)
+            {
+                bytes += pending.undo_replay_insert(*id);
+            }
+        }
+        debug_assert_eq!(pending.next_stage_seq, before);
+        self.sync_pending_count(&pending);
+        self.blocks_staged.fetch_sub(count, Ordering::Relaxed);
+        self.bytes_staged.fetch_sub(bytes, Ordering::Relaxed);
         Ok(())
     }
 

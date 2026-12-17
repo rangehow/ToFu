@@ -100,7 +100,10 @@ blocks that might already have loose files. If a missing reference truncates
 an unconfirmed suffix, remove its tentative payloads and keep any sync
 obligation the admitted prefix had for those IDs. The pending counters then
 cover the same unique payloads as the admitted transactions. Catalogued and
-witnessed opens retain their original lookup and sync decisions.
+witnessed opens retain their original lookup and sync decisions. They can
+also stage fallback payloads. For an unconfirmed record only, remember the
+staging sequence at entry and remove just that record's new insertions if
+an identifier-only slot or root rejects it.
 
 Carried block IDs cover the same domain prefix and bytes as regular writes.
 The recovery lookup reuses one contiguous hash input so BLAKE3 can process

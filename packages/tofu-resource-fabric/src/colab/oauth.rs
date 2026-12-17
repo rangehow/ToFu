@@ -205,7 +205,10 @@ fn setting(key: &str) -> Option<String> {
 }
 
 pub fn has_client(config_dir: &Path) -> bool {
-    setting("TOFU_COLAB_OAUTH_CLIENT_ID").is_some() || config_dir.join("colab-oauth.json").is_file()
+    setting("TOFU_COLAB_OAUTH_CLIENT_ID").is_some()
+        || crate::workspace_file::open_regular_nofollow(&config_dir.join("colab-oauth.json"))
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| meta.len() <= crate::workspace_file::HARD_READ_MAX_BYTES as u64)
 }
 
 impl Grant {
@@ -216,7 +219,12 @@ impl Grant {
                 OAuthClient::from_env(&format!("http://localhost:15000{CALLBACK_PATH}"))?
             }
             CredentialSource::CustomByo => {
-                OAuthClient::from_json(&std::fs::read(dir.join("colab-oauth.json")).ok()?).ok()?
+                let bytes = crate::workspace_file::read_regular_nofollow_bounded(
+                    &dir.join("colab-oauth.json"),
+                    crate::workspace_file::HARD_READ_MAX_BYTES,
+                )
+                .ok()?;
+                OAuthClient::from_json(&bytes).ok()?
             }
         };
         client.matches(self).then_some(client)
@@ -381,5 +389,156 @@ impl OAuthClient {
             url: Url::parse(TOKEN_ENDPOINT).expect("fixed Google endpoint"),
             body: Body::Form(form.finish()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_file::HARD_READ_MAX_BYTES;
+    use std::fs;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct UnsetEnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl UnsetEnvGuard {
+        fn new(key: &'static str) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = std::env::var_os(key);
+            if previous.is_some() {
+                std::env::remove_var(key);
+            }
+            Self {
+                key,
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for UnsetEnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.previous.take() {
+                std::env::set_var(self.key, value);
+            }
+        }
+    }
+
+    fn sample_client_json() -> Vec<u8> {
+        serde_json::to_vec(&OAuthClientConfig {
+            client_id: "byo-client".into(),
+            client_secret: "byo-secret".into(),
+            redirect_uri: format!("https://tofu.example{CALLBACK_PATH}"),
+            client_type: ClientType::Web,
+            project_id: None,
+        })
+        .expect("sample config serializes")
+    }
+
+    fn sample_grant() -> Grant {
+        Grant {
+            id: "grant-1".into(),
+            client_id: "byo-client".into(),
+            sealed_tokens: "sealed".into(),
+            source: CredentialSource::CustomByo,
+            project_id: None,
+        }
+    }
+
+    #[test]
+    fn custom_byo_client_accepts_valid_and_rejects_oversize_and_directory() {
+        let _env = UnsetEnvGuard::new("TOFU_COLAB_OAUTH_CLIENT_ID");
+        let grant = sample_grant();
+        let valid = sample_client_json();
+
+        let ok_dir = tempfile::tempdir().expect("tempdir");
+        fs::write(ok_dir.path().join("colab-oauth.json"), &valid).expect("write valid");
+        assert!(has_client(ok_dir.path()));
+        let resolved = grant.resolve_client(ok_dir.path()).expect("valid client");
+        assert_eq!(resolved.client_id, "byo-client");
+
+        let exact_dir = tempfile::tempdir().expect("tempdir");
+        let mut exact = valid.clone();
+        exact.resize(HARD_READ_MAX_BYTES, b' ');
+        fs::write(exact_dir.path().join("colab-oauth.json"), &exact).expect("write exact");
+        assert!(has_client(exact_dir.path()));
+        assert!(grant.resolve_client(exact_dir.path()).is_some());
+
+        let dir_case = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir_case.path().join("colab-oauth.json")).expect("mkdir");
+        assert!(!has_client(dir_case.path()));
+        assert!(grant.resolve_client(dir_case.path()).is_none());
+
+        let oversize_dir = tempfile::tempdir().expect("tempdir");
+        let mut oversize = valid;
+        oversize.resize(HARD_READ_MAX_BYTES + 1, b' ');
+        fs::write(oversize_dir.path().join("colab-oauth.json"), &oversize).expect("write oversize");
+        assert!(!has_client(oversize_dir.path()));
+        assert!(grant.resolve_client(oversize_dir.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_byo_client_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let _env = UnsetEnvGuard::new("TOFU_COLAB_OAUTH_CLIENT_ID");
+        let grant = sample_grant();
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = root.path().join("target.json");
+        fs::write(&target, sample_client_json()).expect("write target");
+
+        let link_dir = tempfile::tempdir().expect("tempdir");
+        symlink(&target, link_dir.path().join("colab-oauth.json")).expect("symlink");
+        assert!(!has_client(link_dir.path()));
+        assert!(grant.resolve_client(link_dir.path()).is_none());
+
+        let dangling_dir = tempfile::tempdir().expect("tempdir");
+        symlink(
+            root.path().join("missing.json"),
+            dangling_dir.path().join("colab-oauth.json"),
+        )
+        .expect("dangling symlink");
+        assert!(!has_client(dangling_dir.path()));
+        assert!(grant.resolve_client(dangling_dir.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_byo_client_rejects_fifo_without_blocking() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _env = UnsetEnvGuard::new("TOFU_COLAB_OAUTH_CLIENT_ID");
+        let fifo_dir = tempfile::tempdir().expect("tempdir");
+        let fifo = fifo_dir.path().join("colab-oauth.json");
+        mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).expect("mkfifo");
+
+        let dir_bg = fifo_dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let present = has_client(&dir_bg);
+            let resolved = sample_grant().resolve_client(&dir_bg).is_some();
+            let _ = tx.send((present, resolved));
+        });
+        let (present, resolved) = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("has_client/resolve_client blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert!(!present);
+        assert!(!resolved);
     }
 }

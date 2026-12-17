@@ -48,6 +48,163 @@ fn refuse_next_frame(barrier: &WalBarrier) {
     barrier.state.lock().unwrap().writes.refuse_next_for_test = true;
 }
 
+#[test]
+fn wal_group_fallback_cannot_misclassify_a_torn_second_record_as_untouched() {
+    use crate::engine::{BatchTransaction, Engine};
+
+    let dir = Path::new("/data");
+    let fresh = || {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(dir).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let engine = Engine::initialize_with_vfs(dir, vfs.clone()).unwrap();
+        (vfs, engine)
+    };
+    let group = [b"one", b"two"].map(|payload| BatchTransaction {
+        inline_payload: payload.to_vec(),
+        block_payloads: Vec::new(),
+    });
+    let (_, mut oracle) = fresh();
+    oracle.commit_batch(&group[..1]).unwrap();
+    let first_end = oracle.wal_len() as usize;
+
+    for capacity in [0, 1] {
+        let (vfs, mut engine) = fresh();
+        let barrier = WalBarrierShared::buffered_for_test(capacity);
+        engine.attach_wal_barrier(&barrier).unwrap();
+        if capacity != 0 {
+            refuse_next_frame(&barrier);
+        }
+        vfs.arm_operation_fault(Operation::Write, 1, FaultAction::ShortWrite(first_end + 1))
+            .unwrap();
+        let result = engine.commit_batch(&group);
+        assert!(vfs.operation_fault_fired().unwrap());
+        if result.is_ok() {
+            barrier.sync_for_test(vfs.as_ref()).unwrap();
+        }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert!(engine.is_restart_required());
+        assert!(engine.commit(b"cannot reuse the sequence").is_err());
+        assert_eq!(engine.wal_len(), 0);
+        assert_eq!(barrier.write_buffer_metrics()["queuedFrames"], 0);
+        assert_eq!(barrier.synced_len(), 0);
+
+        // A write error does not exclude a later kernel flush of the torn suffix.
+        vfs.arm_fault(None).unwrap();
+        let mut file = vfs
+            .open(
+                &engine.wal_path().unwrap(),
+                OpenRequest {
+                    write: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        sync_data_barrier(file.as_mut()).unwrap();
+        drop(file);
+        drop(engine);
+        vfs.crash().unwrap();
+        let recovered = Engine::open_with_vfs(dir, vfs).unwrap();
+        assert_eq!(recovered.state().durable_sequence, 1);
+        assert_eq!(recovered.wal_len(), first_end as u64);
+    }
+}
+
+#[test]
+fn wal_group_keeps_one_write_boundary_and_independent_frame_witnesses() {
+    let mut owned = vec![vec![3; 257]; MAX_GROUP_TRANSACTIONS];
+    owned[1].clear();
+    let payloads: Vec<_> = owned.iter().map(Vec::as_slice).collect();
+    let mut expected = Vec::new();
+    let mut hashes = Vec::new();
+    let mut parent = [0; 32];
+    for (i, payload) in payloads.iter().enumerate() {
+        let (bytes, hash) = encode(i as u64 + 1, parent, payload).unwrap();
+        hashes.push(hash);
+        parent = hash;
+        expected.extend_from_slice(&bytes);
+    }
+    for (capacity, refuse) in [(0, false), (1, false), (1, true)] {
+        let (vfs, mut log, barrier) = log(capacity);
+        if refuse {
+            refuse_next_frame(&barrier);
+        }
+        // A second per-frame call used to make an untouched space refusal
+        // possible after part of the group had already reached the file.
+        vfs.arm_operation_fault(
+            Operation::Write,
+            2,
+            FaultAction::ErrorBefore(io::ErrorKind::StorageFull),
+        )
+        .unwrap();
+        assert_eq!(log.append_batch(1, [0; 32], &payloads).unwrap(), hashes);
+        let queued = capacity != 0 && !refuse;
+        let before_sync = barrier.write_buffer_metrics();
+        assert_eq!(
+            before_sync["queuedFrames"],
+            if queued { payloads.len() } else { 0 }
+        );
+        assert_eq!(
+            before_sync["synchronousFallbacks"],
+            if queued { 0 } else { payloads.len() }
+        );
+        assert_eq!(
+            before_sync["retainedFrameBytes"],
+            if queued { expected.len() } else { 0 }
+        );
+        assert_eq!(
+            vfs.trace()
+                .unwrap()
+                .iter()
+                .filter(|op| **op == Operation::Write)
+                .count(),
+            usize::from(!queued)
+        );
+        let witness = barrier.witness(log.len()).unwrap();
+        assert!(!barrier.acknowledges(&witness));
+        if queued {
+            barrier.write_for_test(vfs.as_ref()).unwrap();
+            assert!(!barrier.acknowledges(&witness));
+        }
+        barrier.sync_for_test(vfs.as_ref()).unwrap();
+        assert!(barrier.acknowledges(&witness));
+        assert!(!vfs.operation_fault_fired().unwrap());
+        vfs.arm_fault(None).unwrap();
+        let after_sync = barrier.write_buffer_metrics();
+        assert_eq!(after_sync["writtenFrames"], before_sync["queuedFrames"]);
+        assert_eq!(after_sync["retainedFrameBytes"], 0);
+        log.detach_barrier();
+        drop(log);
+        vfs.crash().unwrap();
+        let mut recovered = ActiveLog::open_with_vfs(Path::new("/data"), vfs).unwrap();
+        assert_eq!(recovered.file.read_all(expected.len()).unwrap(), expected);
+        assert_eq!(
+            recovered
+                .recover(payloads.len() as u64)
+                .unwrap()
+                .records
+                .len(),
+            payloads.len()
+        );
+    }
+}
+
+#[test]
+fn wal_group_normal_acknowledges_written_bytes_before_sync() {
+    let (vfs, mut log, barrier) = log(1);
+    log.set_durability(WalDurability::Normal);
+    log.append_batch(1, [0; 32], &[b"one", b"two"]).unwrap();
+    let witness = barrier.witness(log.len()).unwrap();
+    assert!(!barrier.acknowledges(&witness));
+    barrier.write_for_test(vfs.as_ref()).unwrap();
+    assert!(barrier.acknowledges(&witness));
+    assert_eq!(barrier.synced_len(), 0);
+    assert_eq!(barrier.write_buffer_metrics()["writtenFrames"], 2);
+    barrier.sync_for_test(vfs.as_ref()).unwrap();
+    assert_eq!(barrier.synced_len(), log.len());
+    log.detach_barrier();
+}
+
 /// 2026-11-13 06:04:53: a commit's `wal` stage held the authority for 7.8 s.
 /// A frame past the byte budget was written physically by the appender, the
 /// authority holder, behind the worker's stalled fdatasync (on Linux 4.18

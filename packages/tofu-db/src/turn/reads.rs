@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::io;
 
 use serde_json::json;
@@ -472,9 +473,28 @@ pub(crate) fn list_values_until(
     lane_id: Option<&str>,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Vec<Value>> {
+    list_values_until_bounded(
+        database,
+        transaction,
+        conversation_id,
+        lane_id,
+        crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES,
+        deadline_elapsed,
+    )
+}
+
+fn list_values_until_bounded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_id: Option<&str>,
+    max_response_bytes: usize,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<Vec<Value>> {
     // The response bound this listing has always enforced stays with it: its
-    // other readers (windowed transcripts, an unwindowed sync snapshot) build
-    // a larger document around these values and rely on the refusal here.
+    // other readers (unwindowed sync snapshot, explicit `message_window == 0`
+    // transcripts) build a larger document around these values and rely on the
+    // refusal here.
     let mut response_bytes = 2_usize;
     let mut collected = 0_usize;
     let mut turns = visit_turns_until(
@@ -485,13 +505,8 @@ pub(crate) fn list_values_until(
         deadline_elapsed,
         |turn| {
             response_bytes = response_bytes
-                .checked_add(
-                    serde_json::to_vec(&turn)
-                        .map_err(|_| invalid_data("turn response cannot be encoded"))?
-                        .len()
-                        + usize::from(collected > 0),
-                )
-                .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
+                .checked_add(json_encoded_len(&turn)? + usize::from(collected > 0))
+                .filter(|bytes| *bytes <= max_response_bytes)
                 .ok_or_else(|| {
                     crate::resource_exhaustion::domain_bound(
                         "turn list exceeds its bounded streamed payload",
@@ -921,13 +936,34 @@ pub(crate) fn legacy_messages(
     before_sequence: Option<i64>,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<(Vec<Value>, usize, usize, usize)> {
+    legacy_messages_bounded(
+        database,
+        transaction,
+        conversation_id,
+        window,
+        before_sequence,
+        crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES,
+        deadline_elapsed,
+    )
+}
+
+fn legacy_messages_bounded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    window: usize,
+    before_sequence: Option<i64>,
+    max_response_bytes: usize,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<(Vec<Value>, usize, usize, usize)> {
     if window == 0 {
-        return legacy_messages_full(
+        return legacy_messages_full_bounded(
             database,
             transaction,
             conversation_id,
             window,
             before_sequence,
+            max_response_bytes,
             deadline_elapsed,
         );
     }
@@ -971,12 +1007,13 @@ pub(crate) fn legacy_messages(
     }
     let Some(lane_total) = count_value else {
         // Lane rows predate the maintained count: exact legacy path.
-        return legacy_messages_full(
+        return legacy_messages_full_bounded(
             database,
             transaction,
             conversation_id,
             window,
             before_sequence,
+            max_response_bytes,
             deadline_elapsed,
         );
     };
@@ -984,12 +1021,13 @@ pub(crate) fn legacy_messages(
         usize::try_from(lane_total).map_err(|_| invalid_data("turn lane count overflows usize"))?;
     if total == 0 {
         // A nonempty lane with a zero count disagrees with itself.
-        return legacy_messages_full(
+        return legacy_messages_full_bounded(
             database,
             transaction,
             conversation_id,
             window,
             before_sequence,
+            max_response_bytes,
             deadline_elapsed,
         );
     }
@@ -1061,6 +1099,11 @@ pub(crate) fn legacy_messages(
             )?
         {
             if archived_total == total && archived_start == start && archived_end == end {
+                if json_encoded_len(&messages)? > max_response_bytes {
+                    return Err(crate::resource_exhaustion::domain_bound(
+                        "turn list exceeds its bounded streamed payload",
+                    ));
+                }
                 return Ok((messages, total, start, end));
             }
         }
@@ -1077,12 +1120,13 @@ pub(crate) fn legacy_messages(
         // understates the lane. Either disagreement takes the authoritative
         // full read.
         if scanned.len() < skip + take || (start == 0 && scanned.len() > skip + take) {
-            return legacy_messages_full(
+            return legacy_messages_full_bounded(
                 database,
                 transaction,
                 conversation_id,
                 window,
                 before_sequence,
+                max_response_bytes,
                 deadline_elapsed,
             );
         }
@@ -1092,11 +1136,30 @@ pub(crate) fn legacy_messages(
         entries.reverse();
         entries
     };
+    let messages = materialize_bounded_legacy_messages(
+        database,
+        transaction,
+        conversation_id,
+        window_entries.into_iter().map(|(_, stored)| stored),
+        max_response_bytes,
+        deadline_elapsed,
+    )?;
+    Ok((messages, total, start, end))
+}
+
+fn materialize_bounded_legacy_messages(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    entries: impl ExactSizeIterator<Item = Vec<u8>>,
+    max_response_bytes: usize,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<Vec<Value>> {
     let execution_epoch =
         crate::conversation_header::execution_epoch(database, transaction, conversation_id)?;
-    let mut messages = Vec::with_capacity(take);
+    let mut messages = Vec::with_capacity(entries.len());
     let mut response_bytes = 2_usize;
-    for (_, stored) in window_entries {
+    for stored in entries {
         // Windowed reads resume through `before_sequence`; deadline
         // exhaustion still fails loud rather than truncating the window.
         if deadline_elapsed() {
@@ -1111,7 +1174,7 @@ pub(crate) fn legacy_messages(
         )?;
         response_bytes = response_bytes
             .checked_add(json_encoded_len(&turn)? + usize::from(!messages.is_empty()))
-            .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
+            .filter(|bytes| *bytes <= max_response_bytes)
             .ok_or_else(|| {
                 crate::resource_exhaustion::domain_bound(
                     "turn list exceeds its bounded streamed payload",
@@ -1119,7 +1182,7 @@ pub(crate) fn legacy_messages(
             })?;
         messages.push(legacy_message(turn)?);
     }
-    Ok((messages, total, start, end))
+    Ok(messages)
 }
 
 struct JsonByteCounter(usize);
@@ -1141,12 +1204,33 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> io::Result<usize
     Ok(counter.0)
 }
 
+#[cfg(test)]
 pub(super) fn legacy_messages_full(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
     window: usize,
     before_sequence: Option<i64>,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<(Vec<Value>, usize, usize, usize)> {
+    legacy_messages_full_bounded(
+        database,
+        transaction,
+        conversation_id,
+        window,
+        before_sequence,
+        crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES,
+        deadline_elapsed,
+    )
+}
+
+fn legacy_messages_full_bounded(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    window: usize,
+    before_sequence: Option<i64>,
+    max_response_bytes: usize,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<(Vec<Value>, usize, usize, usize)> {
     if deadline_elapsed() {
@@ -1158,69 +1242,73 @@ pub(super) fn legacy_messages_full(
     let lane_count = read_lane_state(database, transaction, conversation_id, "main")?
         .and_then(|state| state.count);
     if let Some(lane_count) = lane_count.filter(|count| *count <= MAX_LIST_ROWS as u64) {
-        if let Some(mut turns) = crate::transcript_archive::read_sealed(
+        let total = lane_count as usize;
+        let end = before_sequence.map_or(total, |before| {
+            usize::try_from(before.max(0))
+                .unwrap_or(usize::MAX)
+                .min(total)
+        });
+        // Zero is the public full-history sentinel, not an empty window.
+        let start = if window == 0 {
+            0
+        } else {
+            end.saturating_sub(window)
+        };
+        if let Some((mut turns, sealed)) = crate::transcript_archive::read_sealed_range(
             database,
             transaction,
             conversation_id,
             lane_count,
+            start,
+            end,
         )? {
-            let sealed = turns.len() as u64;
-            let total = lane_count as usize;
-            let end = before_sequence.map_or(total, |before| {
-                usize::try_from(before.max(0))
-                    .unwrap_or(usize::MAX)
-                    .min(total)
-            });
-            // Zero is the public full-history sentinel, not an empty window.
-            let start = if window == 0 {
-                0
-            } else {
-                end.saturating_sub(window)
-            };
-            if (start as u64) >= sealed {
-                // The whole window is in the exact-read tail anyway.
-            } else {
-                if end as u64 > sealed {
-                    let execution_epoch = crate::conversation_header::execution_epoch(
-                        database,
-                        transaction,
-                        conversation_id,
-                    )?;
-                    let mut tail = materialize_lane_range(
-                        database,
-                        transaction,
-                        conversation_id,
-                        sealed,
-                        end as u64,
-                        execution_epoch,
-                    )?;
-                    turns.append(&mut tail);
-                }
-                if deadline_elapsed() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "turn list read deadline elapsed",
-                    ));
-                }
-                let response_bytes = json_encoded_len(&turns)?;
-                if response_bytes > crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES {
-                    return Err(crate::resource_exhaustion::domain_bound(
-                        "turn list exceeds its bounded streamed payload",
-                    ));
-                }
-                turns.truncate(end);
-                if start != 0 {
-                    turns.drain(..start);
-                }
-                return Ok((turns, total, start, end));
+            if end as u64 > sealed {
+                let execution_epoch = crate::conversation_header::execution_epoch(
+                    database,
+                    transaction,
+                    conversation_id,
+                )?;
+                let mut tail = materialize_lane_range(
+                    database,
+                    transaction,
+                    conversation_id,
+                    sealed,
+                    end as u64,
+                    execution_epoch,
+                )?;
+                turns.append(&mut tail);
             }
+            if deadline_elapsed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "turn list read deadline elapsed",
+                ));
+            }
+            if json_encoded_len(&turns)? > max_response_bytes {
+                return Err(crate::resource_exhaustion::domain_bound(
+                    "turn list exceeds its bounded streamed payload",
+                ));
+            }
+            return Ok((turns, total, start, end));
         }
     }
-    let turns = list_values_until(
+    if window > 0 {
+        return legacy_messages_lane_window(
+            database,
+            transaction,
+            conversation_id,
+            window,
+            before_sequence,
+            max_response_bytes,
+            deadline_elapsed,
+        );
+    }
+    let turns = list_values_until_bounded(
         database,
         transaction,
         conversation_id,
         Some("main"),
+        max_response_bytes,
         deadline_elapsed,
     )?;
     if turns.is_empty() {
@@ -1238,17 +1326,97 @@ pub(super) fn legacy_messages_full(
             .unwrap_or(usize::MAX)
             .min(total)
     });
-    let start = if window == 0 {
-        0
-    } else {
-        end.saturating_sub(window)
-    };
+    let start = 0;
     let messages = turns
         .into_iter()
-        .skip(start)
-        .take(end - start)
+        .take(end)
         .map(legacy_message)
         .collect::<io::Result<Vec<_>>>()?;
+    Ok((messages, total, start, end))
+}
+
+/// Authoritative windowed scan of the main lane when the maintained count is
+/// absent or disagrees with the lane. Keeps only the target `[start, end)`
+/// entries in a bounded ring buffer (main-lane keys are ordered by big-endian
+/// ordinal) and enforces `max_response_bytes` strictly on the materialized
+/// slice rather than the full lane.
+fn legacy_messages_lane_window(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    window: usize,
+    before_sequence: Option<i64>,
+    max_response_bytes: usize,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<(Vec<Value>, usize, usize, usize)> {
+    let prefix = lane_prefix(conversation_id, "main")?;
+    let (mut cursor, scan_end) = EntityKey::prefix_range(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        TURN_LANE_INDEX_NAMESPACE,
+        &prefix,
+    )?;
+    let before_cap = before_sequence.map_or(usize::MAX, |before| {
+        usize::try_from(before.max(0)).unwrap_or(usize::MAX)
+    });
+    let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity(window.min(MAX_LIST_ROWS));
+    let mut total = 0_usize;
+    for page in 0..MAX_SCAN_PAGES {
+        let rows = database.entity_scan(transaction, &cursor, &scan_end, INDEX_PAGE_ROWS)?;
+        let Some((last_key, _)) = rows.last() else {
+            break;
+        };
+        let row_count = rows.len();
+        let continuation = after_key(last_key, transaction, TURN_LANE_INDEX_NAMESPACE)?;
+        for (_, stored) in rows {
+            if total == MAX_LIST_ROWS {
+                return Err(crate::resource_exhaustion::domain_bound(
+                    "turn list exceeds 10000 rows",
+                ));
+            }
+            if deadline_elapsed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "turn list read deadline elapsed",
+                ));
+            }
+            if total < before_cap {
+                if ring.len() == window {
+                    ring.pop_front();
+                }
+                ring.push_back(stored);
+            }
+            total += 1;
+        }
+        if row_count < INDEX_PAGE_ROWS {
+            break;
+        }
+        if page + 1 == MAX_SCAN_PAGES {
+            return Err(crate::resource_exhaustion::domain_bound(
+                "turn list scan exceeds page budget",
+            ));
+        }
+        cursor = continuation;
+    }
+    if total == 0 {
+        return crate::frozen_transcript::messages(
+            database,
+            transaction,
+            conversation_id,
+            window,
+            before_sequence,
+        );
+    }
+    let end = before_cap.min(total);
+    let start = end.saturating_sub(window);
+    let messages = materialize_bounded_legacy_messages(
+        database,
+        transaction,
+        conversation_id,
+        ring.into_iter(),
+        max_response_bytes,
+        deadline_elapsed,
+    )?;
     Ok((messages, total, start, end))
 }
 
@@ -2260,4 +2428,292 @@ pub(crate) fn revision(
         transaction,
         conversation_id,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::AppendSettledRequest;
+
+    fn seed_settled(
+        database: &mut AuthorityDatabase,
+        conversation_id: &str,
+        count: u64,
+        pad: usize,
+    ) {
+        let body_pad = "x".repeat(pad);
+        let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        for index in 0..count {
+            crate::turn::append_settled(
+                database,
+                &mut tx,
+                &AppendSettledRequest {
+                    conversation_id: conversation_id.to_owned(),
+                    actor: if index % 2 == 0 {
+                        "human".to_owned()
+                    } else {
+                        "assistant".to_owned()
+                    },
+                    status: "completed".to_owned(),
+                    projection_json: serde_json::to_vec(
+                        &json!({"content": format!("msg-{index}-{body_pad}")}),
+                    )
+                    .unwrap(),
+                    projection_timestamp: None,
+                    settlement_json: b"{}".to_vec(),
+                    lane_id: "main".to_owned(),
+                    command_id: format!("{conversation_id}-cmd-{index}"),
+                    kind: "ingested".to_owned(),
+                    run_id: String::new(),
+                    turn_id: format!("{conversation_id}-turn-{index}"),
+                    attempt_id: None,
+                    created_at_ms: 1_000 + index,
+                    committed_at_ms: 1_000 + index,
+                    defaults: crate::conversation_header::TurnDefaults {
+                        allow_create: index == 0,
+                        title: conversation_id.to_owned(),
+                        settings_json: b"{}".to_vec(),
+                        created_at_ms: 1_000,
+                    },
+                },
+            )
+            .unwrap();
+        }
+        database.commit(tx).unwrap();
+    }
+
+    fn seal_prefix(
+        database: &mut AuthorityDatabase,
+        conversation_id: &str,
+        lane_count: u64,
+        seal: u64,
+    ) {
+        let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let epoch = crate::conversation_header::execution_epoch(database, &mut tx, conversation_id)
+            .unwrap();
+        let pending =
+            materialize_lane_range(database, &mut tx, conversation_id, 0, seal, epoch).unwrap();
+        crate::transcript_archive::maybe_seal(
+            database,
+            &mut tx,
+            conversation_id,
+            lane_count,
+            pending,
+            2_000,
+        )
+        .unwrap();
+        database.commit(tx).unwrap();
+    }
+
+    #[test]
+    fn legacy_messages_full_slices_before_byte_bound_on_sealed_and_unsealed_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+        // Sealed prefix (3) + unsealed tail (1), total exceeds `small_bound`, 1 message fits.
+        seed_settled(&mut db, "sealed-over", 4, 400);
+        seal_prefix(&mut db, "sealed-over", 4, 3);
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let (all, _, _, _) = legacy_messages_full_bounded(
+            &db,
+            &mut tx,
+            "sealed-over",
+            0,
+            None,
+            usize::MAX,
+            &mut || false,
+        )
+        .unwrap();
+        let one_len = json_encoded_len(&all[1..2]).unwrap();
+        let all_len = json_encoded_len(&all).unwrap();
+        let small_bound = one_len + 16;
+        assert!(small_bound < all_len);
+
+        // Explicit unwindowed `window == 0` refuses when total exceeds the bound.
+        let err = legacy_messages_full_bounded(
+            &db,
+            &mut tx,
+            "sealed-over",
+            0,
+            None,
+            small_bound,
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bounded streamed payload"),
+            "{err}"
+        );
+
+        // Window of 1 inside the sealed prefix succeeds and returns only `[1, 2)`.
+        let (msgs, total, start, end) = legacy_messages_full_bounded(
+            &db,
+            &mut tx,
+            "sealed-over",
+            1,
+            Some(2),
+            small_bound,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!((total, start, end, msgs.len()), (4, 1, 2, 1));
+        assert!(msgs[0]["content"].as_str().unwrap().starts_with("msg-1-"));
+
+        // A single-message slice that itself exceeds the bound is still refused.
+        let too_tight =
+            legacy_messages_full_bounded(&db, &mut tx, "sealed-over", 1, Some(2), 16, &mut || {
+                false
+            })
+            .unwrap_err();
+        assert!(
+            too_tight.to_string().contains("bounded streamed payload"),
+            "{too_tight}"
+        );
+
+        // Unsealed lane fallback (no archive): `window == 0` refuses, `window == 1` succeeds.
+        seed_settled(&mut db, "lane-over", 4, 400);
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let raw_turns = list_values_until_bounded(
+            &db,
+            &mut tx,
+            "lane-over",
+            Some("main"),
+            usize::MAX,
+            &mut || false,
+        )
+        .unwrap();
+        let one_turn_bound = json_encoded_len(&raw_turns[1]).unwrap() + 16;
+        assert!(one_turn_bound < json_encoded_len(&raw_turns).unwrap());
+
+        let err = legacy_messages_full_bounded(
+            &db,
+            &mut tx,
+            "lane-over",
+            0,
+            None,
+            one_turn_bound,
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bounded streamed payload"),
+            "{err}"
+        );
+
+        let (tail_msgs, total, start, end) = legacy_messages_full_bounded(
+            &db,
+            &mut tx,
+            "lane-over",
+            1,
+            None,
+            one_turn_bound,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!((total, start, end, tail_msgs.len()), (4, 3, 4, 1));
+        assert!(tail_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg-3-"));
+
+        let (mid_msgs, total, start, end) = legacy_messages_full_bounded(
+            &db,
+            &mut tx,
+            "lane-over",
+            1,
+            Some(2),
+            one_turn_bound,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!((total, start, end, mid_msgs.len()), (4, 1, 2, 1));
+        assert!(mid_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg-1-"));
+
+        let (empty_msgs, total, start, end) =
+            legacy_messages_full_bounded(&db, &mut tx, "lane-over", 1, Some(0), 16, &mut || false)
+                .unwrap();
+        assert_eq!((total, start, end, empty_msgs.len()), (4, 0, 0, 0));
+
+        let too_tight =
+            legacy_messages_full_bounded(&db, &mut tx, "lane-over", 1, None, 16, &mut || false)
+                .unwrap_err();
+        assert!(
+            too_tight.to_string().contains("bounded streamed payload"),
+            "{too_tight}"
+        );
+    }
+
+    #[test]
+    fn legacy_messages_archive_fast_path_hits_with_unsealed_tail_and_checks_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+        seed_settled(&mut db, "partial-seal", 5, 32);
+        seal_prefix(&mut db, "partial-seal", 5, 3);
+
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let served_before = crate::transcript_archive::stats().served;
+        let (msgs, total, start, end) = legacy_messages_bounded(
+            &db,
+            &mut tx,
+            "partial-seal",
+            2,
+            Some(3),
+            crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES,
+            &mut || false,
+        )
+        .unwrap();
+        assert!(
+            crate::transcript_archive::stats().served > served_before,
+            "expected read_window archive hit for [1, 3) when sealed=3, lane=5"
+        );
+        assert_eq!((total, start, end, msgs.len()), (5, 1, 3, 2));
+        assert!(msgs[0]["content"].as_str().unwrap().starts_with("msg-1-"));
+        assert!(msgs[1]["content"].as_str().unwrap().starts_with("msg-2-"));
+
+        // Archive fast path still enforces `max_response_bytes` on the returned slice.
+        let refused =
+            legacy_messages_bounded(&db, &mut tx, "partial-seal", 2, Some(3), 16, &mut || false)
+                .unwrap_err();
+        assert!(
+            refused.to_string().contains("bounded streamed payload"),
+            "{refused}"
+        );
+
+        // Tail and straddling windows stay exact and never clamp to `sealed_messages`.
+        let (tail, total, start, end) = legacy_messages_bounded(
+            &db,
+            &mut tx,
+            "partial-seal",
+            2,
+            None,
+            crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!((total, start, end, tail.len()), (5, 3, 5, 2));
+        assert!(tail[0]["content"].as_str().unwrap().starts_with("msg-3-"));
+
+        let (straddle, total, start, end) = legacy_messages_bounded(
+            &db,
+            &mut tx,
+            "partial-seal",
+            2,
+            Some(4),
+            crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!((total, start, end, straddle.len()), (5, 2, 4, 2));
+        assert!(straddle[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg-2-"));
+        assert!(straddle[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg-3-"));
+    }
 }

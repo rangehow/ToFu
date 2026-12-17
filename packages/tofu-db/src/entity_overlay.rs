@@ -518,6 +518,19 @@ impl EntityOverlay {
 
     /// Drop the records `position` covers; returns the newest one's sequence.
     fn retire_covered(&mut self, position: OverlayPosition) -> u64 {
+        // When the prefix covers both roots, release our handles directly.
+        // Older readers own their paths and keep their original byte charges.
+        if let Some(last) = self.by_commit.floor(|_| true) {
+            if position.covers(last.sequence, &last.key) {
+                let newest = last.sequence;
+                self.by_key = Index::default();
+                self.by_commit = Index::default();
+                self.entries = 0;
+                self.bytes = 0;
+                self.position = position;
+                return newest;
+            }
+        }
         let covered: Vec<_> = self
             .by_commit
             .cursor(false, |_| true)
@@ -533,6 +546,31 @@ impl EntityOverlay {
         }
         self.position = position;
         newest
+    }
+
+    /// The whole key span can be considered for an exclusive drain when
+    /// even the uncompressed keys and values fit in the carried payload.
+    /// The writer still checks the encoded pages before committing.
+    pub(crate) fn drain_span(&self, budget: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.bytes - self.entries * Record::FIXED_BYTES > budget {
+            return None;
+        }
+        let first = self.by_key.cursor(false, |_| true).next()?;
+        let last = self.by_key.floor(|_| true)?;
+        Some((first.key.clone(), last.key.clone()))
+    }
+
+    pub(crate) fn complete_chunk(&self) -> OverlayMergeChunk {
+        let entries = self.view(self.last_sequence).materialization_batch();
+        OverlayMergeChunk {
+            position: OverlayPosition {
+                sequence: self.last_sequence,
+                key: None,
+            },
+            consumed_positions: self.entries,
+            superseded_positions: self.entries - entries.len(),
+            entries,
+        }
     }
 
     /// Consume a bounded exact prefix in commit order, writing only versions

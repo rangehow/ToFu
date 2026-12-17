@@ -716,22 +716,98 @@ pub(super) async fn handle_conversation_preview(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let document = match get_document(routes, conv_id, owner_id, 0, None).await {
-        Ok(Some(doc)) => doc,
-        Ok(None) => return v4_not_found(method, "Conversation not found", path, request_id),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
-    };
-    let full = project_full_document(&document);
-    let messages = full
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    // Scan forward from sequence 0 in bounded windows (starting at 1 message,
+    // doubling up to `MAX_WINDOW`) so preview reads only the head needed for
+    // `firstUserMessage` while getting the authoritative `total_count`.
+    let mut cursor: i64 = 0;
+    let mut page_size: i64 = 1;
+    let mut max_page_size: i64 = MAX_WINDOW;
+    let mut known_total: Option<i64> = None;
+    let mut header_meta: Option<Map<String, Value>> = None;
+    let mut first_user = String::new();
+    let mut msg_count: i64 = 0;
+
+    loop {
+        let req_window = match known_total {
+            Some(total) => {
+                let remaining = total.saturating_sub(cursor);
+                if remaining == 0 {
+                    break;
+                }
+                page_size.min(remaining)
+            }
+            None => page_size,
+        };
+        let req_before = cursor.saturating_add(req_window);
+        let doc = match get_document(routes, conv_id, owner_id, req_window, Some(req_before)).await
+        {
+            Ok(Some(doc)) => doc,
+            Ok(None) => return v4_not_found(method, "Conversation not found", path, request_id),
+            Err(error) if error.is_resource_bound_refusal() && req_window > 1 => {
+                page_size = (req_window / 2).max(1);
+                max_page_size = page_size;
+                continue;
+            }
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+        };
+        let Some(messages) = doc.get("messages").and_then(Value::as_array) else {
+            let err = malformed_conversation_get("conversation transcript projection is malformed");
+            return v4_storage_problem(method, &err, path, request_id, true);
+        };
+        let Some(page) = doc.get("message_page").and_then(Value::as_object) else {
+            let err = malformed_conversation_get("conversation message page is malformed");
+            return v4_storage_problem(method, &err, path, request_id, true);
+        };
+        let (Some(start), Some(end), Some(total)) = (
+            page.get("start").and_then(Value::as_i64),
+            page.get("end").and_then(Value::as_i64),
+            page.get("total_count").and_then(Value::as_i64),
+        ) else {
+            let err = malformed_conversation_get("conversation message page is malformed");
+            return v4_storage_problem(method, &err, path, request_id, true);
+        };
+        if !(0 <= start && start <= end && end <= total && end - start == messages.len() as i64) {
+            let err = malformed_conversation_get("conversation message page is malformed");
+            return v4_storage_problem(method, &err, path, request_id, true);
+        }
+        if end != req_before.min(total) {
+            let err = RouteStorageError::new(
+                "database_conflict",
+                "conversation transcript changed during a windowed read",
+                false,
+                None,
+                Some("conversation.get".to_owned()),
+            );
+            return v4_storage_problem(method, &err, path, request_id, true);
+        }
+        if header_meta.is_none() {
+            header_meta = Some(
+                doc.get("metadata")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        msg_count = total;
+        known_total = Some(total);
+        let found = first_user_text(messages, PREVIEW_MAX_CHARS);
+        if !found.is_empty() {
+            first_user = found;
+            break;
+        }
+        if end >= total || end <= cursor {
+            break;
+        }
+        cursor = end;
+        page_size = page_size.saturating_mul(2).min(max_page_size);
+    }
+
+    let meta = project_metadata(&header_meta.unwrap_or_default(), false);
     let data = json!({
-        "id": full.get("id").cloned().unwrap_or_else(|| Value::String(String::new())),
-        "title": full.get("title").cloned().unwrap_or_else(|| Value::String(String::new())),
-        "firstUserMessage": first_user_text(messages, PREVIEW_MAX_CHARS),
-        "msgCount": messages.len(),
+        "id": meta.get("id").cloned().unwrap_or_else(|| Value::String(String::new())),
+        "title": meta.get("title").cloned().unwrap_or_else(|| Value::String(String::new())),
+        "firstUserMessage": first_user,
+        "msgCount": msg_count,
     });
     v4_conditional_read_response(method, headers, &data, request_id)
 }

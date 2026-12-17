@@ -101,9 +101,7 @@ impl Config {
                 let canonical = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
                 let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
                 let uid = crate::platform::current_user_tag();
-                crate::search::resolve_directory(
-                    &std::env::temp_dir().join(format!("tofu-projections-{uid}")).join(&digest[..16]),
-                )
+                std::env::temp_dir().join(format!("tofu-projections-{uid}")).join(&digest[..16])
             }
             raw if Path::new(raw).is_absolute() => crate::search::resolve_directory(Path::new(raw)),
             _ => return Err("TOFU_TURN_SEARCH_PROJECTION_DIR must be absolute".into()),

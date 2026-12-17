@@ -967,21 +967,22 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         config.listener,
     )?;
     #[cfg(unix)]
-    let (listener, unix_socket_path) = {
-        let candidate = unix_socket_path_for_authority(&config.data_dir, authority_uuid);
-        match listener.with_unix_socket(candidate.clone()) {
-            Ok(bound) => (bound, Some(candidate)),
-            Err(_) => {
-                // Filesystems that disallow Unix sockets (e.g. some network
-                // mounts) cleanly continue serving loopback TCP.
-                let tcp_only = LoopbackServer::bind(
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-                    config.listener,
-                )?;
-                (tcp_only, None)
-            }
-        }
-    };
+    let (listener, unix_socket_path) =
+        match unix_socket_path_for_authority(&config.data_dir, authority_uuid) {
+            Ok(candidate) => match listener.with_unix_socket(candidate.clone()) {
+                Ok(bound) => (bound, Some(candidate)),
+                Err(_) => {
+                    // Filesystems that disallow Unix sockets (e.g. some network
+                    // mounts) cleanly continue serving loopback TCP.
+                    let tcp_only = LoopbackServer::bind(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                        config.listener,
+                    )?;
+                    (tcp_only, None)
+                }
+            },
+            Err(_) => (listener, None),
+        };
     #[cfg(not(unix))]
     let unix_socket_path: Option<PathBuf> = None;
     let address = listener.local_addr()?;
@@ -1391,14 +1392,38 @@ pub(crate) fn resource_budget_json(
     })
 }
 
+// POSIX `sun_path` holds 104 bytes on macOS (108 on Linux); stay under 100 bytes.
 #[cfg(unix)]
-fn unix_socket_path_for_authority(_data_dir: &Path, authority_uuid: uuid::Uuid) -> PathBuf {
-    // Always place the `0600` AF_UNIX socket in local temp storage keyed by
-    // authority UUID so: (1) `sun_path` stays well under the 104-byte POSIX
-    // limit, (2) network/FUSE data_dir mounts never block socket creation, and
-    // (3) the readiness envelope never discloses the authority's `data_dir`.
+const UNIX_SOCKET_PATH_MAX_BYTES: usize = 100;
+
+#[cfg(unix)]
+fn prepare_unix_socket_path_in(base_dir: &Path, authority_uuid: uuid::Uuid) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // Always place the `0600` AF_UNIX socket inside a `0700` UID-verified local
+    // temp directory keyed by UID and authority UUID so: (1) there is no
+    // pre-chmod exposure window in shared temp storage, (2) `sun_path` stays
+    // under the 100-byte POSIX budget, (3) network/FUSE data_dir mounts never
+    // block socket creation, and (4) the readiness envelope never discloses the
+    // authority's `data_dir`.
+    let uid = crate::listener::current_uid()?;
     let short_id = &authority_uuid.simple().to_string()[..16];
-    std::env::temp_dir().join(format!("tofu-db-{short_id}.sock"))
+    let dir = base_dir.join(format!("tofu-db-{uid}-{short_id}"));
+    let sock = dir.join("s.sock");
+    if sock.as_os_str().as_bytes().len() >= UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(invalid_input(
+            "tofu-db unix socket path exceeds sun_path budget",
+        ));
+    }
+    crate::listener::ensure_private_unix_dir(&dir)?;
+    Ok(sock)
+}
+
+#[cfg(unix)]
+fn unix_socket_path_for_authority(
+    _data_dir: &Path,
+    authority_uuid: uuid::Uuid,
+) -> io::Result<PathBuf> {
+    prepare_unix_socket_path_in(&std::env::temp_dir(), authority_uuid)
 }
 
 fn write_readiness(
@@ -2057,6 +2082,59 @@ mod tests {
         symlink(directory.path().join("absent-target"), &dangling).unwrap();
         assert_eq!(
             validate_projection_path(&authority, &dangling.join("nested/index"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_socket_path_uses_uid_scoped_private_subdir() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let authority_uuid = uuid::Uuid::new_v4();
+        let short_id = &authority_uuid.simple().to_string()[..16];
+        let sock = unix_socket_path_for_authority(Path::new("/unused"), authority_uuid).unwrap();
+        let parent = sock.parent().unwrap();
+        assert_eq!(sock.file_name().and_then(|n| n.to_str()), Some("s.sock"));
+        assert!(sock.as_os_str().as_bytes().len() < UNIX_SOCKET_PATH_MAX_BYTES);
+        assert_eq!(
+            parent.file_name().and_then(|n| n.to_str()),
+            Some(format!("tofu-db-{uid}-{short_id}").as_str())
+        );
+        let meta = std::fs::symlink_metadata(parent).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir(parent);
+
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = base.path().join(format!("tofu-db-{uid}-{short_id}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_unix_socket_path_in(base.path(), authority_uuid).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let real = base.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        symlink(&real, &dir).unwrap();
+        assert!(prepare_unix_socket_path_in(base.path(), authority_uuid).is_err());
+
+        let too_long = base.path().join("x".repeat(90));
+        assert_eq!(
+            prepare_unix_socket_path_in(&too_long, authority_uuid)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput

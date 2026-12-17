@@ -10,9 +10,12 @@
 //! configuration knobs.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Above systemd's default user-manager score (200) so runaway agent trees are
 /// reaped by the OOM killer before the host desktop or ToFu server itself.
@@ -21,6 +24,12 @@ pub const AGENT_OOM_SCORE_ADJ: i32 = 300;
 const DEFAULT_SLICE: &str = "app-tofu-agents.slice";
 const SYSTEMD_RUN_CANDIDATES: &[&str] = &["/usr/bin/systemd-run", "/bin/systemd-run"];
 const SYSTEMCTL_CANDIDATES: &[&str] = &["/usr/bin/systemctl", "/bin/systemctl"];
+/// Bounded timeout for `systemctl --user` control probes (matches
+/// `tofu-front-host` `remote_access.rs` control-CLI timeout).
+const SYSTEMCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEMCTL_REAP_TIMEOUT: Duration = Duration::from_millis(200);
+const SYSTEMCTL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const SYSTEMCTL_MAX_STDOUT_BYTES: usize = 512 * 1024;
 static NEXT_SCOPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,20 +190,135 @@ fn resolve_posix_shell() -> String {
     }
 }
 
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + SYSTEMCTL_REAP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                std::thread::sleep(SYSTEMCTL_POLL_INTERVAL.min(deadline - now));
+            }
+        }
+    }
+}
+
+fn spawn_bounded_stdout_drain(
+    mut stdout: std::process::ChildStdout,
+) -> std::io::Result<mpsc::Receiver<(Vec<u8>, bool)>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("tofu-systemctl-stdout".to_string())
+        .spawn(move || {
+            let mut captured = Vec::new();
+            let mut truncated = false;
+            let mut buf = [0_u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = SYSTEMCTL_MAX_STDOUT_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                        if n > remaining {
+                            truncated = true;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send((captured, truncated));
+        })?;
+    Ok(rx)
+}
+
+fn run_systemctl(
+    systemctl: &Path,
+    runtime_dir: &Path,
+    args: &[&str],
+    capture_stdout: bool,
+    timeout: Duration,
+) -> Option<(ExitStatus, Vec<u8>, bool)> {
+    let mut cmd = Command::new(systemctl);
+    cmd.args(args)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_rx = if capture_stdout {
+        let Some(stdout) = child.stdout.take() else {
+            kill_and_reap(&mut child);
+            return None;
+        };
+        match spawn_bounded_stdout_drain(stdout) {
+            Ok(rx) => Some(rx),
+            Err(_) => {
+                kill_and_reap(&mut child);
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_and_reap(&mut child);
+                    return None;
+                }
+                std::thread::sleep(SYSTEMCTL_POLL_INTERVAL.min(deadline - now));
+            }
+            Err(_) => {
+                kill_and_reap(&mut child);
+                return None;
+            }
+        }
+    };
+
+    let (stdout, truncated) = match stdout_rx {
+        Some(rx) => {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .max(SYSTEMCTL_REAP_TIMEOUT);
+            rx.recv_timeout(wait).ok()?
+        }
+        None => (Vec::new(), false),
+    };
+    Some((status, stdout, truncated))
+}
+
 /// Query systemd whether `unit` terminated due to a kernel OOM kill.
 pub fn unit_was_oom_killed(unit: &str, scope_env: &ScopeEnvironment) -> bool {
     let (Some(systemctl), Some(runtime_dir)) = (&scope_env.systemctl, &scope_env.runtime_dir)
     else {
         return false;
     };
-    let Ok(output) = Command::new(systemctl)
-        .args(["--user", "show", "-p", "Result", "--value", unit])
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .output()
-    else {
+    let Some((status, stdout, truncated)) = run_systemctl(
+        systemctl,
+        runtime_dir,
+        &["--user", "show", "-p", "Result", "--value", "--", unit],
+        true,
+        SYSTEMCTL_PROBE_TIMEOUT,
+    ) else {
         return false;
     };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "oom-kill"
+    !truncated && status.success() && String::from_utf8_lossy(&stdout).trim() == "oom-kill"
 }
 
 /// Stop a transient scope so any `setsid` descendants left after the leader
@@ -204,10 +328,13 @@ pub fn stop_unit(unit: &str, scope_env: &ScopeEnvironment) {
     else {
         return;
     };
-    let _ = Command::new(systemctl)
-        .args(["--user", "stop", "--no-block", unit])
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .output();
+    let _ = run_systemctl(
+        systemctl,
+        runtime_dir,
+        &["--user", "stop", "--no-block", "--", unit],
+        false,
+        SYSTEMCTL_PROBE_TIMEOUT,
+    );
 }
 
 #[cfg(test)]
@@ -270,5 +397,84 @@ mod tests {
             .unwrap()
             .starts_with("tofu-agent-claude_code-session-"));
         assert!(!dedicated.args.iter().any(|arg| arg == "OOMPolicy=continue"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemctl_passes_double_dash_and_times_out_when_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.log");
+        let recorder = dir.path().join("systemctl-record");
+        std::fs::write(
+            &recorder,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nif [ \"$2\" = \"show\" ]; then printf 'oom-kill\\n'; fi\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = ScopeEnvironment {
+            systemd_run: None,
+            systemctl: Some(recorder),
+            runtime_dir: Some(dir.path().to_path_buf()),
+        };
+        assert!(unit_was_oom_killed("--evil.scope", &env));
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap(),
+            "--user\nshow\n-p\nResult\n--value\n--\n--evil.scope\n"
+        );
+        stop_unit("--evil.scope", &env);
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap(),
+            "--user\nstop\n--no-block\n--\n--evil.scope\n"
+        );
+
+        let flooder = dir.path().join("systemctl-flood");
+        std::fs::write(
+            &flooder,
+            "#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' 'a'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flooder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let flood_env = ScopeEnvironment {
+            systemd_run: None,
+            systemctl: Some(flooder),
+            runtime_dir: Some(dir.path().to_path_buf()),
+        };
+        assert!(!unit_was_oom_killed("flood.scope", &flood_env));
+
+        let hanger = dir.path().join("systemctl-hang");
+        std::fs::write(&hanger, "#!/bin/sh\nexec sleep 12\n").unwrap();
+        std::fs::set_permissions(&hanger, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hang_env = ScopeEnvironment {
+            systemd_run: None,
+            systemctl: Some(hanger),
+            runtime_dir: Some(dir.path().to_path_buf()),
+        };
+
+        let (tx1, rx1) = mpsc::channel();
+        let env1 = hang_env.clone();
+        std::thread::spawn(move || {
+            let _ = tx1.send(unit_was_oom_killed("hang.scope", &env1));
+        });
+        let (tx2, rx2) = mpsc::channel();
+        std::thread::spawn(move || {
+            stop_unit("hang.scope", &hang_env);
+            let _ = tx2.send(());
+        });
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(8)),
+            Ok(false),
+            "unit_was_oom_killed must exit false within timeout"
+        );
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(8)),
+            Ok(()),
+            "stop_unit must exit within timeout"
+        );
     }
 }

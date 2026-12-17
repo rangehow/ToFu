@@ -1292,6 +1292,42 @@ fn clear_cloexec(fd: i32) {
     }
 }
 
+fn probe_init_authority(
+    binary: &str,
+    authority: &Path,
+    environment: &Env,
+    timeout: f64,
+) -> Result<(), String> {
+    let init = crate::child::run_captured(crate::child::CaptureSpec {
+        program: std::ffi::OsStr::new(binary),
+        args: vec![
+            std::ffi::OsString::from("init"),
+            std::ffi::OsString::from("--data-dir"),
+            authority.as_os_str().to_os_string(),
+        ],
+        cwd: None,
+        env_clear: true,
+        envs: environment
+            .iter()
+            .map(|(key, value)| {
+                (
+                    std::ffi::OsString::from(key),
+                    std::ffi::OsString::from(value),
+                )
+            })
+            .collect(),
+        timeout,
+    })
+    .map_err(|error| format!("candidate engine init failed: {error}"))?;
+    if !init.status.success() {
+        return Err(format!(
+            "candidate engine init failed: {}",
+            String::from_utf8_lossy(&init.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 impl ResidentService {
     pub fn new(kind: Kind, project: &Path) -> Self {
         let data_dir = project.join("data");
@@ -2619,24 +2655,12 @@ impl ResidentService {
             let probe_plan = if backend == "sqlite" {
                 json!({"backend":"sqlite","dataDirectory":root.join("data")})
             } else {
-                let mut init_cmd = std::process::Command::new(binary);
-                init_cmd
-                    .args(["init", "--data-dir", authority.to_string_lossy().as_ref()])
-                    .env_clear()
-                    .envs(environment)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped());
-                crate::win32::configure_background_command(&mut init_cmd);
-                let init = init_cmd
-                    .output()
-                    .map_err(|error| format!("candidate engine init failed: {error}"))?;
-                if !init.status.success() {
-                    return Err(format!(
-                        "candidate engine init failed: {}",
-                        String::from_utf8_lossy(&init.stderr).trim()
-                    ));
-                }
+                probe_init_authority(
+                    binary,
+                    &authority,
+                    environment,
+                    crate::native_engine::SMOKE_TIMEOUT_SECS,
+                )?;
                 json!({"dataDirectory":authority,"ownerId":1})
             };
             let args = storage_arguments(Path::new(binary), &probe_plan)
@@ -3456,5 +3480,36 @@ exec -a "$0" /bin/bash -c '
         for error in [probe.unwrap_err(), launch.unwrap_err().to_string()] {
             assert!(error.contains("storage.ready has no valid port"), "{error}");
         }
+    }
+
+    #[test]
+    fn probe_generation_init_preserves_env_clear_and_times_out() {
+        let root = temp_dir("engine-probe-init");
+        let authority = root.join("authority");
+        let engine = root.join("tofu-db");
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        write_executable(
+            &engine,
+            concat!(
+                "#!/bin/sh\n",
+                "echo 'noisy stdout'\n",
+                "if [ -n \"${CARGO_PKG_NAME:-}\" ] || [ -n \"${HOME:-}\" ] || [ \"${KEEP:-}\" != \"yes\" ]; then echo 'bad env' >&2; exit 1; fi\n",
+                "echo 'init boom' >&2\n",
+                "exit 2\n",
+            ),
+        );
+        let env = Env::from([("KEEP".into(), "yes".into())]);
+        let error =
+            probe_init_authority(engine.to_str().unwrap(), &authority, &env, 5.0).unwrap_err();
+        assert_eq!(error, "candidate engine init failed: init boom");
+
+        let hanging = root.join("tofu-db-hang");
+        write_executable(&hanging, "#!/bin/sh\nsleep 60 &\nwait\n");
+        let started = std::time::Instant::now();
+        let timeout_err =
+            probe_init_authority(hanging.to_str().unwrap(), &authority, &env, 0.25).unwrap_err();
+        assert!(started.elapsed().as_secs_f64() < 5.0);
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

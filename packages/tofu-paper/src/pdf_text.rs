@@ -10,22 +10,40 @@
 /// used for layout checks. Feed the already-authorized bytes, never a path
 /// that could have changed after authorization. Run on a blocking executor.
 /// A missing decoder, invalid PDF or image-only scan cannot support a review.
-pub fn extract_manuscript_text(bytes: &[u8]) -> Option<String> {
+fn extract_manuscript_text_with(
+    program: &str,
+    bytes: &[u8],
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<String> {
     use std::io::{Seek, Write};
     use std::process::Command;
     let mut source = tempfile::tempfile().ok()?;
     source.write_all(bytes).ok()?;
     source.rewind().ok()?;
-    let output = Command::new("pdftotext")
-        .args(["-enc", "UTF-8", "-", "-"])
-        .stdin(source)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut cmd = Command::new(program);
+    cmd.args(["-enc", "UTF-8", "-", "-"]).stdin(source);
+    let output = crate::build_runner::toolchain::run_command_bounded(
+        &mut cmd,
+        timeout,
+        max_bytes,
+        "pdf_text_pdftotext",
+    )
+    .ok()?;
+    if !output.status.success() || output.stdout_truncated {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
     (!text.trim().is_empty()).then_some(text)
+}
+
+pub fn extract_manuscript_text(bytes: &[u8]) -> Option<String> {
+    extract_manuscript_text_with(
+        "pdftotext",
+        bytes,
+        crate::build_runner::toolchain::helper_subprocess_timeout(),
+        crate::build_runner::toolchain::subprocess_output_max_bytes(),
+    )
 }
 
 /// Returns (page count, extracted text capped at 120,000 chars).
@@ -143,6 +161,59 @@ mod tests {
             bounded.len() >= 120_000 && bounded.len() < 125_000,
             "len={}",
             bounded.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_manuscript_text_rejects_oversized_output_and_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let chatty = dir.path().join("fake-pdftotext-big");
+        std::fs::write(
+            &chatty,
+            "#!/bin/sh\nhead -c 2048 /dev/zero | tr '\\0' 'x'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&chatty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            extract_manuscript_text_with(
+                chatty.to_str().unwrap(),
+                b"%PDF-1.4\n",
+                Duration::from_secs(5),
+                1024,
+            ),
+            None,
+            "oversized pdftotext stdout must fail closed"
+        );
+
+        let slow = dir.path().join("fake-pdftotext-slow");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 1\nprintf 'late'\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            extract_manuscript_text_with(
+                slow.to_str().unwrap(),
+                b"%PDF-1.4\n",
+                Duration::from_millis(50),
+                1024,
+            ),
+            None,
+            "hung pdftotext must fail closed on timeout"
+        );
+
+        let echo = dir.path().join("fake-pdftotext-ok");
+        std::fs::write(&echo, "#!/bin/sh\ncat\n").unwrap();
+        std::fs::set_permissions(&echo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            extract_manuscript_text_with(
+                echo.to_str().unwrap(),
+                b"Hello PDF",
+                Duration::from_secs(5),
+                1024,
+            ),
+            Some("Hello PDF".to_owned())
         );
     }
 }

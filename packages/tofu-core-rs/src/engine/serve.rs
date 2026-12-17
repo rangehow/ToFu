@@ -83,7 +83,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::{Cancellation, StorageBackend, StorageCapabilities, StorageV2Client};
 
 mod adapters;
@@ -1752,14 +1752,24 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     };
     let unwind_wait = Duration::from_millis(WORKER_LEASE_MS);
     let stop_reason = stop.reason();
-    let subsystems_cancelled = std::cell::Cell::new(false);
+    let subsystem_shutdown = RuntimeSubsystemShutdown::default();
+    let shutdown_targets = EngineShutdownSubsystems {
+        shutdown_cancel: &shutdown_cancel,
+        swarms: &handler.swarms,
+        channel_stop: &channel_stop,
+        browser: &ctx.browser,
+        domain_cli: &domain_cli,
+        engine_route_service: engine_route_service.as_ref(),
+        compaction_pool: &ctx.compaction_pool,
+        mcp_client: mcp_client.as_ref(),
+    };
+    let subsystem_grace = Duration::from_millis(super::tools::command::REAP_GRACE_MS);
     let cancel_runtime_subsystems = || {
-        if !subsystems_cancelled.replace(true) {
-            shutdown_cancel.cancel(stop_reason);
-            handler.swarms.cancel_all(stop_reason);
-            channel_stop.cancel(stop_reason);
-            ctx.browser.close();
-        }
+        subsystem_shutdown.cancel_runtime_subsystems(
+            stop_reason,
+            &shutdown_targets,
+            subsystem_grace,
+        );
     };
     let drain = crate::engine::restart_drain::drain_for_stop_with_grace_and_hook(
         &registry,
@@ -1791,10 +1801,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.unwind_ms,
         drain.waited_ms
     );
-    // Swarms, channels, browser, and specialized jobs are cancelled during
-    // escalation (so unmarked attempts blocked on them can unwind within
-    // `unwind_wait`), and ensured cancelled here once the drain finishes when
-    // every attempt settled cooperatively or the process was idle.
+    // Swarms, channels, browser, domain CLI, route service, compaction pool,
+    // MCP host, and specialized jobs are cancelled/closed during escalation (so
+    // unmarked attempts blocked on them can unwind within `unwind_wait`), and
+    // ensured closed here once the drain finishes when every attempt settled
+    // cooperatively or the process was idle.
     cancel_runtime_subsystems();
     sweeper.stop_and_join();
     let worker_join = join_worker_threads_for_shutdown(worker_threads, drain.still_running);
@@ -1808,19 +1819,16 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             worker_join.detached_threads
         );
     }
-    if let Some(pool) = ctx.compaction_pool.get() {
-        pool.shutdown();
-    }
+    subsystem_shutdown.enqueue_late_compaction(&ctx.compaction_pool);
+    // Keep background command teardown after worker join (not inside
+    // `cancel_runtime_subsystems`) so handed-off background commands are not
+    // terminated during cooperative drain or escalation; `ActiveTurnRegistry`
+    // owns those handles privately and workers do not block on background
+    // command reapers during `unwind_wait`.
     registry.shutdown_background_commands();
     #[cfg(target_os = "linux")]
     let _ = background_recovery.join();
-    if let Some(ref svc) = engine_route_service {
-        svc.close();
-    }
-    if let Some(ref mcp) = mcp_client {
-        mcp.close();
-    }
-    domain_cli.close();
+    let _ = subsystem_shutdown.finish(subsystem_teardown_grace(&drain));
     control_server.close();
 
     if let Some(ref state_path) = config.state_file {
@@ -1886,6 +1894,185 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     authority.client.close();
     Ok(())
+}
+
+type SubsystemCloseFn = (&'static str, Box<dyn FnOnce() + Send>);
+
+struct EngineShutdownSubsystems<'a> {
+    shutdown_cancel: &'a CancelToken,
+    swarms: &'a super::resident::SwarmSessionRegistry,
+    channel_stop: &'a CancelToken,
+    browser: &'a Arc<tofu_browser::bridge::BrowserBridge>,
+    domain_cli: &'a Arc<DomainCliPool>,
+    engine_route_service:
+        Option<&'a Arc<tofu_core_utils::network_auth::route_service::OutboundRouteService>>,
+    compaction_pool: &'a std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
+    mcp_client: Option<&'a Arc<McpHostClient>>,
+}
+
+struct PendingSubsystemClose {
+    label: &'static str,
+    done: Arc<(Mutex<Option<()>>, Condvar)>,
+    handle: JoinHandle<()>,
+}
+
+impl PendingSubsystemClose {
+    fn spawn(label: &'static str, close: impl FnOnce() + Send + 'static) -> Self {
+        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        let signal = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(close));
+            let (lock, cv) = &*signal;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(());
+            cv.notify_all();
+        });
+        Self {
+            label,
+            done,
+            handle,
+        }
+    }
+
+    fn wait_until(self, deadline: Instant) -> Option<Self> {
+        let (lock, cv) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, finished) =
+            super::tools::command_background::wait_slot_until(cv, guard, deadline);
+        drop(guard);
+        if finished {
+            let _ = self.handle.join();
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+fn wait_pending_subsystem_closes(
+    pending: Vec<PendingSubsystemClose>,
+    deadline: Instant,
+) -> Vec<PendingSubsystemClose> {
+    let mut still_running = Vec::new();
+    for task in pending {
+        if let Some(remaining) = task.wait_until(deadline) {
+            still_running.push(remaining);
+        }
+    }
+    still_running
+}
+
+/// Idempotent, non-stalling coordinator for closing runtime subsystems during
+/// shutdown escalation and final teardown.
+#[derive(Default)]
+struct RuntimeSubsystemShutdown {
+    triggered: AtomicBool,
+    compaction_dispatched: AtomicBool,
+    pending: Mutex<Vec<PendingSubsystemClose>>,
+}
+
+impl RuntimeSubsystemShutdown {
+    fn cancel_runtime_subsystems(
+        &self,
+        stop_reason: &str,
+        targets: &EngineShutdownSubsystems<'_>,
+        grace: Duration,
+    ) {
+        self.trigger(
+            || {
+                targets.shutdown_cancel.cancel(stop_reason);
+                targets.swarms.cancel_all(stop_reason);
+                targets.channel_stop.cancel(stop_reason);
+                targets.domain_cli.close();
+
+                let mut blocking: Vec<SubsystemCloseFn> = Vec::with_capacity(4);
+                let browser = Arc::clone(targets.browser);
+                blocking.push(("browser_close", Box::new(move || browser.close())));
+                if let Some(svc) = targets.engine_route_service.cloned() {
+                    blocking.push(("route_service_close", Box::new(move || svc.close())));
+                }
+                if let Some(pool) = targets.compaction_pool.get().cloned() {
+                    self.compaction_dispatched.store(true, Ordering::SeqCst);
+                    blocking.push((
+                        "compaction_pool_shutdown",
+                        Box::new(move || pool.shutdown()),
+                    ));
+                }
+                if let Some(mcp) = targets.mcp_client.cloned() {
+                    blocking.push(("mcp_client_close", Box::new(move || mcp.close())));
+                }
+                blocking
+            },
+            grace,
+        );
+    }
+
+    fn trigger(&self, run: impl FnOnce() -> Vec<SubsystemCloseFn>, grace: Duration) {
+        if self.triggered.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let spawned: Vec<PendingSubsystemClose> = run()
+            .into_iter()
+            .map(|(label, close)| PendingSubsystemClose::spawn(label, close))
+            .collect();
+        if spawned.is_empty() {
+            return;
+        }
+        let still_running = wait_pending_subsystem_closes(spawned, Instant::now() + grace);
+        if !still_running.is_empty() {
+            for task in &still_running {
+                eprintln!(
+                    "tofu-core-rs serve: subsystem close `{}` still running after {}ms; continuing drain",
+                    task.label,
+                    grace.as_millis()
+                );
+            }
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(still_running);
+        }
+    }
+
+    fn enqueue_late_compaction(
+        &self,
+        compaction_pool: &std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
+    ) {
+        if self.compaction_dispatched.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(pool) = compaction_pool.get().cloned() {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(
+                PendingSubsystemClose::spawn("compaction_pool_shutdown", move || pool.shutdown()),
+            );
+        }
+    }
+
+    fn finish(&self, grace: Duration) -> Vec<&'static str> {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let still_running = wait_pending_subsystem_closes(pending, Instant::now() + grace);
+        let mut detached = Vec::with_capacity(still_running.len());
+        for task in still_running {
+            eprintln!(
+                "tofu-core-rs serve: detached blocked subsystem close `{}` after {}ms",
+                task.label,
+                grace.as_millis()
+            );
+            detached.push(task.label);
+            drop(task.handle);
+        }
+        detached
+    }
+}
+
+fn subsystem_teardown_grace(drain: &crate::engine::restart_drain::RestartDrainReport) -> Duration {
+    if drain.still_running > 0 && (drain.force_settled > 0 || drain.unwind_ms >= WORKER_LEASE_MS) {
+        Duration::from_millis(super::tools::command::REAP_GRACE_MS)
+    } else {
+        Duration::from_millis(HEARTBEAT_INTERVAL_MS)
+    }
 }
 
 struct WorkerJoinSummary {
@@ -3239,6 +3426,283 @@ mod restart_guard_tests {
                     Some(reset_b as i64),
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn cancel_runtime_subsystems_closes_blocking_subsystems_on_escalation() {
+        use super::super::resident::SwarmSessionRegistry;
+        use super::super::restart_drain::{drain_for_stop_with_grace_and_hook, StopKind};
+        use super::super::stop_attribution::RestartLookup;
+        use super::super::tools::DomainKind;
+        use super::super::types::ToolRun;
+        use tofu_core_utils::network_auth::route_service::RouteServiceError;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let network = OwnerProviderNetwork::new(7, tmp.path().to_path_buf()).unwrap();
+        let domain_cli = DomainCliPool::new();
+        let browser = tofu_browser::bridge::BrowserBridge::new(tmp.path().to_path_buf());
+        let swarms = SwarmSessionRegistry::new();
+        let shutdown_cancel = CancelToken::new();
+        let channel_stop = CancelToken::new();
+        let compaction_pool = std::sync::OnceLock::new();
+        let targets = EngineShutdownSubsystems {
+            shutdown_cancel: &shutdown_cancel,
+            swarms: &swarms,
+            channel_stop: &channel_stop,
+            browser: &browser,
+            domain_cli: &domain_cli,
+            engine_route_service: Some(&network.routes),
+            compaction_pool: &compaction_pool,
+            mcp_client: None,
+        };
+        let shutdown = RuntimeSubsystemShutdown::default();
+
+        let grace = Duration::from_millis(super::super::tools::command::REAP_GRACE_MS);
+
+        // Cooperative drain must not trigger `cancel_runtime_subsystems` while turns mark resumable.
+        {
+            let coop_registry = ActiveTurnRegistry::new();
+            let coop_cancel = CancelToken::new();
+            let coop_guard = coop_registry
+                .register(ActiveTurnRegistration {
+                    owner_user_id: 7,
+                    task_id: "task-coop".into(),
+                    conversation_id: "conv-coop".into(),
+                    turn_id: "turn-coop".into(),
+                    attempt_id: "attempt-coop".into(),
+                    status: "running".into(),
+                    cancel: coop_cancel,
+                    pid: None,
+                })
+                .unwrap();
+            let coop_reg_bg = Arc::clone(&coop_registry);
+            let coop_worker = thread::spawn(move || {
+                while !coop_reg_bg.is_quiescing() {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert!(coop_reg_bg.mark_resumable_boundary("task-coop", "attempt-coop"));
+                drop(coop_guard);
+            });
+            let coop_report = drain_for_stop_with_grace_and_hook(
+                &coop_registry,
+                StopKind::PlannedRestart,
+                RestartLookup::RecordMissing,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || shutdown.cancel_runtime_subsystems("planned_restart", &targets, grace),
+            );
+            coop_worker.join().unwrap();
+            assert_eq!(coop_report.still_running, 0);
+            assert!(!shutdown.triggered.load(Ordering::SeqCst));
+            assert!(!shutdown_cancel.is_cancelled());
+        }
+
+        let registry = ActiveTurnRegistry::new();
+        #[cfg(unix)]
+        let (handoff_handle, handoff_stdin) = {
+            use super::super::resident::BackgroundCommandHandle;
+            use std::process::{Command, Stdio};
+
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take().unwrap();
+            let handle = BackgroundCommandHandle::spawn_tracker(
+                7,
+                "task-escalate".into(),
+                "conv-escalate".into(),
+                "handoff-bg".into(),
+                "cat".into(),
+                child.id(),
+                child,
+                None,
+                None,
+                None,
+                None,
+            );
+            registry.register_background_command(Arc::clone(&handle));
+            (handle, input)
+        };
+        let turn_cancel = CancelToken::new();
+        let guard = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "task-escalate".into(),
+                conversation_id: "conv-escalate".into(),
+                turn_id: "turn-escalate".into(),
+                attempt_id: "attempt-escalate".into(),
+                status: "running".into(),
+                cancel: turn_cancel,
+                pid: None,
+            })
+            .unwrap();
+        let domain_cli_bg = Arc::clone(&domain_cli);
+        let routes_bg = Arc::clone(&network.routes);
+        let stop_bg = Arc::new(AtomicBool::new(false));
+        let stop_bg_flag = Arc::clone(&stop_bg);
+        let worker = thread::spawn(move || {
+            let fresh_cancel = CancelToken::new();
+            while !stop_bg_flag.load(Ordering::SeqCst) {
+                let domain_closed = matches!(
+                    domain_cli_bg.run_tool(
+                        DomainKind::Project,
+                        "__probe__",
+                        &json!({}),
+                        &fresh_cancel
+                    ),
+                    ToolRun::Cancelled { .. }
+                );
+                let route_closed = matches!(
+                    routes_bg.dispatch(7, "network.recovery_delay", &json!({})),
+                    Err(RouteServiceError::Unavailable)
+                );
+                if domain_closed && route_closed {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(guard);
+        });
+
+        let report = drain_for_stop_with_grace_and_hook(
+            &registry,
+            StopKind::PlannedRestart,
+            RestartLookup::RecordMissing,
+            Duration::from_millis(20),
+            Duration::from_secs(2),
+            || shutdown.cancel_runtime_subsystems("planned_restart", &targets, grace),
+        );
+        stop_bg.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+
+        assert_eq!(
+            report.still_running, 0,
+            "escalation must close domain_cli and route_service before unwind_wait ends: {report:?}"
+        );
+        assert_eq!(shutdown_cancel.reason().as_deref(), Some("planned_restart"));
+        assert_eq!(channel_stop.reason().as_deref(), Some("planned_restart"));
+        // Repeat call after drain is an idempotent no-op.
+        shutdown.cancel_runtime_subsystems("planned_restart", &targets, grace);
+        assert!(shutdown.finish(grace).is_empty());
+
+        // Background command tracked in the registry must survive escalation and reap only in final teardown.
+        #[cfg(unix)]
+        {
+            assert!(
+                handoff_handle.is_running()
+                    && registry.list_background_commands_owned(7).len() == 1,
+                "escalation must preserve tracked background commands until final teardown"
+            );
+            drop(handoff_stdin);
+            registry.shutdown_background_commands();
+            assert!(!handoff_handle.is_running());
+            assert!(registry.list_background_commands_owned(7).is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_subsystem_shutdown_is_idempotent_and_never_stalls() {
+        use super::super::restart_drain::{RestartDrainReport, StopKind};
+        use super::super::stop_attribution::RestartLookup;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        let shutdown = RuntimeSubsystemShutdown::default();
+        let fast_calls = Arc::new(AtomicUsize::new(0));
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let fast_a = Arc::clone(&fast_calls);
+        let sibling_a = Arc::clone(&sibling_calls);
+        let started = Instant::now();
+        shutdown.trigger(
+            || {
+                fast_a.fetch_add(1, Ordering::SeqCst);
+                vec![
+                    (
+                        "stalled",
+                        Box::new(move || {
+                            let _ = release_rx.recv();
+                            let _ = done_tx.send(());
+                        }) as Box<dyn FnOnce() + Send>,
+                    ),
+                    (
+                        "sibling",
+                        Box::new(move || {
+                            sibling_a.fetch_add(1, Ordering::SeqCst);
+                        }) as Box<dyn FnOnce() + Send>,
+                    ),
+                ]
+            },
+            Duration::from_millis(40),
+        );
+        let trigger_elapsed = started.elapsed();
+        assert!(
+            trigger_elapsed < Duration::from_secs(1),
+            "trigger stalled on blocked close for {trigger_elapsed:?}"
+        );
+        assert_eq!(fast_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_calls.load(Ordering::SeqCst), 1);
+
+        // Second call is strictly idempotent.
+        let fast_b = Arc::clone(&fast_calls);
+        shutdown.trigger(
+            || {
+                fast_b.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            },
+            Duration::from_millis(40),
+        );
+        assert_eq!(fast_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_calls.load(Ordering::SeqCst), 1);
+
+        let finish_started = Instant::now();
+        let detached = shutdown.finish(Duration::from_millis(30));
+        assert!(
+            finish_started.elapsed() < Duration::from_secs(1),
+            "finish stalled on blocked close for {:?}",
+            finish_started.elapsed()
+        );
+        assert_eq!(detached, vec!["stalled"]);
+        assert!(shutdown.finish(Duration::from_millis(10)).is_empty());
+
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let base_report = |still_running, force_settled, unwind_ms| RestartDrainReport {
+            stop: StopKind::PlannedRestart,
+            restart: RestartLookup::RecordMissing,
+            reason: "planned_restart".into(),
+            quiesced: true,
+            running_at_start: still_running,
+            settled_quietly: 0,
+            resumable: Vec::new(),
+            force_settled,
+            force_settled_attempts: Vec::new(),
+            still_running,
+            still_running_attempts: Vec::new(),
+            cooperative_ms: 0,
+            unwind_ms,
+            waited_ms: unwind_ms,
+        };
+        assert_eq!(
+            subsystem_teardown_grace(&base_report(1, 1, 50)),
+            Duration::from_millis(super::super::tools::command::REAP_GRACE_MS)
+        );
+        assert_eq!(
+            subsystem_teardown_grace(&base_report(1, 0, WORKER_LEASE_MS)),
+            Duration::from_millis(super::super::tools::command::REAP_GRACE_MS)
+        );
+        assert_eq!(
+            subsystem_teardown_grace(&base_report(0, 0, 0)),
+            Duration::from_millis(HEARTBEAT_INTERVAL_MS)
+        );
+        assert_eq!(
+            subsystem_teardown_grace(&base_report(1, 0, 0)),
+            Duration::from_millis(HEARTBEAT_INTERVAL_MS)
         );
     }
 }

@@ -1630,10 +1630,27 @@ fn scan_gitignored_pdfs_in_build_dirs(
 static TEST_GIT_INVOCATIONS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<Vec<String>>>>> =
     OnceLock::new();
 
+const GIT_READONLY_PREFIX_ARGS: &[&str] = &[
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
+
+fn build_git_readonly_command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(GIT_READONLY_PREFIX_ARGS)
+        .arg("-C")
+        .arg(root)
+        .args(args);
+    cmd
+}
+
 #[cfg(test)]
 fn record_test_git_invocation(root: &Path, args: &[&str]) {
-    let mut full = Vec::with_capacity(args.len() + 1);
-    full.push("--no-optional-locks".to_owned());
+    let mut full = Vec::with_capacity(GIT_READONLY_PREFIX_ARGS.len() + args.len());
+    full.extend(GIT_READONLY_PREFIX_ARGS.iter().map(|s| (*s).to_owned()));
     full.extend(args.iter().map(|s| (*s).to_owned()));
     let mut guard = TEST_GIT_INVOCATIONS
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -1645,13 +1662,23 @@ fn record_test_git_invocation(root: &Path, args: &[&str]) {
 fn run_git_readonly(root: &Path, args: &[&str]) -> Option<Output> {
     #[cfg(test)]
     record_test_git_invocation(root, args);
-    Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()
+    let mut cmd = build_git_readonly_command(root, args);
+    cmd.stdin(Stdio::null());
+    let out = crate::build_runner::toolchain::run_command_bounded(
+        &mut cmd,
+        crate::build_runner::toolchain::helper_subprocess_timeout(),
+        crate::build_runner::toolchain::subprocess_output_max_bytes(),
+        "project_overview_git",
+    )
+    .ok()?;
+    if out.stdout_truncated {
+        return None;
+    }
+    Some(Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
 }
 
 fn git_untracked_entries_stdout(root: &Path) -> Option<Vec<u8>> {
@@ -1694,11 +1721,7 @@ fn git_check_ignored_rel_paths(root: &Path, rel_paths: &[String]) -> Option<Hash
     const ARGS: &[&str] = &["check-ignore", "-z", "--stdin"];
     #[cfg(test)]
     record_test_git_invocation(root, ARGS);
-    let mut child = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
-        .args(ARGS)
+    let mut child = build_git_readonly_command(root, ARGS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -7493,5 +7516,70 @@ Body text that must never be swallowed into the title.
                 }
             }
         }
+    }
+
+    #[test]
+    fn run_git_readonly_disables_fsmonitor_and_hooks_path() {
+        let tmp = TempDir::new().expect("tempdir");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let cmd = build_git_readonly_command(&canon, &["status"]);
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv.first().map(String::as_str),
+            Some("--no-optional-locks")
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]),
+            "missing -c core.fsmonitor=false: {argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-c", "core.hooksPath=/dev/null"]),
+            "missing -c core.hooksPath=/dev/null: {argv:?}"
+        );
+        if !init_test_git_repo(&canon) {
+            return;
+        }
+        let custom_hooks = canon.join("evil-hooks");
+        fs::create_dir(&custom_hooks).expect("mkdir hooks");
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "core.fsmonitor", "true"])
+            .status()
+            .expect("git config fsmonitor")
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args([
+                "config",
+                "core.hooksPath",
+                custom_hooks.to_str().expect("utf8 path"),
+            ])
+            .status()
+            .expect("git config hooksPath")
+            .success());
+
+        let fsmonitor = run_git_readonly(&canon, &["config", "--get", "core.fsmonitor"])
+            .expect("git config --get core.fsmonitor");
+        assert!(fsmonitor.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&fsmonitor.stdout).trim(),
+            "false",
+            "run_git_readonly must override core.fsmonitor=false"
+        );
+
+        let hooks = run_git_readonly(&canon, &["config", "--get", "core.hooksPath"])
+            .expect("git config --get core.hooksPath");
+        assert!(hooks.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&hooks.stdout).trim(),
+            "/dev/null",
+            "run_git_readonly must override core.hooksPath=/dev/null"
+        );
     }
 }

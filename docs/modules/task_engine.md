@@ -204,6 +204,32 @@ owner authority or a second task store. Child settlement publishes one result
 to the parent mailbox/task projection. A refused child keeps its canonical
 error and the parent integrates unaffected work.
 
+### Empty Swarm worktrees
+
+**Problem.** A completed worker with no edits paid for two Git status reads
+and a separate HEAD lookup. A failed status read could look clean. Each short
+probe could also wait for the bounded subprocess runner's next poll.
+
+**Decision.** The worker reads the branch OID and changes in one porcelain-v2
+response. After a write it refreshes both facts and retains the porcelain-v1
+file list used by result consumers. Missing base commits and checkpoint
+errors block automatic landing and removal. The independent
+[worker ownership and removal checks](project_integration.md#retiring-verified-worker-checkouts)
+still run at deletion. On Linux the shared bounded runner in
+`tofu-paper/src/build_runner/toolchain.rs` waits on the child's pidfd when
+available. Other systems use the original polling path. Both retain the
+same timeout, process-group termination, reap grace and bounded pipe drains.
+
+**Alternatives considered.** Caching status across mutations would miss
+concurrent changes. Shortening the poll interval would wake the process
+more often for long commands. Pipe EOF cannot prove the direct child exited
+because descendants can keep pipes open.
+
+Run `cargo test --locked --offline -p tofu-core-rs --lib bench_empty_worker -- --ignored --nocapture`
+to time preparation, one local engine round, checkpoint inspection and
+cleanup in a temporary repository. Sample zero includes cold initialization.
+The fixed in-process reply excludes external models, HTTP and durable storage.
+
 ## Background command delivery owner
 
 Foreground command interrupt lives in the engine's command control. Moving a

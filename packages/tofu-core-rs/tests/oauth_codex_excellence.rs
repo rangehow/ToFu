@@ -485,6 +485,7 @@ fn codex_round_trip_preserves_encrypted_reasoning_cache_affinity_turn_state_and_
         circuit_breaker: Some(Arc::clone(&breaker)),
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
 
     // Round 1
@@ -681,6 +682,7 @@ fn claude_oauth_applies_cloak_beta_url_and_restores_tool_names_live_and_final() 
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
 
     let req = ProviderRequest::new(
@@ -865,6 +867,7 @@ fn http_401_triggers_singleflight_refresh_and_seamless_retry_for_concurrent_call
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: Some(mgr2),
+        owner_user_id: 0,
     };
     let req = ProviderRequest::new(
         "gpt-6.2-sol".into(),
@@ -958,6 +961,7 @@ fn terminal_401_clears_dead_refresh_token_and_fails_over_to_healthy_sibling_acco
         circuit_breaker: Some(breaker),
         wire_extras: None,
         oauth_manager: Some(Arc::clone(&mgr)),
+        owner_user_id: 0,
     };
     let req = ProviderRequest::new(
         "gpt-6.2-sol".into(),
@@ -1072,6 +1076,7 @@ fn multi_account_exact_reset_429_failover_is_instant_and_preserves_sticky_cache_
         circuit_breaker: Some(Arc::clone(&breaker)),
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
 
     let req = ProviderRequest::new(
@@ -1320,6 +1325,7 @@ fn local_codex_record_stays_valid_inside_300s_refresh_buffer_until_actual_expiry
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
     let mut assistant = Message::text(Role::Assistant, "prior");
     assistant.reasoning_blocks.push(ReasoningBlock {

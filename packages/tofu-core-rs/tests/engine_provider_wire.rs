@@ -677,6 +677,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             circuit_breaker: None,
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let mut wallet_entries = 0;
         let port: &dyn ProviderPort = &provider;
@@ -1778,6 +1779,7 @@ fn provider_does_not_repeat_an_accepted_post_after_a_lost_reply() {
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
     let (outcome, attempts) =
         provider.stream_with_stats(&request(), &mut |_| {}, &CancelToken::new());
@@ -2142,6 +2144,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
     let req = ProviderRequest::new(
         "models/antigravity-preview-latest".into(),
@@ -2834,6 +2837,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
 
     let registry = GeminiExplicitCacheRegistry::for_test();
@@ -3154,4 +3158,123 @@ fn openai_and_responses_multiturn_wire_prefix_is_100_percent_byte_identical_with
         contains_cache_control(&ant),
         "Protocol::Anthropic MUST preserve cache_control breakpoints: {ant}"
     );
+}
+
+#[test]
+fn record_quota_exhausted_and_provider_deliver_distinct_owner_user_ids() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let now_ms = 1_800_000_000_000u64;
+    let reset_a = now_ms + 3_600_000;
+    let reset_b = now_ms + 7_200_000;
+    let cb =
+        ProviderCircuitBreaker::with_clock(3, Duration::from_secs(30), Arc::new(move || now_ms));
+
+    let observed: Arc<Mutex<Vec<(u64, String, u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let obs_clone = Arc::clone(&observed);
+    let observer: QuotaExhaustedObserver =
+        Arc::new(move |owner_user_id, target, until_ms, detail| {
+            obs_clone.lock().unwrap().push((
+                owner_user_id,
+                target.credential_scope_key(),
+                until_ms,
+                detail.to_owned(),
+            ));
+        });
+    cb.set_quota_observer(Some(observer));
+
+    let make_target = |cred: &str| WireEndpointTarget {
+        protocol: Protocol::OpenAi,
+        base_url: "https://provider.example/v1".into(),
+        wire_model_id: "gpt-test".into(),
+        provider_id: "openai".into(),
+        credential_id: cred.into(),
+        account_id: String::new(),
+        ..WireEndpointTarget::default()
+    };
+
+    let target_a = make_target("cred-a");
+    let target_b = make_target("cred-b");
+    cb.record_quota_exhausted(42, &target_a, Some(reset_a), "owner 42 exhausted", None);
+    cb.record_quota_exhausted(99, &target_b, Some(reset_b), "owner 99 exhausted", None);
+
+    struct Quota429Transport;
+    impl StreamingTransportPort for Quota429Transport {
+        fn open_stream(
+            &self,
+            _request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            Ok(StreamingHttpBody {
+                status: 429,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(Cursor::new(
+                    br#"{"error":{"code":"insufficient_quota","message":"Plan exhausted"}}"#
+                        .to_vec(),
+                )),
+            })
+        }
+    }
+
+    for (owner_user_id, cred) in [(7_u64, "cred-7"), (13_u64, "cred-13")] {
+        let provider = ResilientStreamingProvider {
+            routes: HashMap::from([("gpt-test".to_owned(), vec![make_target(cred)])]),
+            transport: Quota429Transport,
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: format!("lin-{owner_user_id}"),
+            working_dir: String::new(),
+            trace_id: format!("trace-{owner_user_id}"),
+            sleep_fn: None,
+            circuit_breaker: Some(Arc::clone(&cb)),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id,
+        };
+        let req = ProviderRequest::new(
+            "gpt-test".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let outcome = provider.stream(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(
+            outcome,
+            ProviderOutcome::HttpError { status: 429, .. }
+        ));
+    }
+
+    let events = observed.lock().unwrap().clone();
+    assert_eq!(events.len(), 4);
+    assert_eq!(
+        events[0],
+        (
+            42,
+            "cred:openai:cred-a:".to_owned(),
+            reset_a,
+            "owner 42 exhausted".to_owned()
+        )
+    );
+    assert_eq!(
+        events[1],
+        (
+            99,
+            "cred:openai:cred-b:".to_owned(),
+            reset_b,
+            "owner 99 exhausted".to_owned()
+        )
+    );
+    assert_eq!(events[2].0, 7);
+    assert_eq!(events[2].1, "cred:openai:cred-7:");
+    assert_eq!(events[2].3, "Plan exhausted");
+    assert_eq!(events[3].0, 13);
+    assert_eq!(events[3].1, "cred:openai:cred-13:");
+    assert_eq!(events[3].3, "Plan exhausted");
 }

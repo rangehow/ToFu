@@ -2,7 +2,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
-use crate::fs_util::atomic_write_text;
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+use crate::fs_util::{atomic_write_text, read_regular_nofollow_to_string_bounded};
 use crate::storage::now_iso_utc;
 
 use super::markdown::*;
@@ -204,8 +206,8 @@ impl ProjectMemoryStore {
                     "supersede target {old_id:?} not found"
                 )));
             };
-            let raw =
-                fs::read_to_string(&old_path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+            let raw = read_regular_nofollow_to_string_bounded(&old_path, MAX_PAYLOAD_BYTES)
+                .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
             let old_item = parse_memory_card_markdown(&old_id, old_kind, &raw);
             if old_item.owner_locked && !req.actor.is_owner() {
                 return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
@@ -314,7 +316,8 @@ impl ProjectMemoryStore {
                 "memory {valid_id:?} not found"
             )));
         };
-        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+            .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
         let mut item = parse_memory_card_markdown(&valid_id, kind, &raw);
 
         if item.owner_locked && !actor.is_owner() {
@@ -484,7 +487,8 @@ impl ProjectMemoryStore {
                 "superseded target {valid_old:?} disappeared"
             )));
         };
-        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+            .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
         let mut superseded = parse_memory_card_markdown(&valid_old, kind, &raw);
         if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             superseded.status_reason = Some(r.to_owned());
@@ -536,7 +540,8 @@ impl ProjectMemoryStore {
             )));
         };
 
-        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+            .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
         let mut item = parse_memory_card_markdown(&valid_id, kind, &raw);
 
         if item.owner_locked && !actor.is_owner() {
@@ -633,8 +638,8 @@ impl ProjectMemoryStore {
                 "deleted memory {valid_id:?} not found in trash"
             )));
         }
-        let raw =
-            fs::read_to_string(&trash_path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let raw = read_regular_nofollow_to_string_bounded(&trash_path, MAX_PAYLOAD_BYTES)
+            .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
         let mut item = parse_memory_card_markdown(&valid_id, MemoryKind::Lesson, &raw);
         let target_path = self.item_path(item.kind, &valid_id);
         if target_path.exists() {
@@ -732,7 +737,8 @@ impl ProjectMemoryStore {
                 "memory {valid_id:?} not found"
             )));
         };
-        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+            .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
         let mut item = parse_memory_card_markdown(&valid_id, kind, &raw);
         if item.owner_locked && !actor.is_owner() {
             return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
@@ -960,4 +966,75 @@ fn render_graduation_agents_snippet(item: &ProjectMemoryItem) -> String {
     }
     out.push('\n');
     out
+}
+
+#[cfg(all(test, unix))]
+mod nofollow_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn card_lifecycle_reads_reject_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "tofu-pm-card-sym-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = ProjectMemoryStore::new(&ws);
+        store.ensure_initialized().unwrap();
+
+        let outside = base.join("outside.md");
+        fs::write(
+            &outside,
+            "---\nid: les-sym\nkind: lesson\ntitle: Outside\nstatus: active\ntrust: inferred\nreview_state: confirmed\nrevision: 1\n---\n\nbody\n",
+        )
+        .unwrap();
+
+        let card_path = store.item_path(MemoryKind::Lesson, "les-sym");
+        symlink(&outside, &card_path).unwrap();
+
+        assert!(matches!(
+            store.update_item("les-sym", UpdateMemoryRequest::default(), ActorClass::Owner),
+            Err(ProjectMemoryError::Io(_))
+        ));
+        assert!(matches!(
+            store.delete_item("les-sym", None, "rm", ActorClass::Owner),
+            Err(ProjectMemoryError::Io(_))
+        ));
+        assert!(matches!(
+            store.record_recurrence("les-sym", None, &[], &[], &[], ActorClass::Owner),
+            Err(ProjectMemoryError::Io(_))
+        ));
+
+        assert!(matches!(
+            store.create_item(CreateMemoryRequest {
+                id: Some("les-new".into()),
+                kind: MemoryKind::Lesson,
+                title: "Replacement".into(),
+                summary: None,
+                body: "body".into(),
+                tags: Vec::new(),
+                related_paths: Vec::new(),
+                evidence: Vec::new(),
+                trust: None,
+                review_state: None,
+                visibility: None,
+                supersedes_id: Some("les-sym".into()),
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Owner,
+            }),
+            Err(ProjectMemoryError::Io(_))
+        ));
+
+        fs::create_dir_all(store.trash_dir()).unwrap();
+        symlink(&outside, store.trash_item_path("les-trash-sym")).unwrap();
+        assert!(matches!(
+            store.restore_item("les-trash-sym", ActorClass::Owner),
+            Err(ProjectMemoryError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

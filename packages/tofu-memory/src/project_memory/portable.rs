@@ -6,6 +6,7 @@ use std::fs;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use super::{
     compute_source_fingerprint, lock_shard_for, render_memory_card_markdown, sha256_hex,
@@ -14,7 +15,7 @@ use super::{
     RuleEntry, TombstoneEntry, TrustClass, Visibility, PROJECT_MEMORY_BUNDLE_SCHEMA,
 };
 use crate::frontmatter::parse_frontmatter;
-use crate::fs_util::atomic_write_text;
+use crate::fs_util::{atomic_write_text, read_regular_nofollow_to_string_bounded};
 use crate::redact::{refusal_message, secret_findings};
 use crate::storage::{now_iso_utc, PROJECT_MEMORY_SUBDIR};
 
@@ -262,7 +263,8 @@ impl ProjectMemoryStore {
         // Remove any local non-owner-locked item whose id was tombstoned in the incoming bundle.
         for incoming_tomb in &bundle.tombstones {
             if let Some((kind, path)) = self.find_item_path_unlocked(&incoming_tomb.id) {
-                let raw = fs::read_to_string(&path).unwrap_or_default();
+                let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+                    .unwrap_or_default();
                 let local = super::parse_memory_card_markdown(&incoming_tomb.id, kind, &raw);
                 if !local.owner_locked || actor.is_owner() {
                     let _ = fs::remove_file(&path);
@@ -368,7 +370,7 @@ impl ProjectMemoryStore {
             if stem.starts_with('.') {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Ok(raw) = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES) else {
                 continue;
             };
             let (meta, body) = parse_frontmatter(&raw);
@@ -449,11 +451,12 @@ impl ProjectMemoryStore {
     /// agent (Claude Code, Codex, Cursor, OpenCode, Antigravity) immediately discovers `.tofu/memory/`.
     pub fn init_agents_md_link(&self) -> Result<bool, ProjectMemoryError> {
         let agents_path = self.workspace_root.join("AGENTS.md");
-        let existing = match fs::read_to_string(&agents_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(ProjectMemoryError::Io(e.to_string())),
-        };
+        let existing =
+            match read_regular_nofollow_to_string_bounded(&agents_path, MAX_PAYLOAD_BYTES) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(ProjectMemoryError::Io(e.to_string())),
+            };
         if existing.contains(AGENTS_MD_LINK_START) {
             return Ok(false);
         }
@@ -598,5 +601,35 @@ mod tests {
         assert!(agents_txt.contains(".tofu/memory/INDEX.md"));
 
         fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_reads_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_workspace("sym-base");
+        let ws = base.join("ws");
+        let legacy_dir = ws.join(".tofu/memories");
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let outside_legacy = base.join("secret_legacy.md");
+        fs::write(&outside_legacy, "---\nname: Secret\n---\nsecret body\n").unwrap();
+        symlink(&outside_legacy, legacy_dir.join("escape.md")).unwrap();
+
+        let store = ProjectMemoryStore::new(&ws);
+        let adopted = store.adopt_legacy_flat_memories().unwrap();
+        assert!(adopted.adopted_ids.is_empty());
+
+        let outside_agents = base.join("outside_agents.md");
+        fs::write(&outside_agents, "# Outside\n").unwrap();
+        symlink(&outside_agents, ws.join("AGENTS.md")).unwrap();
+        assert!(matches!(
+            store.init_agents_md_link(),
+            Err(ProjectMemoryError::Io(_))
+        ));
+        assert_eq!(fs::read_to_string(&outside_agents).unwrap(), "# Outside\n");
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }

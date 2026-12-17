@@ -32,7 +32,9 @@ pub use client::{
     ClientConfig, RetryNotice, RuntimeRecovery, StorageBackend, StorageObserver, StorageV2Client,
     WriteRedactor, SLOW_RPC_WARN,
 };
-pub use connection_file::{read_connection_file, read_connection_file_for_owner};
+pub use connection_file::{
+    read_connection_file, read_connection_file_for_owner, validate_connection_file_for_owner,
+};
 pub use error::{StorageError, StorageResult};
 pub use model_routing_secrets::{ModelRoutingKnownSecrets, CREDIT_ROTATION_STAGE_PREFIX};
 pub use policy::{

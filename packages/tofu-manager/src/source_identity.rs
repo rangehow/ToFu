@@ -10,7 +10,14 @@ const INPUTS: &[&str] = &[
     "Cargo.lock",
     "packages/tofu-manager/Cargo.toml",
     "packages/tofu-manager/build.rs",
+    "packages/tofu-storage-client/Cargo.toml",
+    "packages/tofu-storage-client/src/connection_file.rs",
+    "packages/tofu-storage-client/src/client.rs",
+    "packages/tofu-storage-client/src/semantics.rs",
+    "packages/tofu-storage-client/src/sql_session/connector.rs",
+    "packages/tofu-storage-client/src/sql_session/mod.rs",
     "contracts/resource_policy_v1.json",
+    "contracts/storage_v1_rpc.json",
     "contracts/storage_v2.json",
 ];
 

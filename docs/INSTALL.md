@@ -135,6 +135,14 @@ wait expires while the start is queued. Its JSON reply reports
 waits for a local storage lease only when starting a local authority. Startup
 still checks the application instance lock and validates the supplied external
 connection.
+
+For an external authority, cold startup checks the selected connection
+document against the runtime client's connection rules before preparing
+artifacts or starting a worker. A missing or invalid document keeps the
+worker stopped and reports the reason. The external authority's owner can
+refresh the document at the same configured path and the manager retries
+against that selection.
+
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 

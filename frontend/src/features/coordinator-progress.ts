@@ -45,11 +45,14 @@ import {
   STALLED_IN_PROGRESS_PHASES,
   classifyPendingTask,
   coordinatorProgressHeadline,
-  coordinatorProgressTally,
+  coordinatorTaskLimit,
+  coordinatorTaskStatus,
   isRevivableWaitKind,
   reviveModeForWaitKind,
 } from './coordinator-progress-summary';
 import { deliverableAge } from './lead-deliverables/model';
+
+export { coordinatorTaskLimit, coordinatorTaskStatus };
 
 /** The helper's key of the other group (coordinator-task-deliverables.ts OTHER_TASKS), kept here so the
  * card does not load the helper module. */
@@ -353,11 +356,6 @@ function expandable(row: HTMLLIElement, line: Node[], key: string, label: string
 
 type Blocker = NonNullable<CoordinatorProgressTask['blocker']>;
 
-/** A terminal limit: the external resource cannot be obtained now. It is never a wait. */
-export function coordinatorTaskLimit(blocker?: Blocker): boolean {
-  return blocker?.kind === 'needs_external_resource' && 'unavailable' in blocker && blocker.unavailable === true;
-}
-
 /** The typed wait or limit of a pending row in the human's words; an id alone stays in the status badge. */
 export function coordinatorBlockerText(blocker?: Blocker): string | undefined {
   if (!blocker) return undefined;
@@ -369,12 +367,6 @@ export function coordinatorBlockerText(blocker?: Blocker): string | undefined {
   if (blocker.kind === 'needs_owner_decision') return blocker.question;
   if (blocker.kind === 'next_action') return blocker.action;
   return undefined;
-}
-
-export function coordinatorTaskStatus(status: Status, reason?: string, blocker?: Blocker): Status | 'waiting' | 'limited' {
-  if (coordinatorTaskLimit(blocker)) return 'limited';
-  if (status !== 'pending') return status;
-  return reason || blocker ? 'waiting' : status;
 }
 
 /** Never use an ordinary progress update as a removal or cancellation reason. */
@@ -917,16 +909,11 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const { board, translation } = view;
       translated = !!translation?.texts.some(entry => entry.text !== entry.source);
       const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
-      const state = coordinatorProgressHeadline(board, view.progressEvidence, keys.length ? keys : undefined);
+      const state = coordinatorProgressHeadline(board, view.progressEvidence, keys.length ? keys : undefined, 'board');
       if (state) {
         const tally = document.createElement('span');
         tally.className = 'coordinator-progress-tally';
-        const { active, stalled = 0, pending, waiting } = coordinatorProgressTally(board, view.progressEvidence, keys.length ? keys : undefined);
-        const openHead = active + stalled;
-        tally.textContent = [state,
-          ...(openHead && waiting ? [t('coordinatorProgress.sidebar.waiting', { count: waiting })] : []),
-          ...((openHead || waiting) && pending ? [t('coordinatorProgress.sidebar.pending', { count: pending })] : []),
-        ].join(' · ');
+        tally.textContent = state;
         headNodes.push(tally);
       }
       const shown = card.open && translated && !original && translation

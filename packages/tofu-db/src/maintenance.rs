@@ -952,6 +952,7 @@ fn run_overlay_drain(
     let mut catalog_location_stores = CatalogLocationStores::default();
     let mut next_history_slice = Instant::now();
     let mut liveness = DrainDriverLiveness(None);
+    let mut ran_work = false;
     loop {
         let observed_epoch = match shared.state.lock() {
             Ok(state) => {
@@ -985,6 +986,9 @@ fn run_overlay_drain(
         if let Some(trigger) = trigger {
             liveness.hold(trigger, shared);
             let (chunks, overlay_retry) = drain_overlay_in_background_with_retry(database, trigger);
+            if chunks > 0 || overlay_retry {
+                ran_work = true;
+            }
             update_metrics(
                 shared,
                 |metrics| {
@@ -1049,20 +1053,26 @@ fn run_overlay_drain(
                     Some(RoundOutcome::HistoryCompacted {
                         retired_segments,
                         retained_segments,
-                    }) => record_history_compaction(
-                        shared,
-                        retired_segments,
-                        retained_segments,
-                        Backoff::Keep,
-                    ),
-                    Some(RoundOutcome::Conflict) => update_metrics(
-                        shared,
-                        |metrics| {
-                            metrics.conflict_deferrals =
-                                metrics.conflict_deferrals.saturating_add(1);
-                        },
-                        Backoff::Keep,
-                    ),
+                    }) => {
+                        ran_work = true;
+                        record_history_compaction(
+                            shared,
+                            retired_segments,
+                            retained_segments,
+                            Backoff::Keep,
+                        );
+                    }
+                    Some(RoundOutcome::Conflict) => {
+                        ran_work = true;
+                        update_metrics(
+                            shared,
+                            |metrics| {
+                                metrics.conflict_deferrals =
+                                    metrics.conflict_deferrals.saturating_add(1);
+                            },
+                            Backoff::Keep,
+                        );
+                    }
                     Some(RoundOutcome::Terminal(error)) => {
                         record_terminal_round(shared, error);
                         return;
@@ -1093,22 +1103,42 @@ fn run_overlay_drain(
             if state.drain_epoch != observed_epoch {
                 break;
             }
-            if let Some(deadline) = retry_deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
+            let wait_for = match retry_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    Some(remaining)
                 }
-                state = match shared.drain_wake.wait_timeout(state, remaining) {
-                    Ok((state, _)) => state,
-                    Err(_) => return,
-                };
-            } else {
-                // Completely idle: sleep event-driven with zero timed wakeups.
-                state = match shared.drain_wake.wait(state) {
+                None => None,
+            };
+            if ran_work || crate::has_pending_allocator_reclaim() {
+                // Release the scheduler lock before running thread-local
+                // `mi_collect`, then re-check stopping, drain epoch, and any
+                // retry deadline so no concurrent wakeup is ever missed.
+                drop(state);
+                ran_work = false;
+                crate::reclaim_thread_allocator_on_park();
+                state = match shared.state.lock() {
                     Ok(state) => state,
                     Err(_) => return,
                 };
+                continue;
             }
+            state = match wait_for {
+                Some(remaining) => match shared.drain_wake.wait_timeout(state, remaining) {
+                    Ok((state, _)) => state,
+                    Err(_) => return,
+                },
+                None => {
+                    // Completely idle: sleep event-driven with zero timed wakeups.
+                    match shared.drain_wake.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    }
+                }
+            };
         }
     }
 }
@@ -1126,6 +1156,7 @@ fn run_worker(
     let mut search_retries = vec![SearchRetryState::default(); shared.scopes.len()];
     // A round deferred by a busy foreground waits for the authority next time.
     let mut wait_for_authority = false;
+    let mut ran_work = false;
     loop {
         let (scope_index, scope) = {
             let mut state = match shared.state.lock() {
@@ -1142,6 +1173,19 @@ fn run_worker(
                     let index = state.take_round_scope(shared.scopes.len());
                     state.metrics.rounds = state.metrics.rounds.saturating_add(1);
                     break (index, shared.scopes[index]);
+                }
+                if ran_work || crate::has_pending_allocator_reclaim() {
+                    // Release the scheduler lock before running thread-local
+                    // `mi_collect`, then re-check stopping and the round
+                    // deadline so no concurrent wakeup is ever missed.
+                    drop(state);
+                    ran_work = false;
+                    crate::reclaim_thread_allocator_on_park();
+                    state = match shared.state.lock() {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                    continue;
                 }
                 state = match shared
                     .wake
@@ -1228,6 +1272,7 @@ fn run_worker(
                     }
                     Err(_) if shared.stop.load(std::sync::atomic::Ordering::Acquire) => return,
                     Err(error) => {
+                        ran_work = true;
                         let delay = search_retries[scope_index]
                             .failed(Instant::now(), shared.config.idle_interval);
                         let failures = search_retries[scope_index].consecutive_failures;
@@ -1297,6 +1342,12 @@ fn run_worker(
             wait_for_authority,
         );
         wait_for_authority = matches!(outcome, RoundOutcome::ForegroundBusy);
+        if search_did_work
+            || recovery_did_work
+            || !matches!(outcome, RoundOutcome::NoWork | RoundOutcome::ForegroundBusy)
+        {
+            ran_work = true;
+        }
         if !matches!(outcome, RoundOutcome::NoWork) {
             shared
                 .history_backlog
@@ -4057,5 +4108,50 @@ mod tests {
                 Some(payload_for(i))
             );
         }
+    }
+
+    #[test]
+    fn reclaim_thread_maintenance_and_overlay_drain_advance_generation_on_park() {
+        use crate::allocator_reclaim_test_support as reclaim;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(directory.path()).unwrap(),
+        ));
+        let before_drain = reclaim::stats("tofu-db-overlay-drain");
+        let before_maint = reclaim::stats("tofu-db-maintenance");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let scheduler = MaintenanceScheduler::start(
+            database,
+            vec![MaintenanceScope {
+                tenant_id: 7,
+                owner_user_id: 11,
+            }],
+            MaintenanceSchedulerConfig::for_test(Duration::from_millis(10), 4),
+        )
+        .unwrap();
+        wake_overlay_drain(&scheduler.shared);
+        let after_drain = reclaim::wait_for_forced_reclaim(
+            "tofu-db-overlay-drain",
+            before_drain,
+            target,
+            Duration::from_secs(3),
+        );
+        let after_maint = reclaim::wait_for_forced_reclaim(
+            "tofu-db-maintenance",
+            before_maint,
+            target,
+            Duration::from_secs(3),
+        );
+        scheduler.stop_and_join().unwrap();
+        assert!(
+            after_drain.forced > before_drain.forced && after_drain.last_generation >= target,
+            "expected tofu-db-overlay-drain to reclaim on park (before={before_drain:?}, after={after_drain:?}, target={target})"
+        );
+        assert!(
+            after_maint.forced > before_maint.forced && after_maint.last_generation >= target,
+            "expected tofu-db-maintenance to reclaim on park (before={before_maint:?}, after={after_maint:?}, target={target})"
+        );
     }
 }

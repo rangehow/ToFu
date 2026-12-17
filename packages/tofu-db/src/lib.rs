@@ -19,9 +19,12 @@ static EMBEDDED_ALLOCATOR: allocator_diagnostics::AccountingMiMalloc =
     allocator_diagnostics::AccountingMiMalloc::new();
 
 /// Monotonic counter incremented by [`reclaim_allocator_memory`] after major
-/// bulk drops so pooled worker threads (`tofu-db-v2-dispatch`,
-/// `tofu-db-online-gc`, `tofu-db-background-pack`) run `mi_collect(true)` on
-/// their own thread-local mimalloc heap the next time they park.
+/// bulk drops so long-lived worker threads (`tofu-db-v2-dispatch`,
+/// `tofu-db-v2-connection`, `tofu-db-online-gc`, `tofu-db-background-pack`,
+/// `tofu-db-overlay-drain`, `tofu-db-maintenance`, `tofu-db-sequencer`,
+/// `tofu-db-online-backup`, `tofu-db-archive-seal`, `tofu-db-wal-barrier`,
+/// `tofu-db-wal-writer`) run `mi_collect(true)` on their own thread-local
+/// mimalloc heap the next time they park.
 static ALLOCATOR_RECLAIM_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -53,6 +56,16 @@ pub(crate) fn reclaim_thread_allocator_memory(force: bool) {
     }
 }
 
+/// Returns `true` when [`ALLOCATOR_RECLAIM_GENERATION`] has advanced past the
+/// last generation collected by the calling thread, using only an atomic
+/// acquire load and thread-local read (no lock or `mi_collect` call).
+pub(crate) fn has_pending_allocator_reclaim() -> bool {
+    let generation = ALLOCATOR_RECLAIM_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    LAST_THREAD_RECLAIM_GENERATION
+        .try_with(|last| last.get() != generation)
+        .unwrap_or(false)
+}
+
 /// Invoked by long-lived worker threads immediately before parking after work:
 /// performs a forced `mi_collect(true)` if a process-wide bulk drop occurred
 /// since this thread last collected, or a lightweight `mi_collect(false)`
@@ -70,6 +83,8 @@ pub(crate) fn reclaim_thread_allocator_on_park() {
         })
         .unwrap_or(false);
     reclaim_thread_allocator_memory(force);
+    #[cfg(test)]
+    allocator_reclaim_test_support::record_on_park(force);
 }
 
 /// Returns freed heap pages back to the OS after major bulk drops (GC epoch
@@ -98,6 +113,151 @@ pub(crate) fn reclaim_allocator_memory() {
 #[cfg(test)]
 pub(crate) fn allocator_reclaim_generation_for_test() -> u64 {
     ALLOCATOR_RECLAIM_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) mod allocator_reclaim_test_support {
+    use std::collections::BTreeMap;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct ThreadReclaimStats {
+        pub(crate) calls: u64,
+        pub(crate) forced: u64,
+        pub(crate) last_generation: u64,
+    }
+
+    fn registry() -> &'static (Mutex<BTreeMap<String, ThreadReclaimStats>>, Condvar) {
+        static REGISTRY: OnceLock<(Mutex<BTreeMap<String, ThreadReclaimStats>>, Condvar)> =
+            OnceLock::new();
+        REGISTRY.get_or_init(|| (Mutex::new(BTreeMap::new()), Condvar::new()))
+    }
+
+    pub(crate) fn record_on_park(force: bool) {
+        let current = std::thread::current();
+        let Some(name) = current.name() else {
+            return;
+        };
+        let last_generation = last_thread_generation();
+        let (lock, cv) = registry();
+        let mut map = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = map.entry(name.to_owned()).or_default();
+        entry.calls = entry.calls.saturating_add(1);
+        if force {
+            entry.forced = entry.forced.saturating_add(1);
+        }
+        entry.last_generation = entry.last_generation.max(last_generation);
+        drop(map);
+        cv.notify_all();
+    }
+
+    pub(crate) fn last_thread_generation() -> u64 {
+        super::LAST_THREAD_RECLAIM_GENERATION
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn stats(thread_name: &str) -> ThreadReclaimStats {
+        let (lock, _) = registry();
+        let map = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(thread_name).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn wait_for_forced_reclaim(
+        thread_name: &str,
+        before: ThreadReclaimStats,
+        target_generation: u64,
+        timeout: Duration,
+    ) -> ThreadReclaimStats {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = registry();
+        let mut map = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let current = map.get(thread_name).copied().unwrap_or_default();
+            if current.calls > before.calls
+                && current.forced > before.forced
+                && current.last_generation >= target_generation
+            {
+                return current;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return current;
+            };
+            let (next, waited) = cv
+                .wait_timeout(map, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map = next;
+            if waited.timed_out() {
+                return map.get(thread_name).copied().unwrap_or_default();
+            }
+        }
+    }
+
+    #[test]
+    fn reclaim_thread_allocator_on_park_tracks_generation_and_skips_unchanged() {
+        let name = "tofu-db-test-reclaim-on-park";
+        let (bumped_tx, bumped_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                assert_eq!(last_thread_generation(), 0);
+                let first_target = bumped_rx.recv().unwrap();
+                assert!(super::has_pending_allocator_reclaim());
+                super::reclaim_thread_allocator_on_park();
+                let after_first = stats(name);
+                assert!(last_thread_generation() >= first_target);
+                assert_eq!(after_first.calls, 1);
+                assert_eq!(after_first.forced, 1);
+
+                // Verify a call with an unchanged global generation performs no
+                // forced purge and leaves `LAST_THREAD_RECLAIM_GENERATION` unchanged.
+                // Retry only if an unrelated parallel test bumped the counter
+                // inside the check window.
+                let mut verified_unchanged = false;
+                for _ in 0..16 {
+                    let before_noop = stats(name);
+                    let seen_gen = last_thread_generation();
+                    if super::allocator_reclaim_generation_for_test() != seen_gen {
+                        super::reclaim_thread_allocator_on_park();
+                        continue;
+                    }
+                    let pending = super::has_pending_allocator_reclaim();
+                    super::reclaim_thread_allocator_on_park();
+                    if super::allocator_reclaim_generation_for_test() == seen_gen {
+                        let after_noop = stats(name);
+                        assert!(!pending);
+                        assert_eq!(last_thread_generation(), seen_gen);
+                        assert_eq!(after_noop.calls, before_noop.calls + 1);
+                        assert_eq!(after_noop.forced, before_noop.forced);
+                        verified_unchanged = true;
+                        break;
+                    }
+                }
+                assert!(verified_unchanged);
+
+                let before_second = stats(name);
+                ready_tx.send(()).unwrap();
+                let second_target = bumped_rx.recv().unwrap();
+                assert!(super::has_pending_allocator_reclaim());
+                super::reclaim_thread_allocator_on_park();
+                let after_second = stats(name);
+                assert!(last_thread_generation() >= second_target);
+                assert_eq!(after_second.calls, before_second.calls + 1);
+                assert_eq!(after_second.forced, before_second.forced + 1);
+            })
+            .unwrap();
+
+        let first_target = super::allocator_reclaim_generation_for_test() + 1;
+        super::reclaim_allocator_memory();
+        bumped_tx.send(first_target).unwrap();
+        ready_rx.recv().unwrap();
+        let second_target = super::allocator_reclaim_generation_for_test() + 1;
+        super::reclaim_allocator_memory();
+        bumped_tx.send(second_target).unwrap();
+        handle.join().unwrap();
+    }
 }
 
 mod artifact;

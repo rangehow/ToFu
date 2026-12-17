@@ -675,6 +675,89 @@ impl Write for ArcUnixWriter {
     }
 }
 
+/// Fixed `storage.v2` 4-byte big-endian body length prefix
+/// (`tofu_contracts::storage_protocol::read_frame_or_idle_with_buffer_plan`).
+const FRAME_LENGTH_PREFIX_BYTES: usize = std::mem::size_of::<u32>();
+/// Fixed `storage.v2` 4-byte CRC32C trailer following every frame body.
+const FRAME_CRC32C_TRAILER_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
+/// Buffered `storage.v2` frame reader that reclaims the calling
+/// `tofu-db-v2-connection` thread's mimalloc heap right before blocking on the
+/// next frame's first byte, once all buffered pipelined frames are drained and
+/// no lock or frame decode buffer is held.
+struct ReclaimingFrameReader<R> {
+    inner: BufReader<R>,
+    header: [u8; FRAME_LENGTH_PREFIX_BYTES],
+    header_len: usize,
+    remaining_frame_bytes: u64,
+    completed_frame: bool,
+    seen_frame: bool,
+}
+
+impl<R: Read> ReclaimingFrameReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            inner: BufReader::new(reader),
+            header: [0_u8; FRAME_LENGTH_PREFIX_BYTES],
+            header_len: 0,
+            remaining_frame_bytes: 0,
+            completed_frame: false,
+            seen_frame: false,
+        }
+    }
+
+    fn at_frame_boundary(&self) -> bool {
+        self.header_len == 0 && self.remaining_frame_bytes == 0
+    }
+
+    fn note_bytes(&mut self, bytes: &[u8]) {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            if self.remaining_frame_bytes > 0 {
+                let available = (bytes.len() - offset) as u64;
+                let consume = self.remaining_frame_bytes.min(available) as usize;
+                self.remaining_frame_bytes -= consume as u64;
+                offset += consume;
+                if self.remaining_frame_bytes == 0 {
+                    self.completed_frame = true;
+                    self.seen_frame = true;
+                }
+            } else {
+                let needed = FRAME_LENGTH_PREFIX_BYTES - self.header_len;
+                let take = needed.min(bytes.len() - offset);
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&bytes[offset..offset + take]);
+                self.header_len += take;
+                offset += take;
+                if self.header_len == FRAME_LENGTH_PREFIX_BYTES {
+                    let body_len = u64::from(u32::from_be_bytes(self.header));
+                    self.header_len = 0;
+                    // Zero-length or oversized frames are rejected immediately
+                    // by the caller, which closes the connection without
+                    // calling `read` again.
+                    self.remaining_frame_bytes = body_len + FRAME_CRC32C_TRAILER_BYTES;
+                }
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for ReclaimingFrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !buf.is_empty()
+            && self.at_frame_boundary()
+            && self.inner.buffer().is_empty()
+            && (self.completed_frame || (self.seen_frame && crate::has_pending_allocator_reclaim()))
+        {
+            self.completed_frame = false;
+            crate::reclaim_thread_allocator_on_park();
+        }
+        let read = self.inner.read(buf)?;
+        self.note_bytes(&buf[..read]);
+        Ok(read)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_connection_worker(
     socket: ConnectionSocket,
@@ -699,7 +782,7 @@ fn spawn_connection_worker(
         .spawn(move || {
             let result = match worker_socket {
                 ConnectionSocket::Tcp(ref tcp) => {
-                    let mut reader = BufReader::new(tcp.as_ref());
+                    let mut reader = ReclaimingFrameReader::new(tcp.as_ref());
                     let writer = ArcTcpWriter(Arc::clone(tcp));
                     let wake_socket = Arc::clone(tcp);
                     serve_connection_multiplexed(
@@ -719,7 +802,7 @@ fn spawn_connection_worker(
                 }
                 #[cfg(unix)]
                 ConnectionSocket::Unix(ref unix) => {
-                    let mut reader = BufReader::new(unix.as_ref());
+                    let mut reader = ReclaimingFrameReader::new(unix.as_ref());
                     let writer = ArcUnixWriter(Arc::clone(unix));
                     let wake_socket = Arc::clone(unix);
                     serve_connection_multiplexed(
@@ -1937,5 +2020,162 @@ mod tests {
             shutdown_started.elapsed()
         );
         assert_eq!(metrics.accepted_connections, 1);
+    }
+
+    #[test]
+    fn reclaim_thread_connection_worker_advances_generation_on_park() {
+        use crate::allocator_reclaim_test_support as reclaim;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (address, parent_alive, worker) = start_server(config(), &directory);
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        hello_acknowledged(&mut client);
+
+        let before = reclaim::stats("tofu-db-v2-connection");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let request = Message::Request(Request {
+            correlation_id: [9; 16],
+            deadline_unix_ms: current_unix_milliseconds().saturating_add(5_000),
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: "conversation.count".to_owned(),
+            payload: br#"{"user_id":11}"#.to_vec(),
+        });
+        write_frame(&mut client, &request).unwrap();
+        let Message::Response(reply) = read_frame(&mut client).unwrap() else {
+            panic!("expected response frame");
+        };
+        assert_eq!(reply.status, 0);
+
+        let after = reclaim::wait_for_forced_reclaim(
+            "tofu-db-v2-connection",
+            before,
+            target,
+            Duration::from_secs(3),
+        );
+        drop(client);
+        parent_alive.store(false, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        assert!(
+            after.forced > before.forced && after.last_generation >= target,
+            "expected tofu-db-v2-connection to reclaim on park (before={before:?}, after={after:?}, target={target})"
+        );
+    }
+
+    #[test]
+    fn reclaim_thread_frame_reader_reclaims_only_at_drained_frame_boundaries() {
+        use crate::allocator_reclaim_test_support as reclaim;
+        use std::collections::VecDeque;
+
+        struct ScriptedReader(VecDeque<io::Result<Vec<u8>>>);
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let copy = chunk.len().min(buf.len());
+                        buf[..copy].copy_from_slice(&chunk[..copy]);
+                        if copy < chunk.len() {
+                            self.0.push_front(Ok(chunk[copy..].to_vec()));
+                        }
+                        Ok(copy)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        fn raw_frame(body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + body.len() + 4);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            out
+        }
+
+        let name = "tofu-db-test-frame-reader-reclaim";
+        thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let f1 = raw_frame(b"abcd");
+                let mut f2_and_f3 = raw_frame(b"xy");
+                f2_and_f3.extend_from_slice(&raw_frame(b"z"));
+                let scripted = ScriptedReader(VecDeque::from([
+                    Ok(f1[..2].to_vec()),
+                    Ok(f1[2..6].to_vec()),
+                    Ok(f1[6..].to_vec()),
+                    Ok(f2_and_f3),
+                    Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                    Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                ]));
+                let mut reader = ReclaimingFrameReader::new(scripted);
+                let mut buf = [0_u8; 64];
+
+                // No reclaim before first frame or mid-header/mid-body.
+                assert_eq!(reader.read(&mut buf[..4]).unwrap(), 2);
+                assert_eq!(reclaim::stats(name).calls, 0);
+                assert_eq!(reader.read(&mut buf[..2]).unwrap(), 2);
+                assert_eq!(reclaim::stats(name).calls, 0);
+                reader.read_exact(&mut buf[..4]).unwrap();
+                assert_eq!(reclaim::stats(name).calls, 0);
+                reader.read_exact(&mut buf[..4]).unwrap();
+                assert_eq!(reclaim::stats(name).calls, 0);
+
+                // First read after completing frame 1 with empty BufReader reclaims once.
+                // Bump from another thread so this thread's TLS is only updated by
+                // `ReclaimingFrameReader` itself.
+                let t1 = thread::spawn(|| {
+                    let target = crate::allocator_reclaim_generation_for_test() + 1;
+                    crate::reclaim_allocator_memory();
+                    target
+                })
+                .join()
+                .unwrap();
+                reader.read_exact(&mut buf[..10]).unwrap();
+                let s1 = reclaim::stats(name);
+                assert_eq!(s1.calls, 1);
+                assert_eq!(s1.forced, 1);
+                assert!(reclaim::last_thread_generation() >= t1);
+
+                // Frame 3 is already buffered in BufReader: reading it must NOT reclaim.
+                reader.read_exact(&mut buf[..9]).unwrap();
+                assert_eq!(reclaim::stats(name).calls, 1);
+
+                // BufReader is now drained: next read reclaims before hitting WouldBlock.
+                let err = reader.read(&mut buf[..4]).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(reclaim::stats(name).calls, 2);
+
+                // Retry after WouldBlock with a new global generation reclaims once forced.
+                let t2 = thread::spawn(|| {
+                    let target = crate::allocator_reclaim_generation_for_test() + 1;
+                    crate::reclaim_allocator_memory();
+                    target
+                })
+                .join()
+                .unwrap();
+                let err = reader.read(&mut buf[..4]).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                let s2 = reclaim::stats(name);
+                assert_eq!(s2.calls, 3);
+                assert!(s2.forced >= s1.forced + 1);
+                assert!(reclaim::last_thread_generation() >= t2);
+
+                // EOF retry with unchanged generation performs zero reclaim calls.
+                let gen_before_eof = reclaim::last_thread_generation();
+                assert_eq!(reader.read(&mut buf[..4]).unwrap(), 0);
+                if crate::allocator_reclaim_generation_for_test() == gen_before_eof {
+                    assert_eq!(reclaim::stats(name).calls, 3);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

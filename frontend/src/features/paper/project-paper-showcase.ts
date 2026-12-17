@@ -520,7 +520,7 @@ export function createProjectPaperShowcase(
     if (statParts.length) {
       el('span', 'pps-vitality-text', statsLine).textContent = statParts.join(' · ');
     }
-    if (ms.check_health.review_score) {
+    if (!ms.pdf_is_stale && ms.check_health.review_score) {
       const scorePill = el('span', 'pps-metric-pill', statsLine);
       scorePill.textContent = ms.check_health.review_venue
         ? `${ms.check_health.review_venue} ${ms.check_health.review_score}`

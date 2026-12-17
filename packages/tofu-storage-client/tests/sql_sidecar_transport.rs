@@ -79,6 +79,67 @@ fn command(client: &StorageV2Client, operation: &str, id: &str, body: Value) -> 
 }
 
 #[test]
+fn sqlite_bootstraps_only_the_configured_owners_first_personal_admin_key() {
+    const BOOTSTRAP: &str = "credential.create_if_owner_empty";
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 1);
+    let other = sidecar.client("sqlite", TOKEN, 2);
+    let first = json!({
+        "owner_user_id": 1,
+        "tenant_id": "",
+        "credential_id": "k_sqlite_bootstrap",
+        "name": "personal",
+        "prefix": "tofu_admin_aaaaa",
+        "secret_hash": "a".repeat(64),
+        "scopes": ["admin"],
+        "rate_limit_rpm": 0,
+        "rate_limit_tpd": 0,
+        "created_at": 1,
+        "metadata": {"origin": "bootstrap_personal_key"},
+    });
+    let created = command(&owner, BOOTSTRAP, "bootstrap-first", first.clone());
+    assert_eq!(created["id"], first["credential_id"]);
+    assert_eq!(created["scopes"], json!(["admin"]));
+    let lookup = json!({"secret_hash": first["secret_hash"], "now": 2});
+    assert_eq!(
+        query(&owner, "credential.validate", lookup.clone())["id"],
+        created["id"]
+    );
+    assert!(query(&other, "credential.validate", lookup).is_null());
+
+    let mut next = first;
+    next["credential_id"] = json!("k_sqlite_bootstrap_second");
+    next["secret_hash"] = json!("b".repeat(64));
+    assert!(command(&owner, BOOTSTRAP, "bootstrap-second", next.clone()).is_null());
+    for (client, field, value) in [
+        (&other, "owner_user_id", json!(1)),
+        (&owner, "user_id", json!(2)),
+        (&owner, "tenant_id", json!("foreign")),
+        (&owner, "account_user_id", json!("delegated")),
+        (&owner, "scopes", json!(["admin", "agents:bridge"])),
+    ] {
+        let mut foreign = next.clone();
+        foreign[field] = value;
+        let error = client
+            .command(
+                BOOTSTRAP,
+                foreign.as_object(),
+                Some("bootstrap-refused"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden", "{field}");
+    }
+    let credentials = query(
+        &owner,
+        "credential.list",
+        json!({"owner_user_id": 1, "tenant_id": ""}),
+    );
+    assert_eq!(credentials.as_array().unwrap().len(), 1);
+    assert_eq!(credentials[0]["id"], created["id"]);
+}
+
+#[test]
 fn workspace_write_tickets_use_owner_scoped_sidecar_cas() {
     let sidecar = Sidecar::start();
     let owner = sidecar.client("sqlite", TOKEN, 11);

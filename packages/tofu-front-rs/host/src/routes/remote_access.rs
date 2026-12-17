@@ -46,7 +46,7 @@ pub use tofu_resource_fabric::remote_access::{
     cloudflared_release_download, frpc_release_asset_suffix, tailscale_static_arch,
     RemoteAccessBinary,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify};
 
@@ -148,6 +148,73 @@ pub type CloudflaredInstaller =
 /// `ResourceNetwork`.
 pub type RemoteAccessInstaller =
     dyn Fn(RemoteAccessBinary, u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync;
+
+/// Read one `\n`-terminated (or EOF-terminated) line from `reader` into `out`,
+/// retaining at most `max_bytes` raw bytes and draining any excess bytes
+/// through the next `\n` without buffering them so subsequent lines remain
+/// aligned and child writers cannot stall on a full pipe.
+///
+/// Clears `out` on entry. Returns `Ok(0)` only on immediate EOF; otherwise
+/// returns the total byte count consumed (saturating at `usize::MAX`). Invalid
+/// UTF-8 bytes are converted lossily so malformed log output cannot terminate
+/// the reader task; when truncation splits an otherwise valid trailing UTF-8
+/// code point at `max_bytes`, the incomplete trailing bytes are dropped so the
+/// retained string stays within `max_bytes`.
+async fn read_bounded_async_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut buf = Vec::new();
+    let mut total_read: usize = 0;
+    let mut truncated = false;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let (slice_end, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        let remaining = max_bytes.saturating_sub(buf.len());
+        let take = slice_end.min(remaining);
+        if take > 0 {
+            buf.extend_from_slice(&available[..take]);
+        }
+        if slice_end > take {
+            truncated = true;
+        }
+        reader.consume(slice_end);
+        total_read = total_read.saturating_add(slice_end);
+        if found_newline {
+            break;
+        }
+    }
+    if total_read == 0 {
+        return Ok(0);
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => *out = text,
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            let mut bytes = err.into_bytes();
+            if truncated && utf8_err.error_len().is_none() {
+                bytes.truncate(utf8_err.valid_up_to());
+                *out = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            } else {
+                *out = String::from_utf8_lossy(&bytes).into_owned();
+            }
+        }
+    }
+    Ok(total_read)
+}
 
 struct ManagedChild {
     child: Child,
@@ -923,7 +990,13 @@ impl RemoteAccessSupervisor {
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    match reader.read_line(&mut line).await {
+                    match read_bounded_async_line(
+                        &mut reader,
+                        &mut line,
+                        crate::MAX_NATIVE_JSON_BODY_BYTES,
+                    )
+                    .await
+                    {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             let rate_limited = is_quick_tunnel_rate_limited(&line);
@@ -1404,7 +1477,13 @@ impl RemoteAccessSupervisor {
                         let mut line = String::new();
                         loop {
                             line.clear();
-                            match reader.read_line(&mut line).await {
+                            match read_bounded_async_line(
+                                &mut reader,
+                                &mut line,
+                                crate::MAX_NATIVE_JSON_BODY_BYTES,
+                            )
+                            .await
+                            {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => Self::push_log(&inner, generation, &line).await,
                             }
@@ -1542,7 +1621,13 @@ impl RemoteAccessSupervisor {
                         let mut line = String::new();
                         loop {
                             line.clear();
-                            match reader.read_line(&mut line).await {
+                            match read_bounded_async_line(
+                                &mut reader,
+                                &mut line,
+                                crate::MAX_NATIVE_JSON_BODY_BYTES,
+                            )
+                            .await
+                            {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
                                     let auth_url = extract_tailscale_auth_url(&line);
@@ -1778,7 +1863,13 @@ impl RemoteAccessSupervisor {
                         let mut line = String::new();
                         loop {
                             line.clear();
-                            match reader.read_line(&mut line).await {
+                            match read_bounded_async_line(
+                                &mut reader,
+                                &mut line,
+                                crate::MAX_NATIVE_JSON_BODY_BYTES,
+                            )
+                            .await
+                            {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => Self::push_log(&inner, generation, &line).await,
                             }
@@ -1953,7 +2044,13 @@ impl RemoteAccessSupervisor {
                         let mut line = String::new();
                         loop {
                             line.clear();
-                            match reader.read_line(&mut line).await {
+                            match read_bounded_async_line(
+                                &mut reader,
+                                &mut line,
+                                crate::MAX_NATIVE_JSON_BODY_BYTES,
+                            )
+                            .await
+                            {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => Self::push_log(&inner, generation, &line).await,
                             }
@@ -2333,22 +2430,35 @@ async fn configure_userspace_tailscale_serve(
     socket: &Path,
     local_port: u16,
 ) -> Result<String, TailscaleServeError> {
-    let mut cmd = Command::new(ts_bin);
-    cmd.arg(format!("--socket={}", socket.display()))
-        .args([
-            "serve",
-            "--bg",
-            &format!("--tcp={local_port}"),
-            &format!("tcp://127.0.0.1:{local_port}"),
-        ])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
+    let ts_bin = ts_bin.to_path_buf();
+    let socket_arg = format!("--socket={}", socket.display());
+    let out = match crate::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(ts_bin);
+        cmd.arg(socket_arg)
+            .args([
+                "serve",
+                "--bg",
+                &format!("--tcp={local_port}"),
+                &format!("tcp://127.0.0.1:{local_port}"),
+            ])
+            .stdin(Stdio::null());
+        tofu_paper::build_runner::toolchain::run_command_bounded(
+            &mut cmd,
+            Duration::from_secs(5),
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+            "routes::remote_access::tailscale_serve",
+        )
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => Err(std::io::Error::other(err)),
+    };
     match out {
-        Ok(Ok(output)) if output.status.success() => Ok(format!(
+        Ok(output) if output.status.success() => Ok(format!(
             "[tofu] Tailscale userspace TCP forward ready on port {local_port}."
         )),
-        Ok(Ok(output)) => {
+        Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             let combined = match (stderr.is_empty(), stdout.is_empty()) {
@@ -2404,16 +2514,16 @@ async fn configure_userspace_tailscale_serve(
                 enable_url,
             })
         }
-        Ok(Err(err)) => Err(TailscaleServeError {
-            code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
-            detail: format!("Failed to launch tailscale serve for port {local_port}: {err}"),
-            log_line: format!("[tofu] Tailscale serve spawn error: {err}"),
-            enable_url: None,
-        }),
-        Err(_) => Err(TailscaleServeError {
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Err(TailscaleServeError {
             code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
             detail: format!("Timed out waiting for tailscale serve to forward port {local_port}."),
             log_line: "[tofu] Tailscale serve timed out.".to_owned(),
+            enable_url: None,
+        }),
+        Err(err) => Err(TailscaleServeError {
+            code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
+            detail: format!("Failed to launch tailscale serve for port {local_port}: {err}"),
+            log_line: format!("[tofu] Tailscale serve spawn error: {err}"),
             enable_url: None,
         }),
     }
@@ -2425,21 +2535,22 @@ async fn probe_tailscale_with_socket(
     local_port: u16,
     managed_userspace: bool,
 ) -> Option<TailscaleProbe> {
-    let mut cmd = Command::new(bin);
-    if let Some(sock) = socket {
-        cmd.arg(format!("--socket={}", sock.display()));
-    }
-    cmd.args(["status", "--json"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(
-        Duration::from_secs(TAILSCALE_PROBE_TIMEOUT_SECS),
-        cmd.output(),
-    )
-    .await;
-    let Ok(Ok(out)) = output else {
-        return None;
-    };
+    let bin = bin.to_path_buf();
+    let socket_arg = socket.map(|sock| format!("--socket={}", sock.display()));
+    let out = crate::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(bin);
+        if let Some(arg) = socket_arg {
+            cmd.arg(arg);
+        }
+        cmd.args(["status", "--json"]);
+        crate::routes::update::run_command_bounded(
+            &mut cmd,
+            Duration::from_secs(TAILSCALE_PROBE_TIMEOUT_SECS),
+            "routes::remote_access::tailscale_status",
+        )
+    })
+    .await
+    .ok()??;
     let doc = serde_json::from_slice::<Value>(&out.stdout).ok()?;
     let backend_state = doc
         .get("BackendState")
@@ -3671,19 +3782,37 @@ mod tests {
         }
     }
 
+    /// Materialize an executable script inside a short-lived `/bin/sh` child so
+    /// the multi-threaded test process never holds a writable fd to the inode
+    /// (preventing Linux `ETXTBSY` races under concurrent `Command::spawn`).
     #[cfg(unix)]
     fn write_exec_script(path: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write as _;
+
         let parent = path.parent().unwrap();
         std::fs::create_dir_all(parent).unwrap();
-        let staged = parent.join(format!(
-            ".{}.tmp",
-            path.file_name().unwrap().to_string_lossy()
-        ));
-        std::fs::write(&staged, script).unwrap();
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&staged, path).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+            ])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn /bin/sh to write fixture script");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(script.as_bytes())
+                .expect("write fixture script bytes");
+        }
+        let status = child.wait().expect("wait for fixture script writer");
+        assert!(
+            status.success(),
+            "fixture script writer exited with {status}"
+        );
     }
 
     #[test]
@@ -4740,5 +4869,319 @@ mod tests {
         let deep_temp = temp.path().join("b".repeat(80));
         assert!(tailscale_socket_path_with_env(&long_data_dir, None, &deep_temp, true).is_err());
         assert!(!deep_temp.exists());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_async_line_handles_newlines_caps_burst_and_drains() {
+        let mut normal =
+            BufReader::with_capacity(5, std::io::Cursor::new(b"alpha\nbeta\r\ntail".as_slice()));
+        let mut line = String::from("stale");
+        assert_eq!(
+            read_bounded_async_line(&mut normal, &mut line, 64)
+                .await
+                .unwrap(),
+            6
+        );
+        assert_eq!(line, "alpha\n");
+        assert_eq!(
+            read_bounded_async_line(&mut normal, &mut line, 64)
+                .await
+                .unwrap(),
+            6
+        );
+        assert_eq!(line, "beta\r\n");
+        assert_eq!(
+            read_bounded_async_line(&mut normal, &mut line, 64)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(line, "tail");
+        assert_eq!(
+            read_bounded_async_line(&mut normal, &mut line, 64)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(line, "");
+
+        // 1 MiB line with a tiny cap must retain at most 64 bytes and drain through `\n`
+        // so the subsequent line is returned intact.
+        const BURST_LEN: usize = 1024 * 1024;
+        let mut burst = vec![b'a'; BURST_LEN];
+        burst.extend_from_slice(b"\nnext\n");
+        let mut reader = BufReader::with_capacity(13, std::io::Cursor::new(burst));
+        let n = read_bounded_async_line(&mut reader, &mut line, 64)
+            .await
+            .unwrap();
+        assert_eq!(n, BURST_LEN + 1);
+        assert_eq!(line.len(), 64);
+        assert_eq!(line, "a".repeat(64));
+        assert_eq!(
+            read_bounded_async_line(&mut reader, &mut line, 64)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(line, "next\n");
+        assert_eq!(
+            read_bounded_async_line(&mut reader, &mut line, 64)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // 1 MiB newline-less stream at EOF.
+        let eof_burst = vec![b'z'; BURST_LEN];
+        let mut eof_reader = BufReader::with_capacity(17, std::io::Cursor::new(eof_burst));
+        assert_eq!(
+            read_bounded_async_line(&mut eof_reader, &mut line, 64)
+                .await
+                .unwrap(),
+            BURST_LEN
+        );
+        assert_eq!(line, "z".repeat(64));
+        assert_eq!(
+            read_bounded_async_line(&mut eof_reader, &mut line, 64)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Multi-byte UTF-8 split at max_bytes drops the incomplete trailing codepoint,
+        // and invalid UTF-8 bytes are decoded lossily without aborting the stream.
+        let mut utf8_reader =
+            BufReader::with_capacity(4, std::io::Cursor::new("h\u{00e9}llo\nok\n".as_bytes()));
+        assert_eq!(
+            read_bounded_async_line(&mut utf8_reader, &mut line, 2)
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(line, "h");
+        assert_eq!(
+            read_bounded_async_line(&mut utf8_reader, &mut line, 64)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(line, "ok\n");
+
+        let mut invalid_reader = std::io::Cursor::new(b"hi\xff!\nafter\n".as_slice());
+        assert_eq!(
+            read_bounded_async_line(&mut invalid_reader, &mut line, 64)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(line, "hi\u{fffd}!\n");
+        assert_eq!(
+            read_bounded_async_line(&mut invalid_reader, &mut line, 64)
+                .await
+                .unwrap(),
+            6
+        );
+        assert_eq!(line, "after\n");
+
+        // Zero cap still reports non-zero bytes consumed and drains to `\n`.
+        let mut zero_reader = std::io::Cursor::new(b"discard\nkeep\n".as_slice());
+        assert_eq!(
+            read_bounded_async_line(&mut zero_reader, &mut line, 0)
+                .await
+                .unwrap(),
+            8
+        );
+        assert_eq!(line, "");
+        assert_eq!(
+            read_bounded_async_line(&mut zero_reader, &mut line, 16)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(line, "keep\n");
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_exit_or_kill(pid: u32) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while pid_is_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alive = pid_is_alive(pid);
+        if alive {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        !alive
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_tailscale_with_socket_bounds_output_and_preserves_normal_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("ts.sock");
+        let bin = tmp.path().join("tailscale");
+
+        // 1. Valid JSON exceeding MAX_NATIVE_JSON_BODY_BYTES is truncated and returns None
+        //    rather than being buffered in full.
+        let pad_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES + 262_144;
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\nprintf '{{\"BackendState\":\"Running\",\"pad\":\"'\nhead -c {pad_bytes} /dev/zero | tr '\\0' 'a'\nprintf '\"}}\\n'\n"
+            ),
+        );
+        let oversized = probe_tailscale_with_socket(&bin, Some(&sock), 15000, true).await;
+        assert!(
+            oversized.is_none(),
+            "expected oversized tailscale JSON (> MAX_NATIVE_JSON_BODY_BYTES) to be truncated and return None"
+        );
+
+        // 2. Normal JSON stdout succeeds alongside > MAX_NATIVE_JSON_BODY_BYTES stderr
+        //    (verifying concurrent draining without pipe deadlock), forwards --socket,
+        //    and closes stdin to /dev/null.
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = \"--socket={}\" ] || exit 2\n[ \"$2\" = \"status\" ] || exit 3\n[ \"$3\" = \"--json\" ] || exit 4\ncat >/dev/null\nhead -c {pad_bytes} /dev/zero | tr '\\0' 'e' >&2\nprintf '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"box.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.2\"]}}}}\\n'\n",
+                sock.display()
+            ),
+        );
+        let probe = probe_tailscale_with_socket(&bin, Some(&sock), 15000, true)
+            .await
+            .expect("normal probe should succeed");
+        assert!(probe.running);
+        assert!(probe.managed_userspace);
+        assert_eq!(probe.dns_name.as_deref(), Some("box.tailnet.ts.net"));
+        assert_eq!(
+            probe.suggested_url.as_deref(),
+            Some("http://box.tailnet.ts.net:15000")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_tailscale_with_socket_times_out_and_kills_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("tailscale");
+        let pid_file = tmp.path().join("grandchild.pid");
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\nsleep 15 &\necho $! > \"{pid}.tmp\" && mv \"{pid}.tmp\" \"{pid}\"\nwait\n",
+                pid = pid_file.display()
+            ),
+        );
+        let started = tokio::time::Instant::now();
+        let res = probe_tailscale_with_socket(&bin, None, 15000, false).await;
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(TAILSCALE_PROBE_TIMEOUT_SECS + 3),
+            "probe took too long: {:?}",
+            started.elapsed()
+        );
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_for_pid_exit_or_kill(grandchild_pid).await,
+            "probe timeout left grandchild pid {grandchild_pid} alive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configure_userspace_tailscale_serve_bounds_output_and_reports_spawn_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("ts.sock");
+        let bin = tmp.path().join("tailscale");
+        let pad_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES + 262_144;
+
+        // 1. Missing binary yields the spawn-error message, distinct from timeout.
+        let missing = tmp.path().join("does-not-exist");
+        let spawn_err = configure_userspace_tailscale_serve(&missing, &sock, 15000)
+            .await
+            .expect_err("missing binary must fail");
+        assert_eq!(spawn_err.code, ERROR_CODE_TAILSCALE_SERVE_FAILED);
+        assert!(
+            spawn_err
+                .detail
+                .starts_with("Failed to launch tailscale serve for port 15000:"),
+            "unexpected detail: {}",
+            spawn_err.detail
+        );
+        assert!(
+            spawn_err
+                .log_line
+                .starts_with("[tofu] Tailscale serve spawn error:"),
+            "unexpected log_line: {}",
+            spawn_err.log_line
+        );
+
+        // 2. Runaway stderr past MAX_NATIVE_JSON_BODY_BYTES is drained on exit 0.
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nhead -c {pad_bytes} /dev/zero | tr '\\0' 'x' >&2\nexit 0\n"
+            ),
+        );
+        let ok = configure_userspace_tailscale_serve(&bin, &sock, 15000)
+            .await
+            .expect("exit 0 with large stderr should succeed");
+        assert!(ok.contains("15000"));
+
+        // 3. Bytes emitted past MAX_NATIVE_JSON_BODY_BYTES on failure are not retained.
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\nhead -c {pad_bytes} /dev/zero | tr '\\0' 'x' >&2\nprintf '\\nhttps://login.tailscale.com/f/serve?node=nPASTCAP\\n' >&2\nexit 1\n"
+            ),
+        );
+        let err = configure_userspace_tailscale_serve(&bin, &sock, 15000)
+            .await
+            .expect_err("exit 1 must fail");
+        assert_eq!(err.code, ERROR_CODE_TAILSCALE_SERVE_FAILED);
+        assert!(
+            err.enable_url.is_none(),
+            "expected stderr past MAX_NATIVE_JSON_BODY_BYTES to be discarded, got {:?}",
+            err.enable_url
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configure_userspace_tailscale_serve_times_out_and_kills_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("ts.sock");
+        let bin = tmp.path().join("tailscale");
+        let pid_file = tmp.path().join("grandchild.pid");
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\nsleep 15 &\necho $! > \"{pid}.tmp\" && mv \"{pid}.tmp\" \"{pid}\"\nwait\n",
+                pid = pid_file.display()
+            ),
+        );
+        let err = configure_userspace_tailscale_serve(&bin, &sock, 15000)
+            .await
+            .expect_err("hanging tailscale serve must time out");
+        assert_eq!(err.code, ERROR_CODE_TAILSCALE_SERVE_FAILED);
+        assert_eq!(
+            err.detail,
+            "Timed out waiting for tailscale serve to forward port 15000."
+        );
+        assert_eq!(err.log_line, "[tofu] Tailscale serve timed out.");
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_for_pid_exit_or_kill(grandchild_pid).await,
+            "tailscale serve timeout left grandchild pid {grandchild_pid} alive"
+        );
     }
 }

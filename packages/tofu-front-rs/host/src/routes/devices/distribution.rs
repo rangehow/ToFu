@@ -14,6 +14,30 @@ use tofu_core_utils::self_update::parse_semver;
 
 pub(super) const RUNTIME_KIND_RUST_NATIVE: &str = "rust-native";
 
+/// Recognize scripts/build_desktop_bundle.sh output. Status and direct
+/// downloads must still run validate_manifest_artifact against the bytes.
+pub(super) fn builder_attestation(path: &Path, bundle: &str) -> Option<Value> {
+    let entry: Value = serde_json::from_reader(File::open(path).ok()?).ok()?;
+    let version = entry["version"].as_str()?;
+    parse_semver(version)?;
+    let os = entry["os"].as_str()?;
+    let arch = entry["arch"].as_str()?;
+    let format = entry["format"].as_str()?;
+    let commit = entry["server_commit"].as_str()?;
+    let prefix = format!("rust-native:{version}:{}:", commit.get(..12)?);
+    let tree = entry["build_fingerprint"].as_str()?.strip_prefix(&prefix)?;
+    (entry["filename"] == bundle
+        && entry["source"] == "built"
+        && entry["kind"] == "full"
+        && entry["runtime_kind"] == RUNTIME_KIND_RUST_NATIVE
+        && entry["size"].as_u64()? > 0
+        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+        && tree.len() == 12
+        && tree.bytes().all(|b| b.is_ascii_hexdigit())
+        && bundle == format!("Tofu-{version}-{os}-{arch}.{format}"))
+    .then_some(entry)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ValidatedArtifact {
     pub(super) path: PathBuf,
@@ -358,9 +382,10 @@ pub(super) fn inspect_downloads(
     let mut selections = BTreeMap::new();
     let mut rejected = Vec::new();
     for (filename, entry) in artifacts {
-        if entry["os"].as_str().and_then(normalize_os) != Some(os)
-            || entry["kind"].as_str().unwrap_or("full") != "full"
-        {
+        let Some(target) = entry["os"].as_str().and_then(normalize_os) else {
+            continue;
+        };
+        if (os != "all" && target != os) || entry["kind"].as_str().unwrap_or("full") != "full" {
             continue;
         }
         let validated = match validate_manifest_artifact(dir, filename, entry) {
@@ -370,7 +395,7 @@ pub(super) fn inspect_downloads(
                 // while always surfacing quarantined legacy or integrity-failed artifacts.
                 if rej.code != "missing_file" {
                     rejected.push(json!({
-                        "os": os,
+                        "os": target,
                         "filename": filename,
                         "version": entry["version"].as_str().unwrap_or_default(),
                         "source": entry["source"].as_str().unwrap_or("mirrored"),
@@ -390,7 +415,7 @@ pub(super) fn inspect_downloads(
             .or_else(|| entry["built_at"].as_f64())
             .unwrap_or_default();
         let rank = (parsed_version, source == "built", fetched_at);
-        let key = (validated.arch, validated.format);
+        let key = (validated.os, validated.arch, validated.format);
         if selections
             .get(&key)
             .is_some_and(|(current, _)| *current >= rank)
@@ -421,10 +446,13 @@ pub(super) fn inspect_downloads(
         }
         selections.insert(key, (rank, row));
     }
-    let has_preferred = selections.keys().any(|(arch, _)| *arch == preferred_arch);
+    let has_preferred = os != "all"
+        && selections
+            .keys()
+            .any(|(_, arch, _)| *arch == preferred_arch);
     let downloads: Vec<Value> = selections
         .into_iter()
-        .filter(|((arch, _), _)| !has_preferred || *arch == preferred_arch)
+        .filter(|((_, arch, _), _)| !has_preferred || *arch == preferred_arch)
         .map(|(_, (_, row))| row)
         .collect();
 
@@ -495,6 +523,53 @@ mod tests {
     }
 
     #[test]
+    fn builder_sidecar_is_discovered_but_never_overrides_manifest_or_integrity_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Tofu-0.20.0-windows-x86_64.zip";
+        let path = dir.path().join(name);
+        let sidecar = dir.path().join(format!("{name}.attestation.json"));
+        let bytes = b"PK\x03\x04zip-x64";
+        let entry = json!({
+            "filename": name, "os": "windows", "arch": "x86_64", "version": "0.20.0",
+            "kind": "full", "source": "built", "runtime_kind": "rust-native", "format": "zip",
+            "size": bytes.len(), "sha256": sha256_of(bytes), "server_commit": "abcdef123456",
+            "build_fingerprint": "rust-native:0.20.0:abcdef123456:123456abcdef"
+        });
+        let inspect = || inspect_downloads(dir.path(), "windows", "", "", "0.20.0");
+        fs::write(&path, bytes).unwrap();
+        assert!(inspect().downloads.is_empty());
+        fs::write(&sidecar, entry.to_string().replace(":123456abcdef", ":")).unwrap();
+        assert!(inspect().downloads.is_empty());
+        fs::write(&sidecar, entry.to_string()).unwrap();
+        assert_eq!(inspect().downloads[0]["filename"], name);
+        write_manifest(dir.path(), json!({}));
+        assert_eq!(inspect().distribution_status, "ready");
+        fs::write(&path, b"PK\x03\x04tampered").unwrap();
+        assert_eq!(inspect().distribution_status, "invalid_artifacts");
+        fs::write(&path, bytes).unwrap();
+        let mut blocked = entry.clone();
+        blocked["release_sha256"] = json!("0".repeat(64));
+        write_manifest(dir.path(), json!({name: blocked}));
+        assert_eq!(
+            inspect().rejected_downloads[0]["reason"],
+            "checksum_mismatch"
+        );
+        fs::write(dir.path().join("manifest.json"), "{").unwrap();
+        assert!(inspect().downloads.is_empty());
+        fs::remove_file(dir.path().join("manifest.json")).unwrap();
+        fs::write(&sidecar, entry.to_string().replace("x86_64", "arm64")).unwrap();
+        assert!(inspect().downloads.is_empty());
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("other.json");
+            fs::write(&other, entry.to_string()).unwrap();
+            fs::remove_file(&sidecar).unwrap();
+            std::os::unix::fs::symlink(&other, &sidecar).unwrap();
+            assert!(inspect().downloads.is_empty());
+        }
+    }
+
+    #[test]
     fn downloads_accepts_attested_rust_native_zips_and_quarantines_legacy_exe() {
         let dir = tempfile::tempdir().unwrap();
         let x64_zip = "Tofu-0.20.0-windows-x86_64.zip";
@@ -557,6 +632,9 @@ mod tests {
             }),
         );
 
+        let all = inspect_downloads(dir.path(), "all", "arm64", "", "0.20.0");
+        assert_eq!(all.downloads.len(), 2);
+        assert_eq!(all.rejected_downloads.len(), 1);
         // ARM64 visitor (via normalized arch or raw aarch64) gets the attested arm64 .zip.
         for preferred in ["arm64", "aarch64"] {
             let rows = downloads(

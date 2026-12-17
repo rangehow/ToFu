@@ -552,9 +552,9 @@ without that backend and other platforms use Tk. Localized feedback beside
 the button distinguishes report-generation failures from clipboard failures;
 the same button always remains available to retry.
 
-The Settings desktop card reads `/api/v4/desktop/status`. The Rust host uses
-the distribution manifest in `data/desktop_dist` (or `TOFU_DESKTOP_DIST_DIR`)
-to offer native packages for the visitor's platform. An explicit `os` query
+The Settings desktop card reads `/api/v4/desktop/status?os=all` for a single
+catalog across platforms. A request without `os` defaults to the visitor.
+An explicit platform query
 (`windows`, `macos` or `linux`) selects another machine independently of the
 browser's CPU. It lists all available architectures unless `arch` is supplied.
 The host selects the latest version per architecture and format, preferring
@@ -562,9 +562,23 @@ a server build at the same version. Each row links to the authenticated
 `/api/v4/desktop/download/…` route, which rechecks the manifest entry, archive
 header and SHA-256 and supports byte ranges. The card warns on older versions.
 Only a validated ZIP is offered for Windows. Quarantined EXEs return 410.
-The release history is informational. The Rust status route
-reads only the local store. Automatic mirror refresh and on-demand installer
-builds from the status request are pending Rust integration.
+The release history is informational.
+
+Native builds produce adjacent attestations. A manifest-only index required
+manual editing after every build. To publish a trusted bundle locally, stage
+the archive in the operator-controlled `data/desktop_dist` directory (or
+`TOFU_DESKTOP_DIST_DIR`), then its `.attestation.json` file. Both routes
+discover the pair on the next read. The server requires matching builder
+metadata, including the versioned filename, source commit and frontend tree
+fingerprint. It ignores symlinks and partial metadata. Explicit manifest
+entries always win, including pinned digests and rejected files. A malformed
+manifest fails closed. These hashes check integrity within the local store.
+They do not authenticate external publishers. The host never imports arbitrary
+release assets or compiles packages in response to a status request.
+
+Changes to packaging and the desktop launcher on main run the desktop CI
+matrix. Each runner smoke-tests its bundle before uploading it to Actions.
+Only a version tag enables the separate publication job after the matrix passes.
 
 Stable registry/install-directory, bundle IDs and protocol/config keys preserve
 upgrades. An installer manifest can record `source='built'` and the commit it

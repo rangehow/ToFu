@@ -15,7 +15,7 @@ use tofu_storage_client::StorageV2Client;
 use crate::engine::cancel::CancelToken;
 use crate::engine::ports::{ProviderPort, ProviderRequest, StreamItem};
 use crate::engine::provider_wire::GEMINI_INLINE_VIDEO_REQUEST_BYTES;
-use crate::engine::types::{Message, MessageImage, MessageVideo, ProviderOutcome};
+use crate::engine::types::{Message, MessageImage, MessageVideo, ProviderOutcome, VerifiedVideo};
 
 /// One retained Knowledge row, as hydration needs to read it.
 #[cfg(unix)]
@@ -299,9 +299,83 @@ impl DroppedAttachment {
     }
 }
 
-/// Replace every retained reference in `messages` with verified bytes, skipping
-/// the ones the owner's Knowledge sources no longer hold or can no longer
-/// verify.
+/// Charge the base64-encoded byte length of one inline video against the
+/// remaining Gemini inline request budget, leaving `inline_budget` unchanged on
+/// overflow or exhaustion.
+fn charge_inline_video_budget(inline_budget: &mut u64, raw_size: u64) -> Result<(), Fatal> {
+    let Some(encoded_size) = raw_size.div_ceil(3).checked_mul(4) else {
+        return Err(Fatal::InlineBudget);
+    };
+    let Some(remaining) = (*inline_budget).checked_sub(encoded_size) else {
+        return Err(Fatal::InlineBudget);
+    };
+    *inline_budget = remaining;
+    Ok(())
+}
+
+fn charge_ephemeral_video(
+    inline_budget: &mut u64,
+    video: &VerifiedVideo,
+    attachment_id: &str,
+    message_index: usize,
+) -> Result<(), ProviderOutcome> {
+    let raw_size = u64::try_from(video.byte_len()).unwrap_or(u64::MAX);
+    charge_inline_video_budget(inline_budget, raw_size)
+        .map_err(|reason| refuse(MediaKind::Video, reason, message_index, attachment_id))
+}
+
+fn message_needs_hydration(message: &Message) -> bool {
+    message
+        .images
+        .iter()
+        .any(|image| !image.is_ephemeral_tool())
+        || message
+            .videos
+            .iter()
+            .any(|video| !video.is_ephemeral_tool())
+}
+
+/// Return `false` when `request` can be sent borrowed without cloning or
+/// querying Knowledge: every attached image and video is an in-turn
+/// `EphemeralTool` `Verified` entry and the combined inline video payload fits
+/// within [`GEMINI_INLINE_VIDEO_REQUEST_BYTES`].
+fn request_needs_hydration(request: &ProviderRequest) -> bool {
+    let mut inline_video_budget = GEMINI_INLINE_VIDEO_REQUEST_BYTES;
+    for message in &request.messages {
+        if message
+            .images
+            .iter()
+            .any(|image| !image.is_ephemeral_tool())
+        {
+            return true;
+        }
+        for video in &message.videos {
+            let MessageVideo::Verified(verified) = video else {
+                return true;
+            };
+            if !verified.is_ephemeral_tool() {
+                return true;
+            }
+            let raw_size = u64::try_from(verified.byte_len()).unwrap_or(u64::MAX);
+            if charge_inline_video_budget(&mut inline_video_budget, raw_size).is_err() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Replace every retained media entry in `messages` with verified bytes,
+/// skipping the ones the owner's Knowledge sources no longer hold or can no
+/// longer verify.
+///
+/// In-turn `EphemeralTool` `Verified` images pass straight through untouched
+/// (preserving their cached base64 encoding with zero storage lookups or drop
+/// warnings), and `EphemeralTool` `Verified` videos pass through without
+/// storage lookups while still charging [`GEMINI_INLINE_VIDEO_REQUEST_BYTES`].
+/// Every `Reference` (regardless of `attachmentId`, including replayed history
+/// or a forged `tool_img_*` id) and every `Retained` `Verified` entry is still
+/// adjudicated against Knowledge so deletion/revocation remains enforced.
 ///
 /// A skipped reference is removed from its message, marked in that message's
 /// content and returned with the cause that describes it; only
@@ -318,6 +392,24 @@ fn hydrate_messages(
         if message.images.is_empty() && message.videos.is_empty() {
             continue;
         }
+        if !message_needs_hydration(message) {
+            if cancel.is_cancelled() {
+                return Err(ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                });
+            }
+            for video in &message.videos {
+                if let MessageVideo::Verified(verified) = video {
+                    charge_ephemeral_video(
+                        &mut inline_video_budget,
+                        verified,
+                        video.reference().attachment_id(),
+                        message_index,
+                    )?;
+                }
+            }
+            continue;
+        }
         let message = Arc::make_mut(message);
         let mut images = Vec::with_capacity(message.images.len());
         for image in &message.images {
@@ -325,6 +417,10 @@ fn hydrate_messages(
                 return Err(ProviderOutcome::Cancelled {
                     partial_text: String::new(),
                 });
+            }
+            if image.is_ephemeral_tool() {
+                images.push(image.clone());
+                continue;
             }
             match resolve_image(image.reference()) {
                 Resolution::Ready(image) => images.push(image),
@@ -357,6 +453,19 @@ fn hydrate_messages(
                 return Err(ProviderOutcome::Cancelled {
                     partial_text: String::new(),
                 });
+            }
+            match video {
+                MessageVideo::Verified(verified) if verified.is_ephemeral_tool() => {
+                    charge_ephemeral_video(
+                        &mut inline_video_budget,
+                        verified,
+                        video.reference().attachment_id(),
+                        message_index,
+                    )?;
+                    videos.push(video.clone());
+                    continue;
+                }
+                _ => {}
             }
             match resolve_video(video.reference(), &mut inline_video_budget) {
                 Resolution::Ready(video) => videos.push(video),
@@ -469,29 +578,34 @@ impl ProviderPort for OwnedAttachmentProvider<'_> {
     }
 }
 
+fn resolve_request_with<'request>(
+    request: &'request ProviderRequest,
+    cancel: &CancelToken,
+    resolve_image: impl FnMut(&ImageReference) -> Resolution<MessageImage>,
+    resolve_video: impl FnMut(&VideoReference, &mut u64) -> Resolution<MessageVideo>,
+) -> Result<std::borrow::Cow<'request, ProviderRequest>, ProviderOutcome> {
+    if !request_needs_hydration(request) {
+        return Ok(std::borrow::Cow::Borrowed(request));
+    }
+    let mut hydrated = request.clone();
+    // `hydrate_messages` logs every skip it reports, so the line here would
+    // only repeat it.
+    hydrate_messages(&mut hydrated.messages, cancel, resolve_image, resolve_video)?;
+    Ok(std::borrow::Cow::Owned(hydrated))
+}
+
 impl OwnedAttachmentProvider<'_> {
     fn resolve_request<'request>(
         &self,
         request: &'request ProviderRequest,
         cancel: &CancelToken,
     ) -> Result<std::borrow::Cow<'request, ProviderRequest>, ProviderOutcome> {
-        if !request
-            .messages
-            .iter()
-            .any(|message| !message.images.is_empty() || !message.videos.is_empty())
-        {
-            return Ok(std::borrow::Cow::Borrowed(request));
-        }
-        let mut hydrated = request.clone();
-        // `hydrate_messages` logs every skip it reports, so the line here would
-        // only repeat it.
-        hydrate_messages(
-            &mut hydrated.messages,
+        resolve_request_with(
+            request,
             cancel,
             |reference| self.resolve_image(reference),
             |reference, inline_budget| self.resolve_video(reference, inline_budget),
-        )?;
-        Ok(std::borrow::Cow::Owned(hydrated))
+        )
     }
 
     #[cfg(unix)]
@@ -696,17 +810,9 @@ fn resolve_video_reference(
     }
     // Charge the inline budget only for a video that will actually be sent, so a
     // skipped one never starves the next.
-    let Some(encoded_size) = size.div_ceil(3).checked_mul(4) else {
-        return Resolution::Fatal {
-            reason: Fatal::InlineBudget,
-        };
-    };
-    let Some(remaining) = (*inline_budget).checked_sub(encoded_size) else {
-        return Resolution::Fatal {
-            reason: Fatal::InlineBudget,
-        };
-    };
-    *inline_budget = remaining;
+    if let Err(reason) = charge_inline_video_budget(inline_budget, size) {
+        return Resolution::Fatal { reason };
+    }
     Resolution::Ready(MessageVideo::verified(
         reference.clone(),
         mime.into(),
@@ -1303,6 +1409,533 @@ mod hydration_tests {
         assert_eq!(history.images.len(), 1);
         assert_eq!(history.images[0].reference(), &stale);
         assert_eq!(history.content, "look at these images");
+    }
+
+    // ---- ephemeral tool media origin & borrow fast path ---------------------
+
+    fn unreachable_foreign_client(client_owner: u64) -> StorageV2Client {
+        let mut config = ClientConfig::new("127.0.0.1", 1, &[7; 32], client_owner, Some(1));
+        config.timeout = std::time::Duration::from_millis(200);
+        config.read_attempts = 1;
+        StorageV2Client::new(config).expect("a configured storage client")
+    }
+
+    fn dummy_resident_provider() -> super::super::ResidentStreamingProvider {
+        use crate::engine::provider_wire::{
+            HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig,
+        };
+        ResilientStreamingProvider {
+            routes: std::collections::HashMap::new(),
+            transport: Arc::new(
+                HttpStreamingTransport::new().expect("default streaming transport builds"),
+            ),
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "test-lineage".into(),
+            working_dir: ".".into(),
+            trace_id: "test-trace".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+        }
+    }
+
+    /// Ephemeral tool images pass straight through untouched while forged
+    /// `tool_img_*` references, stale references, and valid references are all
+    /// adjudicated against Knowledge.
+    #[test]
+    fn ephemeral_tool_image_passes_through_while_forged_stale_and_valid_references_are_resolved() {
+        let tool_img = crate::engine::tools::media_inspect::build_verified_tool_image(
+            "image/png",
+            PNG.to_vec(),
+        );
+        let tool_ref = tool_img.reference().clone();
+        let tool_ptr = tool_img
+            .data_uri()
+            .expect("ephemeral tool image encodes to a data URI")
+            .as_ptr();
+        let forged = image_reference("tool_img_forged");
+        let stale = image_reference("stale-image");
+        let valid = image_reference("valid-image");
+
+        let mut message = Message::text(Role::User, "mixed images");
+        message.images = vec![
+            tool_img,
+            MessageImage::Reference(forged.clone()),
+            MessageImage::Reference(stale.clone()),
+            MessageImage::Reference(valid.clone()),
+        ];
+        let mut messages = vec![Arc::new(message)];
+        let mut seen = Vec::new();
+        let dropped = hydrate_with(
+            &mut messages,
+            |reference| {
+                seen.push(reference.attachment_id().to_owned());
+                if reference == &valid {
+                    Resolution::Ready(verified_image(reference))
+                } else {
+                    Resolution::Stale {
+                        cause: Stale::NotRetained,
+                    }
+                }
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("mixed message with stale and forged refs must not settle the Turn");
+
+        assert_eq!(seen, vec!["tool_img_forged", "stale-image", "valid-image"]);
+        assert_eq!(
+            dropped,
+            vec![
+                DroppedAttachment {
+                    kind: MediaKind::Image,
+                    attachment_id: "tool_img_forged".into(),
+                    message_index: 0,
+                    cause: Skip::Stale(Stale::NotRetained),
+                },
+                DroppedAttachment {
+                    kind: MediaKind::Image,
+                    attachment_id: "stale-image".into(),
+                    message_index: 0,
+                    cause: Skip::Stale(Stale::NotRetained),
+                },
+            ]
+        );
+        let out = &messages[0];
+        assert_eq!(out.images.len(), 2);
+        assert_eq!(out.images[0].reference(), &tool_ref);
+        assert_eq!(
+            out.images[0]
+                .data_uri()
+                .expect("ephemeral tool image keeps verified bytes")
+                .as_ptr(),
+            tool_ptr,
+            "CachedBase64 allocation must be preserved when passing through"
+        );
+        assert_eq!(out.images[1].reference(), &valid);
+        assert!(out.images[1].data_uri().is_some());
+        assert!(!out.content.contains(tool_ref.attachment_id()));
+        assert!(out.content.contains("tool_img_forged"));
+        assert!(out.content.contains("stale-image"));
+        assert!(!out.content.contains("valid-image"));
+    }
+
+    /// Pre-verified images constructed with the default `Retained` origin (even
+    /// if their attachment id starts with `tool_img_`) must still be re-verified
+    /// and dropped when gone from Knowledge.
+    #[test]
+    fn retained_verified_image_is_still_reverified_and_dropped_when_gone() {
+        let retained = image_reference("retained-image");
+        let prefixed = image_reference("tool_img_retained_id");
+        let mut message = Message::text(Role::User, "retained verified");
+        message.images = vec![verified_image(&retained), verified_image(&prefixed)];
+        let mut messages = vec![Arc::new(message)];
+        let mut seen = Vec::new();
+        let dropped = hydrate_with(
+            &mut messages,
+            |reference| {
+                seen.push(reference.attachment_id().to_owned());
+                Resolution::Stale {
+                    cause: Stale::NotRetained,
+                }
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("gone retained verified images must be skipped, not fatal");
+
+        assert_eq!(seen, vec!["retained-image", "tool_img_retained_id"]);
+        assert_eq!(dropped.len(), 2);
+        assert!(messages[0].images.is_empty());
+    }
+
+    /// `OwnedAttachmentProvider::resolve_request` returns `Cow::Borrowed` for
+    /// requests containing only ephemeral tool images, keeping `CachedBase64`
+    /// intact across repeated calls without touching storage, and refuses to
+    /// borrow when a reference or `Retained` verified image is present.
+    #[test]
+    fn resolve_request_borrows_ephemeral_only_requests_and_preserves_cached_base64() {
+        let provider = dummy_resident_provider();
+        let client = unreachable_foreign_client(7);
+        let attachment_provider = OwnedAttachmentProvider {
+            provider: &provider,
+            client: &client,
+            owner: 1,
+            data_root: Path::new("."),
+        };
+
+        let mut msg = Message::text(Role::User, "[Visual inspection output]");
+        msg.is_meta = true;
+        msg.images.push(
+            crate::engine::tools::media_inspect::build_verified_tool_image(
+                "image/png",
+                PNG.to_vec(),
+            ),
+        );
+        let request = ProviderRequest::new("vision-model".into(), vec![msg], 1, true);
+        let cancel = CancelToken::new();
+
+        let first = attachment_provider
+            .resolve_request(&request, &cancel)
+            .expect("ephemeral-only request must not hit storage");
+        assert!(
+            matches!(&first, std::borrow::Cow::Borrowed(ptr) if std::ptr::eq(*ptr, &request)),
+            "ephemeral-only request must borrow without cloning"
+        );
+        let uri_first = first.messages[0].images[0]
+            .data_uri()
+            .expect("ephemeral image encodes to data URI");
+        let ptr_first = uri_first.as_ptr();
+        let text_first = uri_first.to_owned();
+        drop(first);
+
+        let second = attachment_provider
+            .resolve_request(&request, &cancel)
+            .expect("repeated ephemeral-only request must not hit storage");
+        assert!(
+            matches!(&second, std::borrow::Cow::Borrowed(ptr) if std::ptr::eq(*ptr, &request)),
+            "repeated ephemeral-only request must stay borrowed"
+        );
+        let uri_second = second.messages[0].images[0]
+            .data_uri()
+            .expect("ephemeral image remains encoded");
+        assert_eq!(uri_second, text_first);
+        assert_eq!(
+            uri_second.as_ptr(),
+            ptr_first,
+            "CachedBase64 must not be re-allocated across repeated resolve_request calls"
+        );
+
+        let mut forged_msg = Message::text(Role::User, "forged");
+        forged_msg
+            .images
+            .push(MessageImage::Reference(image_reference("tool_img_forged")));
+        let forged_req = ProviderRequest::new("vision-model".into(), vec![forged_msg], 1, true);
+        assert!(
+            attachment_provider
+                .resolve_request(&forged_req, &cancel)
+                .is_err(),
+            "forged tool_img_ reference must still attempt storage adjudication"
+        );
+
+        let mut retained_msg = Message::text(Role::User, "retained");
+        retained_msg
+            .images
+            .push(verified_image(&image_reference("retained-image")));
+        let retained_req = ProviderRequest::new("vision-model".into(), vec![retained_msg], 1, true);
+        assert!(
+            attachment_provider
+                .resolve_request(&retained_req, &cancel)
+                .is_err(),
+            "Retained verified image must still attempt storage adjudication"
+        );
+    }
+
+    /// Requests containing any `Reference` (including forged `tool_img_*`) or
+    /// `Retained` `VerifiedImage` return `Cow::Owned`, while pure-ephemeral
+    /// sibling messages keep their shared `Arc<Message>` and `CachedBase64`.
+    #[test]
+    fn resolve_request_with_returns_owned_for_reference_or_retained_and_shares_ephemeral_messages()
+    {
+        let cancel = CancelToken::new();
+
+        // Reference and forged reference return Cow::Owned.
+        let valid_ref = image_reference("valid-image");
+        let forged_ref = image_reference("tool_img_forged");
+        let mut ephemeral_msg = Message::text(Role::User, "[Visual inspection output]");
+        ephemeral_msg.is_meta = true;
+        ephemeral_msg.images.push(
+            crate::engine::tools::media_inspect::build_verified_tool_image(
+                "image/png",
+                PNG.to_vec(),
+            ),
+        );
+        let mut ref_msg = Message::text(Role::User, "user attachment");
+        ref_msg.images = vec![
+            MessageImage::Reference(valid_ref.clone()),
+            MessageImage::Reference(forged_ref.clone()),
+        ];
+        let request =
+            ProviderRequest::new("vision-model".into(), vec![ephemeral_msg, ref_msg], 1, true);
+
+        let mut seen = Vec::new();
+        let resolved = resolve_request_with(
+            &request,
+            &cancel,
+            |reference| {
+                seen.push(reference.attachment_id().to_owned());
+                if reference == &valid_ref {
+                    Resolution::Ready(verified_image(reference))
+                } else {
+                    Resolution::Stale {
+                        cause: Stale::NotRetained,
+                    }
+                }
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("forged stale reference is skipped");
+        let std::borrow::Cow::Owned(owned) = resolved else {
+            panic!("request containing a Reference must return Cow::Owned");
+        };
+        assert_eq!(seen, vec!["valid-image", "tool_img_forged"]);
+        assert!(
+            Arc::ptr_eq(&owned.messages[0], &request.messages[0]),
+            "pure-ephemeral sibling message must not be cloned by Arc::make_mut"
+        );
+        assert_eq!(owned.messages[1].images.len(), 1);
+        assert_eq!(owned.messages[1].images[0].reference(), &valid_ref);
+
+        // Encoding the ephemeral image on the first owned request populates the
+        // shared Arc<Message> cache for the next round.
+        let first_ptr = owned.messages[0].images[0]
+            .data_uri()
+            .expect("ephemeral image encodes")
+            .as_ptr();
+        drop(owned);
+        let second = resolve_request_with(
+            &request,
+            &cancel,
+            |reference| {
+                if reference == &valid_ref {
+                    Resolution::Ready(verified_image(reference))
+                } else {
+                    Resolution::Stale {
+                        cause: Stale::NotRetained,
+                    }
+                }
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("second round succeeds");
+        assert_eq!(
+            second.messages[0].images[0]
+                .data_uri()
+                .expect("ephemeral image remains encoded")
+                .as_ptr(),
+            first_ptr,
+            "pure-ephemeral sibling message must reuse the same CachedBase64 allocation"
+        );
+
+        // Retained VerifiedImage also returns Cow::Owned and re-verifies.
+        let retained_ref = image_reference("retained-verified");
+        let mut retained_msg = Message::text(Role::User, "retained");
+        retained_msg.images.push(verified_image(&retained_ref));
+        let retained_req = ProviderRequest::new("vision-model".into(), vec![retained_msg], 2, true);
+        let mut retained_seen = Vec::new();
+        let retained_out = resolve_request_with(
+            &retained_req,
+            &cancel,
+            |reference| {
+                retained_seen.push(reference.attachment_id().to_owned());
+                Resolution::Ready(verified_image(reference))
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("retained verified image re-verifies");
+        assert!(
+            matches!(retained_out, std::borrow::Cow::Owned(_)),
+            "request containing a Retained VerifiedImage must return Cow::Owned"
+        );
+        assert_eq!(retained_seen, vec!["retained-verified"]);
+    }
+
+    /// `Retained` verified videos are still re-verified, while `EphemeralTool`
+    /// videos skip storage lookups, preserve their cached base64 payload, borrow
+    /// when within `GEMINI_INLINE_VIDEO_REQUEST_BYTES`, decrement the shared
+    /// budget for subsequent retained videos, and fail with `InlineBudget` when
+    /// one or more ephemeral videos exceed the limit.
+    #[test]
+    fn retained_verified_video_is_still_reverified_and_ephemeral_video_honors_inline_budget() {
+        let cancel = CancelToken::new();
+
+        // Retained VerifiedVideo must still be re-verified.
+        let retained_ref = video_reference("retained-video");
+        let mut retained_msg = Message::text(Role::User, "watch");
+        retained_msg.videos.push(MessageVideo::verified(
+            retained_ref.clone(),
+            "video/mp4".into(),
+            VIDEO.to_vec(),
+        ));
+        let mut retained_messages = vec![Arc::new(retained_msg)];
+        let mut seen = Vec::new();
+        let dropped = hydrate_with(
+            &mut retained_messages,
+            |_reference| unreachable!("no images"),
+            |reference, _budget| {
+                seen.push(reference.attachment_id().to_owned());
+                Resolution::Stale {
+                    cause: Stale::NotRetained,
+                }
+            },
+        )
+        .expect("gone retained video is skipped");
+        assert_eq!(seen, vec!["retained-video"]);
+        assert_eq!(dropped.len(), 1);
+        assert!(retained_messages[0].videos.is_empty());
+
+        // Small ephemeral tool video borrows without calling storage and
+        // preserves CachedBase64 across resolve_request calls.
+        let provider = dummy_resident_provider();
+        let client = unreachable_foreign_client(7);
+        let attachment_provider = OwnedAttachmentProvider {
+            provider: &provider,
+            client: &client,
+            owner: 1,
+            data_root: Path::new("."),
+        };
+        let small_ref = video_reference("tool-vid-small");
+        let mut small_msg = Message::text(Role::User, "clip");
+        small_msg.videos.push(MessageVideo::verified_ephemeral_tool(
+            small_ref.clone(),
+            "video/mp4".into(),
+            VIDEO.to_vec(),
+        ));
+        let small_req = ProviderRequest::new("gemini".into(), vec![small_msg], 1, true);
+        let borrowed = attachment_provider
+            .resolve_request(&small_req, &cancel)
+            .expect("within-budget ephemeral video borrows without touching storage");
+        assert!(matches!(
+            &borrowed,
+            std::borrow::Cow::Borrowed(ptr) if std::ptr::eq(*ptr, &small_req)
+        ));
+        let b64_ptr = borrowed.messages[0].videos[0]
+            .inline_data()
+            .expect("ephemeral video encodes")
+            .1
+            .as_ptr();
+        drop(borrowed);
+        let borrowed_again = attachment_provider
+            .resolve_request(&small_req, &cancel)
+            .expect("repeated borrow succeeds");
+        assert_eq!(
+            borrowed_again.messages[0].videos[0]
+                .inline_data()
+                .expect("ephemeral video stays encoded")
+                .1
+                .as_ptr(),
+            b64_ptr
+        );
+
+        // Ephemeral video decrements the remaining budget seen by a subsequent
+        // retained video reference, without calling resolve_video for itself.
+        let retained_after = video_reference("retained-after");
+        let mut mixed_msg = Message::text(Role::User, "two clips");
+        mixed_msg.videos = vec![
+            MessageVideo::verified_ephemeral_tool(
+                small_ref.clone(),
+                "video/mp4".into(),
+                VIDEO.to_vec(),
+            ),
+            MessageVideo::Reference(retained_after.clone()),
+        ];
+        let mut mixed_messages = vec![Arc::new(mixed_msg)];
+        let mut observed_budget = None;
+        let expected_remaining =
+            GEMINI_INLINE_VIDEO_REQUEST_BYTES - (VIDEO.len() as u64).div_ceil(3) * 4;
+        hydrate_with(
+            &mut mixed_messages,
+            |_reference| unreachable!("no images"),
+            |reference, budget| {
+                assert_eq!(reference, &retained_after);
+                observed_budget = Some(*budget);
+                Resolution::Ready(MessageVideo::verified(
+                    reference.clone(),
+                    "video/mp4".into(),
+                    VIDEO.to_vec(),
+                ))
+            },
+        )
+        .expect("mixed ephemeral + retained video within budget succeeds");
+        assert_eq!(observed_budget, Some(expected_remaining));
+        assert_eq!(mixed_messages[0].videos.len(), 2);
+
+        // Exact boundary (15_000_000 raw -> 20_000_000 base64 bytes) borrows.
+        let exact_raw = (GEMINI_INLINE_VIDEO_REQUEST_BYTES / 4 * 3) as usize;
+        assert_eq!(
+            (exact_raw as u64).div_ceil(3) * 4,
+            GEMINI_INLINE_VIDEO_REQUEST_BYTES
+        );
+        let mut exact_msg = Message::text(Role::User, "exact");
+        exact_msg.videos.push(MessageVideo::verified_ephemeral_tool(
+            video_reference("tool-vid-exact"),
+            "video/mp4".into(),
+            vec![0u8; exact_raw],
+        ));
+        let exact_req = ProviderRequest::new("gemini".into(), vec![exact_msg], 1, true);
+        assert!(matches!(
+            attachment_provider.resolve_request(&exact_req, &cancel),
+            Ok(std::borrow::Cow::Borrowed(_))
+        ));
+
+        // Multiple ephemeral videos that individually fit but together exceed
+        // the budget must NOT borrow and must fail with InlineBudget (not
+        // ForeignOwner, proving storage is never called).
+        let half_plus = 8_000_000usize;
+        let mut msg_a = Message::text(Role::User, "clip a");
+        msg_a.videos.push(MessageVideo::verified_ephemeral_tool(
+            video_reference("tool-vid-a"),
+            "video/mp4".into(),
+            vec![0u8; half_plus],
+        ));
+        let mut msg_b = Message::text(Role::User, "clip b");
+        msg_b.videos.push(MessageVideo::verified_ephemeral_tool(
+            video_reference("tool-vid-b"),
+            "video/mp4".into(),
+            vec![0u8; half_plus],
+        ));
+        let over_req = ProviderRequest::new("gemini".into(), vec![msg_a, msg_b], 1, true);
+        let outcome = attachment_provider
+            .resolve_request(&over_req, &cancel)
+            .expect_err("combined ephemeral videos exceeding limit must be refused");
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Internal {
+                detail: "The submitted videos exceed the Gemini inline request limit".into(),
+            }
+        );
+
+        // Mixed message where an ephemeral video follows a reference and pushes
+        // total over budget also fails with InlineBudget.
+        let mut mixed_over = Message::text(Role::User, "mixed over");
+        mixed_over.videos = vec![
+            MessageVideo::Reference(video_reference("retained-big")),
+            MessageVideo::verified_ephemeral_tool(
+                video_reference("tool-vid-over"),
+                "video/mp4".into(),
+                vec![0u8; half_plus],
+            ),
+        ];
+        let mut mixed_over_msgs = vec![Arc::new(mixed_over)];
+        let mixed_outcome = hydrate_with(
+            &mut mixed_over_msgs,
+            |_reference| unreachable!("no images"),
+            |reference, budget| {
+                *budget = 100;
+                Resolution::Ready(MessageVideo::verified(
+                    reference.clone(),
+                    "video/mp4".into(),
+                    VIDEO.to_vec(),
+                ))
+            },
+        )
+        .expect_err("ephemeral video exceeding remaining budget must be refused");
+        assert_eq!(
+            mixed_outcome,
+            ProviderOutcome::Internal {
+                detail: "The submitted videos exceed the Gemini inline request limit".into(),
+            }
+        );
+
+        // Overflow guard leaves budget untouched.
+        let mut budget = 42;
+        assert_eq!(
+            charge_inline_video_budget(&mut budget, u64::MAX),
+            Err(Fatal::InlineBudget)
+        );
+        assert_eq!(budget, 42);
     }
 
     #[cfg(unix)]

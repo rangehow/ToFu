@@ -1942,14 +1942,8 @@ mod tests {
         let plain_path = ws.path().join("main.synctex");
 
         // Small multi-member .synctex.gz is accepted and decoded across all members.
-        let mid = SAMPLE_SYNCTEX.len() / 2;
-        write_gzip_file(
-            &gz_path,
-            &[
-                SAMPLE_SYNCTEX[..mid].as_bytes(),
-                SAMPLE_SYNCTEX[mid..].as_bytes(),
-            ],
-        );
+        let (first, second) = SAMPLE_SYNCTEX.as_bytes().split_at(SAMPLE_SYNCTEX.len() / 2);
+        write_gzip_file(&gz_path, &[first, second]);
         assert_eq!(
             read_confined_synctex(ws.path(), "main.synctex.gz", true).as_deref(),
             Some(SAMPLE_SYNCTEX)

@@ -155,7 +155,7 @@ fn is_numeric_loopback(base_url: &str) -> bool {
         && uri
             .host()
             .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-            .is_some_and(|ip| ip.is_loopback())
+            .is_some_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
 struct TextPlan {
@@ -1040,6 +1040,14 @@ mod tests {
     fn is_numeric_loopback_and_ensure_idle_plain_text_enforce_strict_guards() {
         assert!(is_numeric_loopback("http://127.0.0.1:11434/v1"));
         assert!(is_numeric_loopback("https://[::1]:8443/v1"));
+        assert!(is_numeric_loopback("http://[::ffff:127.0.0.1]:11434/v1"));
+        assert!(is_numeric_loopback("https://[::ffff:127.0.0.2]:8443/v1"));
+        assert!(!is_numeric_loopback("http://[::ffff:1.1.1.1]:11434/v1"));
+        assert!(!is_numeric_loopback("http://[::ffff:10.0.0.1]:11434/v1"));
+        assert!(!is_numeric_loopback(
+            "http://user@[::ffff:127.0.0.1]:11434/v1"
+        ));
+        assert!(!is_numeric_loopback("ftp://[::ffff:127.0.0.1]/v1"));
         assert!(!is_numeric_loopback("http://localhost:11434/v1"));
         assert!(!is_numeric_loopback("http://user@127.0.0.1:11434/v1"));
         assert!(!is_numeric_loopback("http://10.0.0.1:11434/v1"));

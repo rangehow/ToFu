@@ -142,6 +142,11 @@ the verified worker's command line so readiness and conflict checks follow the
 actual listener. When adopting a changed port, it updates the saved listener
 for the next restart while preserving the configured bind address.
 
+During shutdown, the manager and worker both accept only finite, positive
+`TOFU_SHUTDOWN_HARD_SECS` values, clamped to 5–300 seconds. Both use 30 seconds
+for missing or invalid values. The manager adds its five-second margin after
+validation so an invalid timeout cannot cut the worker's drain short.
+
 For a Git source installation, the manager selects the committed revision when
 the restart begins. A private Git index materializes that revision under
 `target/tofu-managed-server`; one Cargo invocation prepares the complete

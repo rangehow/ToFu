@@ -244,7 +244,9 @@ impl LifecycleManager {
 
     pub(super) fn worker_shutdown_hard_seconds(&self, s: &Inner) -> f64 {
         let server_env = Self::server_env(s);
-        let raw = [
+        // Match tofu-server's parse_shutdown_budget_secs before adding the
+        // termination margin. A NaN timeout would expire immediately.
+        [
             server_env
                 .get("TOFU_SHUTDOWN_HARD_SECS")
                 .cloned()
@@ -257,15 +259,10 @@ impl LifecycleManager {
         ]
         .into_iter()
         .find(|value| !value.is_empty())
-        .unwrap_or_default();
-        let value = if raw.is_empty() {
-            DEFAULT_WORKER_SHUTDOWN_HARD_SECS
-        } else {
-            raw.trim()
-                .parse()
-                .unwrap_or(DEFAULT_WORKER_SHUTDOWN_HARD_SECS)
-        };
-        value.clamp(5.0, 300.0)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(DEFAULT_WORKER_SHUTDOWN_HARD_SECS)
+        .clamp(5.0, 300.0)
     }
 
     pub(super) fn log_terminated_worker_exit(status: &Object, elapsed: f64) -> String {

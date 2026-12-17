@@ -12,7 +12,7 @@
 //! `ValidationError.message` text, so `next(iter_errors(...))` is `errors()[0]`.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{Number, Value};
@@ -81,13 +81,48 @@ pub fn equal(left: &Value, right: &Value) -> bool {
     }
 }
 
+fn compile_pattern(pattern: &str) -> Option<Regex> {
+    Regex::new(&translate(pattern)).ok()
+}
+
+fn collect_patterns(node: &Value, out: &mut HashMap<String, Option<Regex>>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(Value::String(pattern)) = map.get("pattern") {
+                out.entry(pattern.clone()).or_insert_with(|| compile_pattern(pattern));
+            }
+            for value in map.values() {
+                collect_patterns(value, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_patterns(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn static_patterns() -> &'static HashMap<String, Option<Regex>> {
+    static PATTERNS: OnceLock<HashMap<String, Option<Regex>>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let mut map = HashMap::new();
+        collect_patterns(storage_schema(), &mut map);
+        if let Ok(actions) = serde_json::from_str::<Value>(ACTIONS_SCHEMA) {
+            collect_patterns(&actions, &mut map);
+        }
+        map
+    })
+}
+
 /// `re.search(pattern, text)` for Python patterns: `(?![\s\S])` and `\Z`
 /// are the absolute end; a bare `$` also matches before one final newline.
 fn search(pattern: &str, text: &str) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|poison| poison.into_inner());
-    let compiled = cache.entry(pattern.to_owned()).or_insert_with(|| Regex::new(&translate(pattern)).ok());
-    compiled.as_ref().is_some_and(|regex| regex.is_match(text))
+    if let Some(compiled) = static_patterns().get(pattern) {
+        return compiled.as_ref().is_some_and(|regex| regex.is_match(text));
+    }
+    compile_pattern(pattern).is_some_and(|regex| regex.is_match(text))
 }
 
 fn translate(pattern: &str) -> String {
@@ -376,6 +411,7 @@ impl<'s> Validator<'s> {
 }
 
 const STORAGE_SCHEMA: &str = include_str!("../../../../../contracts/automation_storage_v1.schema.json");
+const ACTIONS_SCHEMA: &str = include_str!("../../../../../contracts/automation_actions_v1.json");
 
 pub fn storage_schema() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
@@ -427,5 +463,44 @@ mod tests {
         assert!(equal(&json!([1, {"a": 1.0}]), &json!([1.0, {"a": 1}])));
         assert!(storage_input_valid("eventDeliveryCursor", &json!({"index": 0, "afterKey": "", "processed": 0})));
         assert!(!storage_input_valid("eventDeliveryCursor", &json!({"index": 5, "afterKey": "", "processed": 0})));
+    }
+
+    #[test]
+    fn static_pattern_map_covers_contracts_and_never_grows_for_adhoc_or_invalid() {
+        let mut expected = HashMap::new();
+        collect_patterns(storage_schema(), &mut expected);
+        let actions: Value = serde_json::from_str(ACTIONS_SCHEMA).unwrap();
+        collect_patterns(&actions, &mut expected);
+        assert!(!expected.is_empty());
+
+        let patterns = static_patterns();
+        let initial_len = patterns.len();
+        assert_eq!(initial_len, expected.len());
+        for pattern in expected.keys() {
+            assert!(
+                patterns.get(pattern).is_some_and(Option::is_some),
+                "contract pattern missing or failed to compile: {pattern}"
+            );
+        }
+        assert!(search(r"^[a-f0-9]{64}(?![\s\S])", &"a".repeat(64)));
+        assert!(!search(r"^[a-f0-9]{64}(?![\s\S])", &format!("{}\n", "a".repeat(64))));
+
+        for index in 0..100 {
+            let pattern = format!("^adhoc-pattern-{index}-[0-9]+$");
+            let schema = json!({"type": "string", "pattern": pattern});
+            let validator = Validator::new(&schema);
+            assert!(validator.is_valid(&schema, &json!(format!("adhoc-pattern-{index}-42"))));
+            assert!(!validator.is_valid(&schema, &json!(format!("adhoc-pattern-{index}-nope"))));
+            assert!(!patterns.contains_key(&pattern));
+        }
+        assert_eq!(static_patterns().len(), initial_len);
+
+        let invalid = "[unclosed";
+        assert!(compile_pattern(invalid).is_none());
+        assert!(!search(invalid, "abc"));
+        let bad_schema = json!({"type": "string", "pattern": invalid});
+        assert!(Validator::new(&bad_schema).first_error(&bad_schema, &json!("abc")).is_some());
+        assert!(!patterns.contains_key(invalid));
+        assert_eq!(static_patterns().len(), initial_len);
     }
 }

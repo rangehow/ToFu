@@ -757,3 +757,131 @@ it('paneResize still pins when a reflow-and-shrink scroll precedes the matching 
   expect(f.viewport.scrollTop).toBe(720);
   expect(f.port.following).toBe(true);
 });
+
+it('followLatest({ force: true, defer: true }) resets following and cancels prior layout without sync reads, then pins after layout', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const viewport = document.createElement('main');
+  const root = document.createElement('article');
+  const turn = document.createElement('section');
+  turn.dataset.turnId = 'older';
+  root.append(turn);
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollHeight = 1400;
+  const clientHeight = 200;
+  let scrollTop = 800;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  let scrollTopReads = 0;
+  let scrollTopWrites = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => { scrollTopReads += 1; return scrollTop; },
+      set: (value: number) => { scrollTopWrites += 1; scrollTop = Math.max(0, Math.min(value, scrollHeight - clientHeight)); },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') scrollTop = Math.max(0, Math.min(options.top, scrollHeight - clientHeight));
+  }) as unknown as typeof viewport.scrollTo;
+  viewport.getBoundingClientRect = () => ({ top: 0, bottom: 200 } as DOMRect);
+  turn.getBoundingClientRect = () => ({ top: 150 - scrollTop, bottom: 250 - scrollTop } as DOMRect);
+  const frames: Array<() => void> = [];
+  const cancels: Array<ReturnType<typeof vi.fn>> = [];
+  const port = createConversationViewportPort(viewport, {
+    scheduleAfterLayout: (cb) => {
+      frames.push(cb);
+      const cancel = vi.fn();
+      cancels.push(cancel);
+      return cancel;
+    },
+  });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  // Queue a scrollToTurn correction so following is false with a pending layout callback.
+  expect(port.scrollToTurn?.(root, 'older')).toBe(true);
+  expect(port.following).toBe(false);
+  expect(scrollTop).toBe(150);
+  expect(frames).toHaveLength(1);
+
+  scrollHeight = 2000;
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  scrollTopReads = 0;
+  scrollTopWrites = 0;
+  scrollCalls.length = 0;
+
+  port.followLatest?.(root, { force: true, defer: true });
+
+  expect(port.following).toBe(true);
+  expect(cancels[0]).toHaveBeenCalledTimes(1);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollTopWrites).toBe(0);
+  expect(scrollCalls).toEqual([]);
+  expect(scrollTop).toBe(150);
+
+  // Even when the cancelled scrollToTurn callback still fires adversarially, it is fenced and deferred follow wins.
+  turn.getBoundingClientRect = () => ({ top: 250 - scrollTop, bottom: 350 - scrollTop } as DOMRect);
+  frames.splice(0).forEach(cb => cb());
+  expect(scrollTop).toBe(1800);
+  expect(scrollCalls).toEqual([{ top: 1800, behavior: 'instant' }]);
+
+  // Default followLatest() and { force: true } remain synchronous.
+  scrollHeight = 2400;
+  scrollCalls.length = 0;
+  port.followLatest?.(root, { force: true });
+  expect(scrollTop).toBe(2200);
+  expect(scrollCalls).toEqual([{ top: 2200, behavior: 'instant' }]);
+});
+
+it('followLatest({ force: true, defer: true }) cancels cleanly on dispose and on upward reader gestures', () => {
+  for (const interruption of ['dispose', 'wheel-up', 'PageUp', 'touch-up', 'scroll-up'] as const) {
+    const cancel = vi.fn();
+    const f = fixture(cancel);
+    f.userScroll(500);
+    expect(f.port.following).toBe(false);
+    f.grow();
+
+    f.port.followLatest?.(f.root, { force: true, defer: true });
+    expect(f.port.following).toBe(true);
+    expect(f.viewport.scrollTop).toBe(500);
+
+    let expectedTop = 500;
+    if (interruption === 'dispose') {
+      f.port.dispose?.();
+    } else if (interruption === 'wheel-up') {
+      f.viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: -12 }));
+    } else if (interruption === 'PageUp') {
+      f.viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    } else if (interruption === 'touch-up') {
+      const start = new Event('touchstart');
+      Object.defineProperty(start, 'touches', { value: { item: () => ({ clientY: 100 }) } });
+      const move = new Event('touchmove');
+      Object.defineProperty(move, 'touches', { value: { item: () => ({ clientY: 120 }) } });
+      f.viewport.dispatchEvent(start);
+      f.viewport.dispatchEvent(move);
+    } else {
+      expectedTop = 300;
+      f.userScroll(300);
+    }
+
+    expect(cancel).toHaveBeenCalledTimes(1);
+    if (interruption !== 'dispose') expect(f.port.following).toBe(false);
+    f.flush();
+    expect(f.viewport.scrollTop).toBe(expectedTop);
+    cleanups.pop()!();
+  }
+});

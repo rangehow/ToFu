@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /** Surface render prefers a cached positive viewport height over forcing clientHeight layout reads. */
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createTurnState } from '../domain/turn-store';
 import { selectConversationViewModel } from '../presentation/conversation-view-model';
 import { createConversationSurface } from './conversation-surface';
@@ -25,16 +25,16 @@ class FakeResizeObserver {
   }
 }
 
-function buildView(turnCount: number) {
-  const state = createTurnState('conv');
+function buildView(turnCount: number, conversationId = 'conv') {
+  const state = createTurnState(conversationId);
   state.laneOrder.main = [];
   for (let index = 0; index < turnCount; index += 1) {
-    const turnId = `turn-${index}`;
+    const turnId = `${conversationId}-turn-${index}`;
     state.turnsById[turnId] = {
       turnId,
       presentationId: turnId,
       runId: '',
-      conversationId: 'conv',
+      conversationId,
       laneId: 'main',
       ordinal: index + 1,
       actor: 'assistant',
@@ -133,4 +133,165 @@ it('reuses the owned viewport port cached ResizeObserver height across render an
   surface.render(buildView(25));
   expect(clientHeightReads).toBe(1);
   expect(surface.windowState.maxTurns).toBe(20);
+});
+
+it('does not read scrollViewport.clientHeight when hidden by the world workspace and cachedClientHeight() is null', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const prevWorkspace = document.body.dataset.workspace;
+  const prevDock = document.body.dataset.conversationDock;
+  const prevLanding = document.documentElement.dataset.landing;
+  document.body.dataset.workspace = 'world';
+  delete document.body.dataset.conversationDock;
+  delete document.documentElement.dataset.landing;
+  const viewport = document.createElement('div');
+  const container = document.createElement('main');
+  viewport.append(container);
+  document.body.append(viewport);
+  let clientHeightReads = 0;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return 1600; } },
+    scrollHeight: { configurable: true, get: () => 2000 },
+  });
+  const surface = createConversationSurface(container, {
+    scrollViewport: viewport,
+    windowing: { maxTurns: 40 },
+    viewport: { scheduleAfterLayout: () => () => {} },
+  });
+  cleanups.push(() => {
+    surface.dispose();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+    if (prevWorkspace === undefined) delete document.body.dataset.workspace;
+    else document.body.dataset.workspace = prevWorkspace;
+    if (prevDock === undefined) delete document.body.dataset.conversationDock;
+    else document.body.dataset.conversationDock = prevDock;
+    if (prevLanding === undefined) delete document.documentElement.dataset.landing;
+    else document.documentElement.dataset.landing = prevLanding;
+  });
+
+  // Initial render while hidden under data-workspace="world" returns 0 height (full maxTurns) without reading layout.
+  surface.render(buildView(25));
+  expect(clientHeightReads).toBe(0);
+  expect(surface.windowState.maxTurns).toBe(40);
+
+  // Pre-paint data-landing="world" also avoids reading clientHeight with a null cachedClientHeight().
+  delete document.body.dataset.workspace;
+  document.documentElement.dataset.landing = 'world';
+  const customContainer = document.createElement('main');
+  viewport.append(customContainer);
+  const customSurface = createConversationSurface(customContainer, {
+    scrollViewport: viewport,
+    windowing: { maxTurns: 40 },
+    scrollAnchor: {
+      following: true,
+      capture: () => null,
+      restore: () => {},
+      cachedClientHeight: () => null,
+    },
+  });
+  cleanups.push(() => customSurface.dispose());
+  customSurface.render(buildView(25));
+  expect(clientHeightReads).toBe(0);
+  expect(customSurface.windowState.maxTurns).toBe(40);
+
+  // Returning to chat, receiving a height, then hiding back to world (0-height RO) stays read-free.
+  delete document.documentElement.dataset.landing;
+  document.body.dataset.workspace = 'chat';
+  FakeResizeObserver.deliver(800);
+  surface.render(buildView(25));
+  expect(clientHeightReads).toBe(0);
+  document.body.dataset.workspace = 'world';
+  FakeResizeObserver.deliver(0);
+  surface.render(buildView(25));
+  expect(clientHeightReads).toBe(0);
+  expect(surface.windowState.maxTurns).toBe(40);
+
+  // Docked chat inside world is visible and reads clientHeight when uncached.
+  document.body.dataset.conversationDock = 'chat';
+  customSurface.render(buildView(25));
+  expect(clientHeightReads).toBe(1);
+  expect(customSurface.windowState.maxTurns).toBe(20);
+});
+
+it('defers followLatest on conversation switch without reading scrollHeight/scrollTop synchronously', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const viewport = document.createElement('div');
+  const container = document.createElement('main');
+  viewport.append(container);
+  document.body.append(viewport);
+  let scrollHeight = 1200;
+  let scrollTop = 0;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  let scrollTopReads = 0;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return 200; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => { scrollTopReads += 1; return scrollTop; },
+      set: (value: number) => { scrollTop = value; },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    if (typeof options.top === 'number') scrollTop = options.top;
+  }) as unknown as typeof viewport.scrollTo;
+  const frames: Array<() => void> = [];
+  const surface = createConversationSurface(container, {
+    scrollViewport: viewport,
+    windowing: { maxTurns: 40 },
+    viewport: { scheduleAfterLayout: cb => { frames.push(cb); return () => {}; } },
+  });
+  cleanups.push(() => {
+    surface.dispose();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  surface.render(buildView(5, 'conv-a'));
+  while (frames.length) frames.shift()!();
+  expect(scrollTop).toBe(1000);
+
+  // Switching to conv-b while following must not force sync scrollHeight/clientHeight/scrollTop reads.
+  scrollHeight = 2000;
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  scrollTopReads = 0;
+  surface.render(buildView(5, 'conv-b'));
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollTop).toBe(1000);
+
+  // Flushing post-layout pins to the new conversation's bottom.
+  while (frames.length) frames.shift()!();
+  expect(scrollTop).toBe(1800);
+
+  // Custom anchor observes { force: true, defer: true } on switch, and { force: true } on explicit followLatest().
+  const spyContainer = document.createElement('main');
+  const followCalls: Array<unknown> = [];
+  const spyFollow = vi.fn((_root: HTMLElement, opts?: { force?: boolean; defer?: boolean }) => {
+    followCalls.push(opts);
+  });
+  const spySurface = createConversationSurface(spyContainer, {
+    scrollAnchor: {
+      following: false,
+      capture: () => null,
+      restore: () => {},
+      followLatest: spyFollow,
+    },
+  });
+  cleanups.push(() => spySurface.dispose());
+  spySurface.render(buildView(2, 'conv-a'));
+  expect(followCalls).toEqual([]);
+  spySurface.render(buildView(2, 'conv-b'));
+  expect(followCalls).toEqual([{ force: true, defer: true }]);
+  spySurface.followLatest();
+  expect(followCalls).toEqual([{ force: true, defer: true }, { force: true }]);
 });

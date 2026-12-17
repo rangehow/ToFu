@@ -1268,27 +1268,14 @@ fn install_catalog_archive_blocking(
     };
 
     let lock_path = target_root.join(".install.lock");
-    if fs::symlink_metadata(&lock_path)
-        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(CatalogInstallFailure::Internal(
-            "Skill install lock path is not a regular file".to_owned(),
-        ));
-    }
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let lock_file = super::install_zip::open_install_lock_file(&lock_path)
         .map_err(|e| CatalogInstallFailure::Internal(format!("Cannot open install lock: {e}")))?;
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|e| CatalogInstallFailure::Internal(format!("Cannot lock install root: {e}")))?;
 
-    let tmp = tempfile::tempdir()
+    let tmp = super::install_zip::create_private_staging_dir("tofu-skill-catalog-")
         .map_err(|e| CatalogInstallFailure::Internal(format!("Cannot create temp dir: {e}")))?;
-    let archive_path = tmp.path().join("source.zip");
-    fs::write(&archive_path, &req.archive_bytes)
+    let archive_path = super::install_zip::write_private_archive(tmp.path(), &req.archive_bytes)
         .map_err(|e| CatalogInstallFailure::Internal(format!("Cannot write temp archive: {e}")))?;
 
     let mut prep_payload = Map::new();
@@ -2117,6 +2104,123 @@ mod tests {
                 None,
                 "expected None for Retry-After={invalid:?}"
             );
+        }
+    }
+
+    fn dummy_catalog_install_request(
+        data_dir: &Path,
+        project_dir: &Path,
+    ) -> CatalogArchiveInstallRequest {
+        CatalogArchiveInstallRequest {
+            data_dir: data_dir.to_path_buf(),
+            owner_user_id: 1,
+            scope: "project".to_owned(),
+            project_path: Some(project_dir.to_string_lossy().into_owned()),
+            overwrite: false,
+            archive_bytes: b"not-a-zip".to_vec(),
+            catalog_id: "demo-skill".to_owned(),
+            prepare_catalog_id: None,
+            subdir: None,
+            expected_content_sha256: None,
+            expected_file_manifest: None,
+            ignored_archive_paths: Vec::new(),
+            source_revision: "rev1".to_owned(),
+            source_registry: "clawhub".to_owned(),
+            source_url: "https://clawhub.ai/demo".to_owned(),
+        }
+    }
+
+    #[test]
+    fn catalog_install_lock_rejects_symlinks_and_uses_0600_and_private_staging() {
+        let data = tempfile::tempdir().expect("data dir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Live symlink at .install.lock must be rejected without touching its target.
+            let proj_live = tempfile::tempdir().expect("proj live");
+            let skills_live = proj_live.path().join(".tofu").join("skills");
+            fs::create_dir_all(&skills_live).expect("mkdir skills");
+            let target = data.path().join("outside.txt");
+            fs::write(&target, b"keep").expect("write target");
+            std::os::unix::fs::symlink(&target, skills_live.join(".install.lock"))
+                .expect("symlink live");
+            let res = install_catalog_archive_blocking(dummy_catalog_install_request(
+                data.path(),
+                proj_live.path(),
+            ));
+            assert!(
+                matches!(res, Err(CatalogInstallFailure::Internal(ref msg)) if msg.contains("Cannot open install lock")),
+                "expected lock-open rejection for live symlink, got {:?}",
+                res.is_ok()
+            );
+            assert_eq!(fs::read(&target).expect("read target"), b"keep");
+
+            // Dangling symlink at .install.lock must be rejected without creating target.
+            let proj_dangling = tempfile::tempdir().expect("proj dangling");
+            let skills_dangling = proj_dangling.path().join(".tofu").join("skills");
+            fs::create_dir_all(&skills_dangling).expect("mkdir skills");
+            let missing = data.path().join("must-not-exist");
+            std::os::unix::fs::symlink(&missing, skills_dangling.join(".install.lock"))
+                .expect("symlink dangling");
+            let res = install_catalog_archive_blocking(dummy_catalog_install_request(
+                data.path(),
+                proj_dangling.path(),
+            ));
+            assert!(
+                matches!(res, Err(CatalogInstallFailure::Internal(ref msg)) if msg.contains("Cannot open install lock")),
+                "expected lock-open rejection for dangling symlink, got {:?}",
+                res.is_ok()
+            );
+            assert!(
+                !missing.exists(),
+                "dangling symlink target must not be created"
+            );
+
+            // Clean install root creates .install.lock with mode 0o600.
+            let proj_clean = tempfile::tempdir().expect("proj clean");
+            let _ = install_catalog_archive_blocking(dummy_catalog_install_request(
+                data.path(),
+                proj_clean.path(),
+            ));
+            let lock_path = proj_clean
+                .path()
+                .join(".tofu")
+                .join("skills")
+                .join(".install.lock");
+            let mode = fs::symlink_metadata(&lock_path)
+                .expect("stat created lock")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "catalog .install.lock must be 0o600");
+
+            // Staging directory and source.zip created with 0o700 and 0o600.
+            let stage =
+                super::super::install_zip::create_private_staging_dir("tofu-skill-catalog-")
+                    .expect("catalog staging dir");
+            let stage_name = stage
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 stage name");
+            assert!(stage_name.starts_with("tofu-skill-catalog-"));
+            let dir_mode = fs::symlink_metadata(stage.path())
+                .expect("stat stage dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "catalog staging dir must be 0o700");
+            let archive =
+                super::super::install_zip::write_private_archive(stage.path(), b"PK\x03\x04")
+                    .expect("write catalog archive");
+            let file_mode = fs::symlink_metadata(&archive)
+                .expect("stat catalog archive")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "catalog source.zip must be 0o600");
         }
     }
 }

@@ -4292,7 +4292,7 @@ fn execute_conversation_attempt(
             // `tofu-engine` resumes them automatically from checkpoint instead of
             // stranding them in `stalled` and falsely notifying parent Leads with
             // `status=cancelled`.
-            let planned_restart_successor = if cancel.reason().as_deref()
+            let planned_restart_outcome = if cancel.reason().as_deref()
                 == Some(crate::engine::abort::PLANNED_RESTART)
                 && closed_job
                     .as_ref()
@@ -4301,7 +4301,7 @@ fn execute_conversation_attempt(
                     &attempt,
                     &attempt_config,
                 ) {
-                super::bootstrap_turn::try_dispatch_restart_successor(
+                super::bootstrap_turn::dispatch_or_reconcile_restart_successor(
                     ctx,
                     conversation_id,
                     turn_id,
@@ -4310,40 +4310,64 @@ fn execute_conversation_attempt(
                     &attempt_config,
                 )
             } else {
-                None
+                super::bootstrap_turn::RestartSuccessorOutcome::NotDispatched
             };
             if let Some(worker_scope) = attempt_config
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                if let Some(ref successor_attempt_id) = planned_restart_successor {
-                    super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
-                        &ctx.client,
-                        ctx.owner_user_id,
-                        worker_scope,
-                        attempt_id,
-                        successor_attempt_id,
-                    );
-                } else {
-                    let worker_terminal = match terminal_status {
-                        "succeeded" => "completed",
-                        "cancelled" => "cancelled",
-                        _ => "failed",
-                    };
-                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                        &ctx.client,
-                        ctx.owner_user_id,
-                        conversation_id,
-                        Some(attempt_id),
-                        worker_scope,
+                match plan_restart_successor_worker_action(&planned_restart_outcome) {
+                    RestartSuccessorWorkerAction::RecordHandoff(successor_attempt_id) => {
+                        super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
+                            &ctx.client,
+                            ctx.owner_user_id,
+                            worker_scope,
+                            attempt_id,
+                            successor_attempt_id,
+                        );
+                    }
+                    RestartSuccessorWorkerAction::SettleSuccessor {
+                        attempt_id: successor_attempt_id,
                         worker_terminal,
-                        &session_outcome.content,
-                        session_outcome.error_kind.as_deref(),
-                        &ctx.data_root,
-                        cancel
-                            .reason()
-                            .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
-                            .as_ref(),
-                    );
+                        error_detail,
+                    } => {
+                        super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                            &ctx.client,
+                            ctx.owner_user_id,
+                            conversation_id,
+                            Some(successor_attempt_id),
+                            worker_scope,
+                            worker_terminal,
+                            "",
+                            error_detail,
+                            &ctx.data_root,
+                            None,
+                        );
+                    }
+                    RestartSuccessorWorkerAction::SettleCurrentAttempt => {
+                        let worker_terminal = match terminal_status {
+                            "succeeded" => "completed",
+                            "cancelled" => "cancelled",
+                            _ => "failed",
+                        };
+                        super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                            &ctx.client,
+                            ctx.owner_user_id,
+                            conversation_id,
+                            Some(attempt_id),
+                            worker_scope,
+                            worker_terminal,
+                            &session_outcome.content,
+                            session_outcome.error_kind.as_deref(),
+                            &ctx.data_root,
+                            cancel
+                                .reason()
+                                .and_then(|reason| {
+                                    ctx.registry.stop_attribution_for(task_id, &reason)
+                                })
+                                .as_ref(),
+                        );
+                    }
+                    RestartSuccessorWorkerAction::NoOp => {}
                 }
             }
             let cancel_reason = cancel.reason();
@@ -8897,5 +8921,148 @@ mod command_id_hygiene_tests {
         let (_, q_extreme) =
             channel_outbox_seq_command_id(u64::MAX, &"i".repeat(250), u32::MAX, p1);
         assert!(q_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestartSuccessorWorkerAction<'a> {
+    RecordHandoff(&'a str),
+    SettleSuccessor {
+        attempt_id: &'a str,
+        worker_terminal: &'static str,
+        error_detail: Option<&'a str>,
+    },
+    SettleCurrentAttempt,
+    NoOp,
+}
+
+/// Map a restart-successor reconciliation outcome to the delegated worker
+/// assignment update, mirroring `bootstrap_turn::recover_crashed_running_attempt`.
+///
+/// `completed` and `interrupted` successors are left untouched (no-op) so a
+/// draining predecessor neither regresses a completed assignment back to
+/// `running` nor clobbers a completed or resumable `interrupted` successor with
+/// a synthetic cancellation.
+fn plan_restart_successor_worker_action(
+    outcome: &super::bootstrap_turn::RestartSuccessorOutcome,
+) -> RestartSuccessorWorkerAction<'_> {
+    use super::bootstrap_turn::RestartSuccessorOutcome;
+    match outcome {
+        RestartSuccessorOutcome::Live(successor_attempt_id) => {
+            RestartSuccessorWorkerAction::RecordHandoff(successor_attempt_id)
+        }
+        RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: successor_attempt_id,
+            status,
+            error_detail,
+        } if matches!(status.as_str(), "failed" | "cancelled" | "truncated") => {
+            RestartSuccessorWorkerAction::SettleSuccessor {
+                attempt_id: successor_attempt_id,
+                worker_terminal: if status == "cancelled" {
+                    "cancelled"
+                } else {
+                    "failed"
+                },
+                error_detail: error_detail.as_deref().or(Some("restarted")),
+            }
+        }
+        RestartSuccessorOutcome::AlreadyTerminal { .. }
+        | RestartSuccessorOutcome::AlreadySettled => RestartSuccessorWorkerAction::NoOp,
+        RestartSuccessorOutcome::NotDispatched => {
+            RestartSuccessorWorkerAction::SettleCurrentAttempt
+        }
+    }
+}
+
+#[cfg(test)]
+mod restart_successor_worker_action_tests {
+    use super::{plan_restart_successor_worker_action, RestartSuccessorWorkerAction};
+    use crate::engine::serve::bootstrap_turn::RestartSuccessorOutcome;
+
+    #[test]
+    fn maps_every_restart_successor_outcome_without_regressing_terminal_state() {
+        let live = RestartSuccessorOutcome::Live("att-2".into());
+        assert_eq!(
+            plan_restart_successor_worker_action(&live),
+            RestartSuccessorWorkerAction::RecordHandoff("att-2")
+        );
+
+        let failed_with_err = RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: "att-2".into(),
+            status: "failed".into(),
+            error_detail: Some("provider_timeout".into()),
+        };
+        assert_eq!(
+            plan_restart_successor_worker_action(&failed_with_err),
+            RestartSuccessorWorkerAction::SettleSuccessor {
+                attempt_id: "att-2",
+                worker_terminal: "failed",
+                error_detail: Some("provider_timeout"),
+            }
+        );
+
+        let failed_no_err = RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: "att-2".into(),
+            status: "failed".into(),
+            error_detail: None,
+        };
+        assert_eq!(
+            plan_restart_successor_worker_action(&failed_no_err),
+            RestartSuccessorWorkerAction::SettleSuccessor {
+                attempt_id: "att-2",
+                worker_terminal: "failed",
+                error_detail: Some("restarted"),
+            }
+        );
+
+        let cancelled = RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: "att-2".into(),
+            status: "cancelled".into(),
+            error_detail: Some("user_stop".into()),
+        };
+        assert_eq!(
+            plan_restart_successor_worker_action(&cancelled),
+            RestartSuccessorWorkerAction::SettleSuccessor {
+                attempt_id: "att-2",
+                worker_terminal: "cancelled",
+                error_detail: Some("user_stop"),
+            }
+        );
+
+        let truncated = RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: "att-2".into(),
+            status: "truncated".into(),
+            error_detail: Some("max_tokens".into()),
+        };
+        assert_eq!(
+            plan_restart_successor_worker_action(&truncated),
+            RestartSuccessorWorkerAction::SettleSuccessor {
+                attempt_id: "att-2",
+                worker_terminal: "failed",
+                error_detail: Some("max_tokens"),
+            }
+        );
+
+        for noop_status in ["completed", "interrupted", "unknown_non_live"] {
+            let outcome = RestartSuccessorOutcome::AlreadyTerminal {
+                attempt_id: "att-2".into(),
+                status: noop_status.into(),
+                error_detail: Some("ignored".into()),
+            };
+            assert_eq!(
+                plan_restart_successor_worker_action(&outcome),
+                RestartSuccessorWorkerAction::NoOp,
+                "status={noop_status}"
+            );
+        }
+
+        assert_eq!(
+            plan_restart_successor_worker_action(&RestartSuccessorOutcome::AlreadySettled),
+            RestartSuccessorWorkerAction::NoOp
+        );
+        assert_eq!(
+            plan_restart_successor_worker_action(&RestartSuccessorOutcome::NotDispatched),
+            RestartSuccessorWorkerAction::SettleCurrentAttempt
+        );
     }
 }

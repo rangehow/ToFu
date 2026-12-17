@@ -5,16 +5,19 @@ mod stock_media;
 #[path = "t2v_media.rs"]
 mod t2v_media;
 
+use crate::routes::database_panel::{read_regular_nofollow_in_dir_bounded, BoundedReadError};
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async, OutboundResponse,
 };
 use crate::routes::{llm_live::decode_base64_std, NativeRoutes};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::Duration;
 
 const TASK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const T2V_CLIP_BYTES: usize = 48 * 1024 * 1024;
+const REPLACEMENT_VIDEO_FILE: &str = "output.mp4";
 
 pub struct ReplacementMedia {
     pub bytes: Vec<u8>,
@@ -68,6 +71,21 @@ pub async fn resolve_replacement_media_for_aspect(
     }
 }
 
+fn create_replacement_video_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("tofu-replacement-video-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+fn read_replacement_video_bytes(dir: &Path) -> Result<Vec<u8>, BoundedReadError> {
+    read_regular_nofollow_in_dir_bounded(dir, REPLACEMENT_VIDEO_FILE, T2V_CLIP_BYTES)
+}
+
 async fn owned_video_fallback(
     routes: Option<&NativeRoutes>,
     owner: i64,
@@ -75,22 +93,32 @@ async fn owned_video_fallback(
     query: &str,
 ) -> Option<ReplacementMedia> {
     let routes = routes?;
-    let tmp = tempfile::NamedTempFile::new().ok()?;
-    let tmp_path = tmp.path().with_extension("mp4");
+    let dir = crate::spawn_blocking(create_replacement_video_dir)
+        .await
+        .ok()?
+        .ok()?;
+    let tmp_path = dir.path().join(REPLACEMENT_VIDEO_FILE);
+    let output_path = tmp_path.to_str()?;
     let res = super::media_providers::generate_video_owned(
         routes,
         owner,
         tenant,
         &json!({
             "prompt": query,
-            "output_path": tmp_path.to_string_lossy(),
+            "output_path": output_path,
             "duration_s": 5,
         }),
     )
     .await
     .ok()?;
-    let bytes = std::fs::read(&tmp_path).ok()?;
-    let _ = std::fs::remove_file(&tmp_path);
+    let bytes = crate::spawn_blocking(move || {
+        let result = read_replacement_video_bytes(dir.path());
+        drop(dir);
+        result
+    })
+    .await
+    .ok()?
+    .ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -316,4 +344,82 @@ async fn fetch(
         .await
         .ok()?;
     (response.status / 100 == 2 && !response.body.is_empty()).then_some(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_media_tempdir_is_private_0700_and_cleaned_on_drop() {
+        let dir = create_replacement_video_dir().expect("create replacement video tempdir");
+        let path = dir.path().to_path_buf();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf-8 tempdir name");
+        assert!(
+            name.starts_with("tofu-replacement-video-"),
+            "unexpected tempdir prefix: {name}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&path)
+                .expect("stat tempdir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "replacement video tempdir must be 0o700");
+        }
+        drop(dir);
+        assert!(
+            !path.exists(),
+            "replacement video tempdir must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn replacement_media_read_rejects_symlink_and_oversized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join(REPLACEMENT_VIDEO_FILE);
+        std::fs::write(&output, b"ftypmp42").expect("write regular mp4");
+        assert_eq!(
+            read_replacement_video_bytes(dir.path()).expect("read regular mp4"),
+            b"ftypmp42"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().expect("outside tempdir");
+            let secret = outside.path().join("secret.mp4");
+            std::fs::write(&secret, b"secret").expect("write outside target");
+            let link_dir = tempfile::tempdir().expect("link tempdir");
+            std::os::unix::fs::symlink(&secret, link_dir.path().join(REPLACEMENT_VIDEO_FILE))
+                .expect("create symlink");
+            assert!(
+                matches!(
+                    read_replacement_video_bytes(link_dir.path()),
+                    Err(BoundedReadError::Symlink)
+                ),
+                "symlinked output.mp4 must be rejected"
+            );
+        }
+
+        let big_dir = tempfile::tempdir().expect("big tempdir");
+        let big_file = std::fs::File::create(big_dir.path().join(REPLACEMENT_VIDEO_FILE))
+            .expect("create oversized mp4");
+        big_file
+            .set_len(T2V_CLIP_BYTES as u64 + 1)
+            .expect("set oversized sparse length");
+        assert!(
+            matches!(
+                read_replacement_video_bytes(big_dir.path()),
+                Err(BoundedReadError::TooLarge {
+                    limit: T2V_CLIP_BYTES
+                })
+            ),
+            "output.mp4 exceeding T2V_CLIP_BYTES must be rejected"
+        );
+    }
 }

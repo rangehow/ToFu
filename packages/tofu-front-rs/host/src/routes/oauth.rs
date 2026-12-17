@@ -219,6 +219,17 @@ impl Drop for CancelCliOnDrop {
     }
 }
 
+fn create_cli_probe_workspace(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 fn run_antigravity_cli_at(
     executable: &Path,
     data_dir: &Path,
@@ -228,7 +239,7 @@ fn run_antigravity_cli_at(
     let Some(executable) = executable.to_str() else {
         return json!({"state":"unavailable"});
     };
-    let Ok(workspace) = tempfile::tempdir() else {
+    let Ok(workspace) = create_cli_probe_workspace("tofu-antigravity-probe-") else {
         return json!({"state":"unavailable"});
     };
     let Some(cwd) = workspace.path().to_str() else {
@@ -414,7 +425,7 @@ fn run_opencode_cli_at(
     let Some(executable) = executable.to_str() else {
         return json!({"state":"unavailable"});
     };
-    let Ok(workspace) = tempfile::tempdir() else {
+    let Ok(workspace) = create_cli_probe_workspace("tofu-opencode-probe-") else {
         return json!({"state":"unavailable"});
     };
     let Some(cwd) = workspace.path().to_str() else {
@@ -1608,5 +1619,33 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn oauth_cli_probe_workspace_is_private_0700() {
+        for prefix in ["tofu-antigravity-probe-", "tofu-opencode-probe-"] {
+            let dir = create_cli_probe_workspace(prefix).expect("create probe workspace");
+            let path = dir.path().to_path_buf();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 workspace name");
+            assert!(
+                name.starts_with(prefix),
+                "expected prefix {prefix}, got {name}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::symlink_metadata(&path)
+                    .expect("stat probe workspace")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "probe workspace {prefix} must be 0o700");
+            }
+            drop(dir);
+            assert!(!path.exists(), "probe workspace must be removed on drop");
+        }
     }
 }

@@ -4583,3 +4583,143 @@ fn reconcile_orphaned_delegated_workers_settles_dead_running_assignments_and_res
     assert_eq!(second, 0, "reconciliation must be idempotent");
     let _ = worker_conv;
 }
+
+#[test]
+fn record_delegated_worker_restart_handoff_and_settle_delegated_worker_attempt_preserve_terminal_successor(
+) {
+    use super::coordination_runtime::record_delegated_worker_restart_handoff;
+
+    let owner = 1u64;
+    let db = IsolatedTofuDb::start("handoff-terminal-fence", owner);
+    let client = db.client();
+    let root = temp_dir("handoff-terminal-fence-data");
+    let proj = root.join("repo-fence");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-fence",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-fence");
+
+    let coord_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-fence",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let (del_err, del_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Verify restart successor terminal fence",
+            "title": "Terminal fence",
+            "project_path": proj_str,
+            "idempotency_key": "terminal-fence-1",
+        }),
+    );
+    assert!(!del_err, "delegate_project_work failed: {del_out}");
+    let aid = del_out["assignment_id"].as_str().unwrap().to_owned();
+    let old_att = del_out["attempt_id"].as_str().unwrap().to_owned();
+    let worker_conv = del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scope = json!({
+        "assignmentId": aid,
+        "parentConversationId": "coord-fence",
+        "projectPath": proj_str,
+        "workspace": del_out["workspace"],
+        "branch": del_out["branch"],
+        "title": "Terminal fence",
+    });
+
+    // Hand off `old_att -> att-succ-done`, then complete and notify parent via `att-succ-done`.
+    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-succ-done");
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &worker_conv,
+        Some("att-succ-done"),
+        &scope,
+        "completed",
+        "Successor finished cleanly.",
+        None,
+        &root,
+        None,
+    );
+    let (_, done_doc, done_ver) = find_assignment(&client, owner, &aid).unwrap().unwrap();
+    assert_eq!(done_doc["status"], json!("completed"));
+    assert_eq!(done_doc["settled_attempt_id"], json!("att-succ-done"));
+    assert_eq!(done_doc["parent_notified_status"], json!("completed"));
+    assert_eq!(
+        done_doc["parent_notified_attempt_id"],
+        json!("att-succ-done")
+    );
+    let count_wake_turns = || {
+        let turns = client
+            .query(
+                "turn.list",
+                json!({
+                    "conversation_id": "coord-fence",
+                    "user_id": owner,
+                    "include_projection": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let needle = format!("assignment_id={aid}");
+        turns
+            .as_array()
+            .expect("turn.list must return an array")
+            .iter()
+            .filter(|t| {
+                t.pointer("/projection/content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains(&needle))
+            })
+            .count()
+    };
+    let turns_before = count_wake_turns();
+    assert_eq!(turns_before, 1, "expected 1 initial parent wake turn");
+
+    // Late restart handoff and late stale cancellation from `old_att` must both be ignored.
+    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-succ-done");
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &worker_conv,
+        Some(&old_att),
+        &scope,
+        "cancelled",
+        "",
+        Some("planned_restart"),
+        &root,
+        None,
+    );
+    let (_, after_doc, after_ver) = find_assignment(&client, owner, &aid).unwrap().unwrap();
+    assert_eq!(after_ver, done_ver);
+    assert_eq!(after_doc["status"], json!("completed"));
+    assert_eq!(after_doc["settled_attempt_id"], json!("att-succ-done"));
+    assert_eq!(after_doc["parent_notified_status"], json!("completed"));
+    assert_eq!(
+        after_doc["parent_notified_attempt_id"],
+        json!("att-succ-done")
+    );
+    assert_eq!(
+        after_doc["final_answer"],
+        json!("Successor finished cleanly.")
+    );
+    let turns_after = count_wake_turns();
+    assert_eq!(
+        turns_after, turns_before,
+        "stale old attempt must not emit a duplicate parent wake"
+    );
+}

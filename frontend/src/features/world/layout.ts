@@ -170,14 +170,8 @@ export function sceneScale(viewportWidth: number): number {
 function singleRowWidth(roomTeams: ReadonlyArray<TeamShape>): number {
   let total = MARGIN + OFFICE_W + ZONE_GAP;
   for (const team of roomTeams) {
-    const safeSeats = Number.isFinite(team.seats) && team.seats > 0 ? Math.floor(team.seats) : 0;
-    const pods = Math.ceil(safeSeats / SEATS_PER_POD);
-    if (!pods) {
-      total += IDLE_ZONE_W + ZONE_GAP;
-      continue;
-    }
-    const cols = pods <= 2 ? pods : Math.ceil(Math.sqrt(pods));
-    total += ZONE_PAD * 2 + cols * POD_W + (cols - 1) * POD_GAP + ZONE_GAP;
+    const pods = podCount(team);
+    total += zoneWidth(pods, naturalColumns(pods)) + ZONE_GAP;
   }
   return Math.max(MIN_WIDTH, total - ZONE_GAP + MARGIN);
 }
@@ -200,7 +194,7 @@ export function fitOffice(viewportWidth: number, viewportHeight: number, teams: 
     const effectiveScale = Math.max(scale, MIN_READABLE_SCALE);
     const width = Math.min(MAX_SCENE_EXTENT, Math.max(MIN_WIDTH, Math.round(safeWidth / effectiveScale)));
     const bands = tagBands(effectiveScale);
-    const bottom = compactRowsBottom(roomTeams, width, floorTop, bands);
+    const bottom = compactRows(roomTeams, width, floorTop, bands);
     const height = (bottom + CORRIDOR + BOTTOM_H + MARGIN) * scale;
     return Number.isFinite(height) ? height : Number.POSITIVE_INFINITY;
   };
@@ -214,19 +208,19 @@ export function fitOffice(viewportWidth: number, viewportHeight: number, teams: 
     return fitting;
   };
   let best = low;
-  if (safeHeight > 0 && fits(low)) {
+  const lowHeight = safeHeight > 0 ? screenHeightAt(low) : Infinity;
+  if (lowHeight <= safeHeight) {
     if (high > low) best = fits(high) ? high : search(low, high);
   } else if (safeHeight > 0 && minScale < low) {
     // Bounded halving with strict lower scale floor and monotonicity guard:
     // because tagBands(scale) enforces a positive screen-space height floor,
     // an arbitrarily small viewportHeight can never be satisfied by shrinking scale.
     let tooBig = low;
-    let bestHeight = screenHeightAt(low);
-    let candidate = low;
+    let bestHeight = lowHeight;
     let fitted = false;
-    for (let step = 0; step < BISECT_MAX_STEPS && candidate > minScale; step += 1) {
-      const next = Math.max(minScale, candidate / 2);
-      if (next >= candidate) break;
+    for (let step = 0; step < BISECT_MAX_STEPS && tooBig > minScale; step += 1) {
+      const next = Math.max(minScale, tooBig / 2);
+      if (next >= tooBig) break;
       const nextHeight = screenHeightAt(next);
       if (nextHeight <= safeHeight) {
         best = search(next, tooBig);
@@ -239,9 +233,7 @@ export function fitOffice(viewportWidth: number, viewportHeight: number, teams: 
         break;
       }
       tooBig = next;
-      best = next;
       bestHeight = nextHeight;
-      candidate = next;
     }
     if (!fitted) {
       // Best-effort readable fallback: never stretch the floor wider than the
@@ -296,142 +288,82 @@ function podSeats(pod: Pod): Seat[] {
   return seats;
 }
 
-/** A team without unfinished work keeps only its head desk; desks appear in pods of two facing rows. */
-type ZoneShape = ReturnType<typeof zoneShape>;
-/** `columns` asks for at most that many pods side by side; by default the pods form a near-square block. */
-function zoneShape(shape: TeamShape, width: number, bands: TagBands, wanted?: number) {
-  const safeSeats = Number.isFinite(shape.seats) && shape.seats > 0 ? Math.floor(shape.seats) : 0;
-  const pods = Math.ceil(safeSeats / SEATS_PER_POD);
-  if (!pods) return { pods, columns: 1, w: IDLE_ZONE_W, h: HEAD_H + ZONE_PAD };
-  const safeWidth = Number.isFinite(width) && width > 0 ? width : MIN_WIDTH;
-  const fit = Math.max(1, Math.floor((safeWidth - ZONE_PAD * 2 + POD_GAP) / (POD_W + POD_GAP)));
-  const columns = Math.max(1, Math.min(fit, wanted ?? (pods <= 2 ? pods : Math.ceil(Math.sqrt(pods)))));
-  const rows = Math.ceil(pods / columns);
-  return {
-    pods, columns,
-    w: ZONE_PAD * 2 + columns * POD_W + (columns - 1) * POD_GAP,
-    h: bands.head + rows * POD_H + (rows - 1) * bands.stack + bands.foot,
-  };
+function podCount(team: TeamShape): number {
+  const seats = Number.isFinite(team.seats) && team.seats > 0 ? Math.floor(team.seats) : 0;
+  return Math.ceil(seats / SEATS_PER_POD);
 }
 
+const naturalColumns = (pods: number) => Math.max(1, Math.ceil(Math.sqrt(pods)));
+const zoneWidth = (pods: number, columns: number) =>
+  pods ? ZONE_PAD * 2 + columns * POD_W + (columns - 1) * POD_GAP : IDLE_ZONE_W;
+
+/** A team without unfinished work keeps only its head desk. */
+function zoneShape(pods: number, columns: number, bands: TagBands) {
+  const rows = Math.ceil(pods / columns);
+  const h = pods ? bands.head + rows * POD_H + (rows - 1) * bands.stack + bands.foot : HEAD_H + ZONE_PAD;
+  return { pods, columns, w: zoneWidth(pods, columns), h };
+}
+
+type ZoneShape = ReturnType<typeof zoneShape>;
 interface ZoneRow { start: number; y: number; height: number; items: Array<{ key: string; shape: ZoneShape }> }
 
-/** Rows fill greedily left to right, the first one beside the owner's office. */
-function arrangeRows(teams: ReadonlyArray<TeamShape>, width: number, floorTop: number, bands: TagBands,
-  columns: ReadonlyMap<string, number>): ZoneRow[] {
-  let x = MARGIN + OFFICE_W + ZONE_GAP;
-  let current: ZoneRow = { start: x, y: floorTop, height: OFFICE_H, items: [] };
-  const rows = [current];
-  for (const team of teams) {
-    const shape = zoneShape(team, width - MARGIN * 2, bands, columns.get(team.key));
-    if (x > MARGIN && x + shape.w > width - MARGIN) {
-      x = MARGIN;
-      current = { start: x, y: current.y + current.height + CORRIDOR, height: 0, items: [] };
-      rows.push(current);
-    }
-    current.items.push({ key: team.key, shape });
-    x += shape.w + ZONE_GAP;
-    current.height = Math.max(current.height, shape.h);
-  }
-  return rows;
-}
-
-const rowsBottom = (rows: ReadonlyArray<ZoneRow>) => rows[rows.length - 1].y + rows[rows.length - 1].height;
-
-/** Allocation-free bottom coordinate for `arrangeRows`, operating on precomputed per-team
- * pod counts and column choices so `compactColumns` does pure arithmetic with zero Map lookups. */
-function arrangeRowsBottomIndexed(
-  podsByTeam: ReadonlyArray<number>,
-  colsByTeam: ReadonlyArray<number>,
-  width: number,
-  floorTop: number,
-  bands: TagBands,
-): number {
-  const rightLimit = width - MARGIN;
+/** Measure and render with the same greedy row breaks. Only the final pass collects rows. */
+function placeRows(teams: ReadonlyArray<TeamShape>, shapes: readonly ZoneShape[], width: number,
+  floorTop: number, rows?: ZoneRow[]): number {
   let x = MARGIN + OFFICE_W + ZONE_GAP;
   let y = floorTop;
-  let rowH = OFFICE_H;
-  const idleH = HEAD_H + ZONE_PAD;
-  for (let i = 0; i < podsByTeam.length; i += 1) {
-    const pods = podsByTeam[i];
-    let w: number;
-    let h: number;
-    if (!pods) {
-      w = IDLE_ZONE_W;
-      h = idleH;
-    } else {
-      const cols = colsByTeam[i];
-      const rowsCount = Math.ceil(pods / cols);
-      w = ZONE_PAD * 2 + cols * POD_W + (cols - 1) * POD_GAP;
-      h = bands.head + rowsCount * POD_H + (rowsCount - 1) * bands.stack + bands.foot;
-    }
-    if (x > MARGIN && x + w > rightLimit) {
+  let height = OFFICE_H;
+  rows?.push({ start: x, y, height, items: [] });
+  for (let i = 0; i < shapes.length; i += 1) {
+    const shape = shapes[i];
+    if (x > MARGIN && x + shape.w > width - MARGIN) {
       x = MARGIN;
-      y += rowH + CORRIDOR;
-      rowH = 0;
+      y += height + CORRIDOR;
+      height = 0;
+      rows?.push({ start: x, y, height, items: [] });
     }
-    x += w + ZONE_GAP;
-    if (h > rowH) rowH = h;
+    x += shape.w + ZONE_GAP;
+    height = Math.max(height, shape.h);
+    if (rows) {
+      const row = rows[rows.length - 1];
+      row.height = height;
+      row.items.push({ key: teams[i].key, shape });
+    }
   }
-  return y + rowH;
+  return y + height;
 }
 
-function compactColumns(
-  teams: ReadonlyArray<TeamShape>,
-  width: number,
-  floorTop: number,
-  bands: TagBands,
-): { bottom: number; colsByTeam: number[] } {
-  const maxZoneW = width - MARGIN * 2;
-  const fit = Math.max(1, Math.floor((maxZoneW - ZONE_PAD * 2 + POD_GAP) / (POD_W + POD_GAP)));
-  const n = teams.length;
-  const podsByTeam: number[] = new Array(n);
-  const colsByTeam: number[] = new Array(n);
-  let maxSteps = 0;
-  for (let i = 0; i < n; i += 1) {
-    const safeSeats = Number.isFinite(teams[i].seats) && teams[i].seats > 0 ? Math.floor(teams[i].seats) : 0;
-    const pods = Math.ceil(safeSeats / SEATS_PER_POD);
-    const cols = pods ? Math.max(1, Math.min(fit, pods <= 2 ? pods : Math.ceil(Math.sqrt(pods)))) : 1;
-    podsByTeam[i] = pods;
-    colsByTeam[i] = cols;
-    maxSteps += Math.max(0, cols - 1);
-  }
-  let currentBottom = arrangeRowsBottomIndexed(podsByTeam, colsByTeam, width, floorTop, bands);
-  for (let step = 0; step < maxSteps; step += 1) {
-    let bestIndex = -1;
-    let bestBottom = currentBottom;
-    for (let i = 0; i < n; i += 1) {
-      const cols = colsByTeam[i];
-      if (cols <= 1) continue;
-      colsByTeam[i] = cols - 1;
-      const candidateBottom = arrangeRowsBottomIndexed(podsByTeam, colsByTeam, width, floorTop, bands);
-      colsByTeam[i] = cols;
-      if (Number.isFinite(candidateBottom) && candidateBottom < bestBottom) {
-        bestBottom = candidateBottom;
-        bestIndex = i;
+/** Try narrowing one block at a time, keeping the largest strict improvement in team order.
+ * Each accepted step removes one column. Only the winning team's next shape changes. */
+function compactRows(teams: ReadonlyArray<TeamShape>, width: number, floorTop: number,
+  bands: TagBands, rows?: ZoneRow[]): number {
+  const fit = Math.max(1, Math.floor((width - MARGIN * 2 - ZONE_PAD * 2 + POD_GAP) / (POD_W + POD_GAP)));
+  const shapes = teams.map(team => {
+    const pods = podCount(team);
+    return zoneShape(pods, Math.min(fit, naturalColumns(pods)), bands);
+  });
+  const narrower = ({ pods, columns }: ZoneShape) => columns > 1 ? zoneShape(pods, columns - 1, bands) : null;
+  const next = shapes.map(narrower);
+  let bottom = placeRows(teams, shapes, width, floorTop);
+  for (;;) {
+    let winner = -1;
+    for (let i = 0; i < shapes.length; i += 1) {
+      const candidate = next[i];
+      if (!candidate) continue;
+      const current = shapes[i];
+      shapes[i] = candidate;
+      const trial = placeRows(teams, shapes, width, floorTop);
+      shapes[i] = current;
+      if (trial < bottom) {
+        bottom = trial;
+        winner = i;
       }
     }
-    if (bestIndex < 0) break;
-    colsByTeam[bestIndex] -= 1;
-    currentBottom = bestBottom;
+    if (winner < 0) break;
+    shapes[winner] = next[winner]!;
+    next[winner] = narrower(shapes[winner]);
   }
-  return { bottom: currentBottom, colsByTeam };
-}
-
-function compactRowsBottom(teams: ReadonlyArray<TeamShape>, width: number, floorTop: number, bands: TagBands): number {
-  return compactColumns(teams, width, floorTop, bands).bottom;
-}
-
-/** The shortest floor plan found by narrowing pod blocks one column at a time: a team whose pods stack
- * instead of spreading can let the next team share its row, which shortens the whole office. Each step
- * takes the single narrowing that shortens the plan most and stops when none does. */
-function compactRows(teams: ReadonlyArray<TeamShape>, width: number, floorTop: number, bands: TagBands): ZoneRow[] {
-  const { colsByTeam } = compactColumns(teams, width, floorTop, bands);
-  const columns = new Map<string, number>();
-  for (let i = 0; i < teams.length; i += 1) {
-    columns.set(teams[i].key, colsByTeam[i]);
-  }
-  return arrangeRows(teams, width, floorTop, bands, columns);
+  return rows ? placeRows(teams, shapes, width, floorTop, rows) : bottom;
 }
 
 /** `w` and `h` may exceed the shape's own size (a row's height, a row whose spare width is too narrow for a
@@ -473,10 +405,11 @@ export function layoutOffice(viewportWidth: number, teams: ReadonlyArray<TeamSha
   // Each row reaches the right wall and its rooms take the row's height, so the teams read as one even block of
   // rooms: a row's spare width is its commons when one fits there, else its rooms share it.
   const bands = tagBands(effectiveScale);
-  const rows = compactRows(teams.filter(each => each.kind !== 'watchdog'), width, floorTop, bands);
+  const rows: ZoneRow[] = [];
+  const bottom = compactRows(teams.filter(each => each.kind !== 'watchdog'), width, floorTop, bands, rows);
   // A window taller than the plan gives the rows its spare height (furnished rooms, not bare corridor floor).
   const targetHeight = safeViewportHeight > 0 ? Math.min(MAX_VIEWPORT_HEIGHT, Math.floor(safeViewportHeight / effectiveScale)) : 0;
-  const spare = Math.max(0, targetHeight - (rowsBottom(rows) + CORRIDOR + BOTTOM_H + MARGIN));
+  const spare = Math.max(0, targetHeight - (bottom + CORRIDOR + BOTTOM_H + MARGIN));
   rows.forEach((line, index) => { line.y += (spare / rows.length) * index; line.height += spare / rows.length; });
   const zones: ZoneLayout[] = [];
   const commons: CommonsArea[] = [];

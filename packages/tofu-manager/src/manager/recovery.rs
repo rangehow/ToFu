@@ -58,7 +58,7 @@ impl LifecycleManager {
             return false;
         }
         let record = self.storage.record();
-        if record.str_of("state") != "failed" {
+        if record.str_of("state") != "failed" || self.local_storage_lease_directory(s).is_none() {
             return false;
         }
         let verdict = format!(
@@ -183,7 +183,10 @@ impl LifecycleManager {
         worker_pid: i64,
     ) -> Result<bool, String> {
         let mut record = self.storage.record();
-        if record.is_empty() || self.storage.host_matches(&record) {
+        if record.is_empty()
+            || self.storage.host_matches(&record)
+            || self.local_storage_lease_directory(s).is_none()
+        {
             return Ok(true);
         }
         if record.str_of("state") == "failed" {

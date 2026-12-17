@@ -183,6 +183,7 @@ impl LifecycleManager {
                 "spawnedAt": if spawned > 0.0 { spawned } else { now() },
                 "dataDirectory": previous.get("dataDirectory").filter(|_| same_worker),
                 "storageSelectionSha256": previous.get("storageSelectionSha256").filter(|_| same_worker),
+                "localStorageLease": previous.get("localStorageLease").filter(|_| same_worker),
             }),
         );
         if !source.is_empty() {

@@ -6,6 +6,7 @@ use crate::json::{Object, ObjectExt};
 use crate::mlog;
 use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
+use crate::resource_policy::Composition;
 use crate::server_binary;
 use crate::timing::now;
 use serde_json::{json, Value};
@@ -62,6 +63,25 @@ impl LifecycleManager {
         reset_failed_storage: bool,
         prepare_engine: bool,
     ) -> Object {
+        self.spawn_with_composition(
+            s,
+            source,
+            prepared,
+            reset_failed_storage,
+            prepare_engine,
+            None,
+        )
+    }
+
+    pub(super) fn spawn_with_composition(
+        &self,
+        s: &mut Inner,
+        source: &str,
+        prepared: Option<Prepared>,
+        reset_failed_storage: bool,
+        prepare_engine: bool,
+        launch: Option<Composition>,
+    ) -> Object {
         s.state.insert("pendingRecoverySource".into(), json!(""));
         s.state.insert("pendingWorkerExitIntent".into(), json!({}));
         let mut prepared = prepared;
@@ -71,24 +91,27 @@ impl LifecycleManager {
             reset_failed_storage = reset_failed_storage || retry.truthy("resetFailed");
             prepared = s.replacement_inputs.clone();
         }
-        let server_env = Self::server_env_for_recovery(s);
         let port = self.port(s);
-        let composition = match self.composition(&server_env, port) {
-            Ok(composition) => composition,
-            Err(error) => {
-                return self.replacement_failed(
-                    s,
-                    source,
-                    &format!("launch environment could not be composed: {error}"),
-                    prepared,
-                    reset_failed_storage,
-                )
+        let (mut env, execution_enabled) = if let Some(prepared) = &prepared {
+            (prepared.environment.clone(), false)
+        } else {
+            let launch = launch.map_or_else(
+                || self.composition(&Self::server_env_for_recovery(s), port),
+                Ok,
+            );
+            match launch {
+                Ok(composition) => (composition.environment, composition.execution_enabled),
+                Err(error) => {
+                    return self.replacement_failed(
+                        s,
+                        source,
+                        &format!("launch environment could not be composed: {error}"),
+                        None,
+                        reset_failed_storage,
+                    );
+                }
             }
         };
-        let mut env = prepared
-            .as_ref()
-            .map(|p| p.environment.clone())
-            .unwrap_or_else(|| composition.environment.clone());
         let environment_error = envpolicy::production_environment_error(&self.project, &env);
         if !environment_error.is_empty() {
             s.state.insert("desired".into(), json!("stopped"));
@@ -109,7 +132,11 @@ impl LifecycleManager {
             Ok(selection) => selection,
             Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
         };
-        Self::remember_replacement_storage_selection(s, &storage_selection);
+        Self::remember_replacement_storage_selection(
+            s,
+            &storage_selection.fingerprint,
+            Some(storage_selection.local_lease),
+        );
         let _ = std::fs::create_dir_all(&self.logs_dir);
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -173,7 +200,7 @@ impl LifecycleManager {
             Some(prepared) => prepared,
             None => match self.prepare_resident_services(
                 &env,
-                composition.execution_enabled,
+                execution_enabled,
                 retain_storage,
                 runtime.as_ref(),
                 engine_preflight.as_ref(),
@@ -380,7 +407,8 @@ impl LifecycleManager {
             "worker".into(),
             json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now(),
-                   "dataDirectory": data_dir.to_string_lossy(), "storageSelectionSha256": storage_selection}),
+                   "dataDirectory": data_dir.to_string_lossy(), "storageSelectionSha256": storage_selection.fingerprint,
+                   "localStorageLease": storage_selection.local_lease}),
         );
         s.state.remove("frontDoor");
         s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
@@ -678,6 +706,97 @@ mod tests {
         );
         assert_eq!(s.state.i64_of("consecutiveFailures"), Some(2));
         assert!(s.worker_process.is_none());
+    }
+
+    #[test]
+    fn external_connection_start_ignores_local_lease_and_preserves_retry_identity() {
+        let fx = ScratchManager::new("external-connection-local-lease");
+        let original = fx.dir.join("original.json");
+        let data = fx.dir.join("data");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(data.join(".storage-sidecar.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+        std::fs::write(
+            data.join(".storage-sidecar-lease.json"),
+            json!({"owner_kind": "offline_maintenance", "host": hostname()}).to_string(),
+        )
+        .unwrap();
+        let listen = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listen.local_addr().unwrap().port();
+        drop(listen);
+
+        // A managed sidecar from an earlier launch can have a stopped record.
+        crate::json::write_private_atomic(
+            &fx.mgr.storage.state_path,
+            &json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "state": "stopped",
+                "plan": {"engine": "old"},
+            }),
+        )
+        .unwrap();
+
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(port));
+        let mut env = fx.mgr.worker_environment(&Env::new(), port).unwrap();
+        env.insert(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            original.to_string_lossy().into_owned(),
+        );
+        let prepared = Prepared {
+            environment: env,
+            storage_plan: None,
+            execution_plan: None,
+            server: Some(write_stub_server(
+                &fx.dir,
+                "tofu-server",
+                "#!/bin/sh\nexit 7\n",
+            )),
+            runtime: None,
+        };
+        let start = fx
+            .mgr
+            .start_locked(&mut s, None, None, "manual-start", true, Some(prepared));
+        assert!(start.i64_of("launcherPid").is_some(), "{start:?}");
+        assert!(!start.truthy("waitingForMaintenance"), "{start:?}");
+        assert_eq!(fx.mgr.storage.record()["state"], "stopped");
+        assert_eq!(s.state["worker"]["localStorageLease"], false);
+        let mut child = s.worker_process.take().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        drop(s);
+        assert!(fx.mgr.status(false)["storageLease"].is_null());
+        assert!(crate::lockstatus::read_storage_lease_status(&data).truthy("held"));
+
+        // The worker's external selector survives manager reload and crash recovery.
+        std::fs::write(
+            fx.dir.join(".env"),
+            "TOFU_DATA_LAYOUT=intree\nTOFU_PERSONAL_STORAGE_BACKEND=sqlite\n",
+        )
+        .unwrap();
+        let resumed = LifecycleManager::new(&fx.dir, fx.dir.clone()).unwrap();
+        {
+            let mut s = resumed.lock();
+            resumed.account_worker_failure(&mut s, "unexpected_exit", "", None);
+            assert_eq!(s.state["replacementRetry"]["localStorageLease"], false);
+            s.state
+                .insert("pendingRecoverySource".into(), json!("automatic-recovery"));
+        }
+        resumed.reconcile();
+        let status = resumed.status(false);
+        assert_eq!(status["observed"], "conflict", "{status:?}");
+        assert!(status
+            .str_of("lastError")
+            .contains("storage authority selection changed"));
+        assert!(status["storageLease"].is_null());
+        assert!(crate::lockstatus::read_storage_lease_status(&data).truthy("held"));
+        lock_file.unlock().unwrap();
     }
 
     #[test]

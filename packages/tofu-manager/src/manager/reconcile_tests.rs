@@ -271,11 +271,6 @@ fn deferred_start_requires_a_fresh_request_to_change_storage_authority_after_rel
             "TOFU_PERSONAL_STORAGE_BACKEND=tofudb",
         ),
         (
-            "external",
-            "TOFU_STORAGE_CONNECTION_FILE=original.json",
-            "TOFU_STORAGE_CONNECTION_FILE=replacement.json",
-        ),
-        (
             "local-to-external",
             "TOFU_PERSONAL_STORAGE_BACKEND=tofudb",
             "TOFU_STORAGE_CONNECTION_FILE=replacement.json",
@@ -329,10 +324,19 @@ fn deferred_start_requires_a_fresh_request_to_change_storage_authority_after_rel
 
         lock_file.lock().unwrap();
         let explicit = resumed.start(None, None, "manual-start", true);
-        assert!(
-            explicit.truthy("waitingForMaintenance"),
-            "{name}: {explicit:?}"
-        );
+        if name == "local-to-external" {
+            assert!(!explicit.truthy("waitingForMaintenance"), "{explicit:?}");
+            assert!(
+                explicit.str_of("message").contains("runtime preparation"),
+                "{explicit:?}"
+            );
+            assert!(resumed.status(false)["storageLease"].is_null());
+        } else {
+            assert!(
+                explicit.truthy("waitingForMaintenance"),
+                "{name}: {explicit:?}"
+            );
+        }
         lock_file.unlock().unwrap();
     }
 }

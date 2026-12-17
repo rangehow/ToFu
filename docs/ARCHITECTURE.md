@@ -88,6 +88,9 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   rollback, source-fingerprint verification, child storage startup, and resident
   replacement belong exclusively to `tofu-manager`; `tofu-server` reports
   `restartSupported: false` rather than acquiring supervisor duties.
+  On Unix the server registers SIGTERM and SIGINT before announcing readiness.
+  An immediate stop request then follows the same drain path as a later one,
+  even if the shutdown task has yet to run.
 - **Storage attachment**: attaches one shared loopback `StorageV2Client` from
   `TOFU_STORAGE_CONNECTION_FILE` (or `data/native-storage-connection.json`) across
   `StorageAuth`, `ConversationSse`, `NativeRoutes`, and `NativeExecutionHost`.

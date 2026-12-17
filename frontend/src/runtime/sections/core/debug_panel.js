@@ -9,10 +9,13 @@
    ═══════════════════════════════════════════════════════════════════ */
 
 function clearDebug() {
-  document.getElementById("debugContent").innerHTML = "";
-  document.getElementById("debugTitle").innerHTML = Icon('inbox', 14) + ' Messages';
   const p = document.getElementById("debugContent");
-  if (p) p._rawMessages = null;
+  if (p) {
+    p.innerHTML = "";
+    p._rawMessages = null;
+  }
+  const title = document.getElementById("debugTitle");
+  if (title) title.innerHTML = Icon('inbox', 14) + ' Messages';
 }
 /* ── Debug-panel helpers (pure) ────────────────────────────────────────
  * Shared between full + incremental render paths and the header

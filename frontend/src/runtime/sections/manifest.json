@@ -21,6 +21,12 @@
      "bindings": [
       "escapeHtml"
      ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
+     ]
     }
    ],
    "registryImports": [],
@@ -350,6 +356,12 @@
      "bindings": [
       "createWorkspaceRail"
      ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
+     ]
     }
    ],
    "registryImports": [],
@@ -561,6 +573,12 @@
      "bindings": [
       "DISCLOSURE_CHEVRON_SVG"
      ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
+     ]
     }
    ],
    "registryImports": [],
@@ -701,6 +719,12 @@
       "restartWaitNotice",
       "parseRestartManagerProgress",
       "restartManagerStageProgress"
+     ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
      ]
     }
    ],

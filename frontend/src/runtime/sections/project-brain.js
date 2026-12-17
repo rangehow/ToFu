@@ -309,6 +309,7 @@
     var path = opts && opts.path ? String(opts.path) : _path();
     var overlay = document.getElementById('projectBrainOverlay');
     if (!overlay) return;
+    ensureTemplateMounted('projectBrainOverlay');
     overlay.hidden = false;
     _wire();
     if (!path) {

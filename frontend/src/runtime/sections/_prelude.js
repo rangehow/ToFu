@@ -483,7 +483,7 @@ const composerOptionsSheet = Object.freeze({
         'composerOptionsSheet', () => import('../composer-options-sheet'),
       ).then(({ createComposerOptionsSheet }) => {
         _composerOptionsSheetImpl = createComposerOptionsSheet({
-          document, refresh: () => updateMobileSheet(), label: () => t('toolbar.moreOptionsTooltip'),
+          document, refresh: () => refreshMobileSheetOnOpen(), label: () => t('toolbar.moreOptionsTooltip'),
         });
         return _composerOptionsSheetImpl;
       }).catch((error) => {

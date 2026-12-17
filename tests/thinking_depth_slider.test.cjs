@@ -30,6 +30,12 @@ const zh = JSON.parse(fs.readFileSync('frontend/src/i18n/locales/zh.json', 'utf8
 function setup(t) {
   const dom = new JSDOM(fs.readFileSync('index.html', 'utf8'));
   const document = dom.window.document;
+  const mobileSheet = document.getElementById('mobileSheet');
+  const mobileTpl = document.getElementById('mobileSheetTemplate');
+  if (mobileSheet && mobileTpl && 'content' in mobileTpl) {
+    mobileSheet.insertBefore(mobileTpl.content, mobileTpl);
+    mobileTpl.remove();
+  }
   const commits = [];
   let copy = en;
   const controller = createThinkingDepthSlider({ document, translate: key => copy[key] || key, commit: depth => commits.push(depth) });

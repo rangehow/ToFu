@@ -14,6 +14,7 @@ import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
 import { createInspectorDisclosure, syncInspectorDisclosure } from '../features/diagnostics-message-disclosure';
 import { DISCLOSURE_CHEVRON_SVG } from '../ui/index';
+import { ensureTemplateMounted } from '../application-shell/template-mount';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('diagnostics-presenters runtime dependency is unavailable: Api');
@@ -38,10 +39,13 @@ if (typeof _safeClipboardWrite !== 'function') throw new Error('diagnostics-pres
    ═══════════════════════════════════════════════════════════════════ */
 
 function clearDebug() {
-  document.getElementById("debugContent").innerHTML = "";
-  document.getElementById("debugTitle").innerHTML = Icon('inbox', 14) + ' Messages';
   const p = document.getElementById("debugContent");
-  if (p) p._rawMessages = null;
+  if (p) {
+    p.innerHTML = "";
+    p._rawMessages = null;
+  }
+  const title = document.getElementById("debugTitle");
+  if (title) title.innerHTML = Icon('inbox', 14) + ' Messages';
 }
 /* ── Debug-panel helpers (pure) ────────────────────────────────────────
  * Shared between full + incremental render paths and the header
@@ -1154,6 +1158,7 @@ function toggleRequestInspector() {
 }
 
 function openRequestInspector() {
+  ensureTemplateMounted('riDrawer');
   _riSession.open(DebugShellState.activeConversationId || null);
   _riNavigation.open();
   DebugShellState.visible = true;

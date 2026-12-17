@@ -187,12 +187,13 @@ fn vlm_task_put_command_id(
         "vlm-task-put:{owner_user_id}:{task_id}:{now_ms}:{}",
         &digest[..16]
     );
-    let cmd_id =
-        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
-            candidate
-        } else {
-            format!("vlm-task-put:{owner_user_id}:{now_ms}:{digest}")
-        };
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("vlm-task-put:{owner_user_id}:{now_ms}:{digest}")
+    };
     (payload_out, cmd_id)
 }
 
@@ -897,6 +898,42 @@ mod tests {
             let id = vlm_task_delete_command_id(7, bad, ts);
             assert!(id.len() <= max_len, "{id:?}");
             assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn vlm_task_put_command_id_hashes_ascii_control_bytes() {
+        let mut payload = Map::new();
+        payload.insert("namespace".into(), json!(PAPER_VLM_TASK_NAMESPACE));
+        payload.insert("key".into(), json!("7:task-safe"));
+        payload.insert("user_id".into(), json!(7));
+        payload.insert("value".into(), json!({"task_id": "task-safe"}));
+        let ts = 1_765_967_755_118i64;
+
+        let (_, ok_id) = vlm_task_put_command_id(7, "task-safe", ts, payload.clone());
+        let ok_suffix = ok_id
+            .strip_prefix("vlm-task-put:7:task-safe:1765967755118:")
+            .expect("valid short ASCII task_id must be preserved verbatim");
+        assert_eq!(ok_suffix.len(), 16);
+        assert!(ok_suffix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+        for bad in ["task\n1", "task\r1", "task\x001", "task\x7f1"] {
+            let (_, cmd_id) = vlm_task_put_command_id(7, bad, ts, payload.clone());
+            assert!(cmd_id.len() <= 200, "bad={bad:?} cmd_id={cmd_id:?}");
+            assert!(
+                !cmd_id.bytes().any(|b| b.is_ascii_control()),
+                "bad={bad:?} cmd_id={cmd_id:?}"
+            );
+            assert!(!cmd_id.contains(bad), "bad={bad:?} cmd_id={cmd_id:?}");
+            let digest = cmd_id
+                .strip_prefix("vlm-task-put:7:1765967755118:")
+                .unwrap_or_else(|| panic!("bad={bad:?} must use hashed fallback, got {cmd_id:?}"));
+            assert_eq!(digest.len(), 64, "bad={bad:?} cmd_id={cmd_id:?}");
+            assert!(digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         }
     }
 }

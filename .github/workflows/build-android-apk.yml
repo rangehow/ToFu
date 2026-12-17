@@ -6,10 +6,12 @@ on:
     branches: [main]
     paths:
       - 'android/**'
+      - 'scripts/verify_android_apk.mjs'
       - '.github/workflows/build-android-apk.yml'
   pull_request:
     paths:
       - 'android/**'
+      - 'scripts/verify_android_apk.mjs'
       - '.github/workflows/build-android-apk.yml'
 
 permissions:
@@ -31,20 +33,25 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
       - name: Test and build the isolated debug application
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
-      - name: Check APK signature and debug application ID
+      - name: Verify debug APK signature, identity and version
         run: |
           set -euo pipefail
           tools="$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          verifier="$PWD/../scripts/verify_android_apk.mjs"
           cd app/build/outputs/apk/debug
-          "$tools/apksigner" verify app-debug.apk
-          "$tools/aapt" dump badging app-debug.apk > badging.txt
-          grep -F "package: name='com.tofu.client.debug'" badging.txt
-          grep -Fx 'application-debuggable' badging.txt
-          sha256sum app-debug.apk > app-debug.apk.sha256
+          PATH="$tools:$PATH" node "$verifier" debug app-debug.apk > app-debug.apk.verification.json
+          node -p 'require("./app-debug.apk.verification.json").sha256 + "  app-debug.apk"' > app-debug.apk.sha256
+          sha256sum --check app-debug.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: tofu-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk*
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/debug/app-debug.apk.sha256
+            android/app/build/outputs/apk/debug/app-debug.apk.verification.json
           if-no-files-found: error

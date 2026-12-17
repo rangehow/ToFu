@@ -336,14 +336,32 @@ pub fn resolve_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> 
     Some(cur)
 }
 
+/// `regex::RegexBuilder` documented defaults (10 MiB NFA size limit, matching
+/// `tofu-core-rs/src/engine/tools/search.rs`, and 2 MiB hybrid DFA cache) and
+/// `regex_automata::meta::Config::get_dfa_size_limit` default (40 KiB) for
+/// `fancy_regex::RegexBuilder::delegate_dfa_size_limit`.
+const REGEX_SIZE_LIMIT_BYTES: usize = 10 * (1 << 20);
+const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 2 * (1 << 20);
+const REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES: usize = 40 * (1 << 10);
+
 fn match_regex_pattern(pattern: &str, text: &str) -> Result<bool, String> {
     // JSON Schema regexes are ECMA-262 / Python `re.search` semantics; note Python
     // `$` without `(?m)` can match before a trailing `\n`, whereas Rust `regex` `$`
     // matches end-of-text only (matching our stricter contract tests like `test_definition_contract`!).
-    if let Ok(re) = regex::Regex::new(pattern) {
-        return Ok(re.is_match(text));
+    match regex::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT_BYTES)
+        .build()
+    {
+        Ok(re) => return Ok(re.is_match(text)),
+        Err(err @ regex::Error::CompiledTooBig(_)) => return Err(format!("invalid regex: {err}")),
+        Err(_) => {}
     }
-    let fre = fancy_regex::Regex::new(pattern).map_err(|e| format!("invalid regex: {e}"))?;
+    let fre = fancy_regex::RegexBuilder::new(pattern)
+        .delegate_size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .delegate_dfa_size_limit(REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES)
+        .build()
+        .map_err(|e| format!("invalid regex: {e}"))?;
     fre.is_match(text).map_err(|e| format!("regex error: {e}"))
 }
 
@@ -803,4 +821,43 @@ pub fn validate_def(
         Value::String(format!("#/$defs/{def_name}")),
     );
     validate_schema(root_doc, &Value::Object(wrapper), value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_regex_pattern_handles_valid_lookahead_invalid_and_oversized() {
+        assert_eq!(match_regex_pattern(r"^foo[0-9]+$", "foo42"), Ok(true));
+        assert_eq!(match_regex_pattern(r"^foo[0-9]+$", "bar"), Ok(false));
+        assert_eq!(
+            match_regex_pattern(r"^(?=.*[a-z])[a-z0-9]+$", "a1"),
+            Ok(true)
+        );
+        assert_eq!(
+            match_regex_pattern(r"^(?=.*[a-z])[a-z0-9]+$", "12"),
+            Ok(false)
+        );
+
+        let bad = match_regex_pattern("[unterminated", "a").unwrap_err();
+        assert!(bad.starts_with("invalid regex: "), "{bad}");
+
+        // Oversized linear regex must reject directly via `regex::Error::CompiledTooBig`
+        // rather than falling through to `fancy_regex`.
+        let oversized = match_regex_pattern(r"\p{L}{1000}", "a").unwrap_err();
+        assert!(
+            oversized.starts_with("invalid regex: ")
+                && oversized.contains("exceeds size limit")
+                && !oversized.contains("Error compiling regex"),
+            "unexpected oversized error: {oversized}"
+        );
+
+        // Oversized lookaround delegate must also be rejected.
+        let oversized_fancy = match_regex_pattern(r"(?=a)\p{L}{1000}", "a").unwrap_err();
+        assert!(
+            oversized_fancy.starts_with("invalid regex: "),
+            "{oversized_fancy}"
+        );
+    }
 }

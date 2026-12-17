@@ -179,12 +179,7 @@ impl McpServeConfig {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
             .or_else(|| {
-                let loopback = host == "[::1]"
-                    || host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<std::net::Ipv4Addr>()
-                        .is_ok_and(|ip| ip.is_loopback());
-                if loopback {
+                if login_url::is_loopback_host(host) {
                     login_url::read_first_run_token(data_dir)
                         .ok()
                         .map(|(tok, _)| tok)
@@ -1396,5 +1391,38 @@ mod tests {
             .unwrap();
         let sc = found.structured_content.unwrap();
         assert_eq!(sc["project"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_header_attaches_first_run_token_for_ipv4_mapped_loopback_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-mcp-lb-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cfg_dir = dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let tok_path = cfg_dir.join(".first_run_token");
+        std::fs::write(&tok_path, "tok_mcp_123\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg = McpServeConfig {
+            domains: BTreeSet::new(),
+            project: dir.clone(),
+            api_url: None,
+            api_token_env: Some("__TOFU_TEST_UNSET_MCP_TOKEN__".to_owned()),
+        };
+        assert_eq!(
+            cfg.auth_header("[::ffff:127.0.0.1]", &dir).as_deref(),
+            Some("Bearer tok_mcp_123")
+        );
+        assert_eq!(cfg.auth_header("[::ffff:1.1.1.1]", &dir), None);
+        assert_eq!(cfg.auth_header("[::ffff:10.0.0.1]", &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

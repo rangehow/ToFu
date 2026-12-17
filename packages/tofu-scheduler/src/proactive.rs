@@ -226,6 +226,19 @@ pub fn derive_scheduled_condition_kind(task_type: &str, condition_command: &str)
     }
 }
 
+/// `regex::RegexBuilder` documented defaults (10 MiB NFA size limit, matching
+/// `tofu-core-rs/src/engine/tools/search.rs`, and 2 MiB hybrid DFA cache).
+const REGEX_SIZE_LIMIT_BYTES: usize = 10 * (1 << 20);
+const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 2 * (1 << 20);
+
+fn compile_condition_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .multi_line(true)
+        .size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT_BYTES)
+        .build()
+}
+
 pub fn validate_condition_regex(
     condition_command: &str,
     condition_regex: &str,
@@ -236,7 +249,8 @@ pub fn validate_condition_regex(
     if condition_command.trim().is_empty() {
         return Err("condition_regex requires condition_command".to_owned());
     }
-    Regex::new(condition_regex).map_err(|exc| format!("invalid condition_regex: {exc}"))?;
+    compile_condition_regex(condition_regex)
+        .map_err(|exc| format!("invalid condition_regex: {exc}"))?;
     Ok(())
 }
 
@@ -280,7 +294,7 @@ pub fn classify_predicate_result(
                 "warning": Value::Null,
             });
         }
-        match RegexBuilder::new(regex).multi_line(true).build() {
+        match compile_condition_regex(regex) {
             Ok(compiled) => {
                 let matched = compiled.is_match(&stdout_capped);
                 return json!({
@@ -1303,6 +1317,18 @@ mod tests {
         let bad_rx = validate_condition_regex("echo ok", "[bad").unwrap_err();
         assert!(bad_rx.starts_with("invalid condition_regex: "));
         assert_eq!(validate_condition_regex("echo ok", "^ok$"), Ok(()));
+        let oversized_rx = validate_condition_regex("echo ok", r"\p{L}{1000}").unwrap_err();
+        assert!(
+            oversized_rx.starts_with("invalid condition_regex: "),
+            "{oversized_rx}"
+        );
+        let oversized_eval =
+            classify_predicate_result("ok", "", Some(0), "", false, false, r"\p{L}{1000}");
+        assert_eq!(oversized_eval["errored"], true);
+        assert!(oversized_eval["warning"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid_regex:"));
 
         // Exit code contract without regex: 0 -> true, 1 -> false, other -> ambiguous.
         let ok0 = classify_predicate_result("ready\n", "", Some(0), "", false, false, "");

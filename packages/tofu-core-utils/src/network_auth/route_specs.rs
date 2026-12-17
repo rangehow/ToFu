@@ -424,11 +424,13 @@ fn normalize_host(host: &str) -> String {
 fn is_local(host: &str) -> bool {
     host == "localhost"
         || host == "0.0.0.0"
-        || match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_link_local(),
-            Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unicast_link_local(),
-            Err(_) => false,
-        }
+        || host.parse::<IpAddr>().is_ok_and(|ip| {
+            tofu_contracts::net::is_loopback_or_mapped(ip)
+                || match ip {
+                    IpAddr::V4(v4) => v4.is_link_local(),
+                    IpAddr::V6(v6) => v6.is_unicast_link_local(),
+                }
+        })
 }
 
 fn matches_no_proxy(host: &str, port: Option<u16>, rules: &str) -> bool {
@@ -482,5 +484,43 @@ fn matches_network(host: &str, network: &str, prefix: &str) -> bool {
                 || (u128::from(ip) >> (128 - prefix)) == (u128::from(network) >> (128 - prefix))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_local_and_resolve_proxy_handle_ipv4_mapped_loopback() {
+        for local in [
+            "localhost",
+            "0.0.0.0",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "169.254.1.1",
+            "fe80::1",
+        ] {
+            assert!(is_local(local), "expected local: {local}");
+        }
+        for remote in ["::ffff:1.1.1.1", "::ffff:10.0.0.1", "::127.0.0.1"] {
+            assert!(!is_local(remote), "expected non-local: {remote}");
+        }
+
+        let env = ProxyEnvironment {
+            http: Some("http://127.0.0.1:7890".to_owned()),
+            ..ProxyEnvironment::default()
+        };
+        assert_eq!(
+            env.resolve_proxy(&Url::parse("http://[::ffff:127.0.0.1]:8080/health").unwrap())
+                .unwrap(),
+            None
+        );
+        assert!(env
+            .resolve_proxy(&Url::parse("http://[::ffff:1.1.1.1]:8080/health").unwrap())
+            .unwrap()
+            .is_some());
     }
 }

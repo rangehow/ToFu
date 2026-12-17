@@ -31,10 +31,11 @@ and grow as they visit nodes. This avoids capacity overflow for large limits.
 The cached BM25 table rejects counts beyond its 32-bit document indices
 and grows from actual rows, so corrupt counts cannot size its allocation.
 
-Uncached filtered exact search scores vectors during the scan and reads
-document IDs and metadata after the visitor releases its transaction.
-This costs distance arithmetic for rejected vectors, but keeps vector bytes
-borrowed and reports distance errors only for matching documents.
+Uncached filtered exact search joins two ordered scans by internal ID within
+the same scope. It scores borrowed `vvec` rows and packs matching `vdoc` IDs
+into one buffer, replacing a point lookup per vector. Missing mappings return
+a codec error. Metadata filters run after both scans release the transaction,
+and only accepted vectors surface distance errors.
 
 For each scope and COW root, cached hybrid search shares one document table
 for filters, timestamps and hit metadata. Vector-only queries skip BM25

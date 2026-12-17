@@ -11,6 +11,17 @@ use super::index::VectorIndex;
 use super::quantization::{decode_neighbors_into, decode_stored_vector, QueryVector, StoredVector};
 use super::schema::{DistanceMetric, KeyScratch, VectorHit, HNSW_EF_SEARCH, HNSW_M, HNSW_M_MAX0};
 
+fn decode_doc_id(internal_id: u64, bytes: &[u8]) -> Result<&str, IndexError> {
+    std::str::from_utf8(bytes)
+        .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc for id {internal_id}: {e}")))
+}
+
+fn missing_doc_id(internal_id: u64) -> IndexError {
+    IndexError::Codec(format!(
+        "missing vdoc entry for internal vector id {internal_id}"
+    ))
+}
+
 /// One uncached search on one KV snapshot. Upper layers can compare the same
 /// neighbor repeatedly. At layer zero each score is consumed once, so this
 /// map also serves as the beam's visited set.
@@ -224,19 +235,43 @@ impl VectorIndex {
             Ok(())
         })?;
 
+        if distances.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Both prefixes sort by big-endian internal ID. Match the exact key so
+        // orphan rows cannot shift IDs, and a missing key stops the matched prefix.
+        // Pack IDs together until the scan releases the transaction for predicates.
+        let mut doc_bytes = Vec::new();
+        let mut doc_ends = Vec::with_capacity(distances.len());
+        kv.scan_prefix_each(&self.vdoc_prefix(), &mut |key, val| {
+            if let Some(&(id, _)) = distances.get(doc_ends.len()) {
+                if key == scratch.vdoc_key(id) {
+                    doc_bytes.extend_from_slice(val);
+                    doc_ends.push(doc_bytes.len());
+                }
+            }
+            Ok(())
+        })?;
+
+        // Preserve per-vector validation order, including errors from the predicate.
         let mut scored = Vec::new();
+        let mut start = 0;
+        let mut ends = doc_ends.into_iter();
         for (internal_id, distance) in distances {
-            let doc_id = self.get_doc_id_scratch(kv, scratch, internal_id)?;
-            if predicate(&doc_id)? {
+            let end = ends.next().ok_or_else(|| missing_doc_id(internal_id))?;
+            let doc_id = decode_doc_id(internal_id, &doc_bytes[start..end])?;
+            start = end;
+            if predicate(doc_id)? {
                 scored.push((distance?, doc_id));
             }
         }
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
         scored.truncate(limit);
 
         Ok(scored
             .into_iter()
-            .map(|(internal_dist, doc_id)| to_vector_hit(doc_id, metric, internal_dist))
+            .map(|(internal_dist, doc_id)| to_vector_hit(doc_id.to_owned(), metric, internal_dist))
             .collect())
     }
 
@@ -708,17 +743,10 @@ impl VectorIndex {
     ) -> Result<String, IndexError> {
         let mut out = None;
         kv.get_with(scratch.vdoc_key(internal_id), &mut |bytes| {
-            let s = std::str::from_utf8(bytes).map_err(|e| {
-                IndexError::Codec(format!("non-UTF8 vdoc for id {internal_id}: {e}"))
-            })?;
-            out = Some(s.to_owned());
+            out = Some(decode_doc_id(internal_id, bytes)?.to_owned());
             Ok(())
         })?;
-        out.ok_or_else(|| {
-            IndexError::Codec(format!(
-                "missing vdoc entry for internal vector id {internal_id}"
-            ))
-        })
+        out.ok_or_else(|| missing_doc_id(internal_id))
     }
 
     #[cfg(test)]

@@ -557,6 +557,48 @@ fn prepare_rust_execution_plan(
     }))
 }
 
+/// Check the shape of an existing authority without opening or recovering it.
+fn checked_tofudb_authority(data_root: &Path) -> Result<PathBuf, String> {
+    let authority = data_root.join("tofudb-authority");
+    match std::fs::symlink_metadata(&authority) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "native storage authority must be a directory: {}",
+                authority.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "native storage authority is missing: {}; initialize it with `tofu-db init --data-dir <path>`",
+                authority.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect native storage authority {}: {error}",
+                authority.display()
+            ));
+        }
+    }
+    let control = authority.join("CONTROL");
+    match std::fs::metadata(&control) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => Ok(authority),
+        Ok(_) => Err(format!(
+            "native storage CONTROL must be a nonempty regular file: {}",
+            control.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "native storage CONTROL file is missing: {}",
+            control.display()
+        )),
+        Err(error) => Err(format!(
+            "cannot inspect native storage CONTROL {}: {error}",
+            control.display()
+        )),
+    }
+}
+
 /// Prepare the selected authority. The manager owns the private connection
 /// document, lifecycle control pipe and process supervision.
 fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option<Value>, String> {
@@ -594,13 +636,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
             "configurationSha256": configuration_sha256(environment),
         })));
     }
-    let data_directory = data_root.join("tofudb-authority");
-    if !data_directory.is_dir() {
-        return Err(format!(
-            "native storage authority is missing: {}; initialize it with `tofu-db init --data-dir <path>`",
-            data_directory.display()
-        ));
-    }
+    let data_directory = checked_tofudb_authority(&data_root)?;
     let projection = data_root.join("projections/tofudb-search");
     let backup = data_root.join("backups");
     std::fs::create_dir_all(&projection)
@@ -2617,21 +2653,39 @@ impl ResidentService {
         }
     }
 
+    fn manages_storage_authority(&self, environment: &Env) -> bool {
+        crate::resource_policy::configured_storage_connection(environment).is_none()
+            && (self
+                .project
+                .join("contracts/native_storage_connection_v2.json")
+                .is_file()
+                || crate::ownership::is_valid_project_root(&self.project))
+    }
+
+    /// The manager supplies the pinned backend and data root from launch admission.
+    pub(crate) fn check_cold_storage_authority(
+        &self,
+        environment: &Env,
+        data_root: &Path,
+    ) -> Result<(), String> {
+        if self.manages_storage_authority(environment)
+            && environment
+                .get("TOFU_PERSONAL_STORAGE_BACKEND")
+                .is_some_and(|backend| backend == "tofudb")
+        {
+            checked_tofudb_authority(data_root)?;
+        }
+        Ok(())
+    }
+
     /// Prepare this host's plan; `None` when another owner keeps the resource.
     pub fn prepare(&self, environment: &Env) -> Result<Option<Value>, String> {
-        let storage_root_supported = self
-            .project
-            .join("contracts/native_storage_connection_v2.json")
-            .is_file()
-            || crate::ownership::is_valid_project_root(&self.project);
-        if self.kind == Kind::Storage
-            && (crate::resource_policy::configured_storage_connection(environment).is_some()
-                || !storage_root_supported)
-        {
-            return Ok(None);
-        }
         if self.kind == Kind::Storage {
-            return prepare_rust_storage_plan(&self.project, environment);
+            return if self.manages_storage_authority(environment) {
+                prepare_rust_storage_plan(&self.project, environment)
+            } else {
+                Ok(None)
+            };
         }
         let execution_env = self.process_environment(environment);
         let binary =
@@ -3127,7 +3181,9 @@ mod tests {
     fn storage_plan_targets_the_managed_engine_and_private_paths() {
         let root = temp_dir("storage-plan");
         let project = root.join("project");
-        std::fs::create_dir_all(project.join("data/tofudb-authority")).unwrap();
+        let authority = project.join("data/tofudb-authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("CONTROL"), "fixture control").unwrap();
         let engine = project.join("target/release/tofu-db");
         write_executable(&engine, "#!/bin/sh\nexit 0\n");
 
@@ -3277,7 +3333,9 @@ fi
     #[test]
     fn storage_launch_uses_the_probed_bytes_after_cargo_replaces_the_engine() {
         let project = temp_dir("storage-replaced");
-        std::fs::create_dir_all(project.join("data/tofudb-authority")).unwrap();
+        let authority = project.join("data/tofudb-authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("CONTROL"), "fixture control").unwrap();
         let engine = project.join("target/release/tofu-db");
         write_executable(
             &engine,

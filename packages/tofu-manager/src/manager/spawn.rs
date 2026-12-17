@@ -156,6 +156,8 @@ impl LifecycleManager {
                         &format!("external storage connection {}: {error}", path.display()),
                     );
                 }
+            } else if let Err(error) = self.storage.check_cold_storage_authority(&env, &data_dir) {
+                return self.refuse_recovery_storage_selection(s, source, &error);
             }
         }
         // Automatic recovery and prepared replacements can also reach spawn
@@ -605,6 +607,57 @@ mod tests {
             assert!(result.str_of("message").contains(expected), "{result:?}");
             assert_eq!(fx.mgr.state_snapshot(), before);
         }
+    }
+
+    #[test]
+    fn cold_start_checks_the_selected_tofudb_control_before_runtime_preparation() {
+        let fx = ScratchManager::new("cold-local-authority");
+        let selected = fx.dir.join("selected/data");
+        let authority = selected.join("tofudb-authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::create_dir_all(fx.dir.join("contracts")).unwrap();
+        std::fs::write(
+            fx.dir.join("contracts/native_storage_connection_v2.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(fx.dir.join(".env"), format!(
+            "TOFU_DATA_LAYOUT=intree\nTOFU_PERSONAL_STORAGE_BACKEND=tofudb\nTOFU_SERVER_BINARY={}\n",
+            fx.dir.join("missing-server").display(),
+        )).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let forwarded = json!({"TOFU_DATA_DIR": selected, "PORT": port});
+
+        let control = authority.join("CONTROL");
+        for (contents, expected) in [
+            (None, "CONTROL file is missing"),
+            (Some(""), "CONTROL must be a nonempty regular file"),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&control, contents).unwrap();
+            }
+            let result = fx.mgr.start(None, Some(&forwarded), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            assert!(result
+                .str_of("message")
+                .contains(control.to_string_lossy().as_ref()));
+            let state = fx.mgr.state_snapshot();
+            assert_eq!(state["observed"], "conflict");
+            assert_eq!(state["consecutiveFailures"], 0);
+            assert!(state.obj_of("worker").is_empty());
+            assert!(!selected.join("projections").exists());
+        }
+
+        // Admission only checks the file shape. The engine owns its durable contents.
+        std::fs::write(control, "opaque control bytes").unwrap();
+        let result = fx.mgr.start(None, Some(&forwarded), "manual-start", true);
+        assert!(
+            result.str_of("message").contains("missing-server"),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1237,8 +1290,9 @@ mod tests {
     #[test]
     fn spawn_retains_prepared_retry_inputs_for_external_tofudb_when_lease_held() {
         let fx = ScratchManager::new("external-lease-defer");
-        std::fs::create_dir_all(fx.dir.join("data/tofudb-authority"))
-            .expect("create authority dir");
+        let authority = fx.dir.join("data/tofudb-authority");
+        std::fs::create_dir_all(&authority).expect("create authority dir");
+        std::fs::write(authority.join("CONTROL"), "fixture control").unwrap();
         std::fs::create_dir_all(fx.dir.join("contracts")).expect("create contracts dir");
         std::fs::write(
             fx.dir.join("contracts/native_storage_connection_v2.json"),

@@ -11,14 +11,14 @@
 //!   answered with `{"reply": <id>, "result": ...}` or `{"reply": <id>, "error": ...}`
 //! - EOF on stdin disconnects every server cleanly and exits `tofu-mcp-host`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -29,7 +29,8 @@ use crate::engine::ports::{
 };
 use crate::engine::types::{EffectClass, MessageImage, ToolCall, ToolRun};
 
-use super::command::scrubbed_child_environment;
+use super::command::{scrubbed_child_environment, COMMAND_POLL_MS, REAP_GRACE_MS};
+use super::command_background::{wait_child_for_reap_grace, JoinableTask};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpCallError {
@@ -56,10 +57,72 @@ impl std::error::Error for McpCallError {}
 
 type PendingSlot = Arc<(Mutex<Option<Result<Value, McpCallError>>>, Condvar)>;
 
+#[derive(Default)]
+struct CancelQueue {
+    pending: VecDeque<Value>,
+    closed: bool,
+}
+
+type SharedCancelQueue = Arc<(Mutex<CancelQueue>, Condvar)>;
+
+fn new_cancel_queue() -> SharedCancelQueue {
+    Arc::new((Mutex::new(CancelQueue::default()), Condvar::new()))
+}
+
+fn enqueue_cancel_message(queue: &SharedCancelQueue, msg: Value) {
+    let (lock, cv) = &**queue;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.closed {
+        guard.pending.push_back(msg);
+        cv.notify_one();
+    }
+}
+
+fn close_cancel_queue(queue: &SharedCancelQueue) {
+    let (lock, cv) = &**queue;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.closed = true;
+    guard.pending.clear();
+    cv.notify_all();
+}
+
+fn spawn_cancel_writer<W: Write + Send + 'static>(
+    stdin: Arc<Mutex<Option<W>>>,
+    queue: SharedCancelQueue,
+    closed: Arc<AtomicBool>,
+) -> JoinableTask<()> {
+    JoinableTask::spawn(move || {
+        let (lock, cv) = &*queue;
+        loop {
+            let msg = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending.is_empty() && !guard.closed {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if guard.closed {
+                    return;
+                }
+                guard.pending.pop_front()
+            };
+            let Some(msg) = msg else {
+                continue;
+            };
+            if closed.load(Ordering::SeqCst) {
+                return;
+            }
+            if write_json_line_to(&stdin, &msg).is_err() {
+                return;
+            }
+        }
+    })
+}
+
 struct LiveProcess {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
+    reader: Mutex<Option<JoinableTask<()>>>,
+    cancel_queue: SharedCancelQueue,
+    cancel_writer: Mutex<Option<JoinableTask<()>>>,
     pending: Arc<Mutex<HashMap<u64, PendingSlot>>>,
     closed: Arc<AtomicBool>,
 }
@@ -571,7 +634,7 @@ impl McpHostClient {
         let reader_notifications = Arc::clone(&self.notification_listener);
         let default_owner = self.native_network.as_ref().map(|launch| launch.owner);
 
-        let reader = thread::spawn(move || {
+        let reader = JoinableTask::spawn(move || {
             let mut lines = BufReader::new(stdout).lines();
             while let Some(Ok(line)) = lines.next() {
                 if line.trim().is_empty() {
@@ -687,10 +750,18 @@ impl McpHostClient {
             }
         });
 
+        let cancel_queue = new_cancel_queue();
+        let cancel_writer = spawn_cancel_writer(
+            Arc::clone(&stdin),
+            Arc::clone(&cancel_queue),
+            Arc::clone(&closed),
+        );
         let proc = Arc::new(LiveProcess {
             stdin,
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader)),
+            cancel_queue,
+            cancel_writer: Mutex::new(Some(cancel_writer)),
             pending,
             closed,
         });
@@ -1035,24 +1106,34 @@ impl McpHostClient {
         }
 
         let _cancel_guard = cancel.map(|token| {
-            let cancel_stdin = Arc::clone(&proc.stdin);
+            let cancel_queue = Arc::clone(&proc.cancel_queue);
+            let cancel_closed = Arc::clone(&proc.closed);
             let cancel_waiter = Arc::clone(&waiter);
             let cancel_id = self.next_id.fetch_add(1, Ordering::Relaxed);
             token.on_cancel(move || {
-                let msg = json!({
-                    "id": cancel_id,
-                    "method": "cancel",
-                    "params": {"id": id.to_string()},
-                });
-                let _ = write_json_line(&cancel_stdin, &msg);
+                // Wake the caller first and dispatch the cancel line via the
+                // dedicated writer queue so `on_cancel` never acquires
+                // `proc.stdin` or blocks on a full pipe.
                 let (lock, cv) = &*cancel_waiter;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
+                let woke = if guard.is_none() {
                     *guard = Some(Err(McpCallError::new(
                         "cancelled",
                         "MCP tool call cancelled",
                     )));
                     cv.notify_all();
+                    true
+                } else {
+                    false
+                };
+                drop(guard);
+                if woke && !cancel_closed.load(Ordering::SeqCst) {
+                    let msg = json!({
+                        "id": cancel_id,
+                        "method": "cancel",
+                        "params": {"id": id.to_string()},
+                    });
+                    enqueue_cancel_message(&cancel_queue, msg);
                 }
             })
         });
@@ -1080,9 +1161,17 @@ impl McpHostClient {
                 guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         }
-        guard
+        let result = guard
             .take()
-            .unwrap_or_else(|| Err(McpCallError::new("error", "empty MCP response")))
+            .unwrap_or_else(|| Err(McpCallError::new("error", "empty MCP response")));
+        drop(guard);
+        if matches!(&result, Err(err) if err.kind == "cancelled") {
+            proc.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+        result
     }
 
     /// Invoke an MCP tool via `tofu_mcp::host`'s `call_tool` method.
@@ -1451,11 +1540,66 @@ impl McpHostClient {
         let Some(proc) = slot.take() else {
             return;
         };
+        drop(slot);
         proc.closed.store(true, Ordering::SeqCst);
+        close_cancel_queue(&proc.cancel_queue);
+        let grace = Duration::from_millis(REAP_GRACE_MS);
+        let poll = Duration::from_millis(COMMAND_POLL_MS);
+        let stdin_deadline = Instant::now() + grace;
         // Drop stdin -> EOF signals tofu-mcp-host to disconnect and exit cleanly.
-        proc.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Avoid hanging forever if a writer is blocked on a full stdin pipe.
+        let stdin_closed = loop {
+            match proc.stdin.try_lock() {
+                Ok(mut guard) => {
+                    guard.take();
+                    break true;
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    poisoned.into_inner().take();
+                    break true;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = stdin_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        eprintln!(
+                            "tofu-core-rs mcp: stdin mutex remained busy for {}ms during close; killing host child",
+                            grace.as_millis()
+                        );
+                        break false;
+                    }
+                    thread::sleep(remaining.min(poll));
+                }
+            }
+        };
+        if !stdin_closed {
+            if let Some(mut child) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = child.kill();
+                let _ = wait_child_for_reap_grace(&mut child, "mcp_close");
+            }
+            let join_deadline = Instant::now() + grace;
+            if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = reader.join_until(join_deadline, "mcp_close", "reader");
+            }
+            if let Some(writer) = proc
+                .cancel_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = writer.join_until(join_deadline, "mcp_close", "cancel_writer");
+            }
+            return;
+        }
         if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = reader.join();
+        }
+        if let Some(writer) = proc
+            .cancel_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = writer.join_until(Instant::now() + grace, "mcp_close", "cancel_writer");
         }
         let child = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = child {
@@ -1673,6 +1817,10 @@ fn handle_host_notification(
 }
 
 fn write_json_line(stdin: &Mutex<Option<ChildStdin>>, value: &Value) -> std::io::Result<()> {
+    write_json_line_to(stdin, value)
+}
+
+fn write_json_line_to<W: Write>(stdin: &Mutex<Option<W>>, value: &Value) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(value)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     bytes.push(b'\n');
@@ -3030,5 +3178,278 @@ done
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_cancel_does_not_block_when_stdin_mutex_is_held() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let stdin = child.stdin.take().expect("stdin");
+        let _stdout = child.stdout.take().expect("stdout");
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel_queue = new_cancel_queue();
+        let cancel_writer = spawn_cancel_writer(
+            Arc::clone(&stdin),
+            Arc::clone(&cancel_queue),
+            Arc::clone(&closed),
+        );
+        let proc = Arc::new(LiveProcess {
+            stdin,
+            child: Mutex::new(Some(child)),
+            reader: Mutex::new(None),
+            cancel_queue,
+            cancel_writer: Mutex::new(Some(cancel_writer)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed,
+        });
+        let client = Arc::new(McpHostClient::new(PathBuf::from("/nonexistent-mcp-host")));
+        let cancel = CancelToken::new();
+        let cancel_req = cancel.clone();
+        let client_req = Arc::clone(&client);
+        let proc_req = Arc::clone(&proc);
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let req_thread = thread::spawn(move || {
+            let res = client_req.request_on_process(
+                &proc_req,
+                "call_tool",
+                json!({"name": "slow"}),
+                Some(&cancel_req),
+                None,
+            );
+            let _ = req_tx.send(res);
+        });
+        let start = Instant::now();
+        while proc
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Let `request_on_process` finish writing the initial line and register `on_cancel`.
+        thread::sleep(Duration::from_millis(30));
+
+        // Hold `proc.stdin` as if another thread were blocked in `write_all` on a full pipe.
+        let stdin_guard = proc.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let cancel_caller = cancel.clone();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let cancel_thread = thread::spawn(move || {
+            let accepted = cancel_caller.cancel("user_stop");
+            let _ = cancel_tx.send(accepted);
+        });
+        let cancel_res = cancel_rx.recv_timeout(Duration::from_millis(400));
+        let req_res = if cancel_res.is_ok() {
+            req_rx.recv_timeout(Duration::from_millis(400)).ok()
+        } else {
+            None
+        };
+        drop(stdin_guard);
+        proc.closed.store(true, Ordering::SeqCst);
+        close_cancel_queue(&proc.cancel_queue);
+        proc.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(writer) = proc
+            .cancel_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = writer.join_until(Instant::now() + Duration::from_secs(1), "test", "writer");
+        }
+        if let Some(mut c) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = cancel_thread.join();
+        let _ = req_thread.join();
+        assert_eq!(
+            cancel_res.ok(),
+            Some(true),
+            "CancelToken::cancel blocked while MCP host stdin mutex was held"
+        );
+        let err = req_res
+            .expect("request_on_process did not unblock while stdin mutex was held")
+            .expect_err("expected cancelled error");
+        assert_eq!(err.kind, "cancelled");
+        assert!(
+            proc.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "cancelled request id must be removed from pending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_cancel_does_not_block_on_full_pipe_and_delivers_when_writable() {
+        use std::os::unix::net::UnixStream;
+
+        // 1. Genuinely full blocking socketpair: enqueue must return immediately without blocking.
+        let (mut writer_end, reader_end) = UnixStream::pair().expect("socketpair");
+        writer_end.set_nonblocking(true).expect("nonblocking");
+        let chunk = [b'x'; 8192];
+        loop {
+            match writer_end.write(&chunk) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected fill error: {err}"),
+            }
+        }
+        writer_end.set_nonblocking(false).expect("blocking");
+        let full_stdin = Arc::new(Mutex::new(Some(writer_end)));
+        let closed = Arc::new(AtomicBool::new(false));
+        let queue = new_cancel_queue();
+        let writer_task = spawn_cancel_writer(
+            Arc::clone(&full_stdin),
+            Arc::clone(&queue),
+            Arc::clone(&closed),
+        );
+        let start = Instant::now();
+        enqueue_cancel_message(
+            &queue,
+            json!({"id": 2, "method": "cancel", "params": {"id": "1"}}),
+        );
+        enqueue_cancel_message(
+            &queue,
+            json!({"id": 3, "method": "cancel", "params": {"id": "2"}}),
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "enqueue_cancel_message blocked on full pipe: {:?}",
+            start.elapsed()
+        );
+        closed.store(true, Ordering::SeqCst);
+        close_cancel_queue(&queue);
+        drop(reader_end);
+        let _ = writer_task.join_until(Instant::now() + Duration::from_secs(1), "test", "writer");
+
+        // 2. Writable host stdin: exact cancel JSON line is delivered promptly.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let child_stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let child_stdout = child.stdout.take().expect("stdout");
+        let closed2 = Arc::new(AtomicBool::new(false));
+        let queue2 = new_cancel_queue();
+        let writer_task2 = spawn_cancel_writer(
+            Arc::clone(&child_stdin),
+            Arc::clone(&queue2),
+            Arc::clone(&closed2),
+        );
+        let proc2 = Arc::new(LiveProcess {
+            stdin: child_stdin,
+            child: Mutex::new(Some(child)),
+            reader: Mutex::new(None),
+            cancel_queue: Arc::clone(&queue2),
+            cancel_writer: Mutex::new(Some(writer_task2)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::clone(&closed2),
+        });
+        let client = Arc::new(McpHostClient::new(PathBuf::from("/nonexistent-mcp-host")));
+        let cancel = CancelToken::new();
+        let cancel_req = cancel.clone();
+        let client_req = Arc::clone(&client);
+        let proc_req = Arc::clone(&proc2);
+        let req_thread = thread::spawn(move || {
+            client_req.request_on_process(
+                &proc_req,
+                "call_tool",
+                json!({}),
+                Some(&cancel_req),
+                None,
+            )
+        });
+        let mut out_reader = BufReader::new(child_stdout);
+        let mut first_line = String::new();
+        out_reader.read_line(&mut first_line).expect("read req");
+        let req_json: Value = serde_json::from_str(&first_line).expect("parse req");
+        let req_id = req_json["id"].as_u64().expect("req id");
+        thread::sleep(Duration::from_millis(20));
+        cancel.cancel("user_stop");
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        let line_reader = thread::spawn(move || {
+            let mut cancel_line = String::new();
+            let res = out_reader.read_line(&mut cancel_line).map(|_| cancel_line);
+            let _ = line_tx.send(res);
+        });
+        let cancel_line = line_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel line not delivered promptly")
+            .expect("read cancel line");
+        let cancel_json: Value = serde_json::from_str(&cancel_line).expect("parse cancel");
+        assert_eq!(cancel_json["method"], "cancel");
+        assert_eq!(cancel_json["params"]["id"], req_id.to_string());
+        let _ = req_thread.join();
+        closed2.store(true, Ordering::SeqCst);
+        close_cancel_queue(&queue2);
+        proc2.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = line_reader.join();
+        if let Some(mut c) = proc2.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(w) = proc2
+            .cancel_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = w.join_until(Instant::now() + Duration::from_secs(1), "test", "writer2");
+        };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_does_not_hang_when_stdin_mutex_is_held() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let queue = new_cancel_queue();
+        let writer =
+            spawn_cancel_writer(Arc::clone(&stdin), Arc::clone(&queue), Arc::clone(&closed));
+        let proc = Arc::new(LiveProcess {
+            stdin: Arc::clone(&stdin),
+            child: Mutex::new(Some(child)),
+            reader: Mutex::new(None),
+            cancel_queue: queue,
+            cancel_writer: Mutex::new(Some(writer)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed,
+        });
+        let client = Arc::new(McpHostClient::new(PathBuf::from("/nonexistent-mcp-host")));
+        *client.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc);
+        let held = stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let client_close = Arc::clone(&client);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = thread::spawn(move || {
+            client_close.close();
+            let _ = tx.send(());
+        });
+        let closed_ok = rx.recv_timeout(Duration::from_millis(1200));
+        drop(held);
+        let _ = t.join();
+        assert!(
+            closed_ok.is_ok(),
+            "McpHostClient::close hung while stdin mutex was held"
+        );
     }
 }

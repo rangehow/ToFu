@@ -215,13 +215,15 @@ pub(crate) fn parse_zip_directory(
     }
     if total_entries == 0xFFFF || directory_bytes == 0xFFFF_FFFF || directory_offset == 0xFFFF_FFFF
     {
-        return Err("Zip64 skill archives are not supported".to_owned());
+        return Err("Zip64 archives are not supported".to_owned());
     }
     if usize::from(total_entries) > max_entries {
         return Err(format!("Archive exceeds {max_entries} directory entries"));
     }
-    if (directory_bytes as usize) > max_cd_bytes {
-        return Err("Archive central directory exceeds 16 MiB".to_owned());
+    if u64::from(directory_bytes) > u64::try_from(max_cd_bytes).unwrap_or(u64::MAX) {
+        return Err(format!(
+            "Archive central directory exceeds {max_cd_bytes} bytes"
+        ));
     }
     let cd_start = directory_offset as usize;
     let cd_end = cd_start
@@ -324,4 +326,31 @@ pub(crate) fn extract_zip_entry(
         return Err("Invalid zip archive: CRC-32 mismatch".to_owned());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_eocd(total_entries: u16, cd_bytes: u32, cd_offset: u32) -> [u8; 22] {
+        let mut eocd = [0u8; 22];
+        eocd[..4].copy_from_slice(b"PK\x05\x06");
+        eocd[8..10].copy_from_slice(&total_entries.to_le_bytes());
+        eocd[10..12].copy_from_slice(&total_entries.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_bytes.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        eocd
+    }
+
+    #[test]
+    fn parse_zip_directory_reports_dynamic_cd_limit_and_generic_zip64_error() {
+        let zip64 = minimal_eocd(0xFFFF, 0, 0);
+        let err = parse_zip_directory(&zip64, 16, 1024).unwrap_err();
+        assert_eq!(err, "Zip64 archives are not supported");
+
+        let large_cd = minimal_eocd(1, 512, 0);
+        let err = parse_zip_directory(&large_cd, 16, 128).unwrap_err();
+        assert!(err.contains("128"), "unexpected error: {err}");
+        assert!(!err.contains("16 MiB"), "hardcoded limit leaked: {err}");
+    }
 }

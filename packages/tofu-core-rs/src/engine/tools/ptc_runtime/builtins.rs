@@ -4,7 +4,11 @@ use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Timelike, Utc};
 use indexmap::IndexSet;
 use std::{cell::RefCell, rc::Rc};
 
-pub(super) fn construct(kind: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
+pub(super) fn construct(
+    kind: &str,
+    args: Vec<JsValue>,
+    tick: &mut dyn FnMut() -> EvalResult<()>,
+) -> EvalResult<JsValue> {
     match kind {
         "Date" => {
             let date = match args.as_slice() {
@@ -27,21 +31,33 @@ pub(super) fn construct(kind: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
             Ok(JsValue::Date(Rc::new(std::cell::Cell::new(date))))
         }
         "Set" => {
-            let values = match args.into_iter().next() {
-                None | Some(JsValue::Null | JsValue::Undefined) => Vec::new(),
-                Some(JsValue::Array(items)) => items,
-                Some(JsValue::Set(set)) => set.values(),
-                Some(JsValue::String(s)) => s.chars().map(|c| JsValue::String(c.into())).collect(),
+            let mut items = IndexSet::new();
+            match args.into_iter().next() {
+                None | Some(JsValue::Null | JsValue::Undefined) => {}
+                Some(JsValue::Array(values)) => {
+                    for value in values {
+                        tick()?;
+                        items.insert(Key::from_js(value)?);
+                    }
+                }
+                Some(JsValue::Set(set)) => {
+                    for key in set.0.borrow().iter() {
+                        tick()?;
+                        items.insert(key.clone());
+                    }
+                }
+                Some(JsValue::String(s)) => {
+                    for ch in s.chars() {
+                        tick()?;
+                        items.insert(Key::String(ch.into()));
+                    }
+                }
                 _ => {
                     return Err(EvalSignal::Fatal(
                         "Set requires an iterable of scalar keys".into(),
                     ))
                 }
-            };
-            let items = values
-                .into_iter()
-                .map(Key::from_js)
-                .collect::<EvalResult<_>>()?;
+            }
             Ok(JsValue::Set(JsSet(Rc::new(RefCell::new(items)))))
         }
         _ => unreachable!(),
@@ -231,6 +247,49 @@ impl JsSet {
 
     pub(super) fn values(&self) -> Vec<JsValue> {
         self.0.borrow().iter().map(Key::to_js).collect()
+    }
+
+    pub(super) fn for_each_value(
+        &self,
+        mut f: impl FnMut(JsValue) -> EvalResult<()>,
+    ) -> EvalResult<()> {
+        for key in self.0.borrow().iter() {
+            f(key.to_js())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn accumulate_bytes(&self, limit: usize, total: &mut usize) -> bool {
+        if *total > limit {
+            return false;
+        }
+        let guard = self.0.borrow();
+        let key_size = std::mem::size_of::<Key>();
+        if guard
+            .len()
+            .checked_mul(key_size)
+            .is_none_or(|n| n > limit - *total)
+        {
+            return false;
+        }
+        for key in guard.iter() {
+            let Some(next) = total.checked_add(key_size) else {
+                return false;
+            };
+            let next = if let Key::String(s) = key {
+                let Some(with_str) = next.checked_add(s.len()) else {
+                    return false;
+                };
+                with_str
+            } else {
+                next
+            };
+            if next > limit {
+                return false;
+            }
+            *total = next;
+        }
+        true
     }
 
     pub(super) fn method(self, method: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {

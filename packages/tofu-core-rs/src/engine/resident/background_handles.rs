@@ -1,5 +1,6 @@
 //! Background command process tracking, handoff stop signals, and recovery observations.
 
+use super::super::tools::command_background::JoinableTask;
 use super::*;
 
 /// Handoff callback invoked by `command_control_v1` `background` RPC.
@@ -162,6 +163,64 @@ fn child_exited_unreaped(pid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn finish_handoff_waiter_bounded(
+    group: libc::pid_t,
+    state: &Arc<(Mutex<HandoffStopState>, Condvar)>,
+    mut guard: std::sync::MutexGuard<'_, HandoffStopState>,
+    waiter: JoinHandle<()>,
+    reap_grace: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    let (_, cv) = &**state;
+    let deadline = Instant::now() + reap_grace;
+    while guard.child_exited.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(guard);
+            eprintln!(
+                "tofu-core-rs background_handles: child pgid={group} did not exit within {}ms after kill; detaching waiter",
+                reap_grace.as_millis()
+            );
+            drop(waiter);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "child pgid={group} did not exit within {}ms after kill",
+                    reap_grace.as_millis()
+                ),
+            ));
+        }
+        let (next, _) = cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    let res = guard
+        .child_exited
+        .take()
+        .unwrap_or_else(|| Err(io::Error::other("missing child exit result")));
+    drop(guard);
+    let _ = waiter.join();
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn reap_child_after_kill(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+    use super::super::tools::command::REAP_GRACE_MS;
+    use super::super::tools::command_background::wait_child_for_reap_grace;
+
+    match wait_child_for_reap_grace(child, "background_handles")? {
+        Some(status) => Ok(status),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "child pid={} did not exit within {REAP_GRACE_MS}ms after SIGKILL",
+                child.id()
+            ),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn reap_after_sigterm_until(
     group: libc::pid_t,
     state: &Arc<(Mutex<HandoffStopState>, Condvar)>,
@@ -185,16 +244,13 @@ fn reap_after_sigterm_until(
         // the process group identity; SIGKILL cleans up lingering members.
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
-    while guard.child_exited.is_none() {
-        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-    }
-    let res = guard
-        .child_exited
-        .take()
-        .unwrap_or_else(|| Err(io::Error::other("missing child exit result")));
-    drop(guard);
-    let _ = waiter.join();
-    res
+    finish_handoff_waiter_bounded(
+        group,
+        state,
+        guard,
+        waiter,
+        Duration::from_millis(super::super::tools::command::REAP_GRACE_MS),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -307,7 +363,8 @@ pub(super) fn wait_for_handoff_stop(
                 // SAFETY: the same direct Child remains unreaped and reserves the
                 // process group identity, even if the leader exited on TERM.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
-                return child.wait().map(|status| (status, timed_out, !timed_out));
+                return reap_child_after_kill(&mut child)
+                    .map(|status| (status, timed_out, !timed_out));
             }
             if timed_out {
                 // Even if leader verification failed (e.g. leader already became
@@ -319,7 +376,7 @@ pub(super) fn wait_for_handoff_stop(
                     // SAFETY: the direct Child is unreaped and owns PGID `group`.
                     unsafe { libc::kill(-group, libc::SIGKILL) };
                 }
-                return child.wait().map(|status| (status, true, false));
+                return reap_child_after_kill(&mut child).map(|status| (status, true, false));
             }
             continue;
         }
@@ -385,17 +442,15 @@ pub(super) fn wait_for_handoff_stop(
                     .map(|status| (status, timed_out, !timed_out));
             }
             if timed_out {
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.child_exited.is_none() {
-                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-                let res = guard
-                    .child_exited
-                    .take()
-                    .unwrap_or_else(|| Err(io::Error::other("missing child exit result")));
-                drop(guard);
-                let _ = waiter.join();
-                return res.map(|status| (status, false, false));
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                return finish_handoff_waiter_bounded(
+                    group,
+                    &state,
+                    guard,
+                    waiter,
+                    Duration::from_millis(REAP_GRACE_MS),
+                )
+                .map(|status| (status, false, false));
             }
             continue;
         }
@@ -415,6 +470,11 @@ pub(super) fn wait_for_handoff_stop(
     }
 }
 
+pub(super) struct ReaperHandle {
+    task: JoinableTask<()>,
+    terminating: Arc<AtomicBool>,
+}
+
 /// Live backgrounded command tracked by the resident execution host.
 pub struct BackgroundCommandHandle {
     pub owner_user_id: u64,
@@ -428,7 +488,7 @@ pub struct BackgroundCommandHandle {
     pub(super) running: Arc<AtomicBool>,
     pub(super) reaped: Arc<AtomicBool>,
     pub(super) exit_code: Arc<Mutex<Option<i32>>>,
-    pub(super) reaper: Mutex<Option<JoinHandle<()>>>,
+    pub(super) reaper: Mutex<Option<ReaperHandle>>,
     #[cfg(target_os = "linux")]
     pub(super) supervisor_identity: Option<Value>,
     #[cfg(target_os = "linux")]
@@ -536,9 +596,11 @@ impl BackgroundCommandHandle {
             .unwrap_or_else(now_unix_ms);
         let running = Arc::new(AtomicBool::new(true));
         let reaped = Arc::new(AtomicBool::new(false));
+        let terminating = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
         let run_flag = Arc::clone(&running);
         let reaped_flag = Arc::clone(&reaped);
+        let terminating_flag = Arc::clone(&terminating);
         let code_slot = Arc::clone(&exit_code);
         #[cfg(target_os = "linux")]
         let supervisor_identity = completion
@@ -568,7 +630,7 @@ impl BackgroundCommandHandle {
         let notify_poll = completion
             .as_ref()
             .map(super::super::tools::command_background::Completion::poll_notifier);
-        let reaper = thread::spawn(move || {
+        let reaper = JoinableTask::spawn(move || {
             let wait = |mut child: Child| {
                 let (status, timed_out) = match completion.as_ref() {
                     Some(completion) => completion.wait_for_exit(child),
@@ -581,7 +643,7 @@ impl BackgroundCommandHandle {
                 if let Some((identity, state)) = handoff_wait {
                     let pipe_collector = if stdout_handle.is_some() || stderr_handle.is_some() {
                         let pipe_state = Arc::clone(&state);
-                        Some(thread::spawn(move || {
+                        Some(JoinableTask::spawn(move || {
                             let stdout = stdout_handle
                                 .and_then(|reader| reader.join().ok())
                                 .unwrap_or_default();
@@ -610,7 +672,7 @@ impl BackgroundCommandHandle {
                 } else {
                     let outcome = wait(child);
                     let pipe_collector = if stdout_handle.is_some() || stderr_handle.is_some() {
-                        Some(thread::spawn(move || {
+                        Some(JoinableTask::spawn(move || {
                             let stdout = stdout_handle
                                 .and_then(|reader| reader.join().ok())
                                 .unwrap_or_default();
@@ -627,19 +689,52 @@ impl BackgroundCommandHandle {
             #[cfg(not(target_os = "linux"))]
             let (status, timed_out, interrupted) = wait(child);
             drop(services);
+            let bound_pipes = timed_out
+                || interrupted
+                || status.is_none()
+                || terminating_flag.load(Ordering::SeqCst);
+            let pipe_grace = Duration::from_millis(super::super::tools::command::REAP_GRACE_MS);
             #[cfg(target_os = "linux")]
             let (stdout, stderr) = pipe_collector
-                .and_then(|collector| collector.join().ok())
+                .and_then(|collector| {
+                    if bound_pipes {
+                        collector.join_until(
+                            Instant::now() + pipe_grace,
+                            "background_handles",
+                            "pipe_collector",
+                        )
+                    } else {
+                        collector.join()
+                    }
+                })
                 .unwrap_or_default();
             #[cfg(not(target_os = "linux"))]
-            let (stdout, stderr) = (
-                stdout_handle
-                    .and_then(|reader| reader.join().ok())
-                    .unwrap_or_default(),
-                stderr_handle
-                    .and_then(|reader| reader.join().ok())
-                    .unwrap_or_default(),
-            );
+            let (stdout, stderr) = if bound_pipes {
+                let join_deadline = Instant::now() + pipe_grace;
+                (
+                    stdout_handle
+                        .and_then(|reader| {
+                            JoinableTask::spawn(move || reader.join().ok().unwrap_or_default())
+                                .join_until(join_deadline, "background_handles", "stdout")
+                        })
+                        .unwrap_or_default(),
+                    stderr_handle
+                        .and_then(|reader| {
+                            JoinableTask::spawn(move || reader.join().ok().unwrap_or_default())
+                                .join_until(join_deadline, "background_handles", "stderr")
+                        })
+                        .unwrap_or_default(),
+                )
+            } else {
+                (
+                    stdout_handle
+                        .and_then(|reader| reader.join().ok())
+                        .unwrap_or_default(),
+                    stderr_handle
+                        .and_then(|reader| reader.join().ok())
+                        .unwrap_or_default(),
+                )
+            };
             *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = match completion.as_ref() {
                 Some(completion) => completion.exit_code(status),
                 None => status.and_then(|status| status.code()),
@@ -666,7 +761,10 @@ impl BackgroundCommandHandle {
             running,
             reaped,
             exit_code,
-            reaper: Mutex::new(Some(reaper)),
+            reaper: Mutex::new(Some(ReaperHandle {
+                task: reaper,
+                terminating,
+            })),
             #[cfg(target_os = "linux")]
             supervisor_identity,
             #[cfg(target_os = "linux")]
@@ -704,10 +802,11 @@ impl BackgroundCommandHandle {
         let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        handle.terminating.store(true, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         if let Some(handoff_stop) = &self.handoff_stop {
             handoff_stop.request();
-            if handle.join().is_err() {
+            if handle.task.join().is_none() {
                 eprintln!(
                     "resident: background command {} reaper thread panicked",
                     self.command_id
@@ -723,12 +822,11 @@ impl BackgroundCommandHandle {
                 libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
             }
         }
-        if handle.join().is_err() {
-            eprintln!(
-                "resident: background command {} reaper thread panicked",
-                self.command_id
-            );
-        }
+        let join_deadline =
+            Instant::now() + Duration::from_millis(super::super::tools::command::REAP_GRACE_MS);
+        let _ = handle
+            .task
+            .join_until(join_deadline, "background_handles", "reaper");
     }
 }
 
@@ -851,5 +949,106 @@ mod tests {
             "phase-1 stop stalled: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn reap_after_sigterm_until_bounds_post_sigkill_wait() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("60").process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let group = child.id() as libc::pid_t;
+        let state = HandoffStopState::new(true);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_w = Arc::clone(&gate);
+        let waiter = thread::spawn(move || {
+            let (lock, cv) = &*gate_w;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let t = thread::spawn(move || {
+            let res = reap_after_sigterm_until(
+                group,
+                &state,
+                waiter,
+                Instant::now() + Duration::from_millis(10),
+            );
+            let _ = tx.send(res);
+        });
+        let res = rx.recv_timeout(Duration::from_millis(1000));
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            cv.notify_all();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        match res {
+            Ok(outcome) => {
+                let _ = t.join();
+                let err = outcome.expect_err("expected TimedOut when waiter never exits");
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+            Err(_) => {
+                drop(t);
+                panic!("reap_after_sigterm_until hung past SIGKILL reap grace");
+            }
+        }
+    }
+
+    #[test]
+    fn terminate_and_join_detaches_blocked_pipe_reader() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("60").process_group(0);
+        let child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_w = Arc::clone(&gate);
+        let blocked_stdout = thread::spawn(move || {
+            let (lock, cv) = &*gate_w;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            String::new()
+        });
+        let handle = BackgroundCommandHandle::spawn_tracker(
+            1,
+            "t1".into(),
+            "c1".into(),
+            "bg1".into(),
+            "sleep 60".into(),
+            pid,
+            child,
+            Some(blocked_stdout),
+            None,
+            None,
+            None,
+        );
+        let handle_w = Arc::clone(&handle);
+        let (tx, rx) = mpsc::channel();
+        let t = thread::spawn(move || {
+            handle_w.terminate_and_join();
+            let _ = tx.send(());
+        });
+        let res = rx.recv_timeout(Duration::from_millis(1200));
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            cv.notify_all();
+        }
+        match res {
+            Ok(()) => {
+                let _ = t.join();
+            }
+            Err(_) => {
+                drop(t);
+                panic!("terminate_and_join hung waiting on blocked stdout pipe reader");
+            }
+        }
     }
 }

@@ -26,17 +26,72 @@ pub(super) fn desktop_dist_dir(routes: &NativeRoutes) -> PathBuf {
     routes.data_dir().join("desktop_dist")
 }
 
+pub(super) enum DistJsonReadError {
+    NotFound,
+    Rejected,
+}
+
+/// Open a desktop distribution metadata JSON file without following symlinks,
+/// verify `fstat` reports a regular file, and read bounded by
+/// `crate::MAX_NATIVE_JSON_BODY_BYTES`.
+pub(super) fn read_bounded_dist_json(path: &Path) -> Result<Vec<u8>, DistJsonReadError> {
+    use std::io::Read;
+
+    let max_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES;
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match open(path, flags, Mode::empty()) {
+            Ok(fd) => fs::File::from(fd),
+            Err(Errno::NOENT) => return Err(DistJsonReadError::NotFound),
+            Err(_) => return Err(DistJsonReadError::Rejected),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(DistJsonReadError::Rejected),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DistJsonReadError::NotFound);
+            }
+            Err(_) => return Err(DistJsonReadError::Rejected),
+        }
+        match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DistJsonReadError::NotFound);
+            }
+            Err(_) => return Err(DistJsonReadError::Rejected),
+        }
+    };
+    let meta = file.metadata().map_err(|_| DistJsonReadError::Rejected)?;
+    if !meta.is_file() || meta.len() > limit_u64 {
+        return Err(DistJsonReadError::Rejected);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| DistJsonReadError::Rejected)?;
+    if bytes.len() > max_bytes {
+        return Err(DistJsonReadError::Rejected);
+    }
+    Ok(bytes)
+}
+
 pub(super) fn load_desktop_dist_manifest(dist_dir: &Path) -> Map<String, Value> {
     let manifest_path = dist_dir.join("manifest.json");
-    let mut manifest = match fs::read_to_string(&manifest_path) {
-        Ok(raw) => match serde_json::from_str::<Map<String, Value>>(&raw) {
+    let mut manifest = match read_bounded_dist_json(&manifest_path) {
+        Ok(raw) => match serde_json::from_slice::<Map<String, Value>>(&raw) {
             Ok(manifest) => manifest,
             Err(_) => return Map::new(),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !manifest_path.is_symlink() => {
-            Map::new()
-        }
-        Err(_) => return Map::new(),
+        Err(DistJsonReadError::NotFound) => Map::new(),
+        Err(DistJsonReadError::Rejected) => return Map::new(),
     };
     // The native builder publishes one adjacent attestation per bundle. Only
     // discover these inside the operator's distribution directory. A manifest
@@ -428,7 +483,7 @@ pub(super) fn host_reachability(host_header: &str) -> &'static str {
         return "loopback";
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        if ip.is_loopback() {
+        if tofu_contracts::net::is_loopback_or_mapped(ip) {
             return "loopback";
         }
         match ip {
@@ -780,5 +835,41 @@ mod tests {
         assert_eq!(enriched["in_process_builder"], false);
         assert_eq!(enriched["expected_format"], "zip");
         assert!(enriched.get("note").is_none());
+    }
+
+    #[test]
+    fn host_reachability_classifies_ipv4_mapped_ipv6_loopback_as_loopback() {
+        assert_eq!(host_reachability("[::ffff:127.0.0.1]"), "loopback");
+        assert_eq!(host_reachability("[::ffff:127.0.0.1]:15000"), "loopback");
+        assert_eq!(host_reachability("[::FFFF:127.0.0.2]:443"), "loopback");
+        assert_eq!(host_reachability("127.0.0.1:15000"), "loopback");
+        assert_eq!(host_reachability("[::1]:15000"), "loopback");
+        assert_eq!(host_reachability("93.184.216.34"), "public");
+    }
+
+    #[test]
+    fn load_desktop_dist_manifest_rejects_symlink_and_oversized_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("manifest.json");
+        let valid_payload = r#"{"artifacts":{"Tofu-1.0.0-linux-x86_64.tar.gz":{}}}"#;
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real-manifest.json");
+            fs::write(&target, valid_payload).unwrap();
+            std::os::unix::fs::symlink(&target, &manifest_path).unwrap();
+            assert!(load_desktop_dist_manifest(dir.path()).is_empty());
+            fs::remove_file(&manifest_path).unwrap();
+
+            // Dangling manifest symlink must stay closed and not load sidecars.
+            std::os::unix::fs::symlink(dir.path().join("missing.json"), &manifest_path).unwrap();
+            assert!(load_desktop_dist_manifest(dir.path()).is_empty());
+            fs::remove_file(&manifest_path).unwrap();
+        }
+
+        let mut oversized = " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES);
+        oversized.push_str(valid_payload);
+        fs::write(&manifest_path, oversized).unwrap();
+        assert!(load_desktop_dist_manifest(dir.path()).is_empty());
     }
 }

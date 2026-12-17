@@ -1625,23 +1625,201 @@ fn create_unique_subdir(root: &Path, stem: &str) -> Result<PathBuf, PaperExtErr>
     ))
 }
 
-fn write_archive_member(
+struct OpenedArchiveMember {
+    file: std::fs::File,
+    #[cfg(unix)]
+    parent: std::fs::File,
+    #[cfg(unix)]
+    leaf: String,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl OpenedArchiveMember {
+    fn remove(self) {
+        drop(self.file);
+        #[cfg(unix)]
+        {
+            let _ = rustix::fs::unlinkat(
+                &self.parent,
+                self.leaf.as_str(),
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_archive_member_writer(
     dest_dir: &Path,
     parts: &[String],
-    data: &[u8],
-) -> Result<bool, PaperExtErr> {
-    if parts.is_empty() {
-        return Ok(false);
+) -> Result<Option<OpenedArchiveMember>, PaperExtErr> {
+    use rustix::fs::{mkdirat, open, openat, statat, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Ok(None);
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_mode =
+        Mode::RUSR | Mode::WUSR | Mode::XUSR | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    let mut cur = std::fs::File::from(open(dest_dir, dir_flags, Mode::empty()).map_err(|err| {
+        if err == Errno::LOOP || err == Errno::NOTDIR {
+            PaperExtErr::new(
+                "source_write",
+                "Refusing to extract into a symlink or non-directory",
+            )
+        } else {
+            PaperExtErr::new("source_write", "Cannot open archive destination directory")
+        }
+    })?);
+    let classify_notdir = |parent: &std::fs::File, seg: &str| {
+        // On Linux, `openat(..., O_DIRECTORY | O_NOFOLLOW)` returns `ENOTDIR`
+        // (not `ELOOP`) when the target is a symlink. Distinguish an ordinary
+        // regular-file path collision from a symlink or special file without
+        // following links.
+        match statat(parent, seg, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => Ok(()),
+            _ => Err(PaperExtErr::new(
+                "source_write",
+                "Refusing to extract through a symlink or non-directory",
+            )),
+        }
+    };
+    let open_child_dir =
+        |parent: &std::fs::File, seg: &str| match openat(parent, seg, dir_flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+            Err(Errno::LOOP) => Err(PaperExtErr::new(
+                "source_write",
+                "Refusing to extract through a symlink",
+            )),
+            Err(Errno::NOTDIR) => classify_notdir(parent, seg).map(|()| None),
+            Err(_) => Err(PaperExtErr::new(
+                "source_write",
+                "Cannot inspect archive subdirectory",
+            )),
+        };
+    for seg in parents {
+        match openat(&cur, seg.as_str(), dir_flags, Mode::empty()) {
+            Ok(fd) => cur = std::fs::File::from(fd),
+            Err(Errno::NOENT) => {
+                match mkdirat(&cur, seg.as_str(), dir_mode) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(Errno::LOOP) => {
+                        return Err(PaperExtErr::new(
+                            "source_write",
+                            "Refusing to extract through a symlink",
+                        ));
+                    }
+                    Err(Errno::NOTDIR) => {
+                        return classify_notdir(&cur, seg.as_str()).map(|()| None)
+                    }
+                    Err(_) => {
+                        return Err(PaperExtErr::new(
+                            "source_write",
+                            "Cannot create archive subdirectory",
+                        ));
+                    }
+                }
+                let Some(next) = open_child_dir(&cur, seg.as_str())? else {
+                    return Ok(None);
+                };
+                cur = next;
+            }
+            Err(Errno::LOOP) => {
+                return Err(PaperExtErr::new(
+                    "source_write",
+                    "Refusing to extract through a symlink",
+                ));
+            }
+            Err(Errno::NOTDIR) => return classify_notdir(&cur, seg.as_str()).map(|()| None),
+            Err(_) => {
+                return Err(PaperExtErr::new(
+                    "source_write",
+                    "Cannot inspect archive subdirectory",
+                ));
+            }
+        }
+    }
+    let file_flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+    let file = match openat(&cur, leaf.as_str(), file_flags, file_mode) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(Errno::LOOP) => {
+            return Err(PaperExtErr::new(
+                "source_write",
+                "Refusing to write extracted archive file through a symlink",
+            ));
+        }
+        Err(Errno::ISDIR) => return Ok(None),
+        Err(Errno::NXIO) => {
+            return Err(PaperExtErr::new(
+                "source_write",
+                "Refusing to write extracted archive file to a special file",
+            ));
+        }
+        Err(_) => {
+            return Err(PaperExtErr::new(
+                "source_write",
+                "Cannot open extracted archive file",
+            ));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|_| PaperExtErr::new("source_write", "Cannot inspect extracted archive file"))?;
+    if !meta.is_file() {
+        return Err(PaperExtErr::new(
+            "source_write",
+            "Refusing to write extracted archive file to a non-regular file",
+        ));
+    }
+    if meta.len() > 0 {
+        file.set_len(0).map_err(|_| {
+            PaperExtErr::new("source_write", "Cannot truncate extracted archive file")
+        })?;
+    }
+    Ok(Some(OpenedArchiveMember {
+        file,
+        parent: cur,
+        leaf: leaf.clone(),
+    }))
+}
+
+#[cfg(not(unix))]
+fn open_archive_member_writer(
+    dest_dir: &Path,
+    parts: &[String],
+) -> Result<Option<OpenedArchiveMember>, PaperExtErr> {
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Ok(None);
+    };
+    let root_meta = std::fs::symlink_metadata(dest_dir).map_err(|_| {
+        PaperExtErr::new("source_write", "Cannot open archive destination directory")
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(PaperExtErr::new(
+            "source_write",
+            "Refusing to extract into a symlink or non-directory",
+        ));
     }
     let mut cur = dest_dir.to_path_buf();
-    for seg in &parts[..parts.len() - 1] {
+    for seg in parents {
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Ok(false);
-                }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PaperExtErr::new(
+                    "source_write",
+                    "Refusing to extract through a symlink",
+                ));
             }
+            Ok(meta) if !meta.file_type().is_dir() => return Ok(None),
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&cur).map_err(|_| {
                     PaperExtErr::new("source_write", "Cannot create archive subdirectory")
@@ -1655,15 +1833,120 @@ fn write_archive_member(
             }
         }
     }
-    cur.push(&parts[parts.len() - 1]);
+    cur.push(leaf);
     if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
-            return Ok(false);
+        if meta.file_type().is_symlink() {
+            return Err(PaperExtErr::new(
+                "source_write",
+                "Refusing to write extracted archive file through a symlink",
+            ));
+        }
+        if meta.file_type().is_dir() {
+            return Ok(None);
         }
     }
-    std::fs::write(&cur, data)
-        .map_err(|_| PaperExtErr::new("source_write", "Cannot write extracted archive file"))?;
-    Ok(true)
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(&cur)
+        .map_err(|_| PaperExtErr::new("source_write", "Cannot open extracted archive file"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| PaperExtErr::new("source_write", "Cannot inspect extracted archive file"))?;
+    if !meta.is_file() {
+        return Err(PaperExtErr::new(
+            "source_write",
+            "Refusing to write extracted archive file to a non-regular file",
+        ));
+    }
+    if meta.len() > 0 {
+        file.set_len(0).map_err(|_| {
+            PaperExtErr::new("source_write", "Cannot truncate extracted archive file")
+        })?;
+    }
+    Ok(Some(OpenedArchiveMember { file, path: cur }))
+}
+
+enum CopyBoundedError {
+    Read,
+    Write,
+    LimitExceeded,
+}
+
+fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: usize,
+) -> Result<usize, CopyBoundedError> {
+    let mut buf = [0u8; 8192];
+    let mut written = 0usize;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(written),
+            Ok(n) => {
+                if n > max_bytes.saturating_sub(written) {
+                    return Err(CopyBoundedError::LimitExceeded);
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|_| CopyBoundedError::Write)?;
+                written += n;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(CopyBoundedError::Read),
+        }
+    }
+}
+
+fn write_archive_member_reader<R: Read>(
+    dest_dir: &Path,
+    parts: &[String],
+    reader: &mut R,
+    max_bytes: usize,
+    read_err_code: &str,
+    read_err_message: &str,
+) -> Result<Option<usize>, PaperExtErr> {
+    let Some(mut member) = open_archive_member_writer(dest_dir, parts)? else {
+        return Ok(None);
+    };
+    match copy_bounded(reader, &mut member.file, max_bytes) {
+        Ok(written) => Ok(Some(written)),
+        Err(CopyBoundedError::LimitExceeded) => {
+            member.remove();
+            Err(PaperExtErr::new(
+                "archive_limit",
+                "Archive exceeds 64 MiB byte limit",
+            ))
+        }
+        Err(CopyBoundedError::Read) => {
+            member.remove();
+            Err(PaperExtErr::new(read_err_code, read_err_message))
+        }
+        Err(CopyBoundedError::Write) => {
+            member.remove();
+            Err(PaperExtErr::new(
+                "source_write",
+                "Cannot write extracted archive file",
+            ))
+        }
+    }
+}
+
+fn write_archive_member(
+    dest_dir: &Path,
+    parts: &[String],
+    data: &[u8],
+) -> Result<bool, PaperExtErr> {
+    let mut cursor = Cursor::new(data);
+    Ok(write_archive_member_reader(
+        dest_dir,
+        parts,
+        &mut cursor,
+        data.len(),
+        "source_write",
+        "Cannot write extracted archive file",
+    )?
+    .is_some())
 }
 
 fn looks_like_tar(bytes: &[u8]) -> bool {
@@ -1680,14 +1963,14 @@ fn looks_like_tar(bytes: &[u8]) -> bool {
     matches!(entries.next(), Some(Ok(_)))
 }
 
-fn extract_tar_payload(
-    tar_bytes: &[u8],
+fn extract_tar_stream<R: Read>(
+    reader: R,
     dest_dir: &Path,
     files: &mut usize,
     total_bytes: &mut usize,
     skipped: &mut Vec<[String; 2]>,
 ) -> Result<(), PaperExtErr> {
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+    let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|_| PaperExtErr::new("archive_corrupt", "Cannot read tar archive entries"))?;
@@ -1730,31 +2013,46 @@ fn extract_tar_payload(
             ));
         }
         let remaining = ARXIV_MAX_BYTES.saturating_sub(*total_bytes);
-        if entry.size() > remaining as u64 {
+        let remaining_u64 = u64::try_from(remaining).unwrap_or(u64::MAX);
+        if entry.size() > remaining_u64 {
             return Err(PaperExtErr::new(
                 "archive_limit",
                 "Archive exceeds 64 MiB byte limit",
             ));
         }
-        let mut data = Vec::new();
-        let mut reader = entry.take((remaining as u64).saturating_add(1));
-        reader
-            .read_to_end(&mut data)
-            .map_err(|_| PaperExtErr::new("archive_corrupt", "Failed to read tar archive entry"))?;
-        if data.len() > remaining {
-            return Err(PaperExtErr::new(
-                "archive_limit",
-                "Archive exceeds 64 MiB byte limit",
-            ));
-        }
-        if !write_archive_member(dest_dir, &parts, &data)? {
+        let mut bounded_entry = entry.take(remaining_u64.saturating_add(1));
+        let Some(written) = write_archive_member_reader(
+            dest_dir,
+            &parts,
+            &mut bounded_entry,
+            remaining,
+            "archive_corrupt",
+            "Failed to read tar archive entry",
+        )?
+        else {
             push_skipped(skipped, &raw_name, "conflict");
             continue;
-        }
+        };
         *files += 1;
-        *total_bytes += data.len();
+        *total_bytes += written;
     }
     Ok(())
+}
+
+fn extract_tar_payload(
+    tar_bytes: &[u8],
+    dest_dir: &Path,
+    files: &mut usize,
+    total_bytes: &mut usize,
+    skipped: &mut Vec<[String; 2]>,
+) -> Result<(), PaperExtErr> {
+    extract_tar_stream(
+        Cursor::new(tar_bytes),
+        dest_dir,
+        files,
+        total_bytes,
+        skipped,
+    )
 }
 
 fn extract_zip_payload(
@@ -1859,6 +2157,40 @@ struct ArxivExtractOutcome {
     candidates: Vec<String>,
 }
 
+struct ErrorFlagReader<'a, R> {
+    inner: R,
+    failed: &'a std::cell::Cell<bool>,
+}
+
+impl<R: Read> Read for ErrorFlagReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    self.failed.set(true);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+fn read_prefix<R: Read>(reader: &mut R, max_len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(max_len);
+    let mut chunk = [0u8; 512];
+    while buf.len() < max_len {
+        let want = (max_len - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(buf)
+}
+
 fn extract_arxiv_into_root(
     root: &Path,
     name_hint: &str,
@@ -1873,39 +2205,102 @@ fn extract_arxiv_into_root(
         let mut skipped = Vec::new();
 
         if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
-            let mut decompressed = Vec::new();
-            let mut decoder = flate2::read::GzDecoder::new(Cursor::new(payload))
-                .take((ARXIV_MAX_BYTES as u64) + 1);
-            decoder.read_to_end(&mut decompressed).map_err(|_| {
+            let max_stream_bytes = u64::try_from(ARXIV_MAX_BYTES).unwrap_or(u64::MAX);
+            let stream_cap = max_stream_bytes.saturating_add(1);
+            let exceeded =
+                |remaining_cap: u64| stream_cap.saturating_sub(remaining_cap) > max_stream_bytes;
+            let gz_failed = std::cell::Cell::new(false);
+            // MultiGzDecoder decodes all RFC 1952 members under one shared byte budget
+            // so a trailing gzip member cannot bypass `ARXIV_MAX_BYTES` or smuggle data.
+            let mut limited = ErrorFlagReader {
+                inner: flate2::read::MultiGzDecoder::new(Cursor::new(payload)),
+                failed: &gz_failed,
+            }
+            .take(stream_cap);
+            let prefix = read_prefix(&mut limited, 512).map_err(|_| {
                 PaperExtErr::new(
                     "arxiv_unavailable",
                     "Failed to decompress arXiv source archive",
                 )
             })?;
-            if decompressed.len() > ARXIV_MAX_BYTES {
+            if exceeded(limited.limit()) {
                 return Err(PaperExtErr::new(
                     "archive_limit",
                     "Decompressed arXiv archive exceeds 64 MiB byte limit",
                 ));
             }
-            if decompressed.is_empty() || decompressed.starts_with(b"%PDF-") {
+            if prefix.is_empty() || prefix.starts_with(b"%PDF-") {
                 return Err(PaperExtErr::new(
                     "arxiv_no_source",
                     "This arXiv submission does not provide a LaTeX source archive",
                 ));
             }
-            if looks_like_tar(&decompressed) {
-                extract_tar_payload(
-                    &decompressed,
+            if looks_like_tar(&prefix) {
+                let tar_res = extract_tar_stream(
+                    Cursor::new(prefix).chain(&mut limited),
                     &dest_dir,
                     &mut files,
                     &mut total_bytes,
                     &mut skipped,
-                )?;
+                );
+                if exceeded(limited.limit()) {
+                    return Err(PaperExtErr::new(
+                        "archive_limit",
+                        "Decompressed arXiv archive exceeds 64 MiB byte limit",
+                    ));
+                }
+                if gz_failed.get() {
+                    return Err(PaperExtErr::new(
+                        "arxiv_unavailable",
+                        "Failed to decompress arXiv source archive",
+                    ));
+                }
+                tar_res?;
+                // Drain to EOF within the same budget to verify CRC32/ISIZE and catch
+                // trailing oversized or corrupt gzip members past the tar EOF marker.
+                let drain_res = std::io::copy(&mut limited, &mut std::io::sink());
+                if exceeded(limited.limit()) {
+                    return Err(PaperExtErr::new(
+                        "archive_limit",
+                        "Decompressed arXiv archive exceeds 64 MiB byte limit",
+                    ));
+                }
+                if drain_res.is_err() || gz_failed.get() {
+                    return Err(PaperExtErr::new(
+                        "arxiv_unavailable",
+                        "Failed to decompress arXiv source archive",
+                    ));
+                }
             } else {
-                write_archive_member(&dest_dir, &["main.tex".to_owned()], &decompressed)?;
+                let mut chained = Cursor::new(prefix).chain(&mut limited);
+                let write_res = write_archive_member_reader(
+                    &dest_dir,
+                    &["main.tex".to_owned()],
+                    &mut chained,
+                    ARXIV_MAX_BYTES,
+                    "arxiv_unavailable",
+                    "Failed to decompress arXiv source archive",
+                );
+                if exceeded(limited.limit()) {
+                    return Err(PaperExtErr::new(
+                        "archive_limit",
+                        "Decompressed arXiv archive exceeds 64 MiB byte limit",
+                    ));
+                }
+                if gz_failed.get() {
+                    return Err(PaperExtErr::new(
+                        "arxiv_unavailable",
+                        "Failed to decompress arXiv source archive",
+                    ));
+                }
+                let Some(written) = write_res? else {
+                    return Err(PaperExtErr::new(
+                        "source_write",
+                        "Cannot write extracted archive file",
+                    ));
+                };
                 files = 1;
-                total_bytes = decompressed.len();
+                total_bytes = written;
             }
         } else if payload.starts_with(b"PK\x03\x04") {
             extract_zip_payload(
@@ -1926,7 +2321,12 @@ fn extract_arxiv_into_root(
         } else if !payload.contains(&0)
             && (payload.windows(14).any(|w| w == b"\\documentclass") || payload.contains(&b'\\'))
         {
-            write_archive_member(&dest_dir, &["main.tex".to_owned()], payload)?;
+            if !write_archive_member(&dest_dir, &["main.tex".to_owned()], payload)? {
+                return Err(PaperExtErr::new(
+                    "source_write",
+                    "Cannot write extracted archive file",
+                ));
+            }
             files = 1;
             total_bytes = payload.len();
         } else {
@@ -3534,5 +3934,106 @@ mod tests {
             "leaked msg: {text}"
         );
         assert!(!text.contains("/srv/internal/"), "leaked path: {text}");
+    }
+
+    #[test]
+    fn arxiv_extract_rejects_oversized_single_and_multimember_gzip_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // Compress ARXIV_MAX_BYTES + 1 zero bytes once in bounded chunks.
+        let mut gz_over = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = [b'a'; 64 * 1024];
+        let mut remaining = ARXIV_MAX_BYTES + 1;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            gz_over.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+        let gz_over_bytes = gz_over.finish().unwrap();
+
+        let err = match extract_arxiv_into_root(&root, "arxiv-over-single", &gz_over_bytes) {
+            Ok(_) => panic!("expected oversized single-member gzip to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "archive_limit");
+
+        // Multi-member gzip: valid small tar member followed by an oversized member.
+        let main_tex = b"\\documentclass{article}\\begin{document}ok\\end{document}\n";
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(main_tex.len() as u64);
+        hdr.set_mode(0o644);
+        tar_builder
+            .append_data(&mut hdr, "main.tex", &main_tex[..])
+            .unwrap();
+        let tar_bytes = tar_builder.into_inner().unwrap();
+        let mut gz_multi = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_multi.write_all(&tar_bytes).unwrap();
+        let mut multi_bytes = gz_multi.finish().unwrap();
+        multi_bytes.extend_from_slice(&gz_over_bytes);
+
+        let err = match extract_arxiv_into_root(&root, "arxiv-over-multi", &multi_bytes) {
+            Ok(_) => panic!("expected oversized multi-member gzip to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "archive_limit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arxiv_write_archive_member_rejects_symlink_dest_parent_and_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // Symlinked destination root directory.
+        let link_dest = dir.path().join("link_dest");
+        std::os::unix::fs::symlink(&outside, &link_dest).unwrap();
+        assert!(write_archive_member(&link_dest, &["main.tex".to_owned()], b"evil").is_err());
+        assert!(!outside.join("main.tex").exists());
+
+        // Symlinked parent directory inside dest.
+        std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
+        assert!(
+            write_archive_member(&dest, &["sub".to_owned(), "nested.tex".to_owned()], b"evil")
+                .is_err()
+        );
+        assert!(!outside.join("nested.tex").exists());
+
+        // Symlinked leaf file inside dest (existing target).
+        let victim = outside.join("victim.tex");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dest.join("victim.tex")).unwrap();
+        assert!(write_archive_member(&dest, &["victim.tex".to_owned()], b"evil").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+        // Dangling symlink leaf file inside dest.
+        let dangling_target = outside.join("dangling.tex");
+        std::os::unix::fs::symlink(&dangling_target, dest.join("dangling.tex")).unwrap();
+        assert!(write_archive_member(&dest, &["dangling.tex".to_owned()], b"evil").is_err());
+        assert!(!dangling_target.exists());
+
+        // Extracting a tar into a directory with a symlinked parent rejects instead of succeeding.
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(4);
+        hdr.set_mode(0o644);
+        tar_builder
+            .append_data(&mut hdr, "sub/from_tar.tex", &b"evil"[..])
+            .unwrap();
+        let tar_bytes = tar_builder.into_inner().unwrap();
+        let (mut files, mut total_bytes, mut skipped) = (0usize, 0usize, Vec::new());
+        assert!(extract_tar_payload(
+            &tar_bytes,
+            &dest,
+            &mut files,
+            &mut total_bytes,
+            &mut skipped
+        )
+        .is_err());
+        assert!(!outside.join("from_tar.tex").exists());
     }
 }

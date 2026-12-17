@@ -6106,6 +6106,7 @@
   "settings.editionCertCopied": "凭证已复制。",
   "settings.editionCopyCert": "复制凭证",
   "settings.editionCopyFailed": "复制失败，请重试。",
+  "settings.editionContact": "询价 · {email}",
   "settings.editionCopyQuote": "复制估算",
   "settings.editionCurrency": "币种",
   "settings.editionCurrentPlan": "当前版本",

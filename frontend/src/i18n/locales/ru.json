@@ -6106,6 +6106,7 @@
   "settings.editionCertCopied": "Сертификат скопирован.",
   "settings.editionCopyCert": "Скопировать сертификат",
   "settings.editionCopyFailed": "Не удалось скопировать. Повторите попытку.",
+  "settings.editionContact": "Запросить цену · {email}",
   "settings.editionCopyQuote": "Скопировать оценку",
   "settings.editionCurrency": "Валюта",
   "settings.editionCurrentPlan": "Текущая редакция",

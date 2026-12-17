@@ -6106,6 +6106,7 @@
   "settings.editionCertCopied": "Certificate copied.",
   "settings.editionCopyCert": "Copy certificate",
   "settings.editionCopyFailed": "Copy failed. Try again.",
+  "settings.editionContact": "Contact sales · {email}",
   "settings.editionCopyQuote": "Copy estimate",
   "settings.editionCurrency": "Currency",
   "settings.editionCurrentPlan": "Current edition",

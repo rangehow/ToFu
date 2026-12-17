@@ -6106,6 +6106,7 @@
   "settings.editionCertCopied": "証明書をコピーしました。",
   "settings.editionCopyCert": "証明書をコピー",
   "settings.editionCopyFailed": "コピーできませんでした。再試行してください。",
+  "settings.editionContact": "見積もり依頼 · {email}",
   "settings.editionCopyQuote": "試算をコピー",
   "settings.editionCurrency": "通貨",
   "settings.editionCurrentPlan": "現在のエディション",

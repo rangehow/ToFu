@@ -1538,7 +1538,9 @@ async fn handle_get_pricing(
 
 // ── Payment webhooks & checkout (Stripe + Alipay RSA2) ───────────────
 
-async fn read_payments_settings_async(config_dir: std::path::PathBuf) -> Map<String, Value> {
+pub(super) async fn read_payments_settings_async(
+    config_dir: std::path::PathBuf,
+) -> Map<String, Value> {
     let p = config_dir.join("payments.json");
     tokio::fs::read_to_string(&p)
         .await

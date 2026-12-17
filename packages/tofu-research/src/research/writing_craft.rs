@@ -332,6 +332,18 @@ fn opt_re(pattern: &str) -> Option<Regex> {
     Regex::new(pattern).ok()
 }
 
+pub fn explains_overview(latex: &str) -> bool {
+    let text = strip_tex_comments_only(latex);
+    [
+        r"\ref{fig:overview}",
+        r"\autoref{fig:overview}",
+        r"\cref{fig:overview}",
+        r"\Cref{fig:overview}",
+    ]
+    .iter()
+    .any(|reference| text.contains(reference))
+}
+
 fn strip_tex_comments_only(latex: &str) -> String {
     let mut out = String::with_capacity(latex.len());
     for line in latex.lines() {
@@ -885,37 +897,19 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
     };
     let body = match section_id.trim().to_lowercase().as_str() {
         "abstract" => {
-            "Target length: 150–215 words in ONE tight, self-contained paragraph (Best Paper median: 185w):\n\
-             1. Sentence 1: Direct substantive technical hook or immediate method introduction (NEVER start with \"In recent years\" or \"With the rapid development\").\n\
-             2. Sentences 2–3: Pinpoint the structural flaw or shared assumption in existing SOTA.\n\
-             3. Sentences 4–5: State our exact core mechanism and formal insight clearly.\n\
-             4. Final 1–2 sentences: Report concrete headline numbers from the dossier (absolute score + relative gain over strongest baseline + efficiency/latency/memory if measured) with calibrated scope."
+            "Write a self-contained paragraph. Open with the specific problem or observation. NEVER start with \"In recent years\". Name the obstacle and the change that addresses it. State the decisive comparison, its scope and its direction, including a null or adverse result. Only report efficiency when measured."
         }
         "introduction" => {
-            "Target length: 550–800 words (Best Paper median: 632w) with unmistakable CCF-A reviewer flow:\n\
-             - Paragraph 1 (Problem & Stakes): Concrete motivating problem and why it matters scientifically/practically.\n\
-             - Paragraph 2 (Structural Bottleneck in Prior Art): Name the closest prior paradigms with \\citep{...} and explain the exact shared assumption or causal mechanism causing them to fail (use causal links: because, due to, arises from).\n\
-             - Paragraph 3 (Our Insight & Mechanism): Introduce our key principle cleanly and explicitly walk through Figure~\\ref{fig:overview} (if present) so the paradigm contrast is immediately visual.\n\
-             - Paragraph 4 (Summary of Contributions): 3–4 crisp bulleted or \\paragraph{...} contributions: (1) formal insight/mechanism + Theorem/Algorithm ref, (2) architecture/implementation property, (3) empirical headline gains with exact sourced numbers across benchmarks, (4) distinguishing ablation/diagnostic takeaway. Avoid additive filler (furthermore/moreover/crucially)."
+            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Explain why the discrepancy matters. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. Trace the consequence through the opening visual when supplied. Introduce the smallest change that resolves the tension and the experiment that could disprove it. Let the argument determine paragraph breaks. Avoid a stock contribution list."
         }
         "related_work" => {
-            "Target length: 450–750 words (Best Paper median: 555w) organized into 2–3 thematic \\paragraph{...} clusters grouped by underlying mechanism or assumption (NEVER a flat chronological laundry list):\n\
-             - For each cluster, synthesize what prior works assume with \\citep{...}/\\citet{...} and explain causally why that assumption breaks in our target regime.\n\
-             - End each cluster with a crisp 1-sentence contrast stating the exact mechanism-level difference of our approach relative to the closest named 2024–2026 citations."
+            "Organize by the competing explanations or operations, using descriptive \\paragraph{...} headings where useful. Compare what the closest cited methods hold fixed and what they change. Identify where they succeed and what remains unresolved. Separate incompatible metrics and budgets. Treat missing comparisons as unknown."
         }
         "method" => {
-            "Target length: 1,100–2,000 words (~30–35% of paper; Best Paper median: 1,803w, 12 display equations):\n\
-             - \\subsection{Problem Formulation and Notation}: Define inputs, outputs, objective, and every symbol strictly matching the shared notation glossary.\n\
-             - \\subsection{Key Insight and Mechanism}: Motivate *why* existing approaches break with a concrete diagnostic or decomposition, reference Figure~\\ref{fig:overview} / Figure~\\ref{fig:pipeline} (if present), and present exact numbered equations (`\\begin{equation}`) defining every component of our operator.\n\
-             - \\subsection{Algorithm, Theoretical Properties, and Complexity}: Reference Algorithm~\\ref{alg:...} (if present), state a concise Proposition/Theorem (or invariant/error bound) with explicit assumptions, plus exact asymptotic time and memory complexity so reviewers see zero hidden overhead."
+            "Make the mechanism reproducible. Define inputs, outputs and notation, then work through the simplest revealing case before generalizing. Show exactly which operation changes relative to the strongest alternative and what is lost if it is removed. Use equations where they sharpen the explanation. State assumptions and cost. Include a theorem only when you can justify it."
         }
         "experiments" => {
-            "Target length: 1,200–1,900 words (~30% of paper; Best Paper median: 1,718w) with strong narrative signposting via \\paragraph{...}:\n\
-             - \\subsection{Experimental Setup}: Benchmarks, strong contemporary baselines with \\citep{...}, exact evaluation metrics, hardware/compute, and uncertainty/seed protocol.\n\
-             - \\subsection{Main Results}: Lead with the core analytical takeaway FIRST, then dissect Table~\\ref{tab:main} citing exact sourced numbers (with $\\pm$ uncertainty if provided) and contrasting both quality and efficiency trade-offs.\n\
-               * BAD (passive recitation): \"Table 1 shows that Ours gets 82.1, SnapKV gets 63.4, and H2O gets 54.6.\"\n\
-               * GOOD (analytical synthesis): \"Table~\\ref{tab:main} shows that \\textsc{SpecFold} retains 96.8\\% of Full-KV QA quality at 12.5\\% memory (+18.7 points over SnapKV), because preserving the key-value Gram operator eliminates the long-range retrieval cliff that degrades eviction heuristics beyond 32K tokens.\"\n\
-             - \\subsection{Ablation Studies and Analysis}: Explicitly discuss EVERY generated figure and table (`Figure~\\ref{...}`, `Table~\\ref{...}`), isolate each component via distinguishing ablations, and explain *why* sensitivity, scaling, and qualitative regimes behave as observed."
+            "Organize paragraphs by the question answered. Give the matched comparison, measured effect and uncertainty where available. Explain what a distinguishing ablation rules out and what it leaves unresolved. Report reversals, null results, budget mismatches and missing controls. Discuss the tradeoff at the actual measured cost. For each supplied plot, name the pattern and its boundary. Cite only available labels. Never recite each table cell or turn correlation into a causal explanation."
         }
         "limitations" | "limitation" => {
             if crate::research::venue::venue_is_acl_family(venue) {
@@ -1068,8 +1062,8 @@ mod tests {
             ("abstract", "NEVER start with \"In recent years\""),
             ("introduction", r"\citep{...}"),
             ("related_work", r"\paragraph{...}"),
-            ("method", r"\subsection{Problem Formulation and Notation}"),
-            ("experiments", r"\subsection{Ablation Studies and Analysis}"),
+            ("method", "simplest revealing case"),
+            ("experiments", "distinguishing ablation"),
             ("limitations", "Limitations"),
             ("conclusion", "Conclusion"),
             ("appendix_extra", r"\paragraph{...}"),

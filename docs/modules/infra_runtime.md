@@ -81,6 +81,12 @@ same checked command reaches the worker spawn. Recovery and prepared
 replacements validate stored options before preparing artifacts or resident
 services.
 
+`tofu ctl start -- --listen IP:PORT` forwards the native listener to the
+manager. CLI preflight uses the manager's command validation and the same
+port precedence when reporting a listener change requested on an already
+running worker. The legacy `--workers=1` option maps to the single native
+serving process.
+
 ## Readiness liveness contract
 
 `/api/health` is a pure liveness/identity endpoint. `/api/ready` (and

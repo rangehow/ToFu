@@ -1798,6 +1798,56 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
 }
 
 #[test]
+fn ctl_start_forwards_native_listener_and_reports_its_port_on_duplicate_start() {
+    let project = TempDir::new("start-native-listener");
+    init_fake_project(project.path());
+    let server = MockHttpServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/start") => (
+            200,
+            json!({"ok": true, "alreadyRunning": true, "ready": true, "running": true,
+                   "liveness": true, "storageReady": true, "observed": "running", "port": 15888}),
+        ),
+        _ => (404, json!({"ok": false})),
+    });
+    let start = |args: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["ctl", "start", "--json", "--project"])
+            .arg(project.path())
+            .args(["--supervisor-port", &server.port.to_string(), "--"])
+            .args(args)
+            .env_remove("PORT")
+            .env_remove("TOFU_TLS")
+            .env_remove("TLS_CERTFILE")
+            .env_remove("TLS_KEYFILE")
+            .output()
+            .unwrap()
+    };
+
+    let valid = ["--port", "15432", "--listen", "[::1]:15888", "--workers=1"];
+    let output = start(&valid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["serverArgs"], json!(valid));
+
+    let output = start(&["--listen", "127.0.0.1:15999"]);
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["requestedPort"], 15999);
+    assert_eq!(result["port"], 15888);
+
+    let output = start(&["--listen", "127.0.0.1:0"]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result["error"].as_str().unwrap().contains("fixed port"));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
 fn ctl_start_wait_distinguishes_queued_maintenance_from_readiness() {
     let project = TempDir::new("start-maintenance");
     init_fake_project(project.path());

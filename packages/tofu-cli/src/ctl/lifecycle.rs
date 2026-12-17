@@ -117,7 +117,7 @@ pub(super) fn cmd_start(
             }
             "-h" | "--help" => {
                 println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--ensure] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
-                println!("--wait waits for both application and storage readiness.");
+                println!("--wait waits for both application and storage readiness.\nUse -- --listen IP:PORT to select the managed worker listener.");
                 return Ok(None);
             }
             other => {

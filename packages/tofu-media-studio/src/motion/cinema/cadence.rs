@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use super::anchor_lock::{detect_anchor, AnchorHint, AnchorMode};
 use super::flow::compute_dense_flow;
 use super::image_ops::{
-    compose_grid, draw_label, draw_line, load_rgb_f32, median_f64, percentile, resize_rgb,
-    save_rgb_f32, RgbF32,
+    compose_grid, decode_image, draw_label, draw_line, load_rgb_f32, median_f64, percentile,
+    resize_rgb, save_rgb_f32, RgbF32,
 };
 use super::{
     run_command_bounded, run_command_bounded_with_stdout, MEDIA_PROBE_TIMEOUT,
@@ -186,24 +186,51 @@ pub(super) fn decode_selected_video_frames(
 
 /// Load a sorted directory of PNG/JPG frames (`000.png`, `001.png`, ...).
 pub fn load_frame_sequence(dir: &Path) -> io::Result<Vec<RgbF32>> {
-    let mut paths: Vec<_> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && matches!(
-                    p.extension()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_ascii_lowercase)
-                        .as_deref(),
-                    Some("png" | "jpg" | "jpeg")
-                )
-        })
-        .collect();
+    load_selected_frame_sequence(dir, VideoFrames::All)
+}
+
+pub(super) fn load_selected_frame_sequence(
+    dir: &Path,
+    selection: VideoFrames,
+) -> io::Result<Vec<RgbF32>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg")) && path.metadata()?.is_file() {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "frame directory '{}' contains no readable frames",
+                dir.display()
+            ),
+        ));
+    }
     paths.sort();
-    let mut frames = Vec::with_capacity(paths.len());
-    for p in paths {
-        frames.push(load_rgb_f32(&p)?);
+    let keep = match selection {
+        VideoFrames::All => 0..paths.len(),
+        VideoFrames::One(index) => {
+            let index = index.min(paths.len() - 1);
+            index..index + 1
+        }
+        VideoFrames::ValidateOnly => 0..0,
+    };
+    let mut frames = Vec::with_capacity(keep.len());
+    for (index, path) in paths.into_iter().enumerate() {
+        if keep.contains(&index) {
+            frames.push(load_rgb_f32(&path)?);
+        } else {
+            // Decode past the selected frame to catch corrupt pixels even when
+            // the header is valid. Only retained frames need RGB f32 conversion.
+            decode_image(&path)?;
+        }
     }
     Ok(frames)
 }

@@ -76,10 +76,7 @@ pub fn is_loopback_peer(addr: &Value) -> bool {
     let Ok(ip) = bare.parse::<IpAddr>() else {
         return false;
     };
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|m| m.is_loopback()),
-    }
+    tofu_contracts::net::is_loopback_or_mapped(ip)
 }
 
 pub fn hmac_sign_hex(secret: &str, message: &str) -> String {
@@ -2192,6 +2189,8 @@ mod tests {
         assert!(is_loopback_peer(&json!("127.255.0.1")));
         assert!(is_loopback_peer(&json!("::1")));
         assert!(is_loopback_peer(&json!("::ffff:127.0.0.1")));
+        assert!(!is_loopback_peer(&json!("::ffff:1.1.1.1")));
+        assert!(!is_loopback_peer(&json!("::ffff:10.0.0.1")));
         assert!(is_loopback_peer(&json!("127.0.0.1%lo0")));
         assert!(is_loopback_peer(&json!("<local>")));
         assert!(is_loopback_peer(&json!(["127.0.0.1", 8080])));

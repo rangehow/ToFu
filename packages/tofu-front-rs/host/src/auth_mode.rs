@@ -176,15 +176,7 @@ pub fn address_is_loopback(peer: SocketAddr) -> bool {
 }
 
 pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(value) => value.is_loopback(),
-        IpAddr::V6(value) => {
-            value.is_loopback()
-                || value
-                    .to_ipv4_mapped()
-                    .is_some_and(|mapped| mapped.is_loopback())
-        }
-    }
+    tofu_contracts::net::is_loopback_or_mapped(ip)
 }
 
 const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
@@ -241,7 +233,11 @@ mod tests {
         assert_eq!(AuthMode::parse("unknown"), None);
         assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(is_loopback_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("::ffff:127.255.255.254".parse().unwrap()));
         assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))));
+        assert!(!is_loopback_ip("::ffff:1.1.1.1".parse().unwrap()));
+        assert!(!is_loopback_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]

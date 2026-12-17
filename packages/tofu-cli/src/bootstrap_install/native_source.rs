@@ -263,6 +263,14 @@ fn install(options: Options) -> Result<(), String> {
     )]);
     let mut launch_environment =
         tofu_manager::resource_policy::compose(&project, &forwarded, &manager_values).environment;
+    let storage_binding = if options.no_launch {
+        None
+    } else {
+        Some(tofu_manager::manager::bind_install_storage(
+            &project,
+            &mut launch_environment,
+        )?)
+    };
     let approved_engine_sha256 =
         prepare::prepare_native_engine_artifact(&project, &launch_environment, None)?;
     if approved_engine_sha256.is_some() {
@@ -303,25 +311,14 @@ fn install(options: Options) -> Result<(), String> {
     if !updates.is_empty() {
         envpolicy::update_dotenv_file(&dotenv, &updates, &[])?;
     }
-    if options.no_launch {
+    let Some(binding) = storage_binding else {
         return Ok(());
-    }
+    };
 
-    let project = project.to_str().ok_or("Project directory must be UTF-8")?;
-    let mut start = vec![
-        "start".into(),
-        "--project".into(),
-        project.into(),
-        "--ensure".into(),
-        "--wait".into(),
-        "120".into(),
-    ];
-    if let Some(port) = options.port {
-        start.extend(["--".into(), "--port".into(), port.to_string()]);
-    }
-    if ctl::run(&start) != 0 {
+    if ctl::start_source_installation(&project, options.port, &binding) != 0 {
         return Err("The native manager did not report a ready application".into());
     }
+    let project = project.to_str().ok_or("Project directory must be UTF-8")?;
     let port = envpolicy::server_port(&[], &launch_environment);
     let check = [
         "--runtime",

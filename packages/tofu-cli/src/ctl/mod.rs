@@ -21,7 +21,7 @@ use crate::healthcheck;
 use crate::login_url;
 use crate::prepare;
 use crate::support_bundle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use config::*;
 use ensure::*;
@@ -33,6 +33,18 @@ use status::*;
 pub use config::{collect_forwarded_server_env, CtlConfig};
 pub use recovery::render_recovery_crontab;
 pub use status::{cmd_doctor_like, read_tail_lines};
+
+pub(crate) fn start_source_installation(
+    project: &Path,
+    port: Option<u16>,
+    storage_binding: &str,
+) -> i32 {
+    let mut config = CtlConfig::from_environment();
+    config.project = project.to_path_buf();
+    let args = ["--ensure".into(), "--wait".into(), "120".into()];
+    let passthrough = port.map_or_else(Vec::new, |port| vec!["--port".into(), port.to_string()]);
+    cmd_start(&config, &args, &passthrough, Some(storage_binding))
+}
 
 /// Entrypoint for `tofu ctl ...`.
 pub fn run(args: &[String]) -> i32 {
@@ -220,7 +232,7 @@ pub fn run(args: &[String]) -> i32 {
 
     match action.as_str() {
         "status" => cmd_status(&config, &action_args),
-        "start" => cmd_start(&config, &action_args, &passthrough_args),
+        "start" => cmd_start(&config, &action_args, &passthrough_args, None),
         "stop" => cmd_stop(&config, &action_args),
         "restart" => cmd_restart(&config, &action_args, &passthrough_args),
         "reload" => cmd_reload(&config, &action_args),

@@ -18,7 +18,12 @@ fn start_is_ready(status: &Value) -> bool {
     status_is_ready(status) && status.get("storageReady").and_then(Value::as_bool) == Some(true)
 }
 
-pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
+pub(super) fn cmd_start(
+    config: &CtlConfig,
+    args: &[String],
+    passthrough: &[String],
+    storage_binding: Option<&str>,
+) -> i32 {
     let mut wait_secs: f64 = 0.0;
     let mut wait_explicit = false;
     let mut ensure_mgr = false;
@@ -99,12 +104,18 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
         }
     }
 
-    let body = json!({
+    let mut body = json!({
         "projectPath": project_text,
         "source": config.source,
         "serverArgs": passthrough,
         "serverEnv": server_env,
     });
+    let endpoint = if let Some(binding) = storage_binding {
+        body["storageBindingSha256"] = json!(binding);
+        "/start-prepared"
+    } else {
+        "/start"
+    };
 
     let timeout = config
         .timeout_override
@@ -112,13 +123,17 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
     let resp = match http_client::post_json(
         &config.supervisor_host,
         config.supervisor_port,
-        "/start",
+        endpoint,
         &body,
         timeout,
     ) {
         Ok(resp) => resp,
         Err(err) => return emit_manager_unavailable(config, "start", &err),
     };
+    if storage_binding.is_some() && resp.status == 404 && resp.json["error"] == "not found" {
+        eprintln!("Source installation requires a native manager with prepared storage admission.");
+        return 1;
+    }
 
     let ok = resp.json.get("ok") == Some(&Value::Bool(true));
     if !ok {

@@ -40,7 +40,7 @@ fn credential(tenant: &str) -> Value {
     json!({
         "credential_id":OWNER_KEY,"owner_user_id":1,"tenant_id":tenant,
         "name":OWNER_KEY,"prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(OWNER_TOKEN)),
-        "scopes":["chat"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1.0,
+        "scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1.0,
     })
 }
 

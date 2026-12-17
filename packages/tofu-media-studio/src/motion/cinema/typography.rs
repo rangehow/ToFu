@@ -9,10 +9,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 
 use super::cutlist::{CreditWatermarkSpec, CurvedTitleSpec, LowerThirdSpec};
 use super::image_ops::RgbF32;
+use super::RAW_VIDEO_CAPTURE_MAX_BYTES;
 use crate::common::html_escape;
 use crate::motion::subtitle::wrap_line_fallback;
 
@@ -142,10 +143,36 @@ impl PreparedLayer {
                 if op <= 1e-4 {
                     return;
                 }
+                let dst_pixels = dst.width.saturating_mul(dst.height);
+                debug_assert_eq!(
+                    dst.data.len(),
+                    dst_pixels.saturating_mul(3),
+                    "PreparedLayer destination buffer length must match width * height * 3"
+                );
                 let mut src = rgba.as_slice();
                 for span in spans {
-                    let (row, rest) = src.split_at(span.len() * 4);
-                    composite_rgba(&mut dst.data[span.start * 3..span.end * 3], row, op);
+                    debug_assert!(
+                        span.start <= span.end && span.end <= dst_pixels,
+                        "PreparedLayer span {:?} exceeds destination dimensions ({}x{})",
+                        span,
+                        dst.width,
+                        dst.height
+                    );
+                    let (Some(dst_start), Some(dst_end), Some(src_bytes)) = (
+                        span.start.checked_mul(3),
+                        span.end.checked_mul(3),
+                        span.len().checked_mul(4),
+                    ) else {
+                        break;
+                    };
+                    if src_bytes > src.len() {
+                        break;
+                    }
+                    let Some(dst_row) = dst.data.get_mut(dst_start..dst_end) else {
+                        break;
+                    };
+                    let (row, rest) = src.split_at(src_bytes);
+                    composite_rgba(dst_row, row, op);
                     src = rest;
                 }
             }
@@ -408,6 +435,199 @@ pub fn find_headless_chromium() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+const PROFILE_DIR_RANDOM_BYTES: usize = 16;
+const PROFILE_DIR_MAX_ATTEMPTS: usize = 64;
+/// Matches `super::REAP_GRACE` (`tofu_core_rs::engine::tools::command::REAP_GRACE_MS`, 200 ms),
+/// which is private in `cinema/mod.rs`.
+const CDP_REAP_GRACE: Duration = Duration::from_millis(200);
+/// Matches `super::POLL_INTERVAL` (`tofu_core_rs::engine::tools::command::COMMAND_POLL_MS`, 10 ms),
+/// which is private in `cinema/mod.rs`.
+const CDP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+struct CdpProfileDir {
+    path: PathBuf,
+}
+
+impl CdpProfileDir {
+    fn create() -> io::Result<Self> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    fn create_in(base: &Path) -> io::Result<Self> {
+        let mut next = || {
+            let mut entropy = [0u8; PROFILE_DIR_RANDOM_BYTES];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+            Ok(format!("tofu-media-cdp-{}", hex::encode(entropy)))
+        };
+        Self::create_with_names(base, &mut next)
+    }
+
+    fn create_with_names(
+        base: &Path,
+        next_name: &mut impl FnMut() -> io::Result<String>,
+    ) -> io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..PROFILE_DIR_MAX_ATTEMPTS {
+            let path = base.join(next_name()?);
+            match builder.create(&path) {
+                Ok(()) => {
+                    let guard = Self { path };
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(
+                            &guard.path,
+                            std::fs::Permissions::from_mode(0o700),
+                        )?;
+                    }
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "failed to create unique CDP profile directory after {PROFILE_DIR_MAX_ATTEMPTS} attempts"
+            ),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CdpProfileDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn reap_child_bounded(child: &mut Child, context: &str) {
+    let deadline = Instant::now() + CDP_REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    eprintln!(
+                        "tofu-media-studio {context}: child pid={} did not exit within {}ms after kill; leaving unreaped",
+                        child.id(),
+                        CDP_REAP_GRACE.as_millis()
+                    );
+                    return;
+                }
+                thread::sleep(remaining.min(CDP_POLL_INTERVAL));
+            }
+        }
+    }
+}
+
+struct CdpChildGuard {
+    child: Child,
+    terminated: bool,
+}
+
+impl CdpChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            terminated: false,
+        }
+    }
+
+    fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        let _ = self.child.kill();
+        reap_child_bounded(
+            &mut self.child,
+            "cinema::rasterize_html_batch_with_chromium",
+        );
+    }
+}
+
+impl Drop for CdpChildGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+struct CdpSessionGuard {
+    tx_cmd: Option<mpsc::Sender<Vec<u8>>>,
+    child: CdpChildGuard,
+}
+
+impl Drop for CdpSessionGuard {
+    fn drop(&mut self) {
+        // Close the command sender before killing and reaping Chromium so both
+        // the writer thread (`rx_cmd`) and reader thread (`stdout`) unblock
+        // before `thread::scope` joins them.
+        drop(self.tx_cmd.take());
+        self.child.terminate();
+    }
+}
+
+enum CdpEvent {
+    Message(Value),
+    Closed,
+    Error(io::Error),
+}
+
+fn read_nul_frame_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(None);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == 0) {
+            let exceeds = out
+                .len()
+                .checked_add(pos)
+                .is_none_or(|total| total > max_bytes);
+            if exceeds {
+                reader.consume(pos + 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("chromium CDP frame exceeded {max_bytes} byte limit"),
+                ));
+            }
+            out.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(out));
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if available.len() > remaining {
+            reader.consume(remaining + 1);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chromium CDP frame exceeded {max_bytes} byte limit"),
+            ));
+        }
+        out.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
 /// Built-in single-session CDP pipe rasterizer (`--remote-debugging-pipe` with JS disabled
 /// and all external URLs blocked) so `tofu-media-studio` renders crisp TrueType/CJK frames
 /// and transparent overlays directly without external dependencies.
@@ -415,18 +635,21 @@ pub fn rasterize_html_batch_with_chromium(
     executable: &Path,
     items: &[(String, u32, u32, bool)],
 ) -> io::Result<Vec<Vec<u8>>> {
+    let timeout =
+        Duration::from_secs(30u64.saturating_add(6u64.saturating_mul(items.len() as u64)));
+    rasterize_html_batch_with_limits(executable, items, timeout, RAW_VIDEO_CAPTURE_MAX_BYTES)
+}
+
+fn rasterize_html_batch_with_limits(
+    executable: &Path,
+    items: &[(String, u32, u32, bool)],
+    timeout: Duration,
+    max_frame_bytes: usize,
+) -> io::Result<Vec<Vec<u8>>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let profile_dir = std::env::temp_dir().join(format!(
-        "tofu-media-cdp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&profile_dir)?;
+    let profile_dir = CdpProfileDir::create()?;
 
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -447,42 +670,52 @@ pub fn rasterize_html_batch_with_chromium(
         "--no-proxy-server",
         "--disable-breakpad",
     ])
-    .arg(format!("--user-data-dir={}", profile_dir.display()))
+    .arg(format!("--user-data-dir={}", profile_dir.path().display()))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
 
-    let mut child = cmd.spawn()?;
+    let mut child = CdpChildGuard::new(cmd.spawn()?);
     let stdin = child
+        .child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("chromium pipe stdin unavailable"))?;
     let stdout = child
+        .child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("chromium pipe stdout unavailable"))?;
 
-    let (tx_cmd, rx_cmd) = mpsc::channel::<Vec<u8>>();
-    let (tx_ev, rx_ev) = mpsc::channel::<Option<Value>>();
+    thread::scope(|scope| {
+        let (tx_cmd, rx_cmd) = mpsc::channel::<Vec<u8>>();
+        let (tx_ev, rx_ev) = mpsc::channel::<CdpEvent>();
+        let session_guard = CdpSessionGuard {
+            tx_cmd: Some(tx_cmd),
+            child,
+        };
 
-    let result = thread::scope(|scope| {
-        let tx_ev_reader = tx_ev.clone();
         scope.spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
-                let mut buf = Vec::new();
-                match reader.read_until(0, &mut buf) {
-                    Ok(n) if n > 1 && buf.pop() == Some(0) => {
+                match read_nul_frame_bounded(&mut reader, max_frame_bytes) {
+                    Ok(Some(buf)) if !buf.is_empty() => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
-                            if tx_ev_reader.send(Some(val)).is_err() {
+                            if tx_ev.send(CdpEvent::Message(val)).is_err() {
                                 break;
                             }
                         }
                     }
-                    _ => break,
+                    Ok(Some(_)) | Ok(None) => {
+                        let _ = tx_ev.send(CdpEvent::Closed);
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = tx_ev.send(CdpEvent::Error(err));
+                        break;
+                    }
                 }
             }
-            let _ = tx_ev_reader.send(None);
         });
         scope.spawn(move || {
             let mut writer = stdin;
@@ -493,122 +726,126 @@ pub fn rasterize_html_batch_with_chromium(
             }
         });
 
-        let deadline = Instant::now() + Duration::from_secs(30 + 6 * items.len() as u64);
-        let mut next_id = 0u64;
-        let mut call =
-            |session: Option<&Value>, method: &str, params: Value| -> io::Result<Value> {
-                next_id += 1;
-                let id = next_id;
-                let mut req = json!({"id": id, "method": method, "params": params});
-                if let Some(s) = session {
-                    req["sessionId"] = s.clone();
-                }
-                let mut raw = serde_json::to_vec(&req)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                raw.push(0);
-                tx_cmd
-                    .send(raw)
-                    .map_err(|_| io::Error::other("chromium CDP writer disconnected"))?;
-                loop {
-                    let rem = deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::TimedOut, "chromium CDP timeout")
-                        })?;
-                    match rx_ev.recv_timeout(rem) {
-                        Ok(Some(mut msg)) if msg["id"] == id => {
-                            return msg.get_mut("result").map(Value::take).ok_or_else(|| {
-                                io::Error::other(format!("CDP {method} returned error: {msg}"))
-                            });
-                        }
-                        Ok(Some(_)) => continue,
-                        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            return Err(io::Error::other("chromium CDP disconnected"));
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "chromium CDP timeout",
-                            ));
+        let session_result = (|| -> io::Result<Vec<Vec<u8>>> {
+            let tx_cmd = session_guard
+                .tx_cmd
+                .as_ref()
+                .ok_or_else(|| io::Error::other("chromium CDP command channel unavailable"))?;
+            let deadline = Instant::now() + timeout;
+            let mut next_id = 0u64;
+            let mut call =
+                |session: Option<&Value>, method: &str, params: Value| -> io::Result<Value> {
+                    next_id += 1;
+                    let id = next_id;
+                    let mut req = json!({"id": id, "method": method, "params": params});
+                    if let Some(s) = session {
+                        req["sessionId"] = s.clone();
+                    }
+                    let mut raw = serde_json::to_vec(&req)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    raw.push(0);
+                    tx_cmd
+                        .send(raw)
+                        .map_err(|_| io::Error::other("chromium CDP writer disconnected"))?;
+                    loop {
+                        let rem =
+                            deadline
+                                .checked_duration_since(Instant::now())
+                                .ok_or_else(|| {
+                                    io::Error::new(io::ErrorKind::TimedOut, "chromium CDP timeout")
+                                })?;
+                        match rx_ev.recv_timeout(rem) {
+                            Ok(CdpEvent::Message(mut msg)) if msg["id"] == id => {
+                                return msg.get_mut("result").map(Value::take).ok_or_else(|| {
+                                    io::Error::other(format!("CDP {method} returned error: {msg}"))
+                                });
+                            }
+                            Ok(CdpEvent::Message(_)) => continue,
+                            Ok(CdpEvent::Error(err)) => return Err(err),
+                            Ok(CdpEvent::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err(io::Error::other("chromium CDP disconnected"));
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "chromium CDP timeout",
+                                ));
+                            }
                         }
                     }
+                };
+
+            let target = call(None, "Target.createTarget", json!({"url": "about:blank"}))?;
+            let attached = call(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target["targetId"], "flatten": true}),
+            )?;
+            let session = attached["sessionId"].clone();
+            call(
+                Some(&session),
+                "Emulation.setScriptExecutionDisabled",
+                json!({"value": true}),
+            )?;
+            call(Some(&session), "Network.enable", json!({}))?;
+            call(
+                Some(&session),
+                "Network.setBlockedURLs",
+                json!({"urls": ["file://*", "http://*", "https://*", "ftp://*", "ws://*", "wss://*"]}),
+            )?;
+
+            let mut pngs = Vec::with_capacity(items.len());
+            for (html, w, h, omit_bg) in items {
+                call(
+                    Some(&session),
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false}),
+                )?;
+                if *omit_bg {
+                    call(
+                        Some(&session),
+                        "Emulation.setDefaultBackgroundColorOverride",
+                        json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+                    )?;
+                } else {
+                    call(
+                        Some(&session),
+                        "Emulation.setDefaultBackgroundColorOverride",
+                        json!({}),
+                    )?;
                 }
-            };
-
-        let target = call(None, "Target.createTarget", json!({"url": "about:blank"}))?;
-        let attached = call(
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target["targetId"], "flatten": true}),
-        )?;
-        let session = attached["sessionId"].clone();
-        call(
-            Some(&session),
-            "Emulation.setScriptExecutionDisabled",
-            json!({"value": true}),
-        )?;
-        call(Some(&session), "Network.enable", json!({}))?;
-        call(
-            Some(&session),
-            "Network.setBlockedURLs",
-            json!({"urls": ["file://*", "http://*", "https://*", "ftp://*", "ws://*", "wss://*"]}),
-        )?;
-
-        let mut pngs = Vec::with_capacity(items.len());
-        for (html, w, h, omit_bg) in items {
-            call(
-                Some(&session),
-                "Emulation.setDeviceMetricsOverride",
-                json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false}),
-            )?;
-            if *omit_bg {
+                let tree = call(Some(&session), "Page.getFrameTree", json!({}))?;
                 call(
                     Some(&session),
-                    "Emulation.setDefaultBackgroundColorOverride",
-                    json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+                    "Page.setDocumentContent",
+                    json!({"frameId": tree["frameTree"]["frame"]["id"], "html": html}),
                 )?;
-            } else {
-                call(
+                let _ = call(
                     Some(&session),
-                    "Emulation.setDefaultBackgroundColorOverride",
-                    json!({}),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "(async () => { await document.fonts.ready; await Promise.allSettled(Array.from(document.images, i => i.decode())); return true; })()",
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                );
+                let shot = call(
+                    Some(&session),
+                    "Page.captureScreenshot",
+                    json!({"format": "png", "fromSurface": true}),
                 )?;
+                let b64 = shot["data"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("CDP captureScreenshot missing data"))?;
+                let decoded = decode_base64_std(b64)?;
+                pngs.push(decoded);
             }
-            let tree = call(Some(&session), "Page.getFrameTree", json!({}))?;
-            call(
-                Some(&session),
-                "Page.setDocumentContent",
-                json!({"frameId": tree["frameTree"]["frame"]["id"], "html": html}),
-            )?;
-            let _ = call(
-                Some(&session),
-                "Runtime.evaluate",
-                json!({
-                    "expression": "(async () => { await document.fonts.ready; await Promise.allSettled(Array.from(document.images, i => i.decode())); return true; })()",
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                }),
-            );
-            let shot = call(
-                Some(&session),
-                "Page.captureScreenshot",
-                json!({"format": "png", "fromSurface": true}),
-            )?;
-            let b64 = shot["data"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("CDP captureScreenshot missing data"))?;
-            let decoded = decode_base64_std(b64)?;
-            pngs.push(decoded);
-        }
 
-        drop(tx_cmd);
-        let _ = child.kill();
-        let _ = child.wait();
-        Ok(pngs)
-    });
-
-    let _ = std::fs::remove_dir_all(&profile_dir);
-    result
+            Ok(pngs)
+        })();
+        drop(session_guard);
+        session_result
+    })
 }
 
 /// Convenience wrapper using the host's discovered Chromium headless binary.
@@ -658,4 +895,282 @@ fn decode_base64_std(input: &str) -> io::Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(all(test, unix))]
+mod typography_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_test_root(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-typography-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test root");
+        dir
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod script");
+    }
+
+    fn kill_pidfile(pidfile: &Path) {
+        if let Ok(raw) = std::fs::read_to_string(pidfile) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+        }
+    }
+
+    fn assert_pidfile_dead(pidfile: &Path) {
+        if let Ok(raw) = std::fs::read_to_string(pidfile) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let alive = Command::new("kill")
+                    .args(["-0", pid])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(!alive, "stub chromium pid {pid} survived session exit");
+            }
+        }
+    }
+
+    struct CountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let avail = &self.data[self.pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn cdp_profile_dir_is_private_unique_no_symlink_and_cleaned_on_drop() {
+        let root = make_test_root("profile");
+        let first = CdpProfileDir::create_in(&root).expect("create first profile");
+        let second = CdpProfileDir::create_in(&root).expect("create second profile");
+        assert_ne!(first.path(), second.path());
+        for dir in [&first, &second] {
+            let meta = std::fs::symlink_metadata(dir.path()).expect("stat profile");
+            assert!(meta.file_type().is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists(), "first profile dir leaked on drop");
+        assert!(!second_path.exists(), "second profile dir leaked on drop");
+
+        let victim = root.join("victim");
+        std::fs::create_dir(&victim).expect("create victim");
+        let collide = root.join("collide");
+        symlink(&victim, &collide).expect("symlink to victim");
+        let missing_target = root.join("missing_target");
+        let dangling = root.join("dangling");
+        symlink(&missing_target, &dangling).expect("dangling symlink");
+
+        let mut names = ["collide", "dangling", "fresh"].into_iter();
+        let mut next = || {
+            names
+                .next()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("exhausted test names"))
+        };
+        let created = CdpProfileDir::create_with_names(&root, &mut next)
+            .expect("retry past existing symlinks");
+        assert_eq!(created.path(), root.join("fresh"));
+        assert!(
+            !missing_target.exists(),
+            "dangling symlink target must not be created"
+        );
+        let meta = std::fs::symlink_metadata(created.path()).expect("stat fresh profile");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let created_path = created.path().to_path_buf();
+        drop(created);
+        assert!(!created_path.exists(), "created profile dir leaked on drop");
+
+        let mut attempts = 0usize;
+        let mut always_collide = || {
+            attempts += 1;
+            Ok("collide".to_owned())
+        };
+        let err = match CdpProfileDir::create_with_names(&root, &mut always_collide) {
+            Ok(_) => panic!("expected AlreadyExists after 64 collisions"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(attempts, 64);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cdp_frame_reader_rejects_oversized_frame_without_unbounded_read() {
+        let mut exact = BufReader::with_capacity(2, &b"abcd\0next\0"[..]);
+        assert_eq!(
+            read_nul_frame_bounded(&mut exact, 4).expect("exact limit"),
+            Some(b"abcd".to_vec())
+        );
+        assert_eq!(
+            read_nul_frame_bounded(&mut exact, 4).expect("second frame"),
+            Some(b"next".to_vec())
+        );
+        assert_eq!(read_nul_frame_bounded(&mut exact, 4).expect("eof"), None);
+
+        let mut oversized = vec![b'a'; 128 * 1024];
+        oversized.push(0);
+        let mut reader = BufReader::with_capacity(
+            4096,
+            CountingReader {
+                data: oversized,
+                pos: 0,
+                bytes_read: 0,
+            },
+        );
+        let err = read_nul_frame_bounded(&mut reader, 64).expect_err("must reject >64 bytes");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            reader.into_inner().bytes_read <= 4096,
+            "reader consumed past one buffer chunk on oversized frame"
+        );
+
+        let mut infinite = BufReader::with_capacity(4096, io::repeat(b'a'));
+        let inf_err =
+            read_nul_frame_bounded(&mut infinite, 128).expect_err("must reject infinite frame");
+        assert_eq!(inf_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn run_stub_session_guarded(
+        script: &Path,
+        pidfile: &Path,
+        timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let script_clone = script.to_path_buf();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let items = vec![("<html></html>".to_owned(), 64, 64, true)];
+            let _ = tx.send(rasterize_html_batch_with_limits(
+                &script_clone,
+                &items,
+                timeout,
+                max_frame_bytes,
+            ));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                kill_pidfile(pidfile);
+                drop(handle);
+                panic!("CDP session deadlocked instead of exiting promptly");
+            }
+        }
+    }
+
+    #[test]
+    fn cdp_session_exits_promptly_on_timeout_without_deadlock() {
+        let root = make_test_root("cdp-timeout");
+        let script = root.join("stub-chrome.sh");
+        let pidfile = root.join("chrome.pid");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let err = run_stub_session_guarded(
+            &script,
+            &pidfile,
+            Duration::from_millis(100),
+            RAW_VIDEO_CAPTURE_MAX_BYTES,
+        )
+        .expect_err("hanging stub must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
+        assert_pidfile_dead(&pidfile);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cdp_session_exits_promptly_on_cdp_error_without_deadlock() {
+        let root = make_test_root("cdp-error");
+        let script = root.join("stub-chrome.sh");
+        let pidfile = root.join("chrome.pid");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nprintf '{{\"id\":1,\"error\":{{\"code\":-32000,\"message\":\"boom\"}}}}\\0' >&4\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let err = run_stub_session_guarded(
+            &script,
+            &pidfile,
+            Duration::from_secs(2),
+            RAW_VIDEO_CAPTURE_MAX_BYTES,
+        )
+        .expect_err("CDP error response must fail");
+        assert!(err.to_string().contains("boom"), "err={err}");
+        assert_pidfile_dead(&pidfile);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cdp_session_rejects_oversized_frame_promptly() {
+        let root = make_test_root("cdp-oversized");
+        let script = root.join("stub-chrome.sh");
+        let pidfile = root.join("chrome.pid");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\ndd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\\0' 'x' >&4\nprintf '\\0' >&4\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let err = run_stub_session_guarded(&script, &pidfile, Duration::from_secs(2), 128)
+            .expect_err("oversized CDP frame must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "err={err}");
+        assert_pidfile_dead(&pidfile);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "PreparedLayer")]
+    fn prepared_layer_composite_debug_asserts_destination_bounds() {
+        let mut data = vec![0u8; 64 * 64 * 4];
+        let idx = (60 * 64 + 60) * 4;
+        data[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        let prepared = RgbaLayer {
+            width: 64,
+            height: 64,
+            data,
+        }
+        .prepare(64, 64);
+        assert!(matches!(prepared, PreparedLayer::Rows { .. }));
+        let mut too_small = RgbF32::zeros(4, 4);
+        prepared.composite_onto(&mut too_small, 1.0);
+    }
 }

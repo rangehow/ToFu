@@ -221,16 +221,25 @@ struct PendingLanding {
     delivery_mode: DeliveryMode,
 }
 
+fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut file = crate::fs_compat::open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn read(path: &Path) -> ProjectResult<Vec<u8>> {
-    fs::read(path).map_err(|error| landing_err(format!("reading {}: {error}", path.display())))
+    read_regular(path).map_err(|error| landing_err(format!("reading {}: {error}", path.display())))
 }
 
 fn read_record(path: &Path) -> ProjectResult<PendingLanding> {
-    let file = crate::fs_compat::open_regular_nofollow(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(landing_err("Publication receipt must be an ordinary file"));
-    }
-    serde_json::from_reader(file)
+    let bytes = crate::fs_compat::read_regular_nofollow_bounded(
+        path,
+        git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES as u64,
+    )?;
+    serde_json::from_slice(&bytes)
         .map_err(|error| landing_err(format!("Invalid publication receipt: {error}")))
 }
 
@@ -1117,13 +1126,34 @@ fn finish_inner(
 }
 
 fn read_index(index: &Path, allow_missing: bool) -> ProjectResult<Vec<u8>> {
-    match fs::read(index) {
+    match read_regular(index) {
         Ok(bytes) => Ok(bytes),
         Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
             Ok(Vec::new())
         }
         Err(error) => Err(landing_err(format!("reading {}: {error}", index.display()))),
     }
+}
+
+fn write_staged_index(staged: &Path, index_bytes: &[u8]) -> std::io::Result<()> {
+    match fs::symlink_metadata(staged) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write through symbolic link",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged index path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    crate::state_file::write_atomic(staged, index_bytes)
 }
 
 /// Content identity of an index: the object id of the tree its staged entries
@@ -1144,7 +1174,7 @@ fn index_content_tree(
     // landing-fix: 7b0483e45 tofu-landing-index-tree-
     let scratch = TempDirGuard::new("tofu-landing-index-tree-").ok()?;
     let staged = scratch.path().join("index");
-    fs::write(&staged, index_bytes).ok()?;
+    write_staged_index(&staged, index_bytes).ok()?;
     let objects = scratch.path().join("objects");
     fs::create_dir(&objects).ok()?;
     let staged = staged.to_string_lossy().into_owned();
@@ -1880,10 +1910,18 @@ fn publish_verified(
                     );
                 }
                 PublicationMode::Resolve(directory) => {
-                    let expected: ResolutionManifest =
-                        serde_json::from_slice(&read(&directory.join("manifest.json"))?).map_err(
-                            |error| landing_err(format!("invalid resolution manifest: {error}")),
-                        )?;
+                    let manifest_path = directory.join("manifest.json");
+                    let manifest_bytes = crate::fs_compat::read_regular_nofollow_bounded(
+                        &manifest_path,
+                        git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES as u64,
+                    )
+                    .map_err(|error| {
+                        landing_err(format!("reading {}: {error}", manifest_path.display()))
+                    })?;
+                    let expected: ResolutionManifest = serde_json::from_slice(&manifest_bytes)
+                        .map_err(|error| {
+                            landing_err(format!("invalid resolution manifest: {error}"))
+                        })?;
                     if expected != manifest {
                         return Ok(refused_json(
                             "resolution inputs changed",
@@ -3443,5 +3481,127 @@ mod tests {
         // The same repo does read that journal once the source pin matches.
         let read = recover_with_pin(root, &env, &SourcePin::running()).unwrap_err();
         assert_ne!(read.error_type(), "ToolStale", "{read}");
+    }
+
+    #[test]
+    fn git_landing_publication_rejects_oversized_pending_receipt_and_manifest() {
+        let limit = git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES;
+        let scratch = TempDirGuard::new("tofu-landing-bound-").unwrap();
+        let receipt_path = scratch.path().join("pending.json");
+        let record = PendingLanding {
+            branch_ref: "refs/heads/main".into(),
+            head: "a".repeat(40),
+            commit: "b".repeat(40),
+            source: "c".repeat(40),
+            index_before: "0".repeat(64),
+            index_after: "1".repeat(64),
+            prepared_index: String::new(),
+            steps: Vec::new(),
+            state: LandingState::AbortedBeforeMutation,
+            input_snapshot: false,
+            managed_admin: Vec::new(),
+            delivery_ref: None,
+            delivery_mode: DeliveryMode::WorkingTree,
+        };
+        let mut encoded = serde_json::to_vec(&record).unwrap();
+        encoded.resize(limit, b' ');
+        fs::write(&receipt_path, &encoded).unwrap();
+        assert_eq!(
+            read_record(&receipt_path).unwrap().state,
+            LandingState::AbortedBeforeMutation
+        );
+        encoded.push(b' ');
+        fs::write(&receipt_path, &encoded).unwrap();
+        let receipt_err = match read_record(&receipt_path) {
+            Ok(_) => panic!("oversized PendingLanding receipt must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            receipt_err.to_string().contains("exceeds maximum size"),
+            "{receipt_err}"
+        );
+
+        let checkout = fixture();
+        let bundle_parent = TempDirGuard::new("tofu-resolution-bound-").unwrap();
+        let bundle = bundle_parent.path().join("review");
+        let top = checkout.path();
+        let env = std::env::vars().collect();
+        git(top, &["switch", "topic"]);
+        fs::write(top.join("added.txt"), "committed version\n").unwrap();
+        git(top, &["add", "added.txt"]);
+        git(top, &["commit", "-m", "add text file"]);
+        git(top, &["switch", "main"]);
+        fs::write(top.join("added.txt"), "initial local text\n").unwrap();
+        assert_eq!(
+            prepare_resolution(top, "topic", &bundle, &env).unwrap()["status"],
+            "prepared"
+        );
+        fs::write(bundle.join("resolved/added.txt"), "reviewed\n").unwrap();
+        let manifest_path = bundle.join("manifest.json");
+        let mut manifest = fs::read(&manifest_path).unwrap();
+        manifest.resize(limit + 1, b' ');
+        fs::write(&manifest_path, &manifest).unwrap();
+        let manifest_err = land_resolved(top, "topic", &bundle, &env).unwrap_err();
+        assert!(
+            manifest_err.to_string().contains("exceeds maximum size"),
+            "{manifest_err}"
+        );
+    }
+
+    #[test]
+    fn git_landing_publication_read_index_missing_unbounded_and_nofollow() {
+        let scratch = TempDirGuard::new("tofu-landing-index-").unwrap();
+        let missing = scratch.path().join("missing-index");
+        assert!(read_index(&missing, true).unwrap().is_empty());
+        assert!(read_index(&missing, false).is_err());
+
+        let large_len = git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES + 1;
+        let large = scratch.path().join("large-index");
+        fs::write(&large, vec![b'x'; large_len]).unwrap();
+        assert_eq!(read_index(&large, false).unwrap().len(), large_len);
+        assert_eq!(read(&large).unwrap().len(), large_len);
+
+        #[cfg(unix)]
+        {
+            let target = scratch.path().join("real-index");
+            fs::write(&target, b"DIRC").unwrap();
+            let link = scratch.path().join("link-index");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(read_index(&link, false).is_err());
+            assert!(read_index(&link, true).is_err());
+            assert!(read(&link).is_err());
+
+            let dangling = scratch.path().join("dangling-index");
+            std::os::unix::fs::symlink(scratch.path().join("nope"), &dangling).unwrap();
+            assert!(read_index(&dangling, true).is_err());
+
+            let fifo = scratch.path().join("fifo-index");
+            crate::fs_compat::make_fifo(&fifo);
+            let fifo_req = fifo.clone();
+            assert!(crate::state_file::run_nonblocking_fifo(
+                &fifo,
+                "read_index(false)",
+                move || { read_index(&fifo_req, false) }
+            )
+            .is_err());
+            let fifo_opt = fifo.clone();
+            assert!(crate::state_file::run_nonblocking_fifo(
+                &fifo,
+                "read_index(true)",
+                move || { read_index(&fifo_opt, true) }
+            )
+            .is_err());
+            let fifo_read = fifo.clone();
+            assert!(
+                crate::state_file::run_nonblocking_fifo(&fifo, "read(fifo)", move || {
+                    read(&fifo_read)
+                })
+                .is_err()
+            );
+
+            assert!(write_staged_index(&link, b"new").is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"DIRC");
+            assert!(write_staged_index(&fifo, b"new").is_err());
+        }
     }
 }

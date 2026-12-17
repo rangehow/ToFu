@@ -3,8 +3,8 @@
 //! `tree_index_storage`.
 
 use serde_json::{json, Value};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 use crate::error::{ProjectError, ProjectResult};
@@ -89,7 +89,7 @@ pub fn encode_blob(
     encode_tfix_bytes(root, built_at, paths, sizes, mtimes, partial_dirs)
 }
 
-/// Write a TFIX003 blob directly to `tmp_path` and return its byte length.
+/// Write a TFIX003 blob atomically to `tmp_path` and return its byte length.
 pub fn persist_write(
     root: &str,
     built_at: f64,
@@ -100,9 +100,25 @@ pub fn persist_write(
     tmp_path: &str,
 ) -> ProjectResult<usize> {
     let blob = encode_tfix_bytes(root, built_at, paths, sizes, mtimes, partial_dirs)?;
-    let mut f = File::create(tmp_path)
-        .map_err(|e| ProjectError::os(format!("cannot create {tmp_path}: {e}")))?;
-    f.write_all(&blob)
+    let target = Path::new(tmp_path);
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ProjectError::os(format!(
+                "cannot write {tmp_path}: refusing to write through symbolic link"
+            )));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(ProjectError::os(format!(
+                "cannot write {tmp_path}: path is not a regular file"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ProjectError::os(format!("cannot write {tmp_path}: {e}")));
+        }
+    }
+    crate::state_file::write_atomic(target, &blob)
         .map_err(|e| ProjectError::os(format!("cannot write {tmp_path}: {e}")))?;
     Ok(blob.len())
 }
@@ -110,7 +126,9 @@ pub fn persist_write(
 /// Read and validate a TFIX003 snapshot on disk. Returns `None` on missing,
 /// corrupt, magic-mismatched, or root-mismatched blobs.
 pub fn load_disk(path: &str, expected_root: &str) -> Option<Value> {
-    let blob = fs::read(path).ok()?;
+    let mut file = crate::fs_compat::open_regular_nofollow(Path::new(path)).ok()?;
+    let mut blob = Vec::new();
+    file.read_to_end(&mut blob).ok()?;
     if blob.len() < HEADER_SIZE {
         return None;
     }
@@ -521,5 +539,135 @@ mod tests {
             storage_scan_dir("/nonexistent/tree/dir", valid_name, None, 0.0, 1.0)["ok"],
             false
         );
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking_fifo_writer<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _reader = open(
+                    fifo,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_write_and_load_disk_reject_symlinks_and_fifos_without_hanging() {
+        let dir = TempDirGuard::new("tree-index-nf-").unwrap();
+        let paths = vec!["src/a.rs".to_owned()];
+        let sizes = vec![12];
+        let mtimes = vec![34];
+        let partials: Vec<String> = Vec::new();
+
+        let real = dir.path().join("real.tfix");
+        persist_write(
+            "/repo",
+            1.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            real.to_str().unwrap(),
+        )
+        .unwrap();
+        let orig_bytes = fs::read(&real).unwrap();
+
+        let link = dir.path().join("link.tfix");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(load_disk(link.to_str().unwrap(), "/repo"), None);
+        assert!(persist_write(
+            "/repo",
+            2.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            link.to_str().unwrap(),
+        )
+        .is_err());
+        assert_eq!(fs::read(&real).unwrap(), orig_bytes);
+
+        let dangling_target = dir.path().join("dangling-target.tfix");
+        let dangling = dir.path().join("dangling.tfix");
+        std::os::unix::fs::symlink(&dangling_target, &dangling).unwrap();
+        assert!(persist_write(
+            "/repo",
+            2.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            dangling.to_str().unwrap(),
+        )
+        .is_err());
+        assert!(!dangling_target.exists());
+
+        let fifo = dir.path().join("pipe.tfix");
+        crate::fs_compat::make_fifo(&fifo);
+        let fifo_str = fifo.to_str().unwrap().to_owned();
+        let load_str = fifo_str.clone();
+        assert_eq!(
+            crate::state_file::run_nonblocking_fifo(&fifo, "load_disk", move || {
+                load_disk(&load_str, "/repo")
+            }),
+            None
+        );
+        let write_str = fifo_str.clone();
+        assert!(
+            run_nonblocking_fifo_writer(&fifo, "persist_write", move || {
+                persist_write("/repo", 3.0, &paths, &sizes, &mtimes, &partials, &write_str)
+            })
+            .is_err()
+        );
+        assert!(!fs::symlink_metadata(&fifo).unwrap().is_file());
+    }
+
+    #[test]
+    fn load_disk_allows_blobs_larger_than_frame_body_limit() {
+        let dir = TempDirGuard::new("tree-index-big-").unwrap();
+        let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let paths = vec!["a".repeat(limit + 1)];
+        let sizes = vec![1];
+        let mtimes = vec![1];
+        let file = dir.path().join("big.tfix");
+        let written = persist_write(
+            "/repo",
+            1.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &[],
+            file.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(written > limit);
+        let loaded = load_disk(file.to_str().unwrap(), "/repo").expect("large tfix must load");
+        assert_eq!(loaded["paths"][0].as_str().unwrap().len(), limit + 1);
     }
 }

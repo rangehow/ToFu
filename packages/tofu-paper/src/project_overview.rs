@@ -26,8 +26,8 @@ use crate::bib_citations::{
 use crate::pdf_text::extract_pdf_text;
 use crate::review::extract_review_values;
 use crate::tex_diagnostics::{
-    balanced_braces, check_wide_figure_pdf_heights, extract_latex_errors, iter_section_headings,
-    overfull_boxes, pages_from_log_text, parse_synctex_struct, run_pure_source_checks,
+    balanced_braces, check_wide_figure_pdf_heights, extract_latex_errors, overfull_boxes,
+    pages_from_log_text, parse_synctex_struct, run_pure_source_checks, section_headings,
     ParsedSyncTex,
 };
 
@@ -714,12 +714,24 @@ fn re_linebreak_with_opt() -> Option<&'static Regex> {
         .as_ref()
 }
 
-fn re_empty_math() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"\$[\s,.;:]*\$")).as_ref()
+/// Keep complete math spans opaque to both prose cleanup and sentence splitting.
+/// Consume escaped dollar signs separately so they cannot open an expression.
+fn guide_math() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?s)\\\$|\$\$.+?\$\$|\$(?:\\.|[^$\\])+\$|\\\(.+?\\\)|\\\[.+?\\\]",
+            r"|\\begin\{equation\*?\}.+?\\end\{equation\*?\}",
+            r"|\\begin\{align\*?\}.+?\\end\{align\*?\}",
+        ))
+        .expect("static math delimiters")
+    })
 }
 
-fn iter_latex_environments<'a>(text: &'a str, names: &[&str]) -> Vec<(&'a str, usize, &'a str)> {
+fn iter_latex_environments<'a>(
+    text: &'a str,
+    names: &[&str],
+) -> Vec<(&'a str, std::ops::Range<usize>, &'a str)> {
     let mut results = Vec::new();
     let mut cursor = 0usize;
     let needle = "\\begin{";
@@ -738,8 +750,8 @@ fn iter_latex_environments<'a>(text: &'a str, names: &[&str]) -> Vec<(&'a str, u
         let end_tag = format!("\\end{{{env_name}}}");
         if let Some(end_rel) = text[body_start..].find(&end_tag) {
             let body_end = body_start + end_rel;
-            results.push((env_name, start, &text[body_start..body_end]));
             cursor = body_end + end_tag.len();
+            results.push((env_name, start..cursor, &text[body_start..body_end]));
         } else {
             cursor = body_start;
         }
@@ -1114,9 +1126,30 @@ fn clean_latex_prose(raw: &str) -> String {
         "\\hspace*",
         "\\hspace",
         "\\index",
+        "\\input",
+        "\\include",
+        "\\bibliography",
+        "\\bibliographystyle",
     ] {
         text = strip_command_with_braces(&text, cmd);
     }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for span in guide_math().find_iter(&text) {
+        out.push_str(&clean_non_math(&text[cursor..span.start()]));
+        out.push_str(span.as_str());
+        cursor = span.end();
+    }
+    out.push_str(&clean_non_math(&text[cursor..]));
+    collapse_whitespace(&out)
+}
+
+fn clean_non_math(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut text = strip_command_with_braces(raw, "\\begin");
+    text = strip_command_with_braces(&text, "\\end");
     // Replace inline formatting macros iteratively
     if let Some(re) = re_inline_macro() {
         for _ in 0..8 {
@@ -1146,10 +1179,7 @@ fn clean_latex_prose(raw: &str) -> String {
         text = re.replace_all(&text, " ").into_owned();
     }
     text = text.replace(['{', '}'], "");
-    if let Some(re) = re_empty_math() {
-        text = re.replace_all(&text, " ").into_owned();
-    }
-    collapse_whitespace(&text)
+    text
 }
 
 fn strip_command_with_braces(input: &str, cmd: &str) -> String {
@@ -1471,36 +1501,39 @@ fn first_sentences(prose: &str, max_sentences: usize) -> String {
     if cleaned.is_empty() || max_sentences == 0 {
         return String::new();
     }
-    let mut count = 0usize;
-    let mut end_idx = cleaned.len();
-    let chars: Vec<(usize, char)> = cleaned.char_indices().collect();
-    for (pos, &(byte_idx, ch)) in chars.iter().enumerate() {
-        let is_term = matches!(ch, '.' | '!' | '?' | '。' | '！' | '？');
-        if !is_term {
-            continue;
+    let end = sentence_ends(&cleaned)
+        .nth(max_sentences - 1)
+        .unwrap_or(cleaned.len());
+    cleaned[..end].trim().to_owned()
+}
+
+fn sentence_ends(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut math = guide_math().find_iter(text).peekable();
+    text.char_indices().filter_map(move |(index, ch)| {
+        if !matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+            return None;
         }
-        // Avoid breaking on abbreviations like "Fig." / "e.g." / decimal "3.14".
-        let next_char = chars.get(pos + 1).map(|&(_, c)| c);
+        while math.peek().is_some_and(|span| span.end() <= index) {
+            math.next();
+        }
+        if math.peek().is_some_and(|span| span.start() <= index) {
+            return None;
+        }
+        let end = index + ch.len_utf8();
         if ch == '.' {
-            if next_char.is_some_and(|c| !c.is_whitespace()) {
-                continue;
+            if text[end..].starts_with(|c: char| !c.is_whitespace()) {
+                return None;
             }
-            let prefix = &cleaned[..byte_idx];
-            let last_tok = prefix.split_whitespace().last().unwrap_or("");
+            let last = text[..index].split_whitespace().next_back().unwrap_or("");
             if matches!(
-                last_tok.to_ascii_lowercase().as_str(),
+                last.to_ascii_lowercase().as_str(),
                 "fig" | "eq" | "tab" | "sec" | "al" | "e.g" | "i.e" | "vs" | "dr" | "prof"
             ) {
-                continue;
+                return None;
             }
         }
-        count += 1;
-        if count >= max_sentences {
-            end_idx = byte_idx + ch.len_utf8();
-            break;
-        }
-    }
-    cleaned[..end_idx].trim().to_owned()
+        Some(end)
+    })
 }
 
 fn is_review_receipt_name(lower: &str) -> bool {
@@ -3002,42 +3035,41 @@ fn extract_sections_and_word_spans(
 
     for (rel, raw, _) in sources {
         let stripped = strip_tex_comments(raw);
-        let headings = iter_section_headings(&stripped);
-        let lines: Vec<&str> = raw.lines().collect();
+        let headings: Vec<_> = section_headings(&stripped).collect();
 
         if headings.is_empty() {
             cumulative_words += count_words(&clean_latex_prose(&stripped));
             continue;
         }
 
-        // Convert 1-based line numbers into line slices for body extraction.
-        let mut prev_end_line = 0usize;
-        for (idx, (line_no_i64, cmd, raw_title)) in headings.iter().enumerate() {
-            let line_no = usize::try_from(*line_no_i64).unwrap_or(1).max(1);
-            let start_idx = line_no.saturating_sub(1).min(lines.len());
-            if start_idx > prev_end_line {
-                let pre = lines[prev_end_line..start_idx].join("\n");
-                cumulative_words += count_words(&clean_latex_prose(&pre));
-            }
-            let next_start_idx = headings
+        if let Some(first) = headings.first() {
+            cumulative_words += count_words(&clean_latex_prose(&stripped[..first.span.start]));
+        }
+        for (idx, heading) in headings.iter().enumerate() {
+            let line_no = usize::try_from(heading.line).unwrap_or(1).max(1);
+            let end = headings
                 .get(idx + 1)
-                .map(|(n, _, _)| usize::try_from(*n).unwrap_or(lines.len()).saturating_sub(1))
-                .unwrap_or(lines.len())
-                .min(lines.len());
-            let body_slice = if start_idx + 1 < next_start_idx {
-                lines[start_idx + 1..next_start_idx].join("\n")
-            } else {
-                String::new()
-            };
-            let heading_window = lines[start_idx..(start_idx + 4).min(lines.len())].join("\n");
+                .map_or(stripped.len(), |next| next.span.start);
+            let body = stripped.get(heading.span.end..end).unwrap_or_default();
+            let heading_window = body.lines().take(4).collect::<Vec<_>>().join("\n");
             let label = re_label_cmd()
                 .and_then(|re| re.captures(&heading_window))
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().trim().to_owned())
                 .filter(|s| !s.is_empty());
 
-            let clean_title = clean_latex_prose(raw_title);
-            let clean_body = clean_latex_prose(&body_slice);
+            let clean_title = clean_latex_prose(&heading.title);
+            // Floats have their own gallery. A tabular preamble or graphics path
+            // is not a useful first sentence for the section.
+            let mut prose = String::new();
+            let mut cursor = 0;
+            for (_, span, _) in iter_latex_environments(body, FLOAT_ENVS) {
+                prose.push_str(&body[cursor..span.start]);
+                prose.push(' ');
+                cursor = span.end;
+            }
+            prose.push_str(&body[cursor..]);
+            let clean_body = clean_latex_prose(&prose);
             let wc = count_words(&clean_body);
             let anchor = label.unwrap_or_else(|| {
                 let slug = slugify_anchor(&clean_title);
@@ -3049,7 +3081,7 @@ fn extract_sections_and_word_spans(
             });
 
             raw_sections.push(RawSection {
-                level: section_level_from_cmd(cmd),
+                level: section_level_from_cmd(&heading.kind),
                 title: clean_title,
                 anchor,
                 source_file: rel.clone(),
@@ -3059,7 +3091,6 @@ fn extract_sections_and_word_spans(
                 word_count: wc,
             });
             cumulative_words += wc;
-            prev_end_line = next_start_idx;
         }
     }
 
@@ -3239,7 +3270,8 @@ fn extract_figures_and_tables(
     for (file_idx, (rel, raw, _)) in sources.iter().enumerate() {
         let stripped = strip_tex_comments(raw);
         let total_bytes = stripped.len().max(1);
-        for (env_name, start_byte, body) in iter_latex_environments(&stripped, FLOAT_ENVS) {
+        for (env_name, span, body) in iter_latex_environments(&stripped, FLOAT_ENVS) {
+            let start_byte = span.start;
             let is_table = env_name.contains("table");
             let kind = if is_table { "table" } else { "figure" };
             let ordinal = if is_table {
@@ -3966,10 +3998,12 @@ fn extract_contribution_bullets(
     }
     if bullets.is_empty() && !abstract_text.is_empty() {
         // Fallback: split abstract sentences that highlight thesis / method / results.
-        for sentence in abstract_text.split(". ") {
-            let clean = sentence.trim().trim_end_matches('.');
-            if clean.len() >= 20 {
-                bullets.push(format!("{clean}."));
+        let mut start = 0;
+        for end in sentence_ends(abstract_text).chain(std::iter::once(abstract_text.len())) {
+            let sentence = abstract_text[start..end].trim();
+            start = end;
+            if sentence.len() >= 20 {
+                bullets.push(sentence.to_owned());
             }
             if bullets.len() >= 3 {
                 break;
@@ -4034,8 +4068,7 @@ fn build_reading_guide(
             "架构",
             "设计",
         ],
-    )
-    .or_else(|| sections.iter().find(|s| s.level == 1 && s.index > 1));
+    );
 
     // A theory paper can end with analysis, conclusions or acknowledgments
     // without reporting an experiment. Only anchor this step to results
@@ -4065,6 +4098,15 @@ fn build_reading_guide(
     } else {
         String::new()
     };
+    let abstract_location = sources
+        .iter()
+        .find_map(|(path, raw, _)| {
+            let stripped = strip_tex_comments(raw);
+            let span = re_abstract_env()?.find(&stripped)?;
+            Some((path, line_number_at_byte(&stripped, span.start())))
+        })
+        .filter(|_| !abstract_text.is_empty());
+    let intro_sec = intro_sec.filter(|_| abstract_location.is_none());
     let step1 = ReadingGuideStep {
         step: 1,
         id: "problem_and_claims".to_owned(),
@@ -4077,10 +4119,13 @@ fn build_reading_guide(
         section_title: intro_sec
             .map(|s| s.title.clone())
             .unwrap_or_else(|| "Abstract".to_owned()),
-        source_file: intro_sec
-            .map(|s| s.source_file.clone())
+        source_file: abstract_location
+            .map(|(path, _)| path.clone())
+            .or_else(|| intro_sec.map(|s| s.source_file.clone()))
             .unwrap_or_else(|| main_tex_rel.to_owned()),
-        line: intro_sec.map(|s| s.line).or(Some(1)),
+        line: abstract_location
+            .map(|(_, line)| line)
+            .or_else(|| intro_sec.map(|s| s.line)),
         page_hint: if total_pages > 0 { Some(1) } else { None },
         asset_urls: Vec::new(),
         status: if abstract_text.is_empty() && intro_sec.is_none() {
@@ -6180,12 +6225,48 @@ FlashPaper & 2.8 min \\
             fs::write(tmp.path().join("paper.tex"), tex).unwrap();
             analyze_paper_project(&input)
         };
+        let math = write(
+            r"% \begin{abstract}ignored\end{abstract}
+\begin{abstract}We learn $\frac{a_i}{b^2}$ and \(\alpha \leq x\).\end{abstract}
+\section{Introduction} A question.
+\section{Method}\label{sec:m} We use \[\sum_{i=1}^n x_i\] for prediction.
+\section{Results} We find $$x! + y = 2$$ improves accuracy.",
+        );
+        let guide = &math.manuscripts[0].reading_guide;
+        assert_eq!(guide[0].line, Some(5));
+        assert_eq!(guide[0].section_anchor, "abstract");
+        assert_eq!(
+            guide[0].summary,
+            r"We learn $\frac{a_i}{b^2}$ and \(\alpha \leq x\)."
+        );
+        assert_eq!(
+            guide[1].summary,
+            r"We use \[\sum_{i=1}^n x_i\] for prediction."
+        );
+        assert_eq!(
+            guide[2].summary,
+            "We find $$x! + y = 2$$ improves accuracy."
+        );
+
+        let floats = write(
+            r"\section{Method}
+\begin{figure}[t]\caption{An example $\alpha$ graph.}\end{figure}
+Our model uses \begin{equation}a=b!\end{equation} to route tokens.",
+        );
+        let manuscript = &floats.manuscripts[0];
+        assert_eq!(manuscript.figures[0].caption, r"An example $\alpha$ graph.");
+        assert_eq!(
+            manuscript.reading_guide[1].summary,
+            r"Our model uses \begin{equation}a=b!\end{equation} to route tokens."
+        );
+
         let theory = write(
             r"\section{Introduction} A conjecture.
 \section{Theoretical Analysis} A proof.
 \section{Conclusion} No experiments.
 \section{Acknowledgments} We thank readers.",
         );
+        assert_eq!(theory.manuscripts[0].reading_guide[1].status, "empty");
         let results = &theory.manuscripts[0].reading_guide[2];
         assert_eq!(results.status, "empty");
         assert!(results.section_title.is_empty() && results.summary.is_empty());
@@ -6515,7 +6596,7 @@ Body text that must never be swallowed into the title.
 
         assert_eq!(
             clean_latex_prose(r"Gain $\Delta$ and $9\times 10^4$"),
-            "Gain and $9 10^4$"
+            r"Gain $\Delta$ and $9\times 10^4$"
         );
         assert!(!is_manuscript_relevant_path("paper3/acl2027/"));
         assert!(!is_manuscript_relevant_path("paper/main.log"));

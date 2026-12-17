@@ -3595,16 +3595,32 @@ pub fn extract_braced_escaped(content: &str, open_byte_idx: usize) -> Option<(St
     None
 }
 
-pub fn iter_section_headings(text: &str) -> Vec<(i64, String, String)> {
-    let mut out = Vec::new();
-    for caps in layout_section_pattern().captures_iter(text) {
+/// Preserve byte ranges so consumers can read a same-line body after a nested title.
+pub(crate) struct SectionHeading {
+    pub span: std::ops::Range<usize>,
+    pub line: i64,
+    pub kind: String,
+    pub title: String,
+}
+
+pub(crate) fn section_headings(text: &str) -> impl Iterator<Item = SectionHeading> + '_ {
+    layout_section_pattern().captures_iter(text).map(|caps| {
         let full = caps.get_match();
-        let title = extract_braced_escaped(text, full.end() - 1)
-            .map(|(t, _)| t)
-            .unwrap_or_default();
-        out.push((line_at(text, full.start()), caps[1].to_string(), title));
-    }
-    out
+        let (title, end) = extract_braced_escaped(text, full.end() - 1)
+            .unwrap_or_else(|| (String::new(), full.end()));
+        SectionHeading {
+            span: full.start()..end,
+            line: line_at(text, full.start()),
+            kind: caps[1].to_string(),
+            title,
+        }
+    })
+}
+
+pub fn iter_section_headings(text: &str) -> Vec<(i64, String, String)> {
+    section_headings(text)
+        .map(|h| (h.line, h.kind, h.title))
+        .collect()
 }
 
 fn section_depth(sec_type: &str) -> usize {

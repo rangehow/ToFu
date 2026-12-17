@@ -400,9 +400,56 @@ impl ControlFile {
     }
 
     pub fn publish(&mut self, next: &ControlState) -> io::Result<()> {
-        let current = match &self.current {
+        self.publish_inner(next, None)
+    }
+
+    /// Only checkpoint installers may supply the exact logical head covered
+    /// by their completed WAL barrier. It substitutes for an ordinary tip
+    /// publication, never for a change to any physical recovery root.
+    pub(crate) fn publish_checkpoint(
+        &mut self,
+        next: &ControlState,
+        synced: &ControlState,
+    ) -> io::Result<()> {
+        self.publish_inner(next, Some(synced))
+    }
+
+    fn publish_inner(
+        &mut self,
+        next: &ControlState,
+        synced: Option<&ControlState>,
+    ) -> io::Result<()> {
+        let published = match &self.current {
             Some(state) => state.clone(),
             None => self.read_current()?,
+        };
+        let current = if let Some(tip) = synced {
+            let expected = ControlState {
+                durable_sequence: tip.durable_sequence,
+                root_hash: tip.root_hash,
+                authority_state_root: tip.authority_state_root,
+                ..published.clone()
+            };
+            // Validate the in-memory predecessor before applying the ordinary
+            // full-rotation or sealed-completion checks below. A lagging slot
+            // can advance only through the captured, WAL-covered transaction.
+            if *tip != expected
+                || tip.durable_sequence < published.durable_sequence
+                || (tip.durable_sequence == published.durable_sequence && *tip != published)
+                || next.durable_sequence != tip.durable_sequence
+                || next.root_hash != tip.root_hash
+                || next.authority_state_root != tip.authority_state_root
+                || next.checkpoint_sequence <= tip.checkpoint_sequence
+                || next.sealed_log.is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CONTROL checkpoint does not match the synchronized WAL tip",
+                ));
+            }
+            tip
+        } else {
+            &published
         };
         if next.generation
             != current
@@ -519,7 +566,9 @@ impl ControlFile {
             self.fallback = None;
             return Err(error);
         }
-        self.fallback = Some(Some(current));
+        // The other slot still holds the actual predecessor, not the newer
+        // in-memory head. GC and subsequent publications rely on this fact.
+        self.fallback = Some(Some(published));
         self.current = Some(next.clone());
         Ok(())
     }
@@ -722,6 +771,94 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_an_exact_synced_checkpoint_can_fold_an_unpublished_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = ControlFile::initialize(dir.path(), Uuid::new_v4()).unwrap();
+        let initial = file.read_current().unwrap();
+        let tip = ControlState {
+            durable_sequence: 5,
+            root_hash: [5; 32],
+            authority_state_root: Some(Some(BlockId([4; 32]))),
+            ..initial.clone()
+        };
+        let next = ControlState {
+            generation: 2,
+            active_log_generation: 2,
+            checkpoint_sequence: tip.durable_sequence,
+            checkpoint_hash: tip.root_hash,
+            history_manifest_block_id: Some(BlockId([7; 32])),
+            ..tip.clone()
+        };
+        assert!(file.publish(&next).is_err());
+        for wrong in [
+            ControlState {
+                durable_sequence: 4,
+                ..tip.clone()
+            },
+            ControlState {
+                root_hash: [4; 32],
+                ..tip.clone()
+            },
+            ControlState {
+                authority_state_root: Some(None),
+                ..tip.clone()
+            },
+            ControlState {
+                active_log_generation: 2,
+                ..tip.clone()
+            },
+            ControlState {
+                payload_manifest_block_id: Some(BlockId([1; 32])),
+                ..tip.clone()
+            },
+            ControlState {
+                authority_uuid: Uuid::nil(),
+                ..tip.clone()
+            },
+            ControlState {
+                generation: 2,
+                ..tip.clone()
+            },
+        ] {
+            assert_eq!(
+                file.publish_checkpoint(&next, &wrong).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for wrong in [
+            ControlState {
+                checkpoint_sequence: 4,
+                ..next.clone()
+            },
+            ControlState {
+                checkpoint_hash: [9; 32],
+                ..next.clone()
+            },
+            ControlState {
+                history_manifest_block_id: None,
+                ..next.clone()
+            },
+            ControlState {
+                active_log_generation: 1,
+                ..next.clone()
+            },
+            ControlState {
+                payload_manifest_block_id: Some(BlockId([1; 32])),
+                ..next.clone()
+            },
+            ControlState {
+                generation: 2,
+                ..tip.clone()
+            },
+        ] {
+            assert!(file.publish_checkpoint(&wrong, &tip).is_err());
+        }
+        assert_eq!(file.read_current().unwrap(), initial);
+        file.publish_checkpoint(&next, &tip).unwrap();
+        assert_eq!(file.selectable_states_for_test(), vec![next, initial]);
     }
 
     #[test]

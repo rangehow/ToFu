@@ -974,6 +974,18 @@ impl LoadedBm25 {
         filter: &SearchFilter,
         limit: usize,
     ) -> Vec<Bm25RankedDoc> {
+        let has_filter = !filter.is_empty();
+        self.rank_postings(query_terms, limit, |doc| {
+            !has_filter || filter.matches(&doc.namespace, &doc.metadata)
+        })
+    }
+
+    fn rank_postings(
+        &self,
+        query_terms: &[String],
+        limit: usize,
+        mut matches: impl FnMut(&LoadedDoc) -> bool,
+    ) -> Vec<Bm25RankedDoc> {
         let DocumentTable { stats, docs } = self.table.as_ref();
         if limit == 0 || query_terms.is_empty() || stats.doc_count == 0 {
             return Vec::new();
@@ -985,7 +997,6 @@ impl LoadedBm25 {
         } else {
             stats.total_tokens as f64 / n
         };
-        let has_filter = !filter.is_empty();
 
         // Collect active `(term_idx, idf, postings_slice)` entries.
         let mut active_terms: Vec<(usize, f64, &[CompactPosting])> =
@@ -1021,11 +1032,8 @@ impl LoadedBm25 {
                     continue;
                 }
                 let doc_i = p.doc_idx as usize;
-                if has_filter {
-                    let doc = &docs[doc_i];
-                    if !filter.matches(&doc.namespace, &doc.metadata) {
-                        continue;
-                    }
+                if !matches(&docs[doc_i]) {
+                    continue;
                 }
                 let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
                 let tf_f = f64::from(p.tf);
@@ -1057,6 +1065,18 @@ impl LoadedBm25 {
                 .collect();
         }
 
+        // A document can match many terms. Its first posting records either a
+        // rejection or the next accumulator slot, which that posting then fills.
+        // DocumentTable admits at most u32::MAX docs, so REJECTED is never a position.
+        const REJECTED: u32 = u32::MAX;
+        let mut first_position = |doc_idx: u32, next: usize| {
+            if matches(&docs[doc_idx as usize]) {
+                next as u32
+            } else {
+                REJECTED
+            }
+        };
+
         // Zero-per-doc-allocation fast path for queries with <= 64 unique terms (99.99%+ of queries):
         // tracks matched terms in a compact `u64` bitmask and uses a flat dense table whenever
         // postings density beats hashing.
@@ -1071,8 +1091,11 @@ impl LoadedBm25 {
 
             let mut accums: Vec<FastAccum> = Vec::with_capacity(total_postings.min(docs.len()));
 
-            if total_postings.saturating_mul(4) >= docs.len() {
-                let mut doc_to_pos: Vec<u32> = vec![u32::MAX; docs.len()];
+            // Dense slots need a second sentinel. At the full u32 document count
+            // the sparse map can still represent unseen documents by absence.
+            const UNSEEN: u32 = REJECTED - 1;
+            if total_postings.saturating_mul(4) >= docs.len() && docs.len() <= UNSEEN as usize {
+                let mut doc_to_pos = vec![UNSEEN; docs.len()];
                 for (term_idx, idf, slice) in active_terms {
                     let bit = 1u64 << term_idx;
                     for p in slice {
@@ -1080,23 +1103,21 @@ impl LoadedBm25 {
                             continue;
                         }
                         let doc_i = p.doc_idx as usize;
-                        let pos = doc_to_pos[doc_i];
-                        if pos != u32::MAX {
-                            let acc = &mut accums[pos as usize];
+                        let pos = &mut doc_to_pos[doc_i];
+                        if *pos == UNSEEN {
+                            *pos = first_position(p.doc_idx, accums.len());
+                        }
+                        if *pos == REJECTED {
+                            continue;
+                        }
+                        if let Some(acc) = accums.get_mut(*pos as usize) {
                             let tf_f = f64::from(p.tf);
                             acc.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
                             acc.term_mask |= bit;
                         } else {
-                            if has_filter {
-                                let doc = &docs[doc_i];
-                                if !filter.matches(&doc.namespace, &doc.metadata) {
-                                    continue;
-                                }
-                            }
                             let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
                             let tf_f = f64::from(p.tf);
                             let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
-                            doc_to_pos[doc_i] = accums.len() as u32;
                             accums.push(FastAccum {
                                 doc_idx: p.doc_idx,
                                 length_norm,
@@ -1115,23 +1136,21 @@ impl LoadedBm25 {
                         if p.doc_len == 0 {
                             continue;
                         }
-                        if let Some(&pos) = doc_to_pos.get(&p.doc_idx) {
-                            let acc = &mut accums[pos as usize];
+                        let pos = *doc_to_pos
+                            .entry(p.doc_idx)
+                            .or_insert_with(|| first_position(p.doc_idx, accums.len()));
+                        if pos == REJECTED {
+                            continue;
+                        }
+                        if let Some(acc) = accums.get_mut(pos as usize) {
                             let tf_f = f64::from(p.tf);
                             acc.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
                             acc.term_mask |= bit;
                         } else {
                             let doc_i = p.doc_idx as usize;
-                            if has_filter {
-                                let doc = &docs[doc_i];
-                                if !filter.matches(&doc.namespace, &doc.metadata) {
-                                    continue;
-                                }
-                            }
                             let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
                             let tf_f = f64::from(p.tf);
                             let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
-                            doc_to_pos.insert(p.doc_idx, accums.len() as u32);
                             accums.push(FastAccum {
                                 doc_idx: p.doc_idx,
                                 length_norm,
@@ -1178,7 +1197,7 @@ impl LoadedBm25 {
         }
 
         let mut accums: Vec<DocAccum> = Vec::with_capacity(total_postings.min(docs.len()));
-        let mut doc_to_pos: HashMap<u32, usize> =
+        let mut doc_to_pos: HashMap<u32, u32> =
             HashMap::with_capacity(total_postings.min(docs.len()));
 
         for (term_idx, idf, slice) in active_terms {
@@ -1186,24 +1205,21 @@ impl LoadedBm25 {
                 if p.doc_len == 0 {
                     continue;
                 }
-                if let Some(&pos) = doc_to_pos.get(&p.doc_idx) {
-                    let acc = &mut accums[pos];
+                let pos = *doc_to_pos
+                    .entry(p.doc_idx)
+                    .or_insert_with(|| first_position(p.doc_idx, accums.len()));
+                if pos == REJECTED {
+                    continue;
+                }
+                if let Some(acc) = accums.get_mut(pos as usize) {
                     let tf_f = f64::from(p.tf);
                     acc.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
                     acc.term_indices.push(term_idx);
                 } else {
                     let doc_i = p.doc_idx as usize;
-                    if has_filter {
-                        let doc = &docs[doc_i];
-                        if !filter.matches(&doc.namespace, &doc.metadata) {
-                            continue;
-                        }
-                    }
                     let length_norm = self.length_norm_for(doc_i, p.doc_len, avgdl);
                     let tf_f = f64::from(p.tf);
                     let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
-                    let pos = accums.len();
-                    doc_to_pos.insert(p.doc_idx, pos);
                     let mut term_indices = Vec::with_capacity(4);
                     term_indices.push(term_idx);
                     accums.push(DocAccum {
@@ -2109,6 +2125,60 @@ mod tests {
     use crate::kv::MemKv;
     use crate::vector::VectorQuantization;
     use serde_json::json;
+
+    #[test]
+    fn cached_bm25_checks_each_matching_document_once_even_when_rejected() {
+        let scope = IndexScope::for_tenant("acme", "chunks").unwrap();
+        let index = Bm25Index::new(scope.clone());
+        let mut kv = MemKv::new();
+        let terms: Vec<_> = (0..65).map(|i| format!("term{i}")).collect();
+        let text = terms.join(" ");
+        for i in 0..288 {
+            index
+                .upsert_document(
+                    &mut kv,
+                    &format!("chunk{i:03}"),
+                    if i < 32 { &text } else { "unrelated" },
+                    json!({"scoped": i < 2}),
+                    i,
+                )
+                .unwrap();
+        }
+
+        let cache = HybridReadCache::new();
+        let root = kv.root_fingerprint();
+        let snapshot = cache.get_or_create_snapshot(&CacheKey {
+            scope,
+            root_fingerprint: root,
+        });
+        let bm25 = snapshot.get_or_load_bm25(&index, &kv).unwrap();
+        let mut filter = SearchFilter::default();
+        // The same 32 candidates exercise sparse, dense and >64-term accumulation.
+        let checks = [2, 8, 65].map(|n| {
+            filter.metadata_eq.insert("scoped".into(), json!(true));
+            let mut checks = 0;
+            let ranked = bm25.rank_postings(&terms[..n], 2, |doc| {
+                checks += 1;
+                filter.matches(&doc.namespace, &doc.metadata)
+            });
+            assert_eq!(ranked.len(), 2);
+            let query = terms[..n].join(" ");
+            // Reversing the predicate on the same snapshot must reconsider every ID.
+            for (scoped, ids) in [
+                (true, ["chunk000", "chunk001"]),
+                (false, ["chunk002", "chunk003"]),
+            ] {
+                filter.metadata_eq.insert("scoped".into(), json!(scoped));
+                let hits = index
+                    .search_bm25_cached(&kv, &cache, root, &query, &filter, 2)
+                    .unwrap();
+                assert_eq!(hits, index.search_bm25(&kv, &query, &filter, 2).unwrap());
+                assert_eq!([&hits[0].doc_id, &hits[1].doc_id], ids);
+            }
+            checks
+        });
+        assert_eq!(checks, [32, 32, 32]);
+    }
 
     #[test]
     fn lru_eviction_and_hit_miss_accounting() {

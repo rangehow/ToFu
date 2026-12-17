@@ -6101,6 +6101,7 @@
   "settings.editionCertCopied": "Certificat copié.",
   "settings.editionCopyCert": "Copier le certificat",
   "settings.editionCopyFailed": "Échec de la copie. Réessayez.",
+  "settings.editionContact": "Demander un devis · {email}",
   "settings.editionCopyQuote": "Copier l’estimation",
   "settings.editionCurrency": "Devise",
   "settings.editionCurrentPlan": "Édition actuelle",

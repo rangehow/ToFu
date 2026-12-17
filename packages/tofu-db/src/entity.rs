@@ -4003,6 +4003,15 @@ impl<'a> Tree<'a> {
         id: BlockId,
         cached: &mut Option<std::sync::RwLockReadGuard<'_, DecodedPageCache>>,
     ) -> io::Result<Arc<RootNode>> {
+        self.load_node_from(id, cached, || self.backend.read_verified(id))
+    }
+
+    fn load_node_from(
+        &self,
+        id: BlockId,
+        cached: &mut Option<std::sync::RwLockReadGuard<'_, DecodedPageCache>>,
+        read_verified: impl FnOnce() -> io::Result<Arc<Vec<u8>>>,
+    ) -> io::Result<Arc<RootNode>> {
         let _timer =
             crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_LOAD_NODE);
         if let Some(node) = cached.as_ref().and_then(|cache| cache.get(id)) {
@@ -4034,7 +4043,7 @@ impl<'a> Tree<'a> {
             let _read = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_ENTITY_PAGE_SOURCE_READ,
             );
-            self.backend.read_verified(id)?
+            read_verified()?
         };
         let decoding = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ENTITY_PAGE_DECODE,

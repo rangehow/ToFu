@@ -92,7 +92,49 @@ against the ordinary block ID constructor and rejects mismatched IDs.
 Reading sibling leaves concurrently was also tested. Adjacent leaves often
 reference the same interleaved source frames, so competing misses repeated
 decompression and increased cache lock contention. The ordered walk remains
-serial, with no speculative page reads past a visitor's stop.
+serial.
+
+### First scan after a checkpoint
+
+A cold prefix scan used to reread one compressed frame for every leaf it
+contained. On a checkpointed 65,536-row fixture this took 2,365 positioned
+source reads even though only 160 frames needed decompression. The larger
+the compressed values, the more bytes a repeated frame comparison moved.
+
+An unbounded, unmounted stream now reads the first overlapping leaf of a
+parent normally. On a subsequent decoded-cache miss it groups the remaining
+cold siblings of that parent by source ID, witnessed source length and frame
+number. Only already verified routing pages can supply those hints. A cold
+newer routing page or retired source cannot authorize a speculative lookup.
+The grouping holds offsets, lengths and IDs for one parent and no frame
+buffers. It creates no I/O, threads or separate cache.
+
+The demanded read still compares the complete compressed input on a chunk
+hit. Only after that block passes its content check may the same frame supply
+other whole siblings. Each must pass its own domain-separated BLAKE3 check
+before entering the ordinary byte-bounded payload cache. A damaged sibling
+is left out and goes through ordinary lookup and alternative-copy handling
+if reached. Neither a failed demanded read nor a slice spanning frames starts
+a batch. Traversal order, page decoding, authority checks, early stop and
+callback error delivery stay on the caller's thread. Mounted, bounded,
+cache-only and transactional witness walks retain their ordinary paths.
+
+With 65,536 keys, 128-byte values and a verified forward scan after the
+first point lookup, a local Linux syscall trace measured the following
+positional reads. These include source framing, exclude open and the first
+point lookup, and count application bytes even when the OS serves them from
+memory. The repeating-value fixture retained all 2,361 block checks and
+160 decompressions.
+
+| Checkpoint image | Previous calls | Batched calls | Previous bytes | Batched bytes |
+|---|---:|---:|---:|---:|
+| Repeating words | 2,365 | 512 | 15,900,962 | 4,226,196 |
+| Pseudorandom words | 2,586 | 392 | 149,073,491 | 29,399,785 |
+
+`scan_batches_only_verified_siblings_in_frames_already_being_read` exercises
+cold routing, corrupt source bytes, wrong IDs and frame boundaries.
+`cold_streamed_leaves_keep_order_across_windows_and_stop_on_visitor_error`
+checks both directions across raw windows after a real checkpoint and reopen.
 
 An authority's block store opens through `BlockStore::open_with_vfs`, which
 reads the O(1) durable two-slot format watermark `<data_dir>/store-format.v1`

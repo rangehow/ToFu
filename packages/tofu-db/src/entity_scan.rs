@@ -16,6 +16,13 @@ pub enum ScanDirection {
 struct ScanTrace<'a> {
     leaves: Option<&'a mut Vec<BlockId>>,
     dead: &'a mut u32,
+    stream: Option<(&'a EntityDatabase, &'a mut StreamLeaves)>,
+}
+
+struct StreamLeaves {
+    blocks: Arc<crate::block::BlockStore>,
+    parent: Option<BlockId>,
+    batch: crate::block::HistoryBatch,
 }
 
 impl ScanTrace<'_> {
@@ -76,6 +83,7 @@ impl Tree<'_> {
                 &mut ScanTrace {
                     leaves: Some(&mut leaves),
                     dead: dead_leaves,
+                    stream: None,
                 },
                 0,
                 direction == ScanDirection::Reverse,
@@ -132,6 +140,7 @@ impl Tree<'_> {
                 &mut ScanTrace {
                     leaves: Some(&mut leaves),
                     dead: &mut 0,
+                    stream: None,
                 },
                 0,
                 witness.reverse,
@@ -190,6 +199,7 @@ impl Tree<'_> {
                     }
                     return Ok(());
                 }
+                trace.stream = None;
                 let mut visible = BTreeMap::new();
                 if let Some(base_root) = directory.base_root {
                     for (key, value) in self.scan_root(
@@ -380,7 +390,33 @@ impl Tree<'_> {
                         lo + offset
                     };
                     let child = internal.block_id_at(index);
-                    let node = self.load_node(child)?;
+                    // Keep the first leaf and all bounded or mounted walks
+                    // strictly demand-driven. Only a continuing cold stream
+                    // can reuse the frame currently serving a sibling.
+                    let node = match &mut trace.stream {
+                        Some((db, stream)) if internal.level == 1 && offset > 0 => self
+                            .load_node_from(child, &mut None, || {
+                                db.require_usable_authority()?;
+                                if stream.parent != Some(id) {
+                                    let range = if reverse { lo..index + 1 } else { index..hi };
+                                    let cold: Vec<_> = {
+                                        let cache = self.page_cache.and_then(|c| c.read().ok());
+                                        range
+                                            .map(|i| internal.block_id_at(i))
+                                            .filter(|id| {
+                                                cache
+                                                    .as_ref()
+                                                    .is_none_or(|c| !c.entries.contains_key(id))
+                                            })
+                                            .collect()
+                                    };
+                                    stream.batch = stream.blocks.history_batch(cold);
+                                    stream.parent = Some(id);
+                                }
+                                stream.blocks.get_shared_scan(child, &stream.batch)
+                            })?,
+                        _ => self.load_node(child)?,
+                    };
                     let RootNode::Page(child_page) = &*node else {
                         return Err(invalid_data("entity page magic mismatch"));
                     };
@@ -549,6 +585,11 @@ impl EntityDatabase {
         let mut window_limit = limit.unwrap_or(MAX_ENTITY_RANGE_ROWS);
         let mut dead_leaves = 0;
         let mut remaining = limit;
+        let mut stream = (limit.is_none() && !tree.backend.is_cache_only()).then(|| StreamLeaves {
+            blocks: self.block_store_shared(),
+            parent: None,
+            batch: Default::default(),
+        });
         loop {
             let mut leaf_ids = Vec::new();
             let mut cut = None;
@@ -563,6 +604,7 @@ impl EntityDatabase {
                     &mut ScanTrace {
                         leaves: limit.map(|_| &mut leaf_ids),
                         dead: &mut dead_leaves,
+                        stream: stream.as_mut().map(|s| (self, s)),
                     },
                     0,
                     reverse,

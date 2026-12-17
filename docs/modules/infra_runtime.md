@@ -59,6 +59,13 @@ entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override and
 itself"). The server writes `<data root>/.server.lock`; a second live holder is
 refused unless `TOFU_SKIP_LOCK=1`.
 
+During cold startup, a listener may appear between the manager's empty
+listener-PID scan and its TCP probe. A successful connection triggers a fresh
+PID scan in that case. A listener with verified identity for the launched
+worker lets startup continue until the instance lock and readiness checks
+pass. A foreign listener or one whose owner remains unknown reports a
+conflict.
+
 ## Readiness liveness contract
 
 `/api/health` is a pure liveness/identity endpoint. `/api/ready` (and

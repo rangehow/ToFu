@@ -92,6 +92,15 @@ impl LifecycleManager {
     }
 
     pub(super) fn port_conflict(&self, s: &Inner, status: &Object) -> (bool, Vec<i64>) {
+        self.port_conflict_with_listener_scan(s, status, lockstatus::listener_pids_hinted)
+    }
+
+    fn port_conflict_with_listener_scan(
+        &self,
+        s: &Inner,
+        status: &Object,
+        mut listener_pids: impl FnMut(u16, Option<u32>) -> Vec<i64>,
+    ) -> (bool, Vec<i64>) {
         let port = self.port(s);
         let expected_pid = if status.truthy("running") {
             status.i64_of("pid")
@@ -100,11 +109,19 @@ impl LifecycleManager {
         }
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|&pid| pid > 0);
-        let pids = lockstatus::listener_pids_hinted(port, expected_pid);
+        let mut pids = listener_pids(port, expected_pid);
         let mut worker_pid = if status.truthy("running") {
             status.i64_of("pid")
         } else {
             None
+        };
+        let unknown_listener = if worker_pid.is_none() && pids.is_empty() && port_accepts(port) {
+            // A worker can bind between an empty ownership scan and the TCP
+            // probe. Attribute the now-observed listener before reporting a conflict.
+            pids = listener_pids(port, expected_pid);
+            pids.is_empty()
+        } else {
+            false
         };
         if worker_pid.is_none() && pids.len() == 1 {
             let remembered = Self::worker(s);
@@ -121,21 +138,8 @@ impl LifecycleManager {
                 worker_pid = Some(candidate);
             }
         }
-        let foreign: Vec<i64> = pids
-            .iter()
-            .copied()
-            .filter(|pid| Some(*pid) != worker_pid)
-            .collect();
-        let unknown_listener = worker_pid.is_none() && pids.is_empty() && port_accepts(port);
-        let owners = if worker_pid.is_some() {
-            foreign.clone()
-        } else {
-            pids.clone()
-        };
-        (
-            !foreign.is_empty() || (!pids.is_empty() && worker_pid.is_none()) || unknown_listener,
-            owners,
-        )
+        pids.retain(|pid| Some(*pid) != worker_pid);
+        (unknown_listener || !pids.is_empty(), pids)
     }
 
     pub(super) fn remembered_worker_status(&self, s: &Inner) -> Option<Object> {
@@ -615,6 +619,42 @@ mod tests {
             "released listener must no longer report our pid: {owners_after:?}"
         );
         assert_eq!(conflict_after, !owners_after.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_conflict_attributes_a_listener_seen_only_after_the_first_scan() {
+        let fx = ScratchManager::new("late-listener");
+        let mut s = fx.mgr.lock();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        s.state.insert("port".into(), json!(port));
+        let status = obj(json!({"running": false}));
+
+        // Model a bind after the initial ownership snapshot. The real TCP probe
+        // can already connect, and the next snapshot can identify the listener.
+        let mut scans = 0;
+        let (conflict, owners) =
+            fx.mgr
+                .port_conflict_with_listener_scan(&s, &status, |port, hint| {
+                    scans += 1;
+                    if scans == 1 {
+                        Vec::new()
+                    } else {
+                        lockstatus::listener_pids_hinted(port, hint)
+                    }
+                });
+        assert!(conflict);
+        assert!(
+            owners.contains(&i64::from(std::process::id())),
+            "{owners:?}"
+        );
+        assert_eq!(scans, 2);
+
+        let unresolved = fx
+            .mgr
+            .port_conflict_with_listener_scan(&s, &status, |_, _| Vec::new());
+        assert_eq!(unresolved, (true, Vec::new()));
     }
 
     #[test]

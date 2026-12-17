@@ -1698,12 +1698,12 @@ fn capture_checkpoint_locked(
     let short = &tree_oid[..8.min(tree_oid.len())];
     let id = format!("cp-{seq:04}-{short}");
     let ref_name = format!("refs/tofu/checkpoints/{id}");
-    let _ = run_shadow_git(
+    run_shadow_git(
         &git_dir,
         None,
         None,
         &["update-ref", &ref_name, &commit_oid],
-    );
+    )?;
 
     let entries = list_tree_entries(&git_dir, &tree_oid)?;
     let file_count = entries.len();
@@ -2096,6 +2096,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn checkpoint_does_not_publish_a_manifest_entry_if_the_ref_cannot_be_created() {
+        let ws = make_temp_dir("checkpoint-ref-failure");
+        let store = make_temp_dir("checkpoint-ref-store");
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+        let canonical = fs::canonicalize(&ws).unwrap();
+        let dir = shadow_store_dir(&canonical, Some(&store));
+        let git = ensure_shadow_repo(&canonical, &dir).unwrap();
+        fs::write(git.join("refs/tofu"), "blocked").unwrap();
+        fs::write(ws.join("hello"), "world\n").unwrap();
+        let outcome = service.capture_checkpoint(&ws, "test", None, false);
+        assert!(
+            outcome.is_err(),
+            "a missing ref must not appear recoverable"
+        );
+        assert!(load_manifest(&dir).is_empty());
+        let _ = fs::remove_dir_all(ws);
+        let _ = fs::remove_dir_all(store);
     }
 
     #[test]

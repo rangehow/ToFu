@@ -85,8 +85,21 @@ references and stages every loose-file sync obligation. The pending map
 allocates bytes only for a vacant content ID. Entity overlay replay loads and
 verifies the root once through the new page cache, including complete roots.
 
+Carried block IDs cover the same domain prefix and bytes as regular writes.
+The recovery lookup reuses one contiguous hash input so BLAKE3 can process
+independent chunks together. Feeding the short prefix separately forces
+extra incremental work on page-sized blocks. The scratch buffer holds one
+domain prefix and one slot at a time. The existing envelope limit bounds
+that slot and replay releases the buffer on completion. Empty, multi-chunk and maximum-length
+inputs must match the ordinary block ID computation after reuse.
+
 Skipping the WAL scan on a clean shutdown would hide post-close damage.
 The CONTROL catch-up on close and its durability barrier remain necessary.
+An entity overlay merge publishes a materialized tree while leaving those
+transactions in the active WAL. Only an engine checkpoint or generation
+rotation retires the covered records. When comparing a reopen after an
+explicit WAL checkpoint, report that checkpoint cost separately and
+include it in the total through the first verified read.
 The `startup_integrity` integration suite with `recovery-profile` checks
 catalog selection. WAL framing tests cover checksum-valid malformed headers,
 bad trailers and preservation of acknowledged bytes.

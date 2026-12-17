@@ -243,11 +243,9 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
 }
 
 fn read_small_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    fs::read_to_string(path).ok()
+    crate::json::read_regular_nofollow_bounded(path, max_bytes)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 /// Compute the 32-hex shadow-checkpoint directory name for `workspace`
@@ -270,15 +268,22 @@ fn is_hex(text: &str, len: usize) -> bool {
 
 fn store_lock_is_held(store_dir: &Path) -> bool {
     let lock_path = store_dir.join(".lock");
-    if fs::symlink_metadata(&lock_path).is_err() {
-        return false;
-    }
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        let Ok(file) = File::options().read(true).open(&lock_path) else {
-            return true;
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
         };
+        if !file.metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+            return true;
+        }
         // SAFETY: `file` is a valid open descriptor owned by this scope.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
@@ -290,13 +295,25 @@ fn store_lock_is_held(store_dir: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let Ok(file) = File::options().read(true).write(true).open(&lock_path) else {
-            return true;
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+        let file = match File::options().read(true).write(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
         };
+        if !file.metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+            return true;
+        }
         crate::win32::lock_file(&file, true, true).is_err()
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = lock_path;
         false
     }
 }
@@ -347,6 +364,8 @@ fn compact_shadow_git_dir(
             (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
         ],
         timeout,
+        stdin: None,
+        cancel: None,
     }) {
         Ok(out) => out.status.success(),
         Err(CaptureError::Spawn(err)) if err.kind() == io::ErrorKind::NotFound => {
@@ -713,6 +732,8 @@ fn run_worktree_prune(
         env_clear: true,
         envs: envs.to_vec(),
         timeout,
+        stdin: None,
+        cancel: None,
     }) {
         Ok(out) if out.status.success() => {
             if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
@@ -1253,6 +1274,94 @@ mod tests {
         run_worktree_prune(&hanging_cli, &[], &repo, &envs, 0.25, &mut report);
         assert!(started.elapsed().as_secs_f64() < 5.0);
         assert_eq!(report.errors, 1, "{report:?}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_small_regular_file_rejects_symlink_fifo_and_oversized() {
+        let root = temp_root("small-regular-file");
+        let regular = root.join("regular.txt");
+        fs::write(&regular, "ok").unwrap();
+        assert_eq!(read_small_regular_file(&regular, 2).as_deref(), Some("ok"));
+        assert_eq!(read_small_regular_file(&regular, 1), None);
+
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(read_small_regular_file(&link, 16), None);
+
+        let fifo = root.join("pipe.txt");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert_eq!(read_small_regular_file(&fifo, 16), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_lock_is_held_rejects_symlink_and_does_not_block_on_fifo() {
+        let root = temp_root("store-lock-special");
+
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(!store_lock_is_held(&empty_dir));
+
+        let unlocked_dir = root.join("unlocked");
+        fs::create_dir_all(&unlocked_dir).unwrap();
+        fs::write(unlocked_dir.join(".lock"), b"").unwrap();
+        assert!(!store_lock_is_held(&unlocked_dir));
+
+        let dir_lock = root.join("dir-lock");
+        fs::create_dir_all(dir_lock.join(".lock")).unwrap();
+        assert!(
+            store_lock_is_held(&dir_lock),
+            "directory .lock must be treated conservatively as held"
+        );
+
+        let regular_target = root.join("unlocked-target");
+        fs::write(&regular_target, b"").unwrap();
+        let sym_dir = root.join("sym");
+        fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(&regular_target, sym_dir.join(".lock")).unwrap();
+        assert!(
+            store_lock_is_held(&sym_dir),
+            "symlink .lock must be treated conservatively as held"
+        );
+
+        let dangling_dir = root.join("dangling");
+        fs::create_dir_all(&dangling_dir).unwrap();
+        std::os::unix::fs::symlink(root.join("does-not-exist"), dangling_dir.join(".lock"))
+            .unwrap();
+        assert!(
+            store_lock_is_held(&dangling_dir),
+            "dangling symlink .lock must be treated conservatively as held"
+        );
+
+        let fifo_dir = root.join("fifo");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo = fifo_dir.join(".lock");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_dir_clone = fifo_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(store_lock_is_held(&fifo_dir_clone));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        handle.join().unwrap();
+        let held = outcome.expect("store_lock_is_held blocked on FIFO");
+        assert!(held, "FIFO .lock must be treated conservatively as held");
 
         let _ = fs::remove_dir_all(root);
     }

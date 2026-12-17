@@ -842,6 +842,8 @@ fn probe_source_fingerprint_with_timeout(candidate: &Path, timeout: f64) -> Cand
         env_clear: false,
         envs: Vec::new(),
         timeout,
+        stdin: None,
+        cancel: None,
     }) {
         Ok(output) => output,
         Err(

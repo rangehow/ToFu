@@ -49,6 +49,8 @@ pub(crate) struct CaptureSpec<'a> {
     pub env_clear: bool,
     pub envs: Vec<(OsString, OsString)>,
     pub timeout: f64,
+    pub stdin: Option<&'a [u8]>,
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -68,6 +70,8 @@ pub(crate) enum CaptureError {
     TimedOut { elapsed: f64 },
     /// Combined stdout and stderr exceeded [`MAX_LOG_BYTES`] and the group was stopped.
     OutputLimitExceeded,
+    /// Cooperative cancellation was requested before or while the child ran.
+    Cancelled,
     /// Observing the child's exit status failed.
     Wait(std::io::Error),
 }
@@ -83,6 +87,7 @@ impl fmt::Display for CaptureError {
             Self::OutputLimitExceeded => {
                 write!(f, "exceeded output budget ({MAX_LOG_BYTES} bytes)")
             }
+            Self::Cancelled => write!(f, "was cancelled"),
             Self::Wait(error) => write!(f, "could not be observed: {error}"),
         }
     }
@@ -315,6 +320,23 @@ impl Relay {
     }
 }
 
+fn create_stdin_file(scratch: &Path, input: &[u8]) -> std::io::Result<File> {
+    let stdin_path = scratch.join("stdin.dat");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(&stdin_path)?;
+    file.write_all(input)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
 fn execute(raw: &RawRun<'_>) -> Result<RawCompleted, StartError> {
     let scratch = scratch_directory().map_err(StartError::Scratch)?;
     let stdout_path = scratch.0.join("stdout.log");
@@ -332,14 +354,17 @@ fn execute(raw: &RawRun<'_>) -> Result<RawCompleted, StartError> {
     for (key, value) in raw.envs {
         command.env(key, value);
     }
+    let stdin = match raw.stdin {
+        Some(input) => {
+            let file = create_stdin_file(&scratch.0, input).map_err(StartError::CreateLog)?;
+            Stdio::from(file)
+        }
+        None => Stdio::null(),
+    };
     command
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
-        .stdin(if raw.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+        .stdin(stdin);
     crate::win32::configure_background_command(&mut command);
     #[cfg(unix)]
     unsafe {
@@ -356,11 +381,6 @@ fn execute(raw: &RawRun<'_>) -> Result<RawCompleted, StartError> {
     #[cfg(windows)]
     if let Some(ref job) = child_job {
         let _ = job.assign_child(&child);
-    }
-    if let Some(input) = raw.stdin {
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(input);
-        }
     }
     let mut relays = raw.progress.map(|_| {
         [
@@ -472,8 +492,12 @@ fn format_failure_report(failure: String, stdout_path: &Path, stderr: String) ->
 }
 
 /// Run one command in its own session with bounded, separate stdout and stderr
-/// capture, null stdin, and process-group teardown on timeout or log overflow.
+/// capture, optional stdin, optional cancellation, and process-group teardown
+/// on timeout, cancellation, or log overflow.
 pub(crate) fn run_captured(spec: CaptureSpec<'_>) -> Result<CapturedOutput, CaptureError> {
+    if spec.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(CaptureError::Cancelled);
+    }
     let termination_grace = crate::engine_control::PROBE_TIMEOUT
         .as_secs_f64()
         .min(spec.timeout.max(0.0));
@@ -486,8 +510,8 @@ pub(crate) fn run_captured(spec: CaptureSpec<'_>) -> Result<CapturedOutput, Capt
         timeout: spec.timeout,
         termination_grace,
         progress: None,
-        stdin: None,
-        cancel: None,
+        stdin: spec.stdin,
+        cancel: spec.cancel,
     })
     .map_err(|error| match error {
         StartError::Scratch(err) | StartError::CreateLog(err) => CaptureError::Setup(err),
@@ -509,10 +533,7 @@ pub(crate) fn run_captured(spec: CaptureSpec<'_>) -> Result<CapturedOutput, Capt
         }
         RawOutcome::TimedOut { elapsed } => Err(CaptureError::TimedOut { elapsed }),
         RawOutcome::OutputLimitExceeded => Err(CaptureError::OutputLimitExceeded),
-        RawOutcome::Cancelled => Err(CaptureError::Wait(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "cancelled",
-        ))),
+        RawOutcome::Cancelled => Err(CaptureError::Cancelled),
         RawOutcome::WaitFailed(err) => Err(CaptureError::Wait(err)),
     }
 }
@@ -764,6 +785,8 @@ mod tests {
             env_clear: false,
             envs: Vec::new(),
             timeout: 10.0,
+            stdin: None,
+            cancel: None,
         })
         .unwrap();
         let expected_cwd = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
@@ -791,6 +814,8 @@ mod tests {
             env_clear: true,
             envs: vec![(OsString::from("KEEP"), OsString::from("present"))],
             timeout: 10.0,
+            stdin: None,
+            cancel: None,
         })
         .unwrap();
         assert!(output.status.success());
@@ -806,6 +831,8 @@ mod tests {
             env_clear: false,
             envs: Vec::new(),
             timeout: 5.0,
+            stdin: None,
+            cancel: None,
         })
         .unwrap_err();
         match error {
@@ -839,6 +866,8 @@ mod tests {
             env_clear: false,
             envs: Vec::new(),
             timeout: 0.6,
+            stdin: None,
+            cancel: None,
         })
         .unwrap_err();
         assert!(
@@ -909,6 +938,8 @@ mod tests {
                 env_clear: false,
                 envs: Vec::new(),
                 timeout: 10.0,
+                stdin: None,
+                cancel: None,
             })
             .unwrap_err();
             assert!(
@@ -966,6 +997,155 @@ mod tests {
         let burst = format!("head -c {total} /dev/zero");
         let error = run(spec(&["sh", "-c", &burst], &env, 10.0)).unwrap_err();
         assert!(error.contains("exceeded its log budget"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_stdin_to_non_reading_child_times_out_without_deadlock() {
+        let env = crate::envpolicy::process_environment();
+        let mut probe = spec(&["sh", "-c", "sleep 6"], &env, 0.25);
+        probe.termination_grace = 0.2;
+        probe.stdin = Some(vec![b'x'; 512 * 1024]);
+        let started = std::time::Instant::now();
+        let error = run(probe).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed().as_secs_f64() < 3.0,
+            "large stdin blocked before timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_large_stdin_times_out_cancels_and_delivers_payload() {
+        let payload = vec![b's'; 512 * 1024];
+
+        let started = std::time::Instant::now();
+        let timeout_err = run_captured(CaptureSpec {
+            program: OsStr::new("sh"),
+            args: vec![OsString::from("-c"), OsString::from("sleep 6")],
+            cwd: None,
+            env_clear: false,
+            envs: Vec::new(),
+            timeout: 0.25,
+            stdin: Some(&payload),
+            cancel: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(timeout_err, CaptureError::TimedOut { .. }),
+            "expected TimedOut, got {timeout_err:?}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 3.0,
+            "run_captured large stdin blocked before timeout: {:?}",
+            started.elapsed()
+        );
+
+        let dir = unique_test_dir("capture-stdin-cancel");
+        let ready = dir.join("ready");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let ready_clone = ready.clone();
+        let cancel_clone = std::sync::Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            let deadline = Deadline::after(3.0);
+            while !ready_clone.exists() && !deadline.expired() {
+                sleep(0.02);
+            }
+            cancel_clone.store(true, Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let cancel_err = run_captured(CaptureSpec {
+            program: OsStr::new("sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(format!("printf ready > {}; sleep 6", ready.display())),
+            ],
+            cwd: None,
+            env_clear: false,
+            envs: Vec::new(),
+            timeout: 10.0,
+            stdin: Some(&payload),
+            cancel: Some(cancel.as_ref()),
+        })
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert!(
+            matches!(cancel_err, CaptureError::Cancelled),
+            "expected Cancelled, got {cancel_err:?}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 3.0,
+            "run_captured large stdin blocked before cancel: {:?}",
+            started.elapsed()
+        );
+
+        let stdin_path_file = dir.join("stdin.path");
+        let stdin_mode_file = dir.join("stdin.mode");
+        let echoed = run_captured(CaptureSpec {
+            program: OsStr::new("sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(format!(
+                    "readlink /proc/self/fd/0 > {} 2>/dev/null || true; stat -L -c '%a' /proc/self/fd/0 > {} 2>/dev/null || true; cat",
+                    stdin_path_file.display(),
+                    stdin_mode_file.display(),
+                )),
+            ],
+            cwd: None,
+            env_clear: false,
+            envs: Vec::new(),
+            timeout: 10.0,
+            stdin: Some(&payload),
+            cancel: None,
+        })
+        .unwrap();
+        assert!(echoed.status.success());
+        assert_eq!(echoed.stdout.len(), payload.len());
+        assert_eq!(echoed.stdout, payload);
+        #[cfg(target_os = "linux")]
+        {
+            let mode = fs::read_to_string(&stdin_mode_file).unwrap();
+            assert_eq!(mode.trim(), "600", "stdin.dat must be mode 0600");
+            let stdin_path = fs::read_to_string(&stdin_path_file).unwrap();
+            let stdin_path = stdin_path.trim();
+            assert!(
+                stdin_path.ends_with("/stdin.dat"),
+                "expected stdin.dat, got {stdin_path:?}"
+            );
+            assert!(
+                !Path::new(stdin_path).exists(),
+                "stdin.dat must be removed on drop: {stdin_path}"
+            );
+        }
+
+        let marker = dir.join("should-not-exist");
+        let pre_cancel = AtomicBool::new(true);
+        let pre_err = run_captured(CaptureSpec {
+            program: OsStr::new("sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(format!("touch {}", marker.display())),
+            ],
+            cwd: None,
+            env_clear: false,
+            envs: Vec::new(),
+            timeout: 10.0,
+            stdin: Some(&payload),
+            cancel: Some(&pre_cancel),
+        })
+        .unwrap_err();
+        assert!(
+            matches!(pre_err, CaptureError::Cancelled),
+            "expected Cancelled, got {pre_err:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "pre-cancelled run_captured must not spawn the child"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

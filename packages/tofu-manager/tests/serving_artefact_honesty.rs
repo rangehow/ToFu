@@ -316,12 +316,20 @@ fn a_running_debug_manager_names_itself_and_the_receipt_it_serves_is_a_dev_host(
         executable["profile"], "debug",
         "a debug build must report itself as debug: {health}"
     );
-    assert_eq!(executable["pathClass"], "workspace-debug", "{health}");
+    let expected_bin = std::fs::canonicalize(env!("CARGO_BIN_EXE_tofu-manager"))
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_tofu-manager")));
     let path = executable["path"].as_str().unwrap_or_default();
     assert!(
-        path.contains("/target/debug/") && path.ends_with("tofu-manager"),
-        "the manager must name the path it executes: {health}"
+        Path::new(path) == expected_bin && path.ends_with("tofu-manager"),
+        "the manager must name the path it executes (expected {}): {health}",
+        expected_bin.display()
     );
+    let expected_path_class = if path.contains("/target/debug/") {
+        "workspace-debug"
+    } else {
+        "other"
+    };
+    assert_eq!(executable["pathClass"], expected_path_class, "{health}");
     assert_eq!(
         executable["sha256"].as_str().unwrap_or_default().len(),
         64,

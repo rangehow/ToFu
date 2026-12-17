@@ -400,6 +400,13 @@ a writer failure; its owner re-reads and replays it.
 
 ## Client retry contract
 
+Service deadline estimates use the operation's sample window when warm and
+otherwise the pooled window for its request kind. Copying both windows and
+sorting one was unnecessary. The nearest rank of p99 is the maximum throughout
+the default 64-sample window. The client scans that window in place. When the
+rank is interior, it snapshots only the chosen window and selects the exact
+rank outside the lock. Sample admission, FIFO eviction and budgets are unchanged.
+
 The client retries only classified transient failures, with a bounded backoff
 and stable command identity. It does not retry a non-idempotent command with a
 new id, and it does not retry an unknown outcome as if it were a fresh write.

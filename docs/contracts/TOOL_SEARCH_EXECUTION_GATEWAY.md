@@ -455,6 +455,29 @@ An error after successful children adds only their names and call IDs to `comple
 
 **Alternatives.** Rewriting guest code, swallowing failed invocations or replaying a whole program could change its side effects. Waiting to fill a batch can deadlock a producer waiting for acknowledgement. Exercise `ptc_workflow_` and `queued_gateway_events_` in the owning crate's unit tests.
 
+### Task-local evidence and action reconciliation
+
+**Problem.** A fresh program loses prior reads, computed data and the distinction between a missing record and a failed lookup. A loop can count proposed writes, duplicated attempts or guest-authored JSON as completed work. Replaying that loop risks repeating external effects.
+
+**Decision.** The Rust host in `engine/tools/workflow.rs` observes settled JSON batch and JavaScript children of the same production tool port. All dispatches still run fresh through normal admission, effect recording and cancellation. No host operation infers a service-wide outage from an error string. An optional lookup failure remains visible by tool name in `failedTools`, with consecutive failure counts in `repeatedFailures`. A later success clears the streak. Check the error, use another authorized source when appropriate and report missing evidence as unknown.
+
+| Local program operation | Meaning |
+| --- | --- |
+| `tools.keep(value)` | Freeze serializable JSON and return a descriptor with a reference. Only metadata is added to the program output. Convert BigInt explicitly before saving. |
+| `tools.inputs({name,offset,limit})` | Inspect available metadata, newest first. All fields are optional. An empty page says nothing about source contents. |
+| `tools.result({ref})` or `tools.result(name,args)` | Read a historical snapshot. The latter uses the resolved name and exact recursively key-sorted arguments. Different arguments, later replacements and expired handles cannot alias an earlier result. |
+| `tools.status(name)` or `tools.status(name,args)` | Inspect the last observation for a tool or check one exact call binding. |
+| `tools.plan(calls)` | Replace the active batch of distinct expected bindings atomically. An empty array clears it. Only the model or caller can specify which actions the task requires. |
+| `tools.reconcile()` or `tools.reconcile(calls)` | Compare the active plan or a one-off list against host observations from this turn, including observations before registration. Return counts and per-binding attempts and successes in first-occurrence order. |
+
+While a plan is active, `workflow` reports a compact summary on each gateway result. `confirmed` counts successful tool returns. Independently verify business postconditions. `failed` records a returned failure. `missing` means no matching gateway receipt in available history. `unknown` covers uncertain effects and absent receipts after history eviction. A successful retry cannot resolve an earlier lost acknowledgement. `repeated` counts bindings with multiple observed attempts and may overlap other groups. A computed value never becomes a receipt. No operation here dispatches an action or implies permission to retry.
+
+Original inputs can be JSON arrays or objects, or text of at least 4 KiB. The host skips failed, oversized and explicitly partial, media or artifact-backed inputs. Source coverage stays unknown. A missing snapshot raises `retained_result_unavailable` before subsequent effects, including through guest catch blocks. Keeps use `program_value_unavailable` for retention failures. Scope changes, including disabled tools, executable catalog membership, MCP generation, actor, task and frame, invalidate retained data. Dropping the port releases it. See [retention accounting](../RESOURCE_CONTROL.md) and the `workflow_evidence` integration tests.
+
+**Alternatives.** Automatic reuse can serve stale reads. Replaying writes on missing evidence can duplicate effects. A universal service blacklist can hide available operations on a multiplexed server. Deriving required actions from a benchmark or a tool response would give untrusted input authority over execution.
+
+The deterministic guest treats calendar components as UTC. It supports `Date.UTC`, UTC getters and setters, scalar conversion callbacks for map and filter, and radix-checked integer parsing. Date aliases share mutations while `new Date(existingDate)` makes a copy. Parameter defaults run left to right only for missing or undefined arguments. Denied globals are checked before evaluating arguments. Syntax and capability errors point to authorized tools and local data access. The VM retains its existing limits and has no ambient filesystem, network, clock or process access.
+
 ## Historical full JavaScript adapter design
 **Problem:** Additive exposure can remain unused or receive copied literals; complete API documents cannot fit large catalogs. Model observation and exact schema discovery must remain available without a predetermined call sequence. **Decision:** `tools.programmaticExposure='code_api'` is an explicit local experiment, frozen with the task's first orchestration decision. Its program description carries `tools.invoke` overloads and exact argument/declared decoded-result schemas for small wire catalogs. Only equal descriptions, arguments and results share one definition with every exact name retained; parameters and constraints are never merged. Large catalogs carry a bounded exact-name/purpose index, with explicit listed/total counts; unlisted methods remain searchable. `catalog.search` full-name lookups preserve complete schemas or return `arguments_schema_too_large`. Discovery and invocation may share one program. Both keep controls; execution still uses the complete task-owned catalog and its ordinary permission/schema/ approval gates. Optional `ToolContractV2.decoded_result_schema` describes successful local `tools.invoke` values; exact discovery preserves it and direct wire projects it into description text. It is producer documentation, not validation, freshness or coverage; absent outputs stay unknown. MCP structured-content schemas and hosted text envelopes are never inferred as decoded contracts. The compiler adds no cache or worker; full documents allow 64 methods/32 KiB metadata. Decoded-result schemas allow 32 KiB each within existing catalog bounds. One 1,200-token inline target (`CODE_API_INLINE_TARGET_TOKENS`) chooses complete documentation versus discovery and sizes the discovery index; it is not a schema limit, so fixed action text above it still compiles discovery with an empty index instead of reverting to additive exposure, which would carry the same text plus every direct schema. Index summaries use at most 120 characters per entry and 32 KiB of encoded metadata. Invalid/hosted/ambiguous catalogs, undiscoverably large schemas and required native schemas (`tool_choice`) retain additive exposure, with explicit reasons and effective exposure. Batch tier retains its recovery surface; default exposure remains additive. **Alternatives considered:** guessing fields from samples or MCP envelopes invents return guarantees; more prose left dataflow unchanged; aliases weaken identities; changing exposure breaks cache stability. Generated documents change no authority or call sequence; grouping avoids duplicate definitions. The projection records documentation mode, schema groups, index coverage and tokens. Code-only adoption is constrained and cannot be reported as a voluntary choice. Compare complete answers/source reads, child calls, model rounds, total tokens and latency; a program invocation alone is not a win. This follows the API pattern in the [Cloudflare Code Mode documentation](https://developers.cloudflare.com/agents/model-context-protocol/codemode/).
 
@@ -514,7 +537,9 @@ serialized text, late-metadata withdrawal and producer mutation are tested in
 the owning crate's test suite.
 
 
-## Explicit turn inputs and working values
+### Historical adapter inputs and working values
+
+The following descriptor and composer details describe the historical full JavaScript adapter. The active Rust contract is [task-local evidence and action reconciliation](#task-local-evidence-and-action-reconciliation).
 
 **Problem:** After inspecting tool data or making a semantic choice, another
 program otherwise rereads sources, including small manifests, or copies literals. A fresh VM cannot
@@ -646,7 +671,7 @@ inspection, model judgment and continuation without those changes. Real SDK
 execution verifies the handoff and zero additional source reads; model adoption,
 correctness and latency benefit still require real paired evidence.
 
-## Program body and explicit results
+### Historical adapter program body and explicit results
 
 **Problem:** A function definition passed as the entire async body does not run
 that function. Treating the resulting JavaScript `undefined` as successful JSON

@@ -10,6 +10,8 @@ use crate::datapaths;
 use crate::envpolicy::Env;
 use crate::flock::FlockLease;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
+#[cfg(unix)]
+use crate::log_retention::LOG_FILE_MODE;
 use crate::process_owner::{self, RecordExitError};
 use crate::procfs;
 use crate::timing::{sleep, Deadline};
@@ -904,6 +906,46 @@ fn wait_for_storage_config(project: &Path, storage_config: &Path) -> Result<(), 
     }
 }
 
+/// Open a resident-service log file without following symlinks or blocking on
+/// FIFOs, enforcing mode `0600` on Unix and truncating only after verifying the
+/// opened descriptor is a regular file.
+fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if !truncate {
+        options.append(true);
+    }
+    #[cfg(unix)]
+    options
+        .mode(LOG_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("log target is not a regular file: {}", path.display()),
+            ));
+        }
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("log target is not a regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if (meta.mode() & 0o7777) != LOG_FILE_MODE {
+        file.set_permissions(std::fs::Permissions::from_mode(LOG_FILE_MODE))?;
+    }
+    if truncate {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
 /// Fork a resident host child, allow the parent to atomically publish its
 /// `tofu.execution-service/v1` record with the child's exact PID and Linux
 /// start ticks, and only then release the child to `execve`. This eliminates
@@ -955,11 +997,7 @@ where
         .read(true)
         .open("/dev/null")
         .map_err(|e| ServiceError::Failed(format!("cannot open /dev/null: {e}")))?;
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log_path)
+    let log_file = open_log_file_nofollow(log_path, false)
         .map_err(|e| ServiceError::Failed(format!("cannot open {}: {e}", log_path.display())))?;
     let dev_null_fd = dev_null.as_raw_fd();
     let log_fd = log_file.as_raw_fd();
@@ -1749,11 +1787,9 @@ impl ResidentService {
                 if let Some(parent) = log.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&log);
+                open_log_file_nofollow(&log, true).map_err(|e| {
+                    ServiceError::Failed(format!("cannot open {}: {e}", log.display()))
+                })?;
                 let token = format!("{}{}", new_service_id()?, new_service_id()?);
                 let mut storage_env = env.clone();
                 storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
@@ -1927,10 +1963,7 @@ impl ResidentService {
             if let Some(parent) = log.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let log_file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log)
+            let log_file = open_log_file_nofollow(&log, false)
                 .map_err(|e| ServiceError::Failed(format!("open execution log: {e}")))?;
             let log_err = log_file
                 .try_clone()
@@ -2004,11 +2037,7 @@ impl ResidentService {
             if let Some(parent) = log.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let log_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&log)
+            let log_file = open_log_file_nofollow(&log, true)
                 .map_err(|e| ServiceError::Failed(format!("open storage log: {e}")))?;
             let log_err = log_file
                 .try_clone()
@@ -2684,13 +2713,8 @@ impl ResidentService {
                 });
             }
             let log_path = root.join("serve.log");
-            let mut log_opts = OpenOptions::new();
-            log_opts.create(true).append(true);
-            #[cfg(unix)]
-            log_opts.mode(0o600);
-            let log = log_opts
-                .open(&log_path)
-                .map_err(|error| error.to_string())?;
+            let log =
+                open_log_file_nofollow(&log_path, false).map_err(|error| error.to_string())?;
             let token = format!(
                 "{}{}",
                 new_service_id().map_err(|error| error.to_string())?,
@@ -3596,6 +3620,194 @@ exec -a "$0" /bin/bash -c '
             probe_init_authority(hanging.to_str().unwrap(), &authority, &env, 0.25).unwrap_err();
         assert!(started.elapsed().as_secs_f64() < 5.0);
         assert!(timeout_err.contains("timed out"), "{timeout_err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_log_file_nofollow_enforces_private_mode_and_rejects_symlinks_and_fifos() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = temp_dir("open-log-nofollow");
+
+        // Newly created files in both append and truncate modes are mode 0600.
+        for (name, truncate) in [("new-append.log", false), ("new-truncate.log", true)] {
+            let path = root.join(name);
+            let mut file = open_log_file_nofollow(&path, truncate).unwrap();
+            file.write_all(b"hello\n").unwrap();
+            let mode = std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o600, "{name} must be created mode 0600");
+            assert_eq!(std::fs::read(&path).unwrap(), b"hello\n");
+        }
+
+        // Existing regular files preserve append semantics, truncate when requested,
+        // and have overly broad modes tightened to 0600.
+        let append_existing = root.join("existing-append.log");
+        std::fs::write(&append_existing, b"first\n").unwrap();
+        std::fs::set_permissions(&append_existing, std::fs::Permissions::from_mode(0o664)).unwrap();
+        {
+            let mut file = open_log_file_nofollow(&append_existing, false).unwrap();
+            file.write_all(b"second\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&append_existing).unwrap(), b"first\nsecond\n");
+        assert_eq!(
+            std::fs::symlink_metadata(&append_existing)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        let truncate_existing = root.join("existing-truncate.log");
+        std::fs::write(&truncate_existing, b"stale-data\n").unwrap();
+        std::fs::set_permissions(&truncate_existing, std::fs::Permissions::from_mode(0o664))
+            .unwrap();
+        {
+            let mut file = open_log_file_nofollow(&truncate_existing, true).unwrap();
+            file.write_all(b"fresh\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&truncate_existing).unwrap(), b"fresh\n");
+        assert_eq!(
+            std::fs::symlink_metadata(&truncate_existing)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        // Symlinks (live and dangling) are rejected without touching the victim.
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"do-not-touch").unwrap();
+        let link = root.join("linked.log");
+        symlink(&victim, &link).unwrap();
+        for truncate in [false, true] {
+            assert!(
+                open_log_file_nofollow(&link, truncate).is_err(),
+                "symlink must be rejected (truncate={truncate})"
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
+        }
+
+        let dangling_target = root.join("dangling-target.txt");
+        let dangling = root.join("dangling.log");
+        symlink(&dangling_target, &dangling).unwrap();
+        for truncate in [false, true] {
+            assert!(
+                open_log_file_nofollow(&dangling, truncate).is_err(),
+                "dangling symlink must be rejected (truncate={truncate})"
+            );
+            assert!(!dangling_target.exists());
+        }
+
+        // FIFOs (both without and with a reader) are rejected without blocking.
+        let fifo = root.join("pipe.log");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(mkfifo.success());
+        for truncate in [false, true] {
+            let fifo_clone = fifo.clone();
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let res = open_log_file_nofollow(&fifo_clone, truncate).map(|_| ());
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(res) => {
+                    handle.join().unwrap();
+                    assert!(
+                        res.is_err(),
+                        "readerless FIFO must be rejected (truncate={truncate})"
+                    );
+                }
+                Err(_) => {
+                    let _unblock = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo);
+                    let _ = handle.join();
+                    panic!(
+                        "open_log_file_nofollow blocked on readerless FIFO (truncate={truncate})"
+                    );
+                }
+            }
+        }
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        for truncate in [false, true] {
+            assert!(
+                open_log_file_nofollow(&fifo, truncate).is_err(),
+                "FIFO with active reader must be rejected (truncate={truncate})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resident_log_storage_ensure_rejects_symlink_and_creates_private_log() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("resident-log-ensure");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = root.join("tofu-db");
+        let ran_marker = root.join("engine-ran");
+        write_executable(
+            &engine,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho 'startup-line'\nexit 1\n",
+                ran_marker.display()
+            ),
+        );
+        let service = ResidentService::new(Kind::Storage, &project);
+        let plan = json!({
+            "implementation": "rust",
+            "binary": engine.to_string_lossy(),
+            "binarySha256": sha256_file(&engine).unwrap(),
+            "dataDirectory": project.join("authority"),
+        });
+        let env = Env::new();
+
+        std::fs::create_dir_all(&service.logs_dir).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"preserve-me").unwrap();
+        let storage_log = service.logs_dir.join("native-storage-host.log");
+        symlink(&victim, &storage_log).unwrap();
+        assert!(service.ensure(&plan, &env).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve-me");
+        assert!(
+            !ran_marker.exists(),
+            "engine must not start with symlink log"
+        );
+
+        std::fs::remove_file(&storage_log).unwrap();
+        let _ = service.ensure(&plan, &env);
+        let mode = std::fs::symlink_metadata(&storage_log)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600, "native-storage-host.log must be mode 0600");
+        assert!(
+            std::fs::read_to_string(&storage_log)
+                .unwrap()
+                .contains("startup-line"),
+            "child output must reach native-storage-host.log"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

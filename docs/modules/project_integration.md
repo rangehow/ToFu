@@ -79,6 +79,12 @@ recovery, never erases user work.
 
 ## Checkpoint and integration contract
 
+The [project routes](../../packages/tofu-api-contracts/src/route_registry/projects.rs)
+require `conversations` for `GET /api/v4/project/integration/status` and `chat`
+for integration POSTs. Both require an authenticated owner without a tenant.
+The `project_integration_status` tests exercise these permissions with separate
+credentials for the same owner on TofuDB and SQLite.
+
 1. Destination lifecycle and checkout-local leases protect the source while an
    alternate index captures tracked and untracked changes. `HEAD`, the index
    and working bytes stay intact.

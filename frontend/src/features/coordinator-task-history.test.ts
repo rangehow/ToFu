@@ -211,6 +211,120 @@ it('reuses outgoing plain rows within a scroll and rebinds their text and access
   m.view.destroy();
 });
 
+it('rebinds a whole window of compatible tasks without replacing rows or text nodes', async () => {
+  const tasks = Array.from({ length: PAGE }, (_, index) => task(index));
+  const m = mount(() => tasks, 3 * ROW.task);
+  await vi.waitFor(() => expect(m.rows()).toHaveLength(3));
+  m.scroll(ROW.group);
+  const before = m.rows();
+  const observer = new MutationObserver(() => undefined);
+  observer.observe(m.viewport, { subtree: true, childList: true, characterData: true });
+  m.scroll(ROW.group + 40 * ROW.task);
+  const writes = observer.takeRecords();
+  observer.disconnect();
+  expect(m.titles()).toEqual(['Task 40', 'Task 41', 'Task 42']);
+  expect(writes.filter(write => write.type === 'childList')).toHaveLength(0);
+  // Titles and notes change. All three tasks still show the same dates.
+  expect(writes.map(write => write.target.textContent).sort()).toEqual([
+    'Note 40', 'Note 41', 'Note 42', 'Task 40', 'Task 41', 'Task 42']);
+  m.rows().forEach((row, index) => expect(row).toBe(before[index]));
+  m.view.destroy();
+});
+
+it('keeps plain articles across group jumps and replaces their status glyphs and badges', async () => {
+  const tasks = [task(0, { onBoard: true }), task(1, { status: 'cancelled' })];
+  const m = mount(() => tasks, ROW.task);
+  await vi.waitFor(() => expect(m.rows()).toHaveLength(1));
+  const article = m.rows()[0];
+  const glyph = () => article.querySelector('[role="img"]')!;
+  const completed = glyph();
+  m.scroll(2 * ROW.group + ROW.task);
+  expect(m.rows()[0]).toBe(article);
+  expect(article.dataset.status).toBe('cancelled');
+  expect(glyph().getAttribute('aria-label')).toBe('coordinatorProgress.status.cancelled');
+  expect(article.querySelector('[data-kind="cancelled"]')).not.toBeNull();
+  expect(article.querySelector('[data-kind="board"], [data-kind="completed"]')).toBeNull();
+  expect(article.getAttribute('aria-posinset')).toBe('2');
+  m.scroll(ROW.group);
+  expect(m.rows()[0]).toBe(article);
+  expect(glyph()).toBe(completed);
+  expect(article.querySelector('[data-kind="board"]')).not.toBeNull();
+  expect(article.querySelector('[data-kind="completed"]')).not.toBeNull();
+  expect(article.querySelector('[data-kind="cancelled"]')).toBeNull();
+  m.view.destroy();
+});
+
+it('skips the retained rows on sub-row scrolls and when one task enters at either edge', async () => {
+  const tasks = Array.from({ length: PAGE }, (_, index) => task(index));
+  const m = mount(() => tasks, 3 * ROW.task - 2);
+  await vi.waitFor(() => expect(m.rows()).toHaveLength(3));
+  m.scroll(ROW.group);
+  const middle = m.rows()[1];
+  const read = vi.spyOn(middle, 'getAttribute');
+  m.scroll(ROW.group + 1);
+  m.scroll(ROW.group + ROW.task);
+  expect(m.titles()).toEqual(['Task 1', 'Task 2', 'Task 3']);
+  m.scroll(ROW.group);
+  expect(m.titles()).toEqual(['Task 0', 'Task 1', 'Task 2']);
+  expect(m.rows()[1]).toBe(middle);
+  expect(read).not.toHaveBeenCalled();
+  read.mockRestore();
+  m.view.destroy();
+});
+
+it('preserves focus and selection in the overlap without transferring them to another task', async () => {
+  const tasks = Array.from({ length: PAGE }, (_, index) => task(index, index === 2 ? { reason: 'Inspect' } : {}));
+  const m = mount(() => tasks, 3 * ROW.task);
+  await vi.waitFor(() => expect(m.rows()).toHaveLength(3));
+  m.scroll(ROW.group);
+  const [, selected, actionable] = m.rows();
+  const button = actionable.querySelector('button')!;
+  button.focus();
+  const selection = document.getSelection()!;
+  // The date is identical in all tasks, so rebinding it in place could silently
+  // leave the selection on a different task.
+  selection.selectAllChildren(selected.querySelector('.coordinator-history-task-facts')!);
+  const date = selection.toString();
+  expect(date).toBeTruthy();
+  m.scroll(ROW.group + ROW.task);
+  expect(document.activeElement).toBe(button);
+  expect(selection.toString()).toBe(date);
+  expect(m.rows()[0]).toBe(selected);
+  m.scroll(ROW.group + 30 * ROW.task);
+  expect(selection.toString()).toBe('');
+  expect(button.isConnected).toBe(false);
+  expect(m.rows().every(row => !row.querySelector('button'))).toBe(true);
+  // Retiring the selection leaves a collapsed range on the feed itself.
+  // Subsequent jumps can once again reuse every article in place.
+  const observer = new MutationObserver(() => undefined);
+  observer.observe(m.viewport.querySelector('[role="feed"]')!, { childList: true });
+  m.scroll(ROW.group + 40 * ROW.task);
+  expect(observer.takeRecords()).toHaveLength(0);
+  observer.disconnect();
+  m.view.destroy();
+});
+
+it('reconciles a resized window and ignores late scroll and resize events after teardown', async () => {
+  const tasks = Array.from({ length: PAGE }, (_, index) => task(index));
+  const m = mount(() => tasks, ROW.task);
+  await vi.waitFor(() => expect(m.rows()).toHaveLength(1));
+  m.scroll(ROW.group + 4 * ROW.task);
+  const resize = (height: number) => {
+    Object.defineProperty(m.viewport, 'clientHeight', { configurable: true, value: height });
+    observers.forEach(callback => callback());
+  };
+  resize(0);
+  expect(m.rows()).toHaveLength(0);
+  resize(2 * ROW.task);
+  expect(m.titles()).toEqual(['Task 4', 'Task 5']);
+  m.view.destroy();
+  m.scroll(0);
+  resize(ROW.task);
+  m.changed();
+  expect(m.titles()).toEqual(['Task 4', 'Task 5']);
+  expect(m.api.read).toHaveBeenCalledOnce();
+});
+
 it('keeps scrolling through 5,000 tasks cheap: bounded DOM and fast windows', async () => {
   // Server order: the completed group, then the cancelled one.
   const tasks = Array.from({ length: 5000 }, (_, index) => task(index, index >= 4300 ? { status: 'cancelled' } : {}));
@@ -222,25 +336,49 @@ it('keeps scrolling through 5,000 tasks cheap: bounded DOM and fast windows', as
   await vi.waitFor(() => expect(m.api.read).toHaveBeenCalledTimes(Math.ceil(5000 / PAGE)), { timeout: 20_000 });
   await vi.waitFor(() => expect(m.view.el.querySelector('.coordinator-history-rows')!.getAttribute('aria-busy')).toBe('false'));
   const loaded = performance.now() - loadAll;
-  expect(m.view.el.querySelector<HTMLElement>('.coordinator-history-rows')!.style.height).toBe(`${2 * 36 + 5000 * ROW.task}px`);
-  const total = 2 * 36 + 5000 * ROW.task;
+  const feed = m.view.el.querySelector<HTMLElement>('.coordinator-history-rows')!;
+  const total = 2 * ROW.group + tasks.length * ROW.task;
+  expect(feed.style.height).toBe(`${total}px`);
+  const jump = (step: number) => ((step * 7919) % 500) / 500 * (total - 600);
+  const windows: (string | null)[][] = [];
+  const observer = new MutationObserver(() => undefined);
+  observer.observe(feed, { childList: true });
+  let previous = m.rows().length, necessaryEdits = 0;
   const started = performance.now();
   let maxRows = 0;
   for (let step = 0; step < 500; step++) {
-    m.scroll(((step * 7919) % 500) / 500 * (total - 600));
-    maxRows = Math.max(maxRows, m.rows().length + m.view.el.querySelectorAll('.coordinator-history-group').length);
+    m.scroll(jump(step));
+    const visible = m.rows();
+    windows.push(visible.map(row => row.getAttribute('aria-labelledby')));
+    necessaryEdits += Math.abs(visible.length - previous);
+    previous = visible.length;
+    maxRows = Math.max(maxRows, visible.length + m.view.el.querySelectorAll('.coordinator-history-group').length);
   }
   const scrolled = performance.now() - started;
+  const articleEdits = observer.takeRecords().flatMap(write => [...write.removedNodes, ...write.addedNodes])
+    .filter(node => node.nodeName === 'ARTICLE').length;
+  observer.disconnect();
   const model = performance.now();
   const rows = historyRows(tasks, 'all', countsOf(tasks));
-  visibleRange(rowOffsets(rows, ROW), 200_000, 600);
+  const offsets = rowOffsets(rows, ROW);
+  visibleRange(offsets, 200_000, 600);
   const projected = performance.now() - model;
-  console.info(`task history, 5000 tasks: ${maxRows} rows mounted at most; 500 scroll windows ${scrolled.toFixed(0)} ms `
-    + `(${(scrolled / 500).toFixed(2)} ms each); rows + offsets ${projected.toFixed(1)} ms; 79 page loads ${loaded.toFixed(0)} ms`);
+  const report = `task history, 5000 tasks: ${maxRows} rows mounted at most; 500 scroll windows ${scrolled.toFixed(0)} ms `
+    + `(${(scrolled / 500).toFixed(2)} ms each); rows + offsets ${projected.toFixed(1)} ms; 79 page loads ${loaded.toFixed(0)} ms; `
+    + `${articleEdits} article insertions/removals`;
+  console.info(report);
+  expect(scrolled / 500, report).toBeLessThan(8);
+  expect(projected, report).toBeLessThan(50);
+  expect(offsets[rows.length]).toBe(total);
+  expect(windows).toEqual(windows.map((_, step) => {
+    const [first, end] = visibleRange(offsets, jump(step), 600);
+    return rows.slice(first, end).flatMap(row => row.kind === 'task' ? [`coordinator-history-${row.task.key}`] : []);
+  }));
+  // All jumps are disjoint and every task is plain. Only a change in the
+  // number of visible tasks requires adding or removing articles.
+  expect(articleEdits).toBe(necessaryEdits);
   // A 600px viewport over 84px rows: at most 9 rows plus a heading are ever in the DOM.
   expect(maxRows).toBeLessThanOrEqual(10);
-  expect(scrolled / 500).toBeLessThan(8);
-  expect(projected).toBeLessThan(50);
   m.view.destroy();
 });
 

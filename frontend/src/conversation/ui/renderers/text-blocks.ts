@@ -261,6 +261,9 @@ export function renderTextBlock(
       scheduleLazyRichMarkdown(body, (mod) => {
         if (mod.renderRichMarkdown(body, rawMd, completedText, ports, convId, turnId)) {
           richMarkdownMountedHosts.add(body);
+          // The lazy mount replaced the fallback prose after the toolbar painted.
+          const toolbar = directClassChild<HTMLElement>(node, 'conversation-answer-label');
+          if (toolbar) updateAnswerNavigation(toolbar, body, ports, 'rich');
         }
       });
     }
@@ -327,7 +330,7 @@ export function renderTextBlock(
       answerLabel = node.ownerDocument.createElement('div');
       answerLabel.className = 'conversation-answer-label';
     }
-    updateAnswerNavigation(answerLabel, body, ports);
+    updateAnswerNavigation(answerLabel, body, ports, renderedRichFence ? 'rich' : 'plain');
     if (answerLabel.nextElementSibling !== body) node.insertBefore(answerLabel, body);
   } else answerLabel?.remove();
   /* Assistant text blocks carry their own copy affordance: the turn-level

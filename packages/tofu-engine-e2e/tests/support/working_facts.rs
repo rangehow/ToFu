@@ -293,7 +293,7 @@ fn round_trip(sqlite: bool) {
                 "stop",
             ),
         };
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(
             &mut socket,
             &(body + &sse_finish(finish) + "data: [DONE]\n\n"),

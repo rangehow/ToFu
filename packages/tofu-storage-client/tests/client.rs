@@ -252,7 +252,7 @@ fn large_requests_upload_in_chunks_and_large_responses_reassemble() {
 }
 
 #[test]
-fn sync_client_rejects_a_stream_terminator_before_the_final_chunk() {
+fn sync_preserves_bad_stream_terminator_as_a_terminal_protocol_error() {
     let daemon = FakeDaemon::start(|_, _| Action::Unfinished);
     let err = client(&daemon)
         .query("conversation.get", None, None, None)

@@ -91,17 +91,25 @@ Gaps stated plainly:
 ```yaml
 motion:
   reveal: [points, chart]  # one click per step; a multi-paragraph text box
-                           # reveals one paragraph per click
+                           # reveals one visible paragraph per click
   emphasize: kpi           # one final click pulses the key number
   continues: true          # Morph from the previous page; same elementId = same object
 ```
 
 | Purpose | Key | OOXML written |
 |---|---|---|
-| Build an argument step by step | `reveal` | `entr` 10 (Fade), `clickEffect`, `p:set` visibility + `p:animEffect filter="fade"` 500 ms. For a text box with several paragraphs, one click per paragraph (`p:txEl/p:pRg`) and `bldP build="p"`. |
+| Build an argument step by step | `reveal` | `entr` 10 (Fade), `clickEffect`, `p:set` visibility + `p:animEffect filter="fade"` 500 ms. For a text box with several visible paragraphs, one click per visible paragraph (`p:txEl/p:pRg`) and `bldP build="p"`. |
 | Land the key number | `emphasize` | `emph` 26 (Pulse), `p:animScale by=105 %` with `autoRev`, 250 ms each way. A `metric` component resolves to its `--value` text. |
 | Same object, new state | `continues` | Morph `byObject` in `mc:AlternateContent`, fade Fallback, `spd="slow"`. Shared elementIds are renamed `!!<elementId>` on both slides. |
 | (default) | none | `p:fade` transition, `spd="fast"`; no timing. |
+
+PPTX import and export preserve blank paragraphs (`a:p`) and soft line breaks
+(`a:br`, stored as `<br/>`) in text boxes and table cells. Blank paragraphs
+count toward the paragraph index but add no reveal step. Two visible paragraphs
+separated by a blank one have reveal targets 0 and 2. A soft break stays
+within the same paragraph. HTML previews reserve one computed line height
+per blank paragraph. Layout QA includes leading and trailing blanks when
+fitting text boxes and keeps blank space out of the text collision check.
 
 ## Evidence
 

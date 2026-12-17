@@ -91,6 +91,12 @@ timer before its next deadline. An owner conversation with a managed
 workspace can also create the exact file predicate for manual checks. The
 creation receipt labels it `manual`.
 
+The [resident timer tests](../../packages/tofu-engine-e2e/tests/engine_resident_serve.rs)
+check availability on the initial tool list or through `search_tools` when
+discovery is active. The model fixture attempts each operation once, including
+disabled and invalid calls, then explicitly ends the Turn. The tests check
+the tool outcome separately from Turn completion and persisted timer state.
+
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. the owning crate's test suite measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
 Owned task polling uses one terminal snapshot renderer in `packages/tofu-scheduler/`: all status/wait paths return complete terminal evidence, errors/aborts remain partial output, and unavailable or nonterminal states never imply success. Waits require a handle, respect parent cancellation, return early on completion or pending turn input, and are bounded by the caller (60 seconds for the retired `await_task`, `POLL_WAIT_CAP_S` for `poll`); no-ID polling is a dashboard. This replaces length-only/tail-only results that contradicted the tool promise. Executable contract: the owning crate's test suite.

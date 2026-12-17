@@ -60,6 +60,10 @@ it.each(['reconnect', 'cancel'] as const)('%s replaces a stranded deliverables r
     await drain();
     expect(world.office()?.people.has(LEAD)).toBe(true);
     scene.open!({ kind: 'person', id: LEAD });
+    await vi.dynamicImportSettled();
+    await vi.waitFor(() => {
+      expect(root.querySelector('[data-section="progress"]')).not.toBeNull();
+    });
     await drain();
     expect(root.querySelector('[data-section="progress"]')?.getAttribute('aria-busy')).toBe('true');
     expect(deliverableRequests).toBe(1);

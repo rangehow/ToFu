@@ -29,9 +29,9 @@ use crate::routes::llm_live::task_journal::TaskJournal;
 use crate::routes::paper_pipeline::{start_paper_report_task, start_paper_translate_task};
 use crate::routes::{
     is_strict_int, json_bytes_response, now_millis, parse_json_body, percent_decode_segment,
-    percent_encode_component, random_hex, require_owner_id, tenant_id_str, v4_bad_request,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_status_problem, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    percent_encode_component, random_hex, require_owner_id, sha256_hex, sorted_json_sha256_hex,
+    tenant_id_str, v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_status_problem, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -55,6 +55,82 @@ const NIUTRANS_V1_DEFAULT_URL: &str = "https://api.niutrans.com/NiuTransServer/t
 const NIUTRANS_V2_DEFAULT_URL: &str = "https://api.niutrans.com/v2/text/translate";
 
 use tofu_bytes_util::md5_hex;
+
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn content_addressed_record_put_command_id(
+    owner_user_id: i64,
+    candidate_prefix: &str,
+    fallback_prefix: impl FnOnce() -> String,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!("{candidate_prefix}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("{}:{digest}", fallback_prefix())
+    };
+    (payload_out, cmd_id)
+}
+
+fn translation_usage_command_id(
+    owner_id: i64,
+    task_id: &str,
+    ts_ms: i64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let candidate_prefix = format!("translation-usage:{task_id}:{ts_ms}");
+    content_addressed_record_put_command_id(
+        owner_id,
+        &candidate_prefix,
+        || {
+            format!(
+                "translation-usage:{owner_id}:{ts_ms}:{}",
+                sha256_hex(task_id.as_bytes())
+            )
+        },
+        payload,
+    )
+}
+
+fn translate_task_command_id(
+    owner_user_id: i64,
+    task_id: &str,
+    now_ms: i64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let candidate_prefix = format!("translate-task:{owner_user_id}:{task_id}:{now_ms}");
+    content_addressed_record_put_command_id(
+        owner_user_id,
+        &candidate_prefix,
+        || {
+            format!(
+                "translate-task:{owner_user_id}:{now_ms}:{}",
+                sha256_hex(task_id.as_bytes())
+            )
+        },
+        payload,
+    )
+}
 
 // ── `<notranslate>` / `<nt>` placeholder extraction & restoration ───────
 
@@ -612,7 +688,7 @@ async fn persist_translation_usage(
             "recordedAtMs": ts_ms,
         }),
     );
-    let cmd_id = format!("translation-usage:{task_id}:{ts_ms}");
+    let (payload, cmd_id) = translation_usage_command_id(owner_id, task_id, ts_ms, payload);
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
@@ -849,12 +925,8 @@ async fn persist_translate_task(routes: &NativeRoutes, rec: &TranslateTaskRecord
     );
     payload.insert("user_id".to_owned(), Value::from(rec.owner_user_id));
     payload.insert("value".to_owned(), value);
-    let cmd_id = format!(
-        "translate-task:{}:{}:{}",
-        rec.owner_user_id,
-        rec.task_id,
-        now_millis()
-    );
+    let (payload, cmd_id) =
+        translate_task_command_id(rec.owner_user_id, &rec.task_id, now_millis(), payload);
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
@@ -3112,5 +3184,128 @@ mod tests {
         for id in &ids {
             guard.remove(&(999, id.clone()));
         }
+    }
+
+    #[test]
+    fn translate_record_put_command_id_is_content_addressed_and_bounded() {
+        let p1 = Map::from_iter([
+            ("namespace".into(), json!("translation_usage_v1")),
+            ("key".into(), json!("u7:task-1:1000")),
+            (
+                "value".into(),
+                json!({
+                    "ownerUserId": 7,
+                    "taskId": "task-1",
+                    "promptTokens": 10,
+                    "nested": {"a": 1, "b": 2},
+                }),
+            ),
+        ]);
+        let p2 = Map::from_iter([
+            (
+                "value".into(),
+                json!({
+                    "nested": {"b": 2, "a": 1},
+                    "promptTokens": 10,
+                    "taskId": "task-1",
+                    "ownerUserId": 7,
+                }),
+            ),
+            ("key".into(), json!("u7:task-1:1000")),
+            ("namespace".into(), json!("translation_usage_v1")),
+        ]);
+        let mut p_diff = p1.clone();
+        p_diff["value"]["promptTokens"] = json!(11);
+        let expected_digest = sorted_json_sha256_hex(&json!({
+            "operation": "record.put",
+            "owner_user_id": 7,
+            "payload": Value::Object(p1.clone()),
+        }));
+
+        // 1. translation-usage site.
+        let (ret, u1) = translation_usage_command_id(7, "task-1", 1000, p1.clone());
+        let (_, u2) = translation_usage_command_id(7, "task-1", 1000, p2.clone());
+        let (_, u_diff) = translation_usage_command_id(7, "task-1", 1000, p_diff.clone());
+        let (_, u_owner) = translation_usage_command_id(8, "task-1", 1000, p1.clone());
+        assert_eq!(ret, p1);
+        assert_eq!(u1, u2);
+        assert_eq!(
+            u1,
+            format!("translation-usage:task-1:1000:{}", &expected_digest[..16])
+        );
+        assert_ne!(u1, u_diff);
+        assert_ne!(u1, u_owner);
+
+        let exact_u = "t".repeat(160);
+        let (_, u_200) = translation_usage_command_id(7, &exact_u, 1000, p1.clone());
+        assert_eq!(u_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(u_200.starts_with(&format!("translation-usage:{exact_u}:1000:")));
+        let over_u = "t".repeat(161);
+        let (_, u_201) = translation_usage_command_id(7, &over_u, 1000, p1.clone());
+        assert!(u_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(u_201.ends_with(&format!(":{expected_digest}")));
+
+        // 2. translate-task site.
+        let (ret, t1) = translate_task_command_id(7, "task-1", 1000, p1.clone());
+        let (_, t2) = translate_task_command_id(7, "task-1", 1000, p2);
+        let (_, t_diff) = translate_task_command_id(7, "task-1", 1000, p_diff.clone());
+        let (_, t_owner) = translate_task_command_id(8, "task-1", 1000, p1.clone());
+        assert_eq!(ret, p1);
+        assert_eq!(t1, t2);
+        assert_eq!(
+            t1,
+            format!("translate-task:7:task-1:1000:{}", &expected_digest[..16])
+        );
+        assert_ne!(t1, t_diff);
+        assert_ne!(t1, t_owner);
+
+        let exact_t = "t".repeat(161);
+        let (_, t_200) = translate_task_command_id(7, &exact_t, 1000, p1.clone());
+        assert_eq!(t_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(t_200.starts_with(&format!("translate-task:7:{exact_t}:1000:")));
+        let over_t = "t".repeat(162);
+        let (_, t_201) = translate_task_command_id(7, &over_t, 1000, p1.clone());
+        assert!(t_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(t_201.ends_with(&format!(":{expected_digest}")));
+
+        for bad in [
+            "t".repeat(250),
+            "译".repeat(100),
+            "task\0nul".to_owned(),
+            "task\r\n".to_owned(),
+            "task\x7fdel".to_owned(),
+        ] {
+            let bad_hex = sha256_hex(bad.as_bytes());
+            for (prefix, fb1, fb2, fb_diff) in [
+                (
+                    "translation-usage:7:1000:",
+                    translation_usage_command_id(7, &bad, 1000, p1.clone()).1,
+                    translation_usage_command_id(7, &format!("{bad}x"), 1000, p1.clone()).1,
+                    translation_usage_command_id(7, &bad, 1000, p_diff.clone()).1,
+                ),
+                (
+                    "translate-task:7:1000:",
+                    translate_task_command_id(7, &bad, 1000, p1.clone()).1,
+                    translate_task_command_id(7, &format!("{bad}x"), 1000, p1.clone()).1,
+                    translate_task_command_id(7, &bad, 1000, p_diff.clone()).1,
+                ),
+            ] {
+                assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+                assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+                assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+                let rest = fb1.strip_prefix(prefix).unwrap();
+                let (task_hex, body_hex) = rest.split_once(':').unwrap();
+                assert_eq!(task_hex, bad_hex);
+                assert_eq!(body_hex, expected_digest);
+                assert_ne!(fb1, fb2);
+                assert_ne!(fb1, fb_diff);
+            }
+        }
+
+        let (_, u_extreme) =
+            translation_usage_command_id(i64::MIN, &"t".repeat(250), i64::MIN, p1.clone());
+        let (_, t_extreme) = translate_task_command_id(i64::MIN, &"t".repeat(250), i64::MIN, p1);
+        assert!(u_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(t_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
     }
 }

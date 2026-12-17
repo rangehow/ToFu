@@ -11,12 +11,48 @@
 
 use super::progress_prune::load_live_assignment_snapshot;
 use super::*;
+use crate::routes::sorted_json_sha256_hex;
 use tofu_turn_lifecycle::progress::{classify_pending_wait_kind, PendingWaitKind};
 use tofu_turn_lifecycle::task_history::{
     plan_transition_in_memory, progress_head_key as canonical_head_key,
 };
 
 const REVIVE_AUDIT_NAMESPACE: &str = "project.coordinator.revive_audit.v1";
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn progress_revive_audit_command_id(
+    owner: i64,
+    request_id: &str,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!("progress-revive-audit:{request_id}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let req_digest = sha256_hex(request_id.as_bytes());
+        format!("progress-revive-audit:{owner}:{req_digest}:{digest}")
+    };
+    (payload_out, cmd_id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReviveMode {
@@ -575,13 +611,8 @@ pub(super) async fn handle_coordination_progress_revive(
         ("user_id".to_owned(), Value::from(owner)),
         ("value".to_owned(), audit_record),
     ]);
-    let _ = routes
-        .command(
-            "record.put",
-            audit_put,
-            Some(format!("progress-revive-audit:{request_id}")),
-        )
-        .await;
+    let (audit_put, cmd_id) = progress_revive_audit_command_id(owner, request_id, audit_put);
+    let _ = routes.command("record.put", audit_put, Some(cmd_id)).await;
 
     routes.notify_conv_changed(owner, &binding.conversation_id, None, false);
     routes.notify_project_push(
@@ -1021,5 +1052,96 @@ mod tests {
         assert_eq!(res["data"]["woke"], json!(false));
         assert_eq!(res["data"]["disposition"], json!("already_running"));
         assert_eq!(wake_port.wakes.lock().unwrap().len(), 1);
+    }
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn progress_revive_audit_command_id_is_content_addressed_and_bounded() {
+        let p1 = Map::from_iter([
+            ("namespace".into(), json!(REVIVE_AUDIT_NAMESPACE)),
+            ("key".into(), json!("7:req-1")),
+            ("user_id".into(), json!(7)),
+            (
+                "value".into(),
+                json!({
+                    "owner": 7,
+                    "wokeAtMs": 1_700_000_000_000i64,
+                    "counts": {"readyToDispatch": 1, "danglingDecision": 0},
+                }),
+            ),
+        ]);
+        let p2 = Map::from_iter([
+            (
+                "value".into(),
+                json!({
+                    "counts": {"danglingDecision": 0, "readyToDispatch": 1},
+                    "wokeAtMs": 1_700_000_000_000i64,
+                    "owner": 7,
+                }),
+            ),
+            ("user_id".into(), json!(7)),
+            ("key".into(), json!("7:req-1")),
+            ("namespace".into(), json!(REVIVE_AUDIT_NAMESPACE)),
+        ]);
+        let mut p_diff = p1.clone();
+        p_diff["value"]["wokeAtMs"] = json!(1_700_000_000_001i64);
+
+        let (ret, id1) = progress_revive_audit_command_id(7, "req-1", p1.clone());
+        let (_, id2) = progress_revive_audit_command_id(7, "req-1", p2);
+        let (_, id_diff) = progress_revive_audit_command_id(7, "req-1", p_diff.clone());
+        let (_, id_req) = progress_revive_audit_command_id(7, "req-2", p1.clone());
+        let (_, id_owner) = progress_revive_audit_command_id(8, "req-1", p1.clone());
+        assert_eq!(ret, p1);
+        assert_eq!(id1, id2);
+        let suffix = id1.strip_prefix("progress-revive-audit:req-1:").unwrap();
+        assert!(is_lower_hex_of_len(suffix, 16));
+        assert_ne!(id1, id_diff);
+        assert_ne!(id1, id_req);
+        assert_ne!(id1, id_owner);
+
+        // Exact 200 vs 201 byte boundary.
+        let exact_req = "r".repeat(161);
+        let (_, at_200) = progress_revive_audit_command_id(7, &exact_req, p1.clone());
+        assert_eq!(at_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_200.starts_with(&format!("progress-revive-audit:{exact_req}:")));
+        let over_req = "r".repeat(162);
+        let (_, at_201) = progress_revive_audit_command_id(7, &over_req, p1.clone());
+        assert!(at_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        let rest_201 = at_201.strip_prefix("progress-revive-audit:7:").unwrap();
+        let (req_hex_201, body_hex_201) = rest_201.split_once(':').unwrap();
+        assert_eq!(req_hex_201, sha256_hex(over_req.as_bytes()));
+        assert!(is_lower_hex_of_len(body_hex_201, 64));
+
+        for bad_req in [
+            "r".repeat(250),
+            "请".repeat(100),
+            "req\0bad".to_owned(),
+            "req\rbad".to_owned(),
+            "req\nbad".to_owned(),
+            "req\x7fbad".to_owned(),
+        ] {
+            let (_, fb1) = progress_revive_audit_command_id(7, &bad_req, p1.clone());
+            let (_, fb2) = progress_revive_audit_command_id(7, &bad_req, p1.clone());
+            let (_, fb_other_req) =
+                progress_revive_audit_command_id(7, &format!("{bad_req}x"), p1.clone());
+            let (_, fb_diff) = progress_revive_audit_command_id(7, &bad_req, p_diff.clone());
+            assert_eq!(fb1, fb2);
+            assert_ne!(fb1, fb_other_req);
+            assert_ne!(fb1, fb_diff);
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let rest = fb1.strip_prefix("progress-revive-audit:7:").unwrap();
+            let (req_hex, body_hex) = rest.split_once(':').unwrap();
+            assert_eq!(req_hex, sha256_hex(bad_req.as_bytes()));
+            assert!(is_lower_hex_of_len(body_hex, 64));
+        }
+
+        let (_, fb_extreme) = progress_revive_audit_command_id(i64::MIN, &"r".repeat(250), p1);
+        assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!fb_extreme.bytes().any(|b| b.is_ascii_control()));
     }
 }

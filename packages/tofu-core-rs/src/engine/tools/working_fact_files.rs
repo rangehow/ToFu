@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     io,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
     time::Instant,
 };
 use tofu_memory::working_facts::{canonical_digest, sources::acquisition_duration};
@@ -45,7 +45,7 @@ impl TaskSources {
         attempt: String,
         claim: crate::engine::storage_v2::WorkerClaim,
     ) -> Self {
-        let capacity = receipt_capacity();
+        let capacity = super::receipt_capacity();
         Self {
             tenant,
             files: FileSources::new(capacity),
@@ -352,26 +352,6 @@ fn check(cancel: &CancelToken, deadline: Instant) -> io::Result<()> {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
     Ok(())
-}
-
-pub(super) fn receipt_capacity() -> usize {
-    const ENV: &str = "TOFU_TOOL_RESULT_CACHE_CAPACITY";
-    static DEFAULT: OnceLock<usize> = OnceLock::new();
-    std::env::var(ENV)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| {
-            *DEFAULT.get_or_init(|| {
-                let contract: Value = serde_json::from_str(include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../contracts/resource_policy_v1.json"
-                )))
-                .expect("resource policy contract");
-                contract["launch_settings"][ENV]["defaults"]["personal"]
-                    .as_u64()
-                    .expect("tool receipt retention default") as usize
-            })
-        })
 }
 
 fn failed(output: impl Into<String>) -> ToolRun {

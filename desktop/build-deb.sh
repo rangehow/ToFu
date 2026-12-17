@@ -85,10 +85,11 @@ command -v dpkg-deb >/dev/null 2>&1 || fail "dpkg-deb not found (Debian/Ubuntu t
 [ -d "$OUT_DIR" ] || fail "$OUT_DIR is not an existing output directory"
 [ -w "$OUT_DIR" ] || fail "$OUT_DIR is not writable"
 
-case "$(uname -m)" in
-  x86_64|amd64) PACKAGE_ARCH=amd64; ARTIFACT_ARCH=x86_64 ;;
-  aarch64|arm64) PACKAGE_ARCH=arm64; ARTIFACT_ARCH=aarch64 ;;
-  *) fail "Unsupported Debian bundle architecture: $(uname -m)" ;;
+ARTIFACT_ARCH="$(node "$(dirname "${BASH_SOURCE[0]}")/../scripts/linux_desktop_arch.mjs" "$BUNDLE")"
+case "$ARTIFACT_ARCH" in
+  x86_64) PACKAGE_ARCH=amd64 ;;
+  aarch64) PACKAGE_ARCH=arm64 ;;
+  *) fail "Unsupported Debian bundle architecture: $ARTIFACT_ARCH" ;;
 esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

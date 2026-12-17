@@ -3116,9 +3116,11 @@ Opening Settings never mints a mobile login token. When the browser offers
 web app installation, `web-install.ts` retains that one-use prompt for an
 explicit click. The browser's regular install menu remains available.
 
-One desktop catalog read orders validated packages by visitor OS and CPU.
-Desktop rows use the proxy-aware authenticated route. The release index and
-blocked filenames stay in a collapsed disclosure. Android and iOS show only
+One desktop catalog read offers the newest validated package per OS and CPU,
+with the visitor's platform first. Windows uses the native installer. The
+card omits old versions, rejected files, release history and build metadata.
+If the visitor's installer is missing, the card says so before listing other
+platforms. Downloads use the proxy-aware authenticated route. Android and iOS show only
 individual links returned by health. Returning to the tab refreshes package
 discovery without polling. The remote access dialog offers
 web and Android connection codes on LAN even without a public tunnel or APK.

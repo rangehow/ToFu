@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Build the native Tofu desktop artifact for this host.
+# Build the native Tofu desktop artifact for this host or prebuilt Windows binaries.
 #
 # The app is the native runtime tree plus one launcher entry: `Tofu` is the
 # `tofu` binary copied under its desktop name; it starts `tofu-server`, opens
 # the browser and runs `tofu-node --tray` (packages/tofu-cli/src/desktop_launcher.rs).
 # There is no PyInstaller, bundled interpreter or `_internal/` tree.
 #
-# Usage: scripts/build_desktop_bundle.sh [--skip-build] [--deb] [--out DIR] [--bin-dir DIR] [--profile release|dist]
+# Usage: scripts/build_desktop_bundle.sh [--skip-build] [--deb] [--portable-zip] [--out DIR] [--bin-dir DIR] [--profile release|dist]
 #
 # Outputs (Linux):   dist/Tofu-<version>-linux-<arch>.tar.gz
 #                    dist/Tofu-<version>-linux-<arch>.deb   (with --deb)
 # Outputs (macOS):   dist/Tofu-<version>-macos-<arch>.dmg   (when hdiutil exists)
-# Outputs (Windows): dist/Tofu-<version>-windows-<arch>.zip (Git Bash/MSYS,
-#                    packaged via .NET ZipFile with single-copy binaries and
-#                    bin/hardlinks.tsv)
+# Outputs (Windows): dist/Tofu-<version>-windows-<arch>.exe (Inno Setup, Git Bash or Wine)
+#                    --portable-zip builds a portable .zip instead.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,12 +20,14 @@ cd "$ROOT"
 
 SKIP_BUILD=0
 BUILD_DEB=0
+PORTABLE_ZIP=0
 BIN_DIR=""
 PROFILE=""
 OUT="${TOFU_DIST_DIR:-$ROOT/dist}"
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
+    --portable-zip) PORTABLE_ZIP=1; shift ;;
     --deb) BUILD_DEB=1; shift ;;
     --out) OUT="${2:?--out requires a directory}"; shift 2 ;;
     --bin-dir) BIN_DIR="${2:?--bin-dir requires a directory}"; shift 2 ;;
@@ -56,8 +57,19 @@ STAGE="$OUT/desktop/Tofu"
 STAGE_ARGS=(--profile "${PROFILE:-release}")
 [[ -n "$BIN_DIR" ]] && STAGE_ARGS+=(--bin-dir "$BIN_DIR")
 HOST_OS="$(uname -s)"
+TARGET_OS="$HOST_OS"
 case "$HOST_OS" in
-  MINGW*|MSYS*|CYGWIN*)
+  MINGW*|MSYS*|CYGWIN*) TARGET_OS=Windows ;;
+  Linux)
+    # Match stage_native_bundle.sh's detection of an EXE-only cross build.
+    if [[ -n "$BIN_DIR" && -f "$BIN_DIR/tofu.exe" && ! -f "$BIN_DIR/tofu" ]]; then
+      TARGET_OS=Windows
+      [[ "$PORTABLE_ZIP" -eq 0 ]] || { echo "portable ZIP requires Windows" >&2; exit 2; }
+    fi
+    ;;
+esac
+case "$TARGET_OS" in
+  Windows)
     case "$(uname -m)" in
       x86_64|amd64) ARCH=x86_64 ;;
       aarch64|arm64) ARCH=aarch64 ;;
@@ -143,13 +155,9 @@ else
   chmod +x "$STAGE/Tofu" "$STAGE/install.sh" 2>/dev/null || true
 fi
 
-case "$HOST_OS" in
+case "$TARGET_OS" in
   Linux)
-    case "$(uname -m)" in
-      x86_64|amd64) ARCH=x86_64 ;;
-      aarch64|arm64) ARCH=aarch64 ;;
-      *) echo "unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
-    esac
+    ARCH="$(node scripts/linux_desktop_arch.mjs "$STAGE")"
     TARBALL="$OUT/Tofu-${VERSION}-linux-${ARCH}.tar.gz"
     tar -C "$STAGE" -czf "$TARBALL" .
     TAR_ENTRIES="$(tar -tzf "$TARBALL")"
@@ -254,8 +262,8 @@ PLIST
       echo "staged macOS app: $APP (hdiutil unavailable; unsigned local build)"
     fi
     ;;
-  MINGW*|MSYS*|CYGWIN*)
-    # A portable ZIP must not silently omit a production binary, contract, icon,
+  Windows)
+    # A Windows package must not silently omit a production binary, contract, icon,
     # or built frontend manifest, and must store each unique `.exe` once
     # (aliases live in `bin/hardlinks.tsv` and `target/release/` is omitted).
     for required in \
@@ -368,6 +376,37 @@ NODE
     fi
     if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
       node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet >/dev/null
+    fi
+
+    if [[ "$PORTABLE_ZIP" -eq 0 ]]; then
+      # ISCC's bootstrap executable can be 32-bit even for a 64-bit payload.
+      # The staged executables above determine the installer architecture.
+      target_arch=x64compatible
+      [[ "$ARCH" != aarch64 ]] || target_arch=arm64
+      compiler="$(command -v ISCC.exe || true)"
+      if [[ -z "$compiler" && "$HOST_OS" != Linux ]]; then
+        compiler="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+      fi
+      [[ -x "$compiler" ]] || { echo "Inno Setup compiler (ISCC.exe) is required" >&2; exit 1; }
+      compile=("$compiler")
+      convert_path=cygpath
+      if [[ "$HOST_OS" == Linux ]]; then
+        compile=(wine "$compiler")
+        convert_path=winepath
+      fi
+      output_win="$("$convert_path" -w "$OUT")"
+      stage_win="$("$convert_path" -w "$STAGE")"
+      script_win="$("$convert_path" -w "$ROOT/desktop/windows/Tofu.iss")"
+      base="Tofu-${VERSION}-windows-${ARCH}"
+      setup="$OUT/$base.exe"
+      rm -f "$setup" "$setup.sha256" "$setup.attestation.json"
+      MSYS2_ARG_CONV_EXCL='*' "${compile[@]}" /Qp "/O$output_win" "/F$base" \
+        "/DStageDir=$stage_win" "/DTargetArch=$target_arch" "/DAppVersion=$VERSION" "$script_win"
+      [[ -s "$setup" ]] || { echo "missing Windows installer: $setup" >&2; exit 1; }
+      (cd "$OUT" && sha256sum "$base.exe" > "$base.exe.sha256")
+      write_attestation "$setup" "windows" "$ARCH" "exe" "Windows ($ARCH)"
+      echo "built: $setup"
+      exit 0
     fi
 
     POWERSHELL=""

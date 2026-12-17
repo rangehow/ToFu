@@ -337,12 +337,25 @@ fn create_stdin_file(scratch: &Path, input: &[u8]) -> std::io::Result<File> {
     Ok(file)
 }
 
+fn create_capture_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
 fn execute(raw: &RawRun<'_>) -> Result<RawCompleted, StartError> {
     let scratch = scratch_directory().map_err(StartError::Scratch)?;
     let stdout_path = scratch.0.join("stdout.log");
     let stderr_path = scratch.0.join("stderr.log");
-    let stdout_file = File::create(&stdout_path).map_err(StartError::CreateLog)?;
-    let stderr_file = File::create(&stderr_path).map_err(StartError::CreateLog)?;
+    let stdout_file = create_capture_file(&stdout_path).map_err(StartError::CreateLog)?;
+    let stderr_file = create_capture_file(&stderr_path).map_err(StartError::CreateLog)?;
     let mut command = Command::new(raw.program);
     command.args(raw.args);
     if let Some(cwd) = raw.cwd {
@@ -1146,6 +1159,110 @@ mod tests {
             !marker.exists(),
             "pre-cancelled run_captured must not spawn the child"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_creates_private_0600_log_files_and_refuses_existing_or_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = unique_test_dir("capture-private-logs");
+
+        let fresh = dir.join("fresh.log");
+        {
+            let mut file = create_capture_file(&fresh).unwrap();
+            file.write_all(b"ok").unwrap();
+        }
+        let fresh_mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(fresh_mode, 0o600, "capture file must be created mode 0600");
+
+        let existing = dir.join("existing.log");
+        fs::write(&existing, b"keep-existing").unwrap();
+        let existing_err = create_capture_file(&existing).unwrap_err();
+        assert_eq!(
+            existing_err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "expected AlreadyExists for existing file, got {existing_err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-existing");
+
+        let victim = dir.join("victim.log");
+        fs::write(&victim, b"keep-victim").unwrap();
+        let link = dir.join("stdout.log");
+        symlink(&victim, &link).unwrap();
+        let link_err = create_capture_file(&link).unwrap_err();
+        assert_eq!(
+            link_err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "expected AlreadyExists for symlink, got {link_err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-victim");
+
+        let missing_target = dir.join("dangling-target.log");
+        let dangling = dir.join("stderr.log");
+        symlink(&missing_target, &dangling).unwrap();
+        let dangling_err = create_capture_file(&dangling).unwrap_err();
+        assert_eq!(
+            dangling_err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "expected AlreadyExists for dangling symlink, got {dangling_err}"
+        );
+        assert!(!missing_target.exists());
+
+        #[cfg(target_os = "linux")]
+        {
+            let out_mode_file = dir.join("out.mode");
+            let err_mode_file = dir.join("err.mode");
+            let out_path_file = dir.join("out.path");
+            let err_path_file = dir.join("err.path");
+            let captured = run_captured(CaptureSpec {
+                program: OsStr::new("sh"),
+                args: vec![
+                    OsString::from("-c"),
+                    OsString::from(format!(
+                        "exec 3>&1 4>&2; \
+                         stat -L -c '%a' /proc/self/fd/3 > {}; \
+                         stat -L -c '%a' /proc/self/fd/4 > {}; \
+                         readlink /proc/self/fd/3 > {}; \
+                         readlink /proc/self/fd/4 > {}; \
+                         exec 3>&- 4>&-; \
+                         printf out; printf err >&2",
+                        out_mode_file.display(),
+                        err_mode_file.display(),
+                        out_path_file.display(),
+                        err_path_file.display(),
+                    )),
+                ],
+                cwd: None,
+                env_clear: false,
+                envs: Vec::new(),
+                timeout: 10.0,
+                stdin: None,
+                cancel: None,
+            })
+            .unwrap();
+            assert!(captured.status.success());
+            assert_eq!(captured.stdout, b"out");
+            assert_eq!(captured.stderr, b"err");
+            assert_eq!(
+                fs::read_to_string(&out_mode_file).unwrap().trim(),
+                "600",
+                "stdout.log must be mode 0600"
+            );
+            assert_eq!(
+                fs::read_to_string(&err_mode_file).unwrap().trim(),
+                "600",
+                "stderr.log must be mode 0600"
+            );
+            let out_path = fs::read_to_string(&out_path_file).unwrap();
+            let err_path = fs::read_to_string(&err_path_file).unwrap();
+            assert!(out_path.trim().ends_with("/stdout.log"), "{out_path:?}");
+            assert!(err_path.trim().ends_with("/stderr.log"), "{err_path:?}");
+            assert!(!Path::new(out_path.trim()).exists());
+            assert!(!Path::new(err_path.trim()).exists());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

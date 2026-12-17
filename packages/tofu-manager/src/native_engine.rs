@@ -12,13 +12,13 @@
 //! - `packages/tofu-manager/src` (`require_readable`)
 
 use crate::certification::{self, is_sha256, sha256_file};
-use crate::child::{self, Spec};
+use crate::child::{self, CaptureError, CaptureSpec, Spec};
 use crate::datapaths;
 use crate::envpolicy::{self, process_environment, Env};
 use crate::flock::FlockLease;
 use crate::json::{python_pretty, Object, ObjectExt};
 use crate::local_placement::{expanduser, realpath_non_strict};
-use crate::timing::{now, sleep, Deadline};
+use crate::timing::now;
 use crate::toml_lite;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,10 +33,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub const ENGINE_SOURCE_ROOT_ENV: &str = "TOFU_ENGINE_SOURCE_ROOT";
 pub const STORAGE_CONTRACT_DIGEST_DOMAIN: &[u8] = b"tofu-storage-contract-v1\0";
@@ -929,61 +926,35 @@ fn source_head(root: &Path) -> Option<String> {
 }
 
 /// Smoke-check a candidate engine binary with a no-arg run (any exit code is
-/// accepted as long as stdout+stderr identifies it as `tofu-db` within 10s).
+/// accepted as long as stdout or stderr identifies it as `tofu-db` within 10s
+/// without exceeding `child::MAX_LOG_BYTES`).
 fn smoke_check_candidate(candidate: &Path) -> Result<(), String> {
-    let mut command = Command::new(candidate);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::win32::configure_background_command(&mut command);
-    #[cfg(unix)]
-    // SAFETY: setsid is async-signal-safe in pre_exec.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("candidate cannot execute: {err}"))?;
-    let deadline = Deadline::after(SMOKE_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if deadline.expired() {
-                    #[cfg(unix)]
-                    {
-                        let pid = child.id() as libc::pid_t;
-                        unsafe {
-                            libc::killpg(pid, libc::SIGKILL);
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = child.kill();
-                    }
-                    let _ = child.wait();
-                    return Err(format!(
-                        "candidate did not terminate within {SMOKE_TIMEOUT_SECS}s on a no-arg run"
-                    ));
-                }
-                sleep(0.02);
-            }
-            Err(err) => return Err(format!("candidate cannot execute: {err}")),
+    let output = child::run_captured(CaptureSpec {
+        program: candidate.as_os_str(),
+        args: Vec::new(),
+        cwd: None,
+        env_clear: false,
+        envs: Vec::new(),
+        timeout: SMOKE_TIMEOUT_SECS,
+        stdin: None,
+        cancel: None,
+    })
+    .map_err(|err| match err {
+        CaptureError::Spawn(io_err) | CaptureError::Wait(io_err) => {
+            format!("candidate cannot execute: {io_err}")
         }
-    };
-    let mut combined = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut combined);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_end(&mut combined);
-    }
-    if !combined.windows(b"tofu-db".len()).any(|w| w == b"tofu-db") {
-        let code = status.code().unwrap_or(-1);
+        CaptureError::TimedOut { .. } => {
+            format!("candidate did not terminate within {SMOKE_TIMEOUT_SECS}s on a no-arg run")
+        }
+        CaptureError::Setup(_) | CaptureError::OutputLimitExceeded | CaptureError::Cancelled => {
+            format!("candidate smoke run {err}")
+        }
+    })?;
+    let identified = [&output.stdout, &output.stderr]
+        .into_iter()
+        .any(|stream| stream.windows(b"tofu-db".len()).any(|w| w == b"tofu-db"));
+    if !identified {
+        let code = output.status.code().unwrap_or(-1);
         return Err(format!(
             "candidate smoke run printed nothing identifying it as tofu-db (exit={code}); refusing to deploy an unidentified engine"
         ));
@@ -2358,5 +2329,74 @@ esac
         let contract = storage_contract_sha256(&repo).unwrap();
         assert!(is_sha256(&source));
         assert!(is_sha256(&contract));
+    }
+
+    #[test]
+    fn smoke_check_candidate_accepts_large_stdout_and_stderr_without_deadlock() {
+        let root = temp("smoke-large");
+        let stdout_script = root.join("large-stdout");
+        let stderr_script = root.join("large-stderr");
+        // Exceed both the 64 KiB Linux pipe buffer and the 128 KiB threshold.
+        let bytes = 192 * 1024;
+        crate::write_executable(
+            &stdout_script,
+            &format!("#!/bin/sh\nhead -c {bytes} /dev/zero\nprintf 'tofu-db\\n'\n"),
+        );
+        crate::write_executable(
+            &stderr_script,
+            &format!("#!/bin/sh\nhead -c {bytes} /dev/zero >&2\nprintf 'tofu-db\\n' >&2\nexit 2\n"),
+        );
+        let started = std::time::Instant::now();
+        smoke_check_candidate(&stdout_script).expect("large stdout should not deadlock");
+        smoke_check_candidate(&stderr_script).expect("large stderr should not deadlock");
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "smoke check took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smoke_check_candidate_rejects_runaway_output_at_budget() {
+        let root = temp("smoke-runaway");
+        let script = root.join("runaway");
+        let over = child::MAX_LOG_BYTES + 1024 * 1024;
+        crate::write_executable(
+            &script,
+            &format!("#!/bin/sh\nprintf 'tofu-db\\n'\nhead -c {over} /dev/zero\n"),
+        );
+        let started = std::time::Instant::now();
+        let err = smoke_check_candidate(&script).unwrap_err();
+        assert!(
+            err.contains("exceeded output budget")
+                && err.contains(&child::MAX_LOG_BYTES.to_string()),
+            "expected output budget error, got: {err}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "runaway smoke check took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smoke_check_candidate_accepts_marker_and_rejects_missing_marker() {
+        let root = temp("smoke-marker");
+        let good = root.join("good");
+        let good_stderr = root.join("good-stderr");
+        let missing = root.join("missing");
+        crate::write_executable(&good, "#!/bin/sh\necho tofu-db 1.0\n");
+        crate::write_executable(&good_stderr, "#!/bin/sh\necho usage: tofu-db >&2\nexit 2\n");
+        crate::write_executable(&missing, "#!/bin/sh\necho other-binary\nexit 7\n");
+        smoke_check_candidate(&good).expect("normal tofu-db marker on stdout should pass");
+        smoke_check_candidate(&good_stderr).expect("tofu-db marker on stderr should pass");
+        let err = smoke_check_candidate(&missing).unwrap_err();
+        assert!(
+            err.contains("printed nothing identifying it as tofu-db (exit=7)"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

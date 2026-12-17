@@ -439,7 +439,28 @@ pub fn reasoning_controls_with_excluded(
     excluded_connection_ids: &BTreeSet<String>,
 ) -> Result<(Vec<Value>, Vec<Value>), RoutingError> {
     let authority = CompiledAuthority::build(document, false, defaults, extra_thinking_formats)?;
-    let raw_doc = as_plain_object(document)
+    reasoning_controls_with_authority(
+        document,
+        &authority,
+        registered_dialects,
+        track_resolved,
+        now,
+        excluded_connection_ids,
+    )
+}
+
+/// Variant of [`reasoning_controls_with_excluded`] accepting a pre-compiled
+/// [`CompiledAuthority`] (for example from [`CompiledAuthority::from_normalized`])
+/// so callers that already normalized `raw_document` normalize only once.
+pub fn reasoning_controls_with_authority(
+    raw_document: &Value,
+    authority: &CompiledAuthority,
+    registered_dialects: &BTreeSet<String>,
+    track_resolved: bool,
+    now: f64,
+    excluded_connection_ids: &BTreeSet<String>,
+) -> Result<(Vec<Value>, Vec<Value>), RoutingError> {
+    let raw_doc = as_plain_object(raw_document)
         .ok_or_else(|| RoutingError::routing("model routing document must be an object"))?;
 
     let mut accesses: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
@@ -531,7 +552,7 @@ pub fn reasoning_controls_with_excluded(
     let mut resolved_deployments: Vec<Value> = Vec::new();
 
     for selection in &selections {
-        let out = compile_candidates(&authority, selection, &opts, None)?;
+        let out = compile_candidates(authority, selection, &opts, None)?;
         for cand in out.candidates {
             let dep_id = py_text_or_empty(cand.deployment.get("deployment_id"));
             let state = if let Some(cached) = cache.get(&dep_id) {

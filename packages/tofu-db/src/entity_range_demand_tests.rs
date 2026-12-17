@@ -330,3 +330,194 @@ fn source_io_failure_repays_window_ownership_without_changing_prior_reads() {
         0
     );
 }
+
+#[test]
+fn streaming_prefix_preserves_binary_boundaries_order_and_early_exit() {
+    use std::ops::ControlFlow;
+    let mut db = database();
+    db.set_write_overlay_enabled(false);
+    let binary = |raw: &[u8]| EntityKey::new(7, 11, "binary", raw).unwrap();
+    let mut expected = BTreeMap::new();
+    let mut tx = db.begin(7, 11).unwrap();
+    db.put(&mut tx, binary(&[254]), vec![42]).unwrap();
+    for n in 0..(2 * MAX_ENTITY_RANGE_ROWS + 7) as u16 {
+        let k = [vec![255], n.to_be_bytes().to_vec()].concat();
+        db.put(&mut tx, binary(&k), k.clone()).unwrap();
+        expected.insert(k.clone(), k);
+    }
+    db.commit(tx).unwrap();
+    db.set_write_overlay_enabled(true);
+    let mut tx = db.begin(7, 11).unwrap();
+    for (n, k) in expected.clone().keys().enumerate() {
+        if n % 3 == 0 {
+            db.delete(&mut tx, binary(k)).unwrap();
+            expected.remove(k);
+        } else if n % 5 == 0 {
+            db.put(&mut tx, binary(k), Vec::new()).unwrap();
+            expected.insert(k.clone(), vec![]);
+        }
+    }
+    for k in [vec![255], vec![255, 0], vec![255, 0, 0, 0], vec![255, 255]] {
+        expected.insert(k.clone(), vec![9]);
+        db.put(&mut tx, binary(&k), vec![9]).unwrap();
+    }
+    db.commit(tx).unwrap();
+    let read = db.begin_read(7, 11).unwrap();
+    let mut expected: Vec<_> = expected.into_iter().collect();
+    for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+        let mut rows = Vec::new();
+        read.scan_prefix(&db, "binary", &[255], direction, |k, v| {
+            rows.push((k.to_vec(), v.to_vec()));
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+        assert_eq!(rows, expected);
+        let mut count = 0;
+        read.scan_prefix(&db, "binary", &[255], direction, |k, v| {
+            count += 1;
+            assert_eq!((k, v), (expected[0].0.as_slice(), expected[0].1.as_slice()));
+            Ok(ControlFlow::Break(()))
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        expected.reverse();
+    }
+    let err = read
+        .scan_prefix(&db, "binary", &[], ScanDirection::Forward, |_, _| {
+            Err(io::Error::other("consumer stopped"))
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "consumer stopped");
+    assert_eq!(
+        db.snapshot_pin_metrics()
+            .unwrap()
+            .retained_transaction_bytes,
+        0
+    );
+}
+
+#[test]
+fn base_tombstones_do_not_end_a_mounted_scan_before_its_first_visible_row() {
+    let db = database();
+    let tree = db.cow_tree();
+    let store_leaf = |entries| {
+        tree.store(
+            &Page::Leaf(LeafPage::from_entries(entries)),
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .block_id
+    };
+    let mounted = store_leaf(
+        (0..5)
+            .map(|i| {
+                (
+                    key(i).0,
+                    EntityValue {
+                        version: 1,
+                        value: Some(vec![i as u8]),
+                    },
+                )
+            })
+            .collect(),
+    );
+    let base = store_leaf(
+        [0, 1, 3, 4]
+            .into_iter()
+            .map(|i| {
+                (
+                    key(i).0,
+                    EntityValue {
+                        version: 2,
+                        value: None,
+                    },
+                )
+            })
+            .collect(),
+    );
+    let root = tree
+        .store_directory(
+            &RootDirectory {
+                base_root: Some(base),
+                materialized: None,
+                mounts: vec![RangeMount {
+                    start: key(0).0,
+                    end: key(5).0,
+                    root: mounted,
+                }],
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+    for reverse in [false, true] {
+        let (rows, leaves) = if reverse {
+            tree.scan_reverse(Some(root), key(0).encoded(), key(5).encoded(), 1, &mut 0)
+        } else {
+            tree.scan(Some(root), key(0).encoded(), key(5).encoded(), 1, &mut 0)
+        }
+        .unwrap();
+        assert_eq!(rows.len(), 1, "reverse={reverse}");
+        assert_eq!(rows[0].0, key(2).0);
+        assert_eq!(rows[0].1.value.as_deref(), Some(&[2][..]));
+        assert!(leaves.contains(&base) && leaves.contains(&mounted));
+    }
+}
+
+#[test]
+fn three_way_merge_matches_ordered_map_across_partial_and_full_windows() {
+    let mut db = database();
+    let mut expected = BTreeMap::new();
+    db.set_write_overlay_enabled(false);
+    let mut tx = db.begin(7, 11).unwrap();
+    for layer in 0..3u8 {
+        for i in 0..3300u16 {
+            let applies = match layer {
+                0 => i % 2 == 0,
+                1 => i % 3 == 0,
+                _ => i % 5 == 0,
+            };
+            if !applies {
+                continue;
+            }
+            if (i + u16::from(layer)) % 7 == 0 {
+                db.delete(&mut tx, key(i)).unwrap();
+                expected.remove(&key(i));
+            } else {
+                let v = vec![layer, i as u8];
+                db.put(&mut tx, key(i), v.clone()).unwrap();
+                expected.insert(key(i), v);
+            }
+        }
+        if layer != 2 {
+            db.commit(tx).unwrap();
+            db.set_write_overlay_enabled(true);
+            tx = db.begin(7, 11).unwrap();
+        }
+    }
+    for (low, high) in [
+        (0, 3300),
+        (1, 2100),
+        (997, 3001),
+        (3150, 4000),
+        (4000, 4001),
+    ] {
+        for reverse in [false, true] {
+            let mut all: Vec<_> = expected
+                .range(key(low)..key(high))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if reverse {
+                all.reverse();
+            }
+            for limit in [1, 2, MAX_ENTITY_RANGE_ROWS] {
+                let rows = if reverse {
+                    db.scan_reverse(&mut tx, &key(low), &key(high), limit)
+                } else {
+                    db.scan(&mut tx, &key(low), &key(high), limit)
+                }
+                .unwrap();
+                assert_eq!(rows, all[..limit.min(all.len())]);
+            }
+        }
+    }
+}

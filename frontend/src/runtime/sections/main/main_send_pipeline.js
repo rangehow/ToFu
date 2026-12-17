@@ -411,8 +411,7 @@ async function _submitComposerDraft() {
     return;
   }
 
-  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
-    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean) || null;
   if (pendingLogClean) {
     const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
@@ -434,8 +433,6 @@ async function _submitComposerDraft() {
     }
     if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
       runtimeScope.hideLogCleanBanner();
-    } else if (typeof hideLogCleanBanner === 'function') {
-      hideLogCleanBanner();
     }
   }
 

@@ -16,6 +16,7 @@ import coordinationSource from './coordination.ts?raw';
 import enrichmentSource from './enrichment.ts?raw';
 import genericSource from './generic.ts?raw';
 import indexSource from './index.ts?raw';
+import paperSource from './paper.ts?raw';
 import markupSource from './markup.ts?raw';
 import valuesSource from './values.ts?raw';
 import transcriptFixture from './fixtures/coordinator-transcript.json';
@@ -34,7 +35,7 @@ const locales = { zh: zh as Record<string, string>, en: en as Record<string, str
 /** Every renderer module of this owner; a new module joins the copy scan here. */
 const RENDERER_SOURCES: Readonly<Record<string, string>> = {
   'contracts.ts': contractsSource, 'coordination.ts': coordinationSource, 'enrichment.ts': enrichmentSource,
-  'generic.ts': genericSource,
+  'generic.ts': genericSource, 'paper.ts': paperSource,
   'index.ts': indexSource, 'markup.ts': markupSource, 'values.ts': valuesSource,
 };
 
@@ -91,6 +92,35 @@ function primaryText(host: HTMLElement): string {
 }
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+
+describe('research_document', () => {
+  const round = first('research_document');
+  const result = JSON.parse(round.toolContent);
+  it('separates evidence, blocked delivery and untested hypotheses on a successful lookup', () => {
+    const host = render(round, 'en');
+    expect(host.querySelector('summary')?.textContent).toContain('Needs correction');
+    const copy = primaryText(host);
+    for (const value of ['Findings with evidence · 1', 'Untested hypotheses · 1', 'The second claim lacks a baseline.',
+      '3/71 clusters qualified.', 'Parallel vs serial under equal budgets', 'Task accuracy', 'No improvement on held-out tasks']) {
+      expect(copy).toContain(value);
+    }
+    expect(host.querySelector('em')).toBeNull();
+    expect(copy).not.toContain('research-doc-example');
+    expect(copy).not.toContain('measured-9');
+    expect(copy).not.toContain('Delivered');
+  });
+  it('refuses to infer delivery from an incomplete, mismatched or spilled snapshot', () => {
+    const delivered = { ...result, stage: 'done', status: 'delivered', errors: null, delivery: '/delivered' };
+    const card = (value: unknown) => ({ ...round, toolContent: JSON.stringify(value) });
+    expect(primaryText(render(card(delivered)))).toContain('已交付');
+    for (const bad of [{ ...delivered, stage: 'review' }, { ...delivered, delivery: null },
+      { ...delivered, task_id: 'other' }, { ...delivered, ok: false }]) {
+      expect(primaryText(render(card(bad)))).not.toContain('已交付');
+    }
+    expect(presentation().renderCardHtml({ ...round, toolContent:
+      '{"status":"partial","artifactRef":"spill"}\n' + JSON.stringify(delivered) }, chrome)).toBe('');
+  });
+});
 
 describe('delegate_project_work', () => {
   const round = first('delegate_project_work');

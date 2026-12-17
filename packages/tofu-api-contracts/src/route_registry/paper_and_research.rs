@@ -1,2226 +1,525 @@
 //! Academic paper builds, research foundry, translation, and Overleaf routes.
 
-use super::RouteRegistration;
-use crate::generated_api_v1::Transport;
+use super::{route, v4, Access::Authenticated, Access::Require, Owner, RouteRegistration};
+
+const PAPER_DOCUMENTS: Owner = owner!("routes/paper/documents", "routes/paper_pipeline");
+const PAPER_NOTES_REVIEW: Owner = owner!("routes/paper/notes_review");
+const PAPER_DOCUMENTS_OPEN: Owner = owner!("routes/paper/documents_open", "routes/paper/synctex");
+const PAPER_FOLDERS_LIBRARY: Owner = owner!("routes/paper/folders_library");
+const TRANSLATE_WITH_AGENTS_EXT: Owner = owner!("routes/translate", "routes/translate_agents_ext");
+const PAPER_BUILDS: Owner = owner!("routes/paper/builds", "routes/paper_builds_ext");
+const TASKS: Owner = owner!("routes/tasks", "routes/tasks/archive_and_trace");
+const PAPER_PIPELINE_PODCAST: Owner = owner!("routes/paper_pipeline/podcast");
+const PAPER_PROJECT_OVERVIEW: Owner = owner!("routes/paper/project_overview", "routes/paper");
+const TRANSLATE_WITH_PAPER_NOTES_REVIEW: Owner =
+    owner!("routes/translate", "routes/paper/notes_review");
+const RESEARCH: Owner = owner!("routes/research", "routes/research/workspace_read");
+const PAPER_PIPELINE: Owner = owner!("routes/paper_pipeline", "routes/paper_builds_ext");
+const TRANSLATE_WITH_PAPER_SYNCTEX: Owner = owner!("routes/translate", "routes/paper/synctex");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/paper/fetch-arxiv-stream"),
-        rule: "/api/paper/fetch-arxiv-stream",
-        operation_id: Some("paper_fetch_arxiv_stream_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "paper.fetch_arxiv_stream",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
-        handler: "fetch_arxiv_stream",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/paper/images/{phash}/{filename}"),
-        rule: "/api/paper/images/<phash>/<filename>",
-        operation_id: Some("paper_serve_paper_image_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "paper.serve_paper_image",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "serve_paper_image",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/paper/pdf/{filename}"),
-        rule: "/api/paper/pdf/<filename>",
-        operation_id: Some("paper_serve_paper_pdf_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "paper.serve_paper_pdf",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
-        handler: "serve_paper_pdf",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/synctex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/paper/upload"),
-        rule: "/api/paper/upload",
-        operation_id: Some("paper_upload_paper_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "paper.upload_paper",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "upload_paper",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/translate/pptx"),
-        rule: "/api/translate/pptx",
-        operation_id: Some("translate_translate_pptx_upload_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "translate.translate_pptx_upload",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["agents:translate"]),
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_pptx_upload",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/translate/pptx/download/{filename}"),
-        rule: "/api/translate/pptx/download/<filename>",
-        operation_id: Some("translate_translate_pptx_download_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "translate.translate_pptx_download",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_pptx_download",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds"),
-        rule: "/api/v4/paper/builds",
-        operation_id: Some("api_v1_paper_builds_v4_start_paper_build_13_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start or join an owned paper preview build",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "start_paper_build",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}"),
-        rule: "/api/v4/paper/builds/<document_id>/<build_id>/artifacts/<name>",
-        operation_id: Some("api_v1_paper_builds_v4_read_paper_build_artifact_20_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_paper_builds_v4.read_paper_build_artifact_20",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "read_paper_build_artifact",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds/{document_id}/{build_id}/layout"),
-        rule: "/api/v4/paper/builds/<document_id>/<build_id>/layout",
-        operation_id: Some("api_v1_paper_builds_v4_paper_build_layout_19_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Page map, section map and last-page fullness from one verified build",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "paper_build_layout",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds/{document_id}/{build_id}/location"),
-        rule: "/api/v4/paper/builds/<document_id>/<build_id>/location",
-        operation_id: Some("api_v1_paper_builds_v4_locate_paper_build_17_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Locate a source line in an existing paper build",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "locate_paper_build",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds/{document_id}/{build_id}/location/inverse"),
-        rule: "/api/v4/paper/builds/<document_id>/<build_id>/location/inverse",
-        operation_id: Some("api_v1_paper_builds_v4_locate_paper_build_inverse_18_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Map a PDF point back to a paper source line (inverse SyncTeX)",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "locate_paper_build_inverse",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds/{document_id}/{build_id}/viewers"),
-        rule: "/api/v4/paper/builds/<document_id>/<build_id>/viewers",
-        operation_id: Some("api_v1_paper_builds_v4_update_paper_build_viewer_16_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Retain, renew or release an owned PDF reader reservation",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "update_paper_build_viewer",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/builds/tasks/{task_id}"),
-        rule: "/api/v4/paper/builds/tasks/<task_id>",
-        operation_id: Some("api_v1_paper_builds_v4_paper_task_status_16_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read one paper preview build task",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "paper_task_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds/tasks/{task_id}/detach"),
-        rule: "/api/v4/paper/builds/tasks/<task_id>/detach",
-        operation_id: Some("api_v1_paper_builds_v4_detach_paper_build_14_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Detach one paper preview subscriber",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "detach_paper_build",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/builds/tasks/{task_id}/renew"),
-        rule: "/api/v4/paper/builds/tasks/<task_id>/renew",
-        operation_id: Some("api_v1_paper_builds_v4_renew_paper_build_15_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Renew an active paper preview subscription",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "renew_paper_build",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/deepen/abort/{task_id}"),
-        rule: "/api/v4/paper/deepen/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_30_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort paper-deepen task",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/deepen/poll/{task_id}"),
-        rule: "/api/v4/paper/deepen/poll/<task_id>",
-        operation_id: Some("api_v1_paper_v4__poll_29_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Poll paper-deepen task events",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._poll",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/deepen/start"),
-        rule: "/api/v4/paper/deepen/start",
-        operation_id: Some("api_v1_paper_v4_start_deepen_task_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_deepen_task_9",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "start_deepen_task",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/{document_id}/reading"),
-        rule: "/api/v4/paper/documents/<document_id>/reading",
-        operation_id: Some("api_v1_paper_builds_v4_save_paper_reading_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Save owned manuscript reading state with a revision fence",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "save_paper_reading",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/arxiv/import"),
-        rule: "/api/v4/paper/documents/arxiv/import",
-        operation_id: Some("api_v1_paper_builds_v4_import_arxiv_paper_source_12_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Import an arXiv e-print source archive into an owned conversation root",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "import_arxiv_paper_source",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/discover"),
-        rule: "/api/v4/paper/documents/discover",
-        operation_id: Some("api_v1_paper_builds_v4_discover_paper_documents_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Discover owned TeX documents without compiling",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "discover_paper_documents",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/open"),
-        rule: "/api/v4/paper/documents/open",
-        operation_id: Some("api_v1_paper_builds_v4_open_paper_document_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Open an owned retained manuscript without compiling",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "open_paper_document",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/overleaf/remove"),
-        rule: "/api/v4/paper/documents/overleaf/remove",
-        operation_id: Some("api_v1_paper_builds_v4_remove_overleaf_source_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Remove an owned Overleaf project binding",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "remove_overleaf_source",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/overleaf/select"),
-        rule: "/api/v4/paper/documents/overleaf/select",
-        operation_id: Some("api_v1_paper_builds_v4_select_overleaf_source_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Bind an Overleaf project and exact export capabilities to an owned conversation",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "select_overleaf_source",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/research/open"),
-        rule: "/api/v4/paper/documents/research/open",
-        operation_id: Some("api_v1_paper_builds_v4_open_research_paper_reading_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Open owned Research manuscript reading metadata without compiling",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "open_research_paper_reading",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/select"),
-        rule: "/api/v4/paper/documents/select",
-        operation_id: Some("api_v1_paper_builds_v4_select_paper_document_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Persist an owned paper document selection",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "select_paper_document",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/source"),
-        rule: "/api/v4/paper/documents/source",
-        operation_id: Some("api_v1_paper_builds_v4_read_paper_document_source_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read one owned paper source file for the read-only code view",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "read_paper_document_source",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/documents/source/edit"),
-        rule: "/api/v4/paper/documents/source/edit",
-        operation_id: Some("api_v1_paper_builds_v4_edit_paper_document_source_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Apply a journaled edit to one owned paper source file",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "edit_paper_document_source",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/extract-images"),
-        rule: "/api/v4/paper/extract-images",
-        operation_id: Some("api_v1_paper_v4_extract_images_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.extract_images_8",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "extract_images",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/fetch-arxiv"),
-        rule: "/api/v4/paper/fetch-arxiv",
-        operation_id: Some("api_v1_paper_v4_fetch_arxiv_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.fetch_arxiv_6",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
-        handler: "fetch_arxiv",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/library"),
-        rule: "/api/v4/paper/library",
-        operation_id: Some("api_v1_paper_v4_list_library_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.list_library_0",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "list_library",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/paper/library/{paper_id}"),
-        rule: "/api/v4/paper/library/<paper_id>",
-        operation_id: Some("api_v1_paper_v4_delete_library_entry_4_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.delete_library_entry_4",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "delete_library_entry",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/library/{paper_id}"),
-        rule: "/api/v4/paper/library/<paper_id>",
-        operation_id: Some("api_v1_paper_v4_get_library_entry_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.get_library_entry_2",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "get_library_entry",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/paper/library/{paper_id}"),
-        rule: "/api/v4/paper/library/<paper_id>",
-        operation_id: Some("api_v1_paper_v4_upsert_library_entry_3_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.upsert_library_entry_3",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "upsert_library_entry",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/library/prune-broken"),
-        rule: "/api/v4/paper/library/prune-broken",
-        operation_id: Some("api_v1_paper_v4_prune_broken_library_rows_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.prune_broken_library_rows_5",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "prune_broken_library_rows",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/library/summaries"),
-        rule: "/api/v4/paper/library/summaries",
-        operation_id: Some("api_v1_paper_v4_list_library_summaries_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.list_library_summaries_1",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
-        handler: "list_library_summaries",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/notes"),
-        rule: "/api/v4/paper/notes",
-        operation_id: Some("api_v1_paper_v4_list_paper_notes_10_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.list_paper_notes_10",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "list_paper_notes",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/notes"),
-        rule: "/api/v4/paper/notes",
-        operation_id: Some("api_v1_paper_v4_create_paper_note_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.create_paper_note_11",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "create_paper_note",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/paper/notes/{note_id}"),
-        rule: "/api/v4/paper/notes/<note_id>",
-        operation_id: Some("api_v1_paper_v4_delete_paper_note_13_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.delete_paper_note_13",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "delete_paper_note",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/paper/notes/{note_id}"),
-        rule: "/api/v4/paper/notes/<note_id>",
-        operation_id: Some("api_v1_paper_v4_update_paper_note_12_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.update_paper_note_12",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "update_paper_note",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/openreview/autofill"),
-        rule: "/api/v4/paper/openreview/autofill",
-        operation_id: Some("api_v1_paper_v4_openreview_autofill_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.openreview_autofill_7",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        handler: "openreview_autofill",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/podcast/abort/{task_id}"),
-        rule: "/api/v4/paper/podcast/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_28_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort paper-podcast task",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}"),
-        rule: "/api/v4/paper/podcast/audio/<paper_hash>/<mode>/<lang>/<voice>",
-        operation_id: Some("api_v1_paper_v4_serve_podcast_audio_24_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.serve_podcast_audio_24",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "serve_podcast_audio",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/podcast/lookup"),
-        rule: "/api/v4/paper/podcast/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_podcast_22_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.lookup_podcast_22",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "lookup_podcast",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/podcast/poll"),
-        rule: "/api/v4/paper/podcast/poll",
-        operation_id: Some("api_v1_paper_v4_poll_podcast_task_21_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.poll_podcast_task_21",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "poll_podcast_task",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/podcast/script"),
-        rule: "/api/v4/paper/podcast/script",
-        operation_id: Some("api_v1_paper_v4_get_podcast_script_23_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.get_podcast_script_23",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "get_podcast_script",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/podcast/start"),
-        rule: "/api/v4/paper/podcast/start",
-        operation_id: Some("api_v1_paper_v4_start_podcast_task_18_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_podcast_task_18",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "start_podcast_task",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/podcast/status"),
-        rule: "/api/v4/paper/podcast/status",
-        operation_id: Some("api_v1_paper_v4_podcast_status_17_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.podcast_status_17",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "podcast_status",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/project-asset"),
-        rule: "/api/v4/paper/project-asset",
-        operation_id: Some("api_v4_paper_project_asset_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Serve an authenticated compiled PDF, figure image, or LaTeX source file inside an owned paper project",
-        tags: &["paper"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
-        handler: "paper_project_asset",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
-            "packages/tofu-front-rs/host/src/routes/paper.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/projects"),
-        rule: "/api/v4/paper/projects",
-        operation_id: Some("api_v4_paper_projects_list_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List owned paper-centric projects for Paper Mode quick-switching",
-        tags: &["paper"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
-        handler: "paper_projects_list",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
-            "packages/tofu-front-rs/host/src/routes/paper.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/projects/{project_id}/paper-overview"),
-        rule: "/api/v4/projects/<project_id>/paper-overview",
-        operation_id: Some("api_v4_project_paper_overview_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Auto-detect paper-centric project and read its manuscript overview, visual assets, and 5-step fast-read guide",
-        tags: &["paper", "project"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
-        handler: "project_paper_overview",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
-            "packages/tofu-front-rs/host/src/routes/paper.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/proposals/accept"),
-        rule: "/api/v4/paper/proposals/accept",
-        operation_id: Some("api_v1_paper_builds_v4_accept_paper_edit_proposal_10_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Accept selected hunks of an owned paper edit proposal (journaled writes)",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "accept_paper_edit_proposal",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/proposals/get"),
-        rule: "/api/v4/paper/proposals/get",
-        operation_id: Some("api_v1_paper_builds_v4_get_paper_edit_proposal_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read one owned paper edit proposal for the review panel",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "get_paper_edit_proposal",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/proposals/reject"),
-        rule: "/api/v4/paper/proposals/reject",
-        operation_id: Some("api_v1_paper_builds_v4_reject_paper_edit_proposal_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Reject selected hunks of an owned paper edit proposal",
-        tags: &["paper"],
-        scope: Some("tasks"),
-        public: Some(false),
-        required_scopes: Some(&["tasks"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-        handler: "reject_paper_edit_proposal",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/qa/abort/{task_id}"),
-        rule: "/api/v4/paper/qa/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_26_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort paper-qa task",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/qa/poll"),
-        rule: "/api/v4/paper/qa/poll",
-        operation_id: Some("api_v1_paper_v4_poll_qa_task_32_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.poll_qa_task_32",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "poll_qa_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/qa/start"),
-        rule: "/api/v4/paper/qa/start",
-        operation_id: Some("api_v1_paper_v4_start_qa_task_31_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_qa_task_31",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "start_qa_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/recommend"),
-        rule: "/api/v4/paper/recommend",
-        operation_id: Some("api_v1_paper_v4_recommend_papers_route_38_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.recommend_papers_route_38",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "recommend_papers_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/recommend/abort"),
-        rule: "/api/v4/paper/recommend/abort",
-        operation_id: Some("api_v1_paper_v4_abort_recommend_task_41_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.abort_recommend_task_41",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "abort_recommend_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/recommend/poll"),
-        rule: "/api/v4/paper/recommend/poll",
-        operation_id: Some("api_v1_paper_v4_poll_recommend_task_40_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.poll_recommend_task_40",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "poll_recommend_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/recommend/start"),
-        rule: "/api/v4/paper/recommend/start",
-        operation_id: Some("api_v1_paper_v4_start_recommend_task_39_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_recommend_task_39",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "start_recommend_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/reparse"),
-        rule: "/api/v4/paper/reparse",
-        operation_id: Some("api_v1_paper_v4_reparse_paper_14_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.reparse_paper_14",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
-        handler: "reparse_paper",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/synctex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/report/abort/{task_id}"),
-        rule: "/api/v4/paper/report/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_25_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort paper-report task",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/report/cache"),
-        rule: "/api/v4/paper/report/cache",
-        operation_id: Some("api_v1_paper_v4_get_report_cache_47_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.get_report_cache_47",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        handler: "get_report_cache",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/report/export"),
-        rule: "/api/v4/paper/report/export",
-        operation_id: Some("api_v1_paper_v4_export_report_46_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_paper_v4.export_report_46",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        handler: "export_report",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/report/lookup"),
-        rule: "/api/v4/paper/report/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_report_task_45_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.lookup_report_task_45",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        handler: "lookup_report_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/report/poll"),
-        rule: "/api/v4/paper/report/poll",
-        operation_id: Some("api_v1_paper_v4_poll_report_task_43_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.poll_report_task_43",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        handler: "poll_report_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/report/start"),
-        rule: "/api/v4/paper/report/start",
-        operation_id: Some("api_v1_paper_v4_start_report_task_42_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_report_task_42",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        handler: "start_report_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/review/venues"),
-        rule: "/api/v4/paper/review/venues",
-        operation_id: Some("api_v1_paper_v4_list_review_venues_44_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.list_review_venues_44",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-        handler: "list_review_venues",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
-            "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/search-arxiv"),
-        rule: "/api/v4/paper/search-arxiv",
-        operation_id: Some("api_v1_paper_v4_search_arxiv_route_37_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.search_arxiv_route_37",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "search_arxiv_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/translate/abort/{task_id}"),
-        rule: "/api/v4/paper/translate/abort/<task_id>",
-        operation_id: Some("api_v1_paper_v4__abort_27_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort paper-translate task",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/translate/cache"),
-        rule: "/api/v4/paper/translate/cache",
-        operation_id: Some("api_v1_paper_v4_get_translate_cache_36_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.get_translate_cache_36",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "get_translate_cache",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/translate/lookup"),
-        rule: "/api/v4/paper/translate/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_translate_task_35_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.lookup_translate_task_35",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "lookup_translate_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/translate/pdf"),
-        rule: "/api/v4/paper/translate/pdf",
-        operation_id: Some("api_v1_paper_v4_translate_paper_pdf_16_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_paper_v4.translate_paper_pdf_16",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_paper_pdf",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/synctex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/translate/pdf/status"),
-        rule: "/api/v4/paper/translate/pdf/status",
-        operation_id: Some("api_v1_paper_v4_paper_pdf_translation_status_15_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.paper_pdf_translation_status_15",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "paper_pdf_translation_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/synctex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/translate/poll"),
-        rule: "/api/v4/paper/translate/poll",
-        operation_id: Some("api_v1_paper_v4_poll_translate_task_34_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.poll_translate_task_34",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "poll_translate_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/translate/start"),
-        rule: "/api/v4/paper/translate/start",
-        operation_id: Some("api_v1_paper_v4_start_translate_task_33_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_translate_task_33",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "start_translate_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/paper/video/lookup"),
-        rule: "/api/v4/paper/video/lookup",
-        operation_id: Some("api_v1_paper_v4_lookup_video_abstract_20_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.lookup_video_abstract_20",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "lookup_video_abstract",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/paper/video/start"),
-        rule: "/api/v4/paper/video/start",
-        operation_id: Some("api_v1_paper_v4_start_video_abstract_task_19_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_paper_v4.start_video_abstract_task_19",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
-        handler: "start_video_abstract_task",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/actions/{task_id}/effects"),
-        rule: "/api/v4/research/actions/<task_id>/effects",
-        operation_id: Some("api_v1_research_v4_research_action_effects_11_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect durable Research tool intents and unresolved effects",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_action_effects",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/actions/{task_id}/model-calls"),
-        rule: "/api/v4/research/actions/<task_id>/model-calls",
-        operation_id: Some("api_v1_research_v4_research_model_calls_12_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect durable Research model call and usage checkpoints",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_model_calls",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/actions/{task_id}/observations"),
-        rule: "/api/v4/research/actions/<task_id>/observations",
-        operation_id: Some("api_v1_research_v4_research_action_observations_10_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Recover persisted experiment observation manifests",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_action_observations",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/actions/{task_id}/observations/{ordinal}/original"),
-        rule: "/api/v4/research/actions/<task_id>/observations/<int:ordinal>/original",
-        operation_id: Some("api_v1_research_v4_research_action_observation_original_14_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Download a verified original experiment observation",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_action_observation_original",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/research/actions/{task_id}/resume"),
-        rule: "/api/v4/research/actions/<task_id>/resume",
-        operation_id: Some("api_v1_research_v4_research_action_resume_16_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Continue an owned interrupted Research action with its original budget",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_action_resume",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/actions/{task_id}/terminal"),
-        rule: "/api/v4/research/actions/<task_id>/terminal",
-        operation_id: Some("api_v1_research_v4_research_action_terminal_13_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read a durable Research action settlement receipt",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_action_terminal",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/actions/unfinished"),
-        rule: "/api/v4/research/actions/unfinished",
-        operation_id: Some("api_v1_research_v4_research_unfinished_actions_17_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Discover owned unfinished actions for a Research workspace",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_unfinished_actions",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/capabilities"),
-        rule: "/api/v4/research/capabilities",
-        operation_id: Some("api_v1_research_v4_research_capabilities_get_5_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Discover live provider-neutral research capabilities",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_capabilities_get",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/list"),
-        rule: "/api/v4/research/list",
-        operation_id: Some("api_v1_research_v4_research_list_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List every research direction that has artifacts on disk",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_list",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/lookup"),
-        rule: "/api/v4/research/lookup",
-        operation_id: Some("api_v1_research_v4_research_lookup_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Look up persisted auto-research artifacts by direction",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_lookup",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/research/manuscript/scaffold"),
-        rule: "/api/v4/research/manuscript/scaffold",
-        operation_id: Some("api_v1_research_v4_research_manuscript_scaffold_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create a bounded conference-paper LaTeX source tree",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_manuscript_scaffold",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/manuscript/source.zip"),
-        rule: "/api/v4/research/manuscript/source.zip",
-        operation_id: Some("api_v1_research_v4_research_manuscript_export_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Export the current normalized LaTeX source tree as ZIP",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_manuscript_export",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/records"),
-        rule: "/api/v4/research/records",
-        operation_id: Some("api_v1_research_v4_research_records_list_8_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List durable Research run records",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_records_list",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/records/{task_id}"),
-        rule: "/api/v4/research/records/<task_id>",
-        operation_id: Some("api_v1_research_v4_research_record_get_9_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Reopen a durable Research run snapshot",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_record_get",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/research/records/{task_id}/resume"),
-        rule: "/api/v4/research/records/<task_id>/resume",
-        operation_id: Some("api_v1_research_v4_research_record_resume_15_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Explicitly resume interrupted Research checkpoints",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_record_resume",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/research/workspace"),
-        rule: "/api/v4/research/workspace",
-        operation_id: Some("api_v1_research_v4_research_workspace_get_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Load a versioned Research Foundry production workspace",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_workspace_get",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/research/workspace"),
-        rule: "/api/v4/research/workspace",
-        operation_id: Some("api_v1_research_v4_research_workspace_put_3_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Commit one Research Foundry workspace revision",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_workspace_put",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/research/workspace/draft-protocol"),
-        rule: "/api/v4/research/workspace/draft-protocol",
-        operation_id: Some("api_v1_research_v4_research_workspace_draft_protocol_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Draft a frozen experiment protocol from one accepted idea",
-        tags: &["research"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
-        handler: "research_workspace_draft_protocol",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/research.rs",
-            "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/translate"),
-        rule: "/api/v4/translate",
-        operation_id: Some("api_v1_translate_v4_translate_text_v1_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Translate text synchronously",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_text_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/translate/abort/{task_id}"),
-        rule: "/api/v4/translate/abort/<task_id>",
-        operation_id: Some("api_v1_translate_v4__abort_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort translate task",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/translate/mt-test"),
-        rule: "/api/v4/translate/mt-test",
-        operation_id: Some("api_v1_translate_v4_mt_test_v1_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Test a machine translation provider configuration",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "mt_test_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/translate/poll-batch"),
-        rule: "/api/v4/translate/poll-batch",
-        operation_id: Some("api_v1_translate_v4_translate_poll_batch_v1_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Poll multiple translation tasks at once",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_poll_batch_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/translate/poll/{task_id}"),
-        rule: "/api/v4/translate/poll/<task_id>",
-        operation_id: Some("api_v1_translate_v4_translate_poll_v1_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Poll a translation task",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_poll_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/translate/previews/{conv_id}"),
-        rule: "/api/v4/translate/previews/<conv_id>",
-        operation_id: Some("api_v1_translate_v4_translate_previews_v1_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read completed live translation previews of a conversation's running turns",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_previews_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/translate/start"),
-        rule: "/api/v4/translate/start",
-        operation_id: Some("api_v1_translate_v4_translate_start_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start an async translation task",
-        tags: &["translate"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
-        handler: "translate_start_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/translate.rs",
-            "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs",
-        ],
-    },
+    route("POST", "/api/paper/fetch-arxiv-stream", Authenticated)
+        .operation("paper_fetch_arxiv_stream_post")
+        .describe(&["legacy"], "paper.fetch_arxiv_stream")
+        .handler(PAPER_DOCUMENTS, "fetch_arxiv_stream"),
+    route("GET", "/api/paper/images/<phash>/<filename>", Authenticated)
+        .operation("paper_serve_paper_image_get")
+        .openapi_path("/api/paper/images/{phash}/{filename}")
+        .describe(&["legacy"], "paper.serve_paper_image")
+        .raw_success()
+        .handler(PAPER_NOTES_REVIEW, "serve_paper_image"),
+    route("GET", "/api/paper/pdf/<filename>", Authenticated)
+        .operation("paper_serve_paper_pdf_get")
+        .openapi_path("/api/paper/pdf/{filename}")
+        .describe(&["legacy"], "paper.serve_paper_pdf")
+        .raw_success()
+        .handler(PAPER_DOCUMENTS_OPEN, "serve_paper_pdf"),
+    route("POST", "/api/paper/upload", Authenticated)
+        .operation("paper_upload_paper_post")
+        .describe(&["legacy"], "paper.upload_paper")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "upload_paper"),
+    route("POST", "/api/translate/pptx", Require(&["agents:translate"]))
+        .operation("translate_translate_pptx_upload_post")
+        .describe(&["legacy"], "translate.translate_pptx_upload")
+        .undocumented()
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_pptx_upload"),
+    route("GET", "/api/translate/pptx/download/<filename>", Authenticated)
+        .operation("translate_translate_pptx_download_get")
+        .openapi_path("/api/translate/pptx/download/{filename}")
+        .describe(&["legacy"], "translate.translate_pptx_download")
+        .raw_success()
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_pptx_download"),
+    v4("POST", "/api/v4/paper/builds", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_start_paper_build_13_post")
+        .describe(&["paper"], "Start or join an owned paper preview build")
+        .handler(PAPER_BUILDS, "start_paper_build"),
+    v4("GET", "/api/v4/paper/builds/<document_id>/<build_id>/artifacts/<name>", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_read_paper_build_artifact_20_get")
+        .openapi_path("/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}")
+        .describe(&["v4"], "api_v1_paper_builds_v4.read_paper_build_artifact_20")
+        .scope(Some(""))
+        .raw_success()
+        .handler(PAPER_BUILDS, "read_paper_build_artifact"),
+    v4("POST", "/api/v4/paper/builds/<document_id>/<build_id>/layout", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_paper_build_layout_19_post")
+        .openapi_path("/api/v4/paper/builds/{document_id}/{build_id}/layout")
+        .describe(&["paper"], "Page map, section map and last-page fullness from one verified build")
+        .handler(PAPER_BUILDS, "paper_build_layout"),
+    v4("POST", "/api/v4/paper/builds/<document_id>/<build_id>/location", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_locate_paper_build_17_post")
+        .openapi_path("/api/v4/paper/builds/{document_id}/{build_id}/location")
+        .describe(&["paper"], "Locate a source line in an existing paper build")
+        .handler(PAPER_BUILDS, "locate_paper_build"),
+    v4("POST", "/api/v4/paper/builds/<document_id>/<build_id>/location/inverse", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_locate_paper_build_inverse_18_post")
+        .openapi_path("/api/v4/paper/builds/{document_id}/{build_id}/location/inverse")
+        .describe(&["paper"], "Map a PDF point back to a paper source line (inverse SyncTeX)")
+        .handler(PAPER_BUILDS, "locate_paper_build_inverse"),
+    v4("POST", "/api/v4/paper/builds/<document_id>/<build_id>/viewers", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_update_paper_build_viewer_16_post")
+        .openapi_path("/api/v4/paper/builds/{document_id}/{build_id}/viewers")
+        .describe(&["paper"], "Retain, renew or release an owned PDF reader reservation")
+        .handler(PAPER_BUILDS, "update_paper_build_viewer"),
+    v4("GET", "/api/v4/paper/builds/tasks/<task_id>", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_paper_task_status_16_get")
+        .openapi_path("/api/v4/paper/builds/tasks/{task_id}")
+        .describe(&["paper"], "Read one paper preview build task")
+        .handler(PAPER_BUILDS, "paper_task_status"),
+    v4("POST", "/api/v4/paper/builds/tasks/<task_id>/detach", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_detach_paper_build_14_post")
+        .openapi_path("/api/v4/paper/builds/tasks/{task_id}/detach")
+        .describe(&["paper"], "Detach one paper preview subscriber")
+        .handler(PAPER_BUILDS, "detach_paper_build"),
+    v4("POST", "/api/v4/paper/builds/tasks/<task_id>/renew", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_renew_paper_build_15_post")
+        .openapi_path("/api/v4/paper/builds/tasks/{task_id}/renew")
+        .describe(&["paper"], "Renew an active paper preview subscription")
+        .handler(PAPER_BUILDS, "renew_paper_build"),
+    v4("POST", "/api/v4/paper/deepen/abort/<task_id>", Authenticated)
+        .operation("api_v1_paper_v4__abort_30_post")
+        .openapi_path("/api/v4/paper/deepen/abort/{task_id}")
+        .describe(&["tasks"], "Abort paper-deepen task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("GET", "/api/v4/paper/deepen/poll/<task_id>", Authenticated)
+        .operation("api_v1_paper_v4__poll_29_get")
+        .openapi_path("/api/v4/paper/deepen/poll/{task_id}")
+        .describe(&["tasks"], "Poll paper-deepen task events")
+        .handler(TASKS, "register_task_routes.<locals>._poll"),
+    v4("POST", "/api/v4/paper/deepen/start", Authenticated)
+        .operation("api_v1_paper_v4_start_deepen_task_9_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_deepen_task_9")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "start_deepen_task"),
+    v4("POST", "/api/v4/paper/documents/<document_id>/reading", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_save_paper_reading_6_post")
+        .openapi_path("/api/v4/paper/documents/{document_id}/reading")
+        .describe(&["paper"], "Save owned manuscript reading state with a revision fence")
+        .handler(PAPER_BUILDS, "save_paper_reading"),
+    v4("POST", "/api/v4/paper/documents/arxiv/import", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_import_arxiv_paper_source_12_post")
+        .describe(&["paper"], "Import an arXiv e-print source archive into an owned conversation root")
+        .handler(PAPER_BUILDS, "import_arxiv_paper_source"),
+    v4("POST", "/api/v4/paper/documents/discover", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_discover_paper_documents_2_post")
+        .describe(&["paper"], "Discover owned TeX documents without compiling")
+        .handler(PAPER_BUILDS, "discover_paper_documents"),
+    v4("POST", "/api/v4/paper/documents/open", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_open_paper_document_4_post")
+        .describe(&["paper"], "Open an owned retained manuscript without compiling")
+        .handler(PAPER_BUILDS, "open_paper_document"),
+    v4("POST", "/api/v4/paper/documents/overleaf/remove", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_remove_overleaf_source_1_post")
+        .describe(&["paper"], "Remove an owned Overleaf project binding")
+        .handler(PAPER_BUILDS, "remove_overleaf_source"),
+    v4("POST", "/api/v4/paper/documents/overleaf/select", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_select_overleaf_source_0_post")
+        .describe(&["paper"], "Bind an Overleaf project and exact export capabilities to an owned conversation")
+        .handler(PAPER_BUILDS, "select_overleaf_source"),
+    v4("POST", "/api/v4/paper/documents/research/open", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_open_research_paper_reading_5_post")
+        .describe(&["paper"], "Open owned Research manuscript reading metadata without compiling")
+        .handler(PAPER_BUILDS, "open_research_paper_reading"),
+    v4("POST", "/api/v4/paper/documents/select", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_select_paper_document_3_post")
+        .describe(&["paper"], "Persist an owned paper document selection")
+        .handler(PAPER_BUILDS, "select_paper_document"),
+    v4("POST", "/api/v4/paper/documents/source", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_read_paper_document_source_7_post")
+        .describe(&["paper"], "Read one owned paper source file for the read-only code view")
+        .handler(PAPER_BUILDS, "read_paper_document_source"),
+    v4("POST", "/api/v4/paper/documents/source/edit", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_edit_paper_document_source_8_post")
+        .describe(&["paper"], "Apply a journaled edit to one owned paper source file")
+        .handler(PAPER_BUILDS, "edit_paper_document_source"),
+    v4("POST", "/api/v4/paper/extract-images", Authenticated)
+        .operation("api_v1_paper_v4_extract_images_8_post")
+        .describe(&["v4"], "api_v1_paper_v4.extract_images_8")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "extract_images"),
+    v4("POST", "/api/v4/paper/fetch-arxiv", Authenticated)
+        .operation("api_v1_paper_v4_fetch_arxiv_6_post")
+        .describe(&["v4"], "api_v1_paper_v4.fetch_arxiv_6")
+        .undocumented()
+        .handler(PAPER_DOCUMENTS, "fetch_arxiv"),
+    v4("GET", "/api/v4/paper/library", Authenticated)
+        .operation("api_v1_paper_v4_list_library_0_get")
+        .describe(&["v4"], "api_v1_paper_v4.list_library_0")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "list_library"),
+    v4("DELETE", "/api/v4/paper/library/<paper_id>", Authenticated)
+        .operation("api_v1_paper_v4_delete_library_entry_4_delete")
+        .openapi_path("/api/v4/paper/library/{paper_id}")
+        .describe(&["v4"], "api_v1_paper_v4.delete_library_entry_4")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "delete_library_entry"),
+    v4("GET", "/api/v4/paper/library/<paper_id>", Authenticated)
+        .operation("api_v1_paper_v4_get_library_entry_2_get")
+        .openapi_path("/api/v4/paper/library/{paper_id}")
+        .describe(&["v4"], "api_v1_paper_v4.get_library_entry_2")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "get_library_entry"),
+    v4("PUT", "/api/v4/paper/library/<paper_id>", Authenticated)
+        .operation("api_v1_paper_v4_upsert_library_entry_3_put")
+        .openapi_path("/api/v4/paper/library/{paper_id}")
+        .describe(&["v4"], "api_v1_paper_v4.upsert_library_entry_3")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "upsert_library_entry"),
+    v4("POST", "/api/v4/paper/library/prune-broken", Authenticated)
+        .operation("api_v1_paper_v4_prune_broken_library_rows_5_post")
+        .describe(&["v4"], "api_v1_paper_v4.prune_broken_library_rows_5")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "prune_broken_library_rows"),
+    v4("GET", "/api/v4/paper/library/summaries", Authenticated)
+        .operation("api_v1_paper_v4_list_library_summaries_1_get")
+        .describe(&["v4"], "api_v1_paper_v4.list_library_summaries_1")
+        .undocumented()
+        .handler(PAPER_FOLDERS_LIBRARY, "list_library_summaries"),
+    v4("GET", "/api/v4/paper/notes", Authenticated)
+        .operation("api_v1_paper_v4_list_paper_notes_10_get")
+        .describe(&["v4"], "api_v1_paper_v4.list_paper_notes_10")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "list_paper_notes"),
+    v4("POST", "/api/v4/paper/notes", Authenticated)
+        .operation("api_v1_paper_v4_create_paper_note_11_post")
+        .describe(&["v4"], "api_v1_paper_v4.create_paper_note_11")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "create_paper_note"),
+    v4("DELETE", "/api/v4/paper/notes/<note_id>", Authenticated)
+        .operation("api_v1_paper_v4_delete_paper_note_13_delete")
+        .openapi_path("/api/v4/paper/notes/{note_id}")
+        .describe(&["v4"], "api_v1_paper_v4.delete_paper_note_13")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "delete_paper_note"),
+    v4("PATCH", "/api/v4/paper/notes/<note_id>", Authenticated)
+        .operation("api_v1_paper_v4_update_paper_note_12_patch")
+        .openapi_path("/api/v4/paper/notes/{note_id}")
+        .describe(&["v4"], "api_v1_paper_v4.update_paper_note_12")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "update_paper_note"),
+    v4("POST", "/api/v4/paper/openreview/autofill", Authenticated)
+        .operation("api_v1_paper_v4_openreview_autofill_7_post")
+        .describe(&["v4"], "api_v1_paper_v4.openreview_autofill_7")
+        .undocumented()
+        .handler(PAPER_NOTES_REVIEW, "openreview_autofill"),
+    v4("POST", "/api/v4/paper/podcast/abort/<task_id>", Authenticated)
+        .operation("api_v1_paper_v4__abort_28_post")
+        .openapi_path("/api/v4/paper/podcast/abort/{task_id}")
+        .describe(&["tasks"], "Abort paper-podcast task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("GET", "/api/v4/paper/podcast/audio/<paper_hash>/<mode>/<lang>/<voice>", Authenticated)
+        .operation("api_v1_paper_v4_serve_podcast_audio_24_get")
+        .openapi_path("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}")
+        .describe(&["v4"], "api_v1_paper_v4.serve_podcast_audio_24")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "serve_podcast_audio"),
+    v4("POST", "/api/v4/paper/podcast/lookup", Authenticated)
+        .operation("api_v1_paper_v4_lookup_podcast_22_post")
+        .describe(&["v4"], "api_v1_paper_v4.lookup_podcast_22")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "lookup_podcast"),
+    v4("GET", "/api/v4/paper/podcast/poll", Authenticated)
+        .operation("api_v1_paper_v4_poll_podcast_task_21_get")
+        .describe(&["v4"], "api_v1_paper_v4.poll_podcast_task_21")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "poll_podcast_task"),
+    v4("GET", "/api/v4/paper/podcast/script", Authenticated)
+        .operation("api_v1_paper_v4_get_podcast_script_23_get")
+        .describe(&["v4"], "api_v1_paper_v4.get_podcast_script_23")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "get_podcast_script"),
+    v4("POST", "/api/v4/paper/podcast/start", Authenticated)
+        .operation("api_v1_paper_v4_start_podcast_task_18_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_podcast_task_18")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "start_podcast_task"),
+    v4("GET", "/api/v4/paper/podcast/status", Authenticated)
+        .operation("api_v1_paper_v4_podcast_status_17_get")
+        .describe(&["v4"], "api_v1_paper_v4.podcast_status_17")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "podcast_status"),
+    v4("GET", "/api/v4/paper/project-asset", Authenticated)
+        .operation("api_v4_paper_project_asset_get")
+        .describe(&["paper"], "Serve an authenticated compiled PDF, figure image, or LaTeX source file inside an owned paper project")
+        .raw_success()
+        .handler(PAPER_PROJECT_OVERVIEW, "paper_project_asset"),
+    v4("GET", "/api/v4/paper/projects", Authenticated)
+        .operation("api_v4_paper_projects_list_get")
+        .describe(&["paper"], "List owned paper-centric projects for Paper Mode quick-switching")
+        .handler(PAPER_PROJECT_OVERVIEW, "paper_projects_list"),
+    v4("GET", "/api/v4/projects/<project_id>/paper-overview", Authenticated)
+        .operation("api_v4_project_paper_overview_get")
+        .openapi_path("/api/v4/projects/{project_id}/paper-overview")
+        .describe(&["paper", "project"], "Auto-detect paper-centric project and read its manuscript overview, visual assets, and 5-step fast-read guide")
+        .handler(PAPER_PROJECT_OVERVIEW, "project_paper_overview"),
+    v4("POST", "/api/v4/paper/proposals/accept", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_accept_paper_edit_proposal_10_post")
+        .describe(&["paper"], "Accept selected hunks of an owned paper edit proposal (journaled writes)")
+        .handler(PAPER_BUILDS, "accept_paper_edit_proposal"),
+    v4("POST", "/api/v4/paper/proposals/get", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_get_paper_edit_proposal_9_post")
+        .describe(&["paper"], "Read one owned paper edit proposal for the review panel")
+        .handler(PAPER_BUILDS, "get_paper_edit_proposal"),
+    v4("POST", "/api/v4/paper/proposals/reject", Require(&["tasks"]))
+        .operation("api_v1_paper_builds_v4_reject_paper_edit_proposal_11_post")
+        .describe(&["paper"], "Reject selected hunks of an owned paper edit proposal")
+        .handler(PAPER_BUILDS, "reject_paper_edit_proposal"),
+    v4("POST", "/api/v4/paper/qa/abort/<task_id>", Authenticated)
+        .operation("api_v1_paper_v4__abort_26_post")
+        .openapi_path("/api/v4/paper/qa/abort/{task_id}")
+        .describe(&["tasks"], "Abort paper-qa task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("GET", "/api/v4/paper/qa/poll", Authenticated)
+        .operation("api_v1_paper_v4_poll_qa_task_32_get")
+        .describe(&["v4"], "api_v1_paper_v4.poll_qa_task_32")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_NOTES_REVIEW, "poll_qa_task"),
+    v4("POST", "/api/v4/paper/qa/start", Authenticated)
+        .operation("api_v1_paper_v4_start_qa_task_31_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_qa_task_31")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_NOTES_REVIEW, "start_qa_task"),
+    v4("POST", "/api/v4/paper/recommend", Authenticated)
+        .operation("api_v1_paper_v4_recommend_papers_route_38_post")
+        .describe(&["v4"], "api_v1_paper_v4.recommend_papers_route_38")
+        .undocumented()
+        .handler(RESEARCH, "recommend_papers_route"),
+    v4("POST", "/api/v4/paper/recommend/abort", Authenticated)
+        .operation("api_v1_paper_v4_abort_recommend_task_41_post")
+        .describe(&["v4"], "api_v1_paper_v4.abort_recommend_task_41")
+        .undocumented()
+        .handler(RESEARCH, "abort_recommend_task"),
+    v4("GET", "/api/v4/paper/recommend/poll", Authenticated)
+        .operation("api_v1_paper_v4_poll_recommend_task_40_get")
+        .describe(&["v4"], "api_v1_paper_v4.poll_recommend_task_40")
+        .undocumented()
+        .handler(RESEARCH, "poll_recommend_task"),
+    v4("POST", "/api/v4/paper/recommend/start", Authenticated)
+        .operation("api_v1_paper_v4_start_recommend_task_39_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_recommend_task_39")
+        .undocumented()
+        .handler(RESEARCH, "start_recommend_task"),
+    v4("POST", "/api/v4/paper/reparse", Authenticated)
+        .operation("api_v1_paper_v4_reparse_paper_14_post")
+        .describe(&["v4"], "api_v1_paper_v4.reparse_paper_14")
+        .undocumented()
+        .handler(PAPER_DOCUMENTS_OPEN, "reparse_paper"),
+    v4("POST", "/api/v4/paper/report/abort/<task_id>", Authenticated)
+        .operation("api_v1_paper_v4__abort_25_post")
+        .openapi_path("/api/v4/paper/report/abort/{task_id}")
+        .describe(&["tasks"], "Abort paper-report task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("POST", "/api/v4/paper/report/cache", Authenticated)
+        .operation("api_v1_paper_v4_get_report_cache_47_post")
+        .describe(&["v4"], "api_v1_paper_v4.get_report_cache_47")
+        .undocumented()
+        .handler(PAPER_PIPELINE, "get_report_cache"),
+    v4("GET", "/api/v4/paper/report/export", Authenticated)
+        .operation("api_v1_paper_v4_export_report_46_get")
+        .describe(&["v4"], "api_v1_paper_v4.export_report_46")
+        .raw_success()
+        .handler(PAPER_PIPELINE, "export_report"),
+    v4("POST", "/api/v4/paper/report/lookup", Authenticated)
+        .operation("api_v1_paper_v4_lookup_report_task_45_post")
+        .describe(&["v4"], "api_v1_paper_v4.lookup_report_task_45")
+        .undocumented()
+        .handler(PAPER_PIPELINE, "lookup_report_task"),
+    v4("GET", "/api/v4/paper/report/poll", Authenticated)
+        .operation("api_v1_paper_v4_poll_report_task_43_get")
+        .describe(&["v4"], "api_v1_paper_v4.poll_report_task_43")
+        .undocumented()
+        .handler(PAPER_PIPELINE, "poll_report_task"),
+    v4("POST", "/api/v4/paper/report/start", Authenticated)
+        .operation("api_v1_paper_v4_start_report_task_42_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_report_task_42")
+        .undocumented()
+        .handler(PAPER_PIPELINE, "start_report_task"),
+    v4("GET", "/api/v4/paper/review/venues", Authenticated)
+        .operation("api_v1_paper_v4_list_review_venues_44_get")
+        .describe(&["v4"], "api_v1_paper_v4.list_review_venues_44")
+        .undocumented()
+        .handler(PAPER_PIPELINE, "list_review_venues"),
+    v4("POST", "/api/v4/paper/search-arxiv", Authenticated)
+        .operation("api_v1_paper_v4_search_arxiv_route_37_post")
+        .describe(&["v4"], "api_v1_paper_v4.search_arxiv_route_37")
+        .undocumented()
+        .handler(RESEARCH, "search_arxiv_route"),
+    v4("POST", "/api/v4/paper/translate/abort/<task_id>", Authenticated)
+        .operation("api_v1_paper_v4__abort_27_post")
+        .openapi_path("/api/v4/paper/translate/abort/{task_id}")
+        .describe(&["tasks"], "Abort paper-translate task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("POST", "/api/v4/paper/translate/cache", Authenticated)
+        .operation("api_v1_paper_v4_get_translate_cache_36_post")
+        .describe(&["v4"], "api_v1_paper_v4.get_translate_cache_36")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_NOTES_REVIEW, "get_translate_cache"),
+    v4("POST", "/api/v4/paper/translate/lookup", Authenticated)
+        .operation("api_v1_paper_v4_lookup_translate_task_35_post")
+        .describe(&["v4"], "api_v1_paper_v4.lookup_translate_task_35")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_NOTES_REVIEW, "lookup_translate_task"),
+    v4("POST", "/api/v4/paper/translate/pdf", Authenticated)
+        .operation("api_v1_paper_v4_translate_paper_pdf_16_post")
+        .describe(&["v4"], "api_v1_paper_v4.translate_paper_pdf_16")
+        .raw_success()
+        .handler(TRANSLATE_WITH_PAPER_SYNCTEX, "translate_paper_pdf"),
+    v4("GET", "/api/v4/paper/translate/pdf/status", Authenticated)
+        .operation("api_v1_paper_v4_paper_pdf_translation_status_15_get")
+        .describe(&["v4"], "api_v1_paper_v4.paper_pdf_translation_status_15")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_SYNCTEX, "paper_pdf_translation_status"),
+    v4("GET", "/api/v4/paper/translate/poll", Authenticated)
+        .operation("api_v1_paper_v4_poll_translate_task_34_get")
+        .describe(&["v4"], "api_v1_paper_v4.poll_translate_task_34")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_NOTES_REVIEW, "poll_translate_task"),
+    v4("POST", "/api/v4/paper/translate/start", Authenticated)
+        .operation("api_v1_paper_v4_start_translate_task_33_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_translate_task_33")
+        .undocumented()
+        .handler(TRANSLATE_WITH_PAPER_NOTES_REVIEW, "start_translate_task"),
+    v4("GET", "/api/v4/paper/video/lookup", Authenticated)
+        .operation("api_v1_paper_v4_lookup_video_abstract_20_get")
+        .describe(&["v4"], "api_v1_paper_v4.lookup_video_abstract_20")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "lookup_video_abstract"),
+    v4("POST", "/api/v4/paper/video/start", Authenticated)
+        .operation("api_v1_paper_v4_start_video_abstract_task_19_post")
+        .describe(&["v4"], "api_v1_paper_v4.start_video_abstract_task_19")
+        .undocumented()
+        .handler(PAPER_PIPELINE_PODCAST, "start_video_abstract_task"),
+    v4("GET", "/api/v4/research/actions/<task_id>/effects", Authenticated)
+        .operation("api_v1_research_v4_research_action_effects_11_get")
+        .openapi_path("/api/v4/research/actions/{task_id}/effects")
+        .describe(&["research"], "Inspect durable Research tool intents and unresolved effects")
+        .handler(RESEARCH, "research_action_effects"),
+    v4("GET", "/api/v4/research/actions/<task_id>/model-calls", Authenticated)
+        .operation("api_v1_research_v4_research_model_calls_12_get")
+        .openapi_path("/api/v4/research/actions/{task_id}/model-calls")
+        .describe(&["research"], "Inspect durable Research model call and usage checkpoints")
+        .handler(RESEARCH, "research_model_calls"),
+    v4("GET", "/api/v4/research/actions/<task_id>/observations", Authenticated)
+        .operation("api_v1_research_v4_research_action_observations_10_get")
+        .openapi_path("/api/v4/research/actions/{task_id}/observations")
+        .describe(&["research"], "Recover persisted experiment observation manifests")
+        .handler(RESEARCH, "research_action_observations"),
+    v4("GET", "/api/v4/research/actions/<task_id>/observations/<int:ordinal>/original", Authenticated)
+        .operation("api_v1_research_v4_research_action_observation_original_14_get")
+        .openapi_path("/api/v4/research/actions/{task_id}/observations/{ordinal}/original")
+        .describe(&["research"], "Download a verified original experiment observation")
+        .raw_success()
+        .handler(RESEARCH, "research_action_observation_original"),
+    v4("POST", "/api/v4/research/actions/<task_id>/resume", Authenticated)
+        .operation("api_v1_research_v4_research_action_resume_16_post")
+        .openapi_path("/api/v4/research/actions/{task_id}/resume")
+        .describe(&["research"], "Continue an owned interrupted Research action with its original budget")
+        .handler(RESEARCH, "research_action_resume"),
+    v4("GET", "/api/v4/research/actions/<task_id>/terminal", Authenticated)
+        .operation("api_v1_research_v4_research_action_terminal_13_get")
+        .openapi_path("/api/v4/research/actions/{task_id}/terminal")
+        .describe(&["research"], "Read a durable Research action settlement receipt")
+        .handler(RESEARCH, "research_action_terminal"),
+    v4("GET", "/api/v4/research/actions/unfinished", Authenticated)
+        .operation("api_v1_research_v4_research_unfinished_actions_17_get")
+        .describe(&["research"], "Discover owned unfinished actions for a Research workspace")
+        .handler(RESEARCH, "research_unfinished_actions"),
+    v4("GET", "/api/v4/research/capabilities", Authenticated)
+        .operation("api_v1_research_v4_research_capabilities_get_5_get")
+        .describe(&["research"], "Discover live provider-neutral research capabilities")
+        .handler(RESEARCH, "research_capabilities_get"),
+    v4("GET", "/api/v4/research/list", Authenticated)
+        .operation("api_v1_research_v4_research_list_1_get")
+        .describe(&["research"], "List every research direction that has artifacts on disk")
+        .handler(RESEARCH, "research_list"),
+    v4("GET", "/api/v4/research/lookup", Authenticated)
+        .operation("api_v1_research_v4_research_lookup_0_get")
+        .describe(&["research"], "Look up persisted auto-research artifacts by direction")
+        .handler(RESEARCH, "research_lookup"),
+    v4("POST", "/api/v4/research/manuscript/scaffold", Authenticated)
+        .operation("api_v1_research_v4_research_manuscript_scaffold_6_post")
+        .describe(&["research"], "Create a bounded conference-paper LaTeX source tree")
+        .handler(RESEARCH, "research_manuscript_scaffold"),
+    v4("GET", "/api/v4/research/manuscript/source.zip", Authenticated)
+        .operation("api_v1_research_v4_research_manuscript_export_7_get")
+        .describe(&["research"], "Export the current normalized LaTeX source tree as ZIP")
+        .raw_success()
+        .handler(RESEARCH, "research_manuscript_export"),
+    v4("GET", "/api/v4/research/records", Authenticated)
+        .operation("api_v1_research_v4_research_records_list_8_get")
+        .describe(&["research"], "List durable Research run records")
+        .handler(RESEARCH, "research_records_list"),
+    v4("GET", "/api/v4/research/records/<task_id>", Authenticated)
+        .operation("api_v1_research_v4_research_record_get_9_get")
+        .openapi_path("/api/v4/research/records/{task_id}")
+        .describe(&["research"], "Reopen a durable Research run snapshot")
+        .handler(RESEARCH, "research_record_get"),
+    v4("POST", "/api/v4/research/records/<task_id>/resume", Authenticated)
+        .operation("api_v1_research_v4_research_record_resume_15_post")
+        .openapi_path("/api/v4/research/records/{task_id}/resume")
+        .describe(&["research"], "Explicitly resume interrupted Research checkpoints")
+        .handler(RESEARCH, "research_record_resume"),
+    v4("GET", "/api/v4/research/workspace", Authenticated)
+        .operation("api_v1_research_v4_research_workspace_get_2_get")
+        .describe(&["research"], "Load a versioned Research Foundry production workspace")
+        .handler(RESEARCH, "research_workspace_get"),
+    v4("PUT", "/api/v4/research/workspace", Authenticated)
+        .operation("api_v1_research_v4_research_workspace_put_3_put")
+        .describe(&["research"], "Commit one Research Foundry workspace revision")
+        .handler(RESEARCH, "research_workspace_put"),
+    v4("POST", "/api/v4/research/workspace/draft-protocol", Authenticated)
+        .operation("api_v1_research_v4_research_workspace_draft_protocol_4_post")
+        .describe(&["research"], "Draft a frozen experiment protocol from one accepted idea")
+        .handler(RESEARCH, "research_workspace_draft_protocol"),
+    v4("POST", "/api/v4/translate", Authenticated)
+        .operation("api_v1_translate_v4_translate_text_v1_0_post")
+        .describe(&["translate"], "Translate text synchronously")
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_text_v1"),
+    v4("POST", "/api/v4/translate/abort/<task_id>", Authenticated)
+        .operation("api_v1_translate_v4__abort_6_post")
+        .openapi_path("/api/v4/translate/abort/{task_id}")
+        .describe(&["translate"], "Abort translate task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("POST", "/api/v4/translate/mt-test", Authenticated)
+        .operation("api_v1_translate_v4_mt_test_v1_5_post")
+        .describe(&["translate"], "Test a machine translation provider configuration")
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "mt_test_v1"),
+    v4("POST", "/api/v4/translate/poll-batch", Authenticated)
+        .operation("api_v1_translate_v4_translate_poll_batch_v1_3_post")
+        .describe(&["translate"], "Poll multiple translation tasks at once")
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_poll_batch_v1"),
+    v4("GET", "/api/v4/translate/poll/<task_id>", Authenticated)
+        .operation("api_v1_translate_v4_translate_poll_v1_2_get")
+        .openapi_path("/api/v4/translate/poll/{task_id}")
+        .describe(&["translate"], "Poll a translation task")
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_poll_v1"),
+    v4("GET", "/api/v4/translate/previews/<conv_id>", Authenticated)
+        .operation("api_v1_translate_v4_translate_previews_v1_4_get")
+        .openapi_path("/api/v4/translate/previews/{conv_id}")
+        .describe(&["translate"], "Read completed live translation previews of a conversation's running turns")
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_previews_v1"),
+    v4("POST", "/api/v4/translate/start", Authenticated)
+        .operation("api_v1_translate_v4_translate_start_v1_1_post")
+        .describe(&["translate"], "Start an async translation task")
+        .handler(TRANSLATE_WITH_AGENTS_EXT, "translate_start_v1"),
 ];

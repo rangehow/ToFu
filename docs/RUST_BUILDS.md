@@ -37,6 +37,12 @@ the caller's real-disk `$TMPDIR` (because native fastpath rejects `tmpfs` by
 design) and keeping `native_routes_wave5` off `/dev/*` when falling back to
 `/dev/shm`.
 
+The runner closes the queue on every producer exit, including errors while
+reading Cargo output. An invocation panic returns its worker allocation and
+records a failure under the test label. The thread scope joins all workers
+before comparing the outcome count with the number of scheduled invocations.
+Missing outcomes fail the run.
+
 For change-scoped behavioral verification, run `make test-behavior`
 (`tofu-xtask test-behavior [--base <ref>] [--files a,b] [--plan] [--json]
 [--include-dependents|--direct-only] [-- <libtest args>]`, owned by
@@ -46,6 +52,18 @@ such as `packages/<crate>/tests/<target>.rs`), contract rules, frontend surface
 rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
 track concurrently across available cores.
+
+For crate source changes the default plan tests the owner and its direct
+normal, build, and development dependents. `--direct-only` selects the
+owner alone. With `--include-dependents`, or by default for changes to the
+`tofu-contracts` crate, the planner follows normal and build dependencies
+transitively and adds the direct test consumers of each affected crate.
+Development dependencies end a path because Cargo does not export them to
+downstream crates. For example, a `tofu-db` source change selects the
+`tofu-server` and `tofu-engine-e2e` tests while the ship planner follows
+only normal and build edges. Changes under a crate's `tests/` stay within
+the owning crate. A known integration test target runs individually, and
+shared fixtures select the owner's suite.
 
 For automated agent live verification and zero-friction local shipping, use
 `make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship/`):
@@ -97,6 +115,10 @@ For automated agent live verification and zero-friction local shipping, use
        binary digest. Missing evidence leaves the live digest empty. Hashing
        the build path alone cannot identify a running service.
      - **Active-at-HEAD literal verification** (`scripts/release_build_verify.cjs`):
+       Cargo compiles package-root `examples/` and `benches/` as separate
+       targets. Their strings cannot establish the identity of a shipped
+       binary. The verifier excludes those package-relative paths and still
+       checks runtime modules with the same names under `src/`.
        `deriveRoleLiterals` confirms that every literal derived from ancestor
        commits still appears in active compiled source at the target `revision`
        (never failing on code deleted or moved under `#[cfg(test)]` in later

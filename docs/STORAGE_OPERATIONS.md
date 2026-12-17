@@ -70,6 +70,8 @@ also verifies unique claim identities at one shared clock tick.
 
 ## Durable conversation publication
 
+SQL records, child invocations and Turns use `worker_jobs/publication.rs` for proof parsing, lease checks and cancellation. Record writes lock the key and row and require a conversation attempt job. Turn writes also admit planner jobs. The typed owner session requires a durable non-tenant claim and locks the job row. All paths use the same conservative process probe when a lease has expired.
+
 The worker claim is request-scoped evidence against the existing job, not a new
 receipt, lease ledger or retained Turn field. The cross-authority specification
 the owning crate's test suite compares the complete job
@@ -80,6 +82,8 @@ log unchanged. This measures logical retained state, not filesystem bytes or
 throughput. PostgreSQL row-lock and native OCC tests cover the publication/claim
 race. Production chat worker admission remains unqualified; see
 [durable worker semantics](STORAGE.md) and [architecture](ARCHITECTURE.md).
+
+SQL task events share one codec and row writer in `core/events.rs`. A carried event uses the enclosing Turn publication check. Standalone and batched events check their own claims. Identical replay leaves the read guard unchanged, and conflicting payloads fail within the transaction.
 
 The same fixture now covers standalone replay rows, mixed-stream batches,
 Flow phases and task-result checkpoints. Proofs remain request-only; the

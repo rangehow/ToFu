@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 use tofu_harness_index::{
     HybridDoc, HybridHit, HybridIndex, HybridQuery, HybridReadCache, IndexError, IndexScope,
-    KvEntry, KvRead, KvScanVisitor, KvWrite, MemKv, TemporalBoost, DEFAULT_RRF_K,
+    KvEntry, KvRead, KvScanVisitor, KvValueVisitor, KvWrite, MemKv, TemporalBoost, DEFAULT_RRF_K,
 };
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
@@ -80,6 +80,16 @@ impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
         }
     }
 
+    // Visitors borrow transaction-owned bytes. A nested operation cannot
+    // mutate that same transaction until the visitor has returned.
+    fn borrow_transaction(
+        &self,
+    ) -> Result<std::cell::RefMut<'_, &'tx mut AuthorityTransaction>, IndexError> {
+        self.tx.try_borrow_mut().map_err(|_| {
+            IndexError::Storage("hybrid index visitor already holds the transaction".into())
+        })
+    }
+
     fn make_key(&self, tenant_id: u64, raw: &[u8]) -> Result<EntityKey, IndexError> {
         EntityKey::new(tenant_id, self.owner_user_id, HARNESS_INDEX_NAMESPACE, raw)
             .map_err(|err| IndexError::Storage(format!("invalid index entity key: {err}")))
@@ -106,7 +116,7 @@ impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
 
 impl KvRead for TofuDbIndexKv<'_, '_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
-        let mut tx = self.tx.borrow_mut();
+        let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
         let entity_key = self.make_key(tenant_id, key)?;
         self.db
@@ -114,8 +124,19 @@ impl KvRead for TofuDbIndexKv<'_, '_> {
             .map_err(|err| IndexError::Storage(format!("tofu-db entity_get failed: {err}")))
     }
 
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        let mut tx = self.borrow_transaction()?;
+        let key = self.make_key(tx.tenant_id(), key)?;
+        self.db
+            .entity_get_with(&mut tx, &key, |value| match value {
+                Some(bytes) => f(bytes).map(|()| true),
+                None => Ok(false),
+            })
+            .map_err(|err| IndexError::Storage(format!("tofu-db entity_get_with failed: {err}")))?
+    }
+
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
-        let mut tx = self.tx.borrow_mut();
+        let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
         let (mut cursor, end) = EntityKey::prefix_range(
             tenant_id,
@@ -152,7 +173,7 @@ impl KvRead for TofuDbIndexKv<'_, '_> {
     }
 
     fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
-        let mut tx = self.tx.borrow_mut();
+        let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
         let (mut cursor, end) = EntityKey::prefix_range(
             tenant_id,
@@ -190,7 +211,7 @@ impl KvRead for TofuDbIndexKv<'_, '_> {
 
 impl KvWrite for TofuDbIndexKv<'_, '_> {
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), IndexError> {
-        let mut tx = self.tx.borrow_mut();
+        let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
         self.stamp_generation_once(&mut tx, tenant_id)?;
         let entity_key = self.make_key(tenant_id, &key)?;
@@ -200,7 +221,7 @@ impl KvWrite for TofuDbIndexKv<'_, '_> {
     }
 
     fn delete(&mut self, key: &[u8]) -> Result<(), IndexError> {
-        let mut tx = self.tx.borrow_mut();
+        let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
         self.stamp_generation_once(&mut tx, tenant_id)?;
         let entity_key = self.make_key(tenant_id, key)?;
@@ -1053,6 +1074,21 @@ mod tests {
         .unwrap();
         assert!(!materialized.is_empty());
         assert_eq!(streamed, materialized);
+        let (key, expected) = &streamed[0];
+        assert!(kv
+            .get_with(key, &mut |bytes| {
+                assert_eq!(bytes, expected);
+                assert!(matches!(kv.get(key), Err(IndexError::Storage(_))));
+                Ok(())
+            })
+            .unwrap());
+        assert!(!kv
+            .get_with(b"missing", &mut |_| panic!("callback on miss"))
+            .unwrap());
+        assert!(matches!(
+            kv.get_with(key, &mut |_| Err(IndexError::Storage("stop".into()))),
+            Err(IndexError::Storage(message)) if message == "stop"
+        ));
     }
 
     #[test]

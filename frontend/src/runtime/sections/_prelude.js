@@ -16,7 +16,7 @@ import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as re
 import { normalizeTokenUsage } from '../token-usage';
 import { featureRegistry } from '../feature-registry';
 /* Generated once during the classic-to-ESM migration. Vite owns this module. */
-import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18n';
+import { _applyI18n, _i18nLang, _onLanguageChange, clearFailedI18nDomains, setLanguage, t } from '../i18n';
 import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
@@ -689,6 +689,14 @@ const backendAvailabilityRestartScope = Object.freeze({
   },
 });
 retainedCompositionLifecycle.add(subscribeBootReadiness(() => updateSendButton()));
+let _lastBackendAvailabilityPhase = backendAvailabilityMonitor.snapshot().phase;
+retainedCompositionLifecycle.add(backendAvailabilityMonitor.subscribe((phase) => {
+  const recovered = _lastBackendAvailabilityPhase !== 'online' && phase === 'online';
+  _lastBackendAvailabilityPhase = phase;
+  if (recovered && clearFailedI18nDomains()) {
+    _applyI18n();
+  }
+}));
 const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
   document,
   schedule: backendAvailabilitySchedule,

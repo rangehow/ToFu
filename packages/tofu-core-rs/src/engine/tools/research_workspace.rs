@@ -11,6 +11,7 @@ use crate::engine::types::ToolRun;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use tofu_research::research::program::{empty_history, normalize_source_path, readiness};
+use tofu_research::research::protocol_draft::comparison_plan;
 use tofu_research::research::records_action::{
     direction_read_candidates, empty_workspace, normalize_workspace, validate_workspace_save_runs,
 };
@@ -180,6 +181,7 @@ pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         Some("get") => ToolRun::Finished {
             output: json!({
                 "ok":true,"workspace":workspace,"readiness":ready,
+                "comparison_plan":comparison_plan(&workspace["protocol"]),
                 "paper_hash":stored.paper_hash
             })
             .to_string(),
@@ -304,7 +306,9 @@ pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
                 }
             }
             ToolRun::Finished {
-                output: json!({"ok":true,"workspace":next,"readiness":next_ready}).to_string(),
+                output: json!({"ok":true,"workspace":next,"readiness":next_ready,
+                    "comparison_plan":comparison_plan(&next["protocol"])})
+                .to_string(),
                 is_error: false,
             }
         }

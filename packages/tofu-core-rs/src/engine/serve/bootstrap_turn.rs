@@ -1173,12 +1173,11 @@ pub(super) fn build_provider_with_routing_store(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(model)
                     .to_owned();
-                let canonical_creator = primary_lookup.creator_id.clone().or_else(|| {
-                    resolved_list
-                        .first()
-                        .map(|r| r.creator_id.clone())
-                        .filter(|s| !s.is_empty())
-                });
+                let canonical_creator = resolved_list
+                    .first()
+                    .map(|r| r.creator_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| primary_lookup.creator_id.clone().filter(|s| !s.is_empty()));
                 let sibling_lookup = RouteLookup {
                     offering_id: None,
                     deployment_id: None,

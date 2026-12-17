@@ -285,3 +285,65 @@ fn monitor_loop_exits_promptly_when_closed() {
     fx.mgr.close();
     handle.join().expect("monitor thread joined cleanly");
 }
+
+#[test]
+fn drift_warnings_fire_once_per_condition_and_reset_on_recovery() {
+    let mut state = DriftWarningState::default();
+    let root = Path::new("/tmp/tofu-drift-root");
+
+    // Clean state emits nothing.
+    assert!(evaluate_drift_warnings(
+        &mut state,
+        root,
+        "aaa",
+        Some("aaa"),
+        crate::self_image::IDENTITY_RUNNING,
+        "",
+    )
+    .is_empty());
+
+    // Source + identity drift emit once each.
+    let first = evaluate_drift_warnings(
+        &mut state,
+        root,
+        "aaa",
+        Some("bbb"),
+        crate::self_image::IDENTITY_PATH_REPLACED,
+        "/target/release/tofu-manager (deleted)",
+    );
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first[0].contains("source drift"));
+    assert!(first[1].contains("path-replaced"));
+
+    // Repeating the same drift emits nothing.
+    assert!(evaluate_drift_warnings(
+        &mut state,
+        root,
+        "aaa",
+        Some("bbb"),
+        crate::self_image::IDENTITY_PATH_REPLACED,
+        "/target/release/tofu-manager (deleted)",
+    )
+    .is_empty());
+
+    // Recovery clears latch so a subsequent drift warns again.
+    assert!(evaluate_drift_warnings(
+        &mut state,
+        root,
+        "aaa",
+        Some("aaa"),
+        crate::self_image::IDENTITY_RUNNING,
+        "",
+    )
+    .is_empty());
+    let again = evaluate_drift_warnings(
+        &mut state,
+        root,
+        "aaa",
+        Some("ccc"),
+        crate::self_image::IDENTITY_RUNNING,
+        "",
+    );
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(again[0].contains("ccc"));
+}

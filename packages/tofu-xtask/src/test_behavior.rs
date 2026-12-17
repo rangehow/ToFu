@@ -25,37 +25,40 @@ use serde_json::{json, Value};
 pub(crate) struct WorkspaceCrate {
     pub name: String,
     pub rel_dir: String,
+    /// Normal and build dependencies participate in production builds.
     pub normal_deps: Vec<String>,
+    pub dev_deps: Vec<String>,
     pub test_targets: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkspaceGraph {
     pub crates: BTreeMap<String, WorkspaceCrate>,
-    /// Direct workspace reverse dependents: dep -> set of crates depending on it.
-    pub direct_rev_deps: BTreeMap<String, BTreeSet<String>>,
+    direct_rev_deps: BTreeMap<String, BTreeSet<String>>,
+    direct_dev_rev_deps: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl WorkspaceGraph {
     pub(crate) fn from_crates(items: Vec<WorkspaceCrate>) -> Self {
         let names: HashSet<String> = items.iter().map(|c| c.name.clone()).collect();
-        let mut crates = BTreeMap::new();
-        let mut direct_rev_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut graph = Self::default();
         for item in items {
-            for dep in &item.normal_deps {
-                if names.contains(dep) {
-                    direct_rev_deps
-                        .entry(dep.clone())
-                        .or_default()
-                        .insert(item.name.clone());
+            for (deps, reverse) in [
+                (&item.normal_deps, &mut graph.direct_rev_deps),
+                (&item.dev_deps, &mut graph.direct_dev_rev_deps),
+            ] {
+                for dep in deps {
+                    if names.contains(dep) {
+                        reverse
+                            .entry(dep.clone())
+                            .or_default()
+                            .insert(item.name.clone());
+                    }
                 }
             }
-            crates.insert(item.name.clone(), item);
+            graph.crates.insert(item.name.clone(), item);
         }
-        Self {
-            crates,
-            direct_rev_deps,
-        }
+        graph
     }
 
     pub(crate) fn owner_of<'a>(&'a self, rel_path: &str) -> Option<&'a WorkspaceCrate> {
@@ -71,6 +74,7 @@ impl WorkspaceGraph {
         best
     }
 
+    /// Ship uses this graph, which only follows normal and build edges.
     pub(crate) fn dependents_of(&self, crate_name: &str, transitive: bool) -> BTreeSet<String> {
         if !transitive {
             return self
@@ -98,6 +102,27 @@ impl WorkspaceGraph {
             }
         }
         visited
+    }
+
+    /// Cargo does not propagate a package's dev-dependencies to its users.
+    /// Compute build reachability first, then select test consumers as leaves.
+    fn test_dependents_of(&self, crate_name: &str, transitive: bool) -> BTreeSet<String> {
+        let builds = self.dependents_of(crate_name, transitive);
+        let mut selected = self
+            .direct_dev_rev_deps
+            .get(crate_name)
+            .cloned()
+            .unwrap_or_default();
+        if transitive {
+            for dep in &builds {
+                if let Some(consumers) = self.direct_dev_rev_deps.get(dep) {
+                    selected.extend(consumers.iter().cloned());
+                }
+            }
+        }
+        selected.extend(builds);
+        selected.remove(crate_name);
+        selected
     }
 }
 
@@ -404,6 +429,12 @@ pub(crate) fn plan_behavior(
             }
 
             plan.rust_packages.insert(owner.name.clone());
+            if inside.starts_with("tests/") {
+                // A shared fixture can affect multiple targets in this crate,
+                // but it is not part of the dependency other crates compile.
+                reasons.insert(format!("{path} -> integration tests in {}", owner.name));
+                continue;
+            }
             if inside == "Cargo.toml" {
                 plan.xtask_gates.insert("package-map".to_owned());
                 plan.xtask_gates.insert("architecture".to_owned());
@@ -412,7 +443,7 @@ pub(crate) fn plan_behavior(
                 plan.xtask_gates.insert("contracts".to_owned());
             }
             if !direct_only {
-                let deps = graph.dependents_of(
+                let deps = graph.test_dependents_of(
                     &owner.name,
                     transitive_dependents || owner.name == "tofu-contracts",
                 );
@@ -666,13 +697,16 @@ pub(crate) fn parse_workspace_graph(
             continue;
         }
         let mut normal_deps = Vec::new();
+        let mut dev_deps = Vec::new();
         if let Some(deps) = pkg.get("dependencies").and_then(Value::as_array) {
             for dep in deps {
-                let kind = dep.get("kind").and_then(Value::as_str);
-                if kind.is_none() || kind == Some("build") {
-                    if let Some(dep_name) = dep.get("name").and_then(Value::as_str) {
-                        normal_deps.push(dep_name.to_owned());
-                    }
+                let Some(dep_name) = dep.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                match dep.get("kind").and_then(Value::as_str) {
+                    None | Some("build") => normal_deps.push(dep_name.to_owned()),
+                    Some("dev") => dev_deps.push(dep_name.to_owned()),
+                    Some(_) => {}
                 }
             }
         }
@@ -694,6 +728,7 @@ pub(crate) fn parse_workspace_graph(
             name: name.to_owned(),
             rel_dir,
             normal_deps,
+            dev_deps,
             test_targets,
         });
     }
@@ -1024,30 +1059,35 @@ mod tests {
                 name: "tofu-contracts".into(),
                 rel_dir: "packages/tofu-contracts".into(),
                 normal_deps: vec![],
+                dev_deps: vec![],
                 test_targets: BTreeSet::from(["api_contract".into()]),
             },
             WorkspaceCrate {
                 name: "tofu-manager".into(),
                 rel_dir: "packages/tofu-manager".into(),
                 normal_deps: vec![],
+                dev_deps: vec![],
                 test_targets: BTreeSet::from(["deploy_restart_gate".into()]),
             },
             WorkspaceCrate {
                 name: "tofu-cli".into(),
                 rel_dir: "packages/tofu-cli".into(),
                 normal_deps: vec!["tofu-manager".into()],
+                dev_deps: vec![],
                 test_targets: BTreeSet::from(["integration".into()]),
             },
             WorkspaceCrate {
                 name: "tofu-db".into(),
                 rel_dir: "packages/tofu-db".into(),
                 normal_deps: vec!["tofu-contracts".into()],
+                dev_deps: vec![],
                 test_targets: BTreeSet::new(),
             },
             WorkspaceCrate {
                 name: "tofu-server".into(),
                 rel_dir: "packages/tofu-server".into(),
                 normal_deps: vec!["tofu-contracts".into(), "tofu-cli".into()],
+                dev_deps: vec!["tofu-db".into(), "tofu-sql-authority".into()],
                 test_targets: BTreeSet::from(["storage_backed_route".into()]),
             },
         ])
@@ -1225,6 +1265,88 @@ mod tests {
         assert!(fe_plan.run_ts_sdk);
         assert!(!fe_plan.is_empty());
         assert_eq!(fe_plan.to_json()["runTsSdk"], json!(true));
+    }
+
+    #[test]
+    fn behavior_selects_dev_dependents_only_at_the_end_of_a_build_path() {
+        let package = |name: &str, dependencies: Value| {
+            json!({
+                "name": name, "manifest_path": format!("/repo/packages/{name}/Cargo.toml"),
+                "dependencies": dependencies, "targets": []
+            })
+        };
+        let metadata = json!({"packages":[
+            package("tofu-db", json!([])),
+            package("tofu-server", json!([{"name":"tofu-db","kind":"dev"}])),
+            package("tofu-engine-e2e", json!([{"name":"tofu-server","kind":"dev"}])),
+            package("client", json!([{"name":"tofu-server","kind":null}])),
+            package("adapter", json!([{"name":"tofu-db","kind":"build"}])),
+            package("wrapper", json!([{"name":"adapter","kind":null}])),
+            package("integration", json!([{"name":"wrapper","kind":"dev"}])),
+        ]});
+        let graph =
+            parse_workspace_graph(&serde_json::to_vec(&metadata).unwrap(), Path::new("/repo"))
+                .unwrap();
+        let changed = ["packages/tofu-db/src/lib.rs".to_owned()];
+        let direct = plan_behavior(&graph, &changed, false, false);
+        assert_eq!(
+            direct.rust_packages,
+            BTreeSet::from(["tofu-db".into(), "adapter".into(), "tofu-server".into()])
+        );
+        let args = direct.rust_parallel_args(&[]).unwrap();
+        assert_eq!(args[0], "--with-server-test-authority");
+        assert_eq!(args[1..4], ["-p", "tofu-db", "--then"]);
+        let expanded = plan_behavior(&graph, &changed, true, false);
+        assert_eq!(
+            expanded.rust_packages,
+            BTreeSet::from([
+                "tofu-db".into(),
+                "tofu-server".into(),
+                "adapter".into(),
+                "wrapper".into(),
+                "integration".into()
+            ])
+        );
+        assert_eq!(
+            plan_behavior(&graph, &changed, true, true).rust_packages,
+            BTreeSet::from(["tofu-db".into()])
+        );
+        assert_eq!(
+            graph.dependents_of("tofu-db", true),
+            BTreeSet::from(["adapter".into(), "wrapper".into()])
+        );
+    }
+
+    #[test]
+    fn workspace_test_consumers_are_selected_for_source_but_not_fixture_changes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let graph = load_workspace_graph(root).unwrap();
+        for owner in ["tofu-db", "tofu-sql-authority", "tofu-server"] {
+            let changed = [format!("packages/{owner}/src/lib.rs")];
+            let plan = plan_behavior(&graph, &changed, false, false);
+            assert!(plan.rust_packages.contains("tofu-engine-e2e"), "{owner}");
+            assert!(plan.rust_packages.contains("tofu-server"), "{owner}");
+        }
+        let contracts = plan_behavior(
+            &graph,
+            &["packages/tofu-contracts/src/lib.rs".into()],
+            false,
+            false,
+        );
+        assert!(contracts.rust_packages.contains("tofu-api-contracts"));
+        let fixture = plan_behavior(
+            &graph,
+            &["packages/tofu-server/tests/support/mod.rs".into()],
+            true,
+            false,
+        );
+        assert_eq!(
+            fixture.rust_packages,
+            BTreeSet::from(["tofu-server".into()])
+        );
     }
 
     #[test]

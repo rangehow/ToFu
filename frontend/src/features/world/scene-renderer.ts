@@ -2,7 +2,7 @@
 import { PALETTE as UI } from '../office-game/engine/paint';
 import type { SceneFrame } from '../office-game/engine/stage';
 import { CELL, PROPS, STATES, type WorldTheme } from './assets/manifest.generated';
-import { actorPose, BEAT_MS, type Actor } from './actors';
+import { actorPose, BEAT_MS, type Actor, type Pose } from './actors';
 import { spriteArt, type SpriteName } from './art';
 import { BOARD_GRID, ROOM_CLOCK, SEATS_PER_POD, shelfSlots, TAG_GAP, TROPHY_H, TROPHY_W, type OfficeLayout, type Rect } from './layout';
 import type { Office, Person, Team, Trophy } from './model';
@@ -20,7 +20,7 @@ import { sheetFor } from './sprites';
 import { easeOutBack, type Blend } from './tween';
 import {
   boxOf, DROP_MS, layerLevel, payrollWallRect, screenBox, SETTLED_ROOM, statusOf,
-  type Drawn, type HitBox, type SceneLayerStore, type TagAnchor, type WorldScenePorts,
+  type Drawn, type HitBox, type SceneLayerStore, type SheetCell, type TagAnchor, type WorldScenePorts,
 } from './scene-layers';
 import { deskDocuments, type SceneTargets } from './scene-targets';
 
@@ -70,31 +70,35 @@ export function createSceneRenderer(
     if (source) drawInside(ctx, source, 0, 0, source.width, source.height, x, y, w, h, room);
   }
 
-  /** The actor's sheet for the shown theme at the frame's resolution, or the one it was drawn with until that
-   * decodes; each sheet's people fade in together the first time it can be drawn. */
+  /** The actor's visible sprite cell for the shown theme at the frame's resolution, or the one it was drawn with until
+   * that decodes; each sheet's people fade in together the first time it can be drawn. */
   function sheetOf(
     actor: Actor,
+    pose: Pose,
     level: number,
     theme: WorldTheme,
+    look: WorldTheme,
     still: boolean,
     drawnSheet: Map<string, string>,
     sheetFade: Map<string, number>,
-  ): { sheet: CanvasImageSource | null; fade: number } {
+  ): { sheet: SheetCell | null; fade: number } {
     const url = sheetFor(actor.person, art.theme() ?? theme);
-    if (art.sheet(url)) drawnSheet.set(actor.id, url);
+    const current = art.sheet(url);
+    if (current) drawnSheet.set(actor.id, url);
     const used = drawnSheet.get(actor.id);
-    const sheet = used ? art.sheet(used) : null;
+    const sheet = !used ? null : used === url ? current : art.sheet(used);
     if (!used || !sheet) return { sheet: null, fade: 0 };
     if (!sheetFade.has(used)) sheetFade.set(used, still ? 1 : 0);
-    return { sheet: layers.sheetLayer(used, sheet, level), fade: sheetFade.get(used)! };
+    return {
+      sheet: layers.sheetCell(used, sheet, level, pose.column, STATES[pose.state].row, look),
+      fade: sheetFade.get(used)!,
+    };
   }
 
   function drawPerson(ctx: CanvasRenderingContext2D, item: Drawn) {
     const { pose, sheet } = item;
     if (!sheet) return;
-    const scale = (sheet as { width: number }).width / (CELL.w * CELL.columns);
-    const sx = pose.column * CELL.w * scale;
-    const sy = STATES[pose.state].row * CELL.h * scale;
+    const { source, sx, sy, scale } = sheet;
     const box = boxOf(pose);
     box.x += item.shake;
     const alpha = ctx.globalAlpha;
@@ -109,7 +113,7 @@ export function createSceneRenderer(
     const carry = pose.carry && pose.hand ? `carry-${pose.carry}` as SpriteName : null;
     const carryArt = carry ? spriteArt(carry) : null;
     if (carry && carryArt && !pose.front) sprite(ctx, carry, box.x + pose.hand!.x, box.y + pose.hand!.y, carryArt.size[0], carryArt.size[1], room);
-    drawInside(ctx, sheet, sx, sy, CELL.w * scale, box.h * scale, box.x, box.y, box.w, box.h, room);
+    drawInside(ctx, source, sx, sy, CELL.w * scale, box.h * scale, box.x, box.y, box.w, box.h, room);
     if (carry && carryArt && pose.front) sprite(ctx, carry, box.x + pose.hand!.x, box.y + pose.hand!.y, carryArt.size[0], carryArt.size[1], room);
     ctx.globalAlpha = alpha;
   }
@@ -342,9 +346,32 @@ export function createSceneRenderer(
     const inView = (x: number, y: number, w: number, h: number, margin = 0) =>
       x + w + margin >= viewMinX && x - margin <= viewMaxX && y + h + margin >= viewMinY && y - margin <= viewMaxY;
     const settled = !moving && reveal >= 1 && (!atlas || furniture >= 1);
-    const floorContentKey = settled ? `${shapeKey}|${look}|${Boolean(atlas)}|${hour}|${teamColorsKey}` : '';
-    layers.drawFloorLayer(ctx, layout, floorContentKey, devicePerUnit,
-      target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, reveal, furniture));
+    if (moving) {
+      layers.releaseFurnitureLayer();
+      if (reveal < 1) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+        ctx.restore();
+      }
+      layers.drawFloorLayer(ctx, layout, '', devicePerUnit,
+        target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, reveal, furniture));
+    } else if (!atlas || furniture >= 1) {
+      layers.releaseFurnitureLayer();
+      const floorContentKey = `${shapeKey}|${look}|${Boolean(atlas)}|${hour}|${teamColorsKey}`;
+      layers.drawFloorLayer(ctx, layout, floorContentKey, devicePerUnit,
+        target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, 1, 1), reveal);
+    } else {
+      const floorBaseKey = `${shapeKey}|${look}|base:true|${teamColorsKey}`;
+      layers.drawFloorLayer(ctx, layout, floorBaseKey, devicePerUnit,
+        target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, 1, 0), reveal);
+      if (furniture > 0) {
+        const furnitureKey = `${shapeKey}|${look}|${hour}`;
+        layers.drawFurnitureLayer(ctx, layout, furnitureKey, devicePerUnit,
+          target => layers.paintFloorFurniture(target, layout, blend, atlas, look, level, hour, teamsByKey, 1),
+          reveal * furniture);
+      }
+    }
     const hoverId = frame.hover, focusId = frame.focus;
     if (atlas) drawRoomOverlays(ctx, state, palette, hoverId, focusId);
 
@@ -372,7 +399,7 @@ export function createSceneRenderer(
       // Someone with an exception jolts for a moment every two seconds.
       const jolt = (t + actor.phase * 250) % 2000;
       const shake = actor.person.emphasis === 'exception' && t && jolt < 360 ? Math.sin(jolt * 0.11) * 1.3 : 0;
-      drawn.push({ actor, pose, ...sheetOf(actor, level, theme, still, drawnSheet, sheetFade), room: roomOf(actor), shake });
+      drawn.push({ actor, pose, ...sheetOf(actor, pose, level, theme, look, still, drawnSheet, sheetFade), room: roomOf(actor), shake });
     }
     drawn.sort((a, b) => a.pose.y - b.pose.y);
     if (atlas) {

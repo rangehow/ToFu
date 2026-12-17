@@ -182,6 +182,35 @@ it('re-reads the loaded pages in place on a newer board, rebuilding only rows wh
   m.view.destroy();
 });
 
+it('reuses outgoing plain rows within a scroll and rebinds their text and accessible identity', async () => {
+  const tasks = [task(1, { formerTitles: ['Old title'] }), task(2, { progress: undefined }),
+    task(3, { reason: 'Inspection' }), task(4), task(5, { onBoard: true })];
+  const m = mount(() => tasks, ROW.task);
+  await vi.waitFor(() => expect(m.rows()).toHaveLength(1));
+  m.scroll(36);
+  const first = m.rows()[0];
+  m.scroll(36 + ROW.task);
+  const second = m.rows()[0];
+  expect(second).toBe(first);
+  expect(second.title).toBe('Task 2');
+  expect(second.textContent).not.toMatch(/Note 1|Old title/);
+  expect(second.getAttribute('aria-posinset')).toBe('2');
+  const id = second.getAttribute('aria-labelledby')!;
+  expect(id).toBe(`coordinator-history-${tasks[1].key}`);
+  expect(document.getElementById(id)?.textContent).toBe('Task 2');
+  m.scroll(36 + 2 * ROW.task);
+  const actionable = m.rows()[0];
+  expect(actionable).not.toBe(second);
+  expect(actionable.querySelector('button')).not.toBeNull();
+  m.scroll(36 + 3 * ROW.task);
+  const fourth = m.rows()[0];
+  expect(fourth).not.toBe(actionable);
+  expect(fourth.querySelector('button')).toBeNull();
+  m.scroll(36 + 4 * ROW.task);
+  expect(m.rows()[0].querySelector('[data-kind="board"]')).not.toBeNull();
+  m.view.destroy();
+});
+
 it('keeps scrolling through 5,000 tasks cheap: bounded DOM and fast windows', async () => {
   // Server order: the completed group, then the cancelled one.
   const tasks = Array.from({ length: 5000 }, (_, index) => task(index, index >= 4300 ? { status: 'cancelled' } : {}));

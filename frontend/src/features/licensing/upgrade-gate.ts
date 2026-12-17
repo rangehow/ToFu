@@ -242,6 +242,7 @@ function showExportGateDialog(
     vaultRow.className = 'studio-gate-vault-row';
     const vaultMsg = doc.createElement('span');
     vaultMsg.className = 'studio-gate-vault-msg';
+    vaultMsg.setAttribute('role', 'status');
     const activateNowBtn = createButton({
       label: t('studioGate.unlockAndExport'),
       variant: 'primary',
@@ -258,12 +259,19 @@ function showExportGateDialog(
         vaultMsg.textContent = t('common.loading');
         try {
           await ports.activate(token);
+          if (closed) return;
           const refreshed = await ports.exportGate({
             kind: options.kind,
             feature: options.feature,
             title: options.title,
             pages: options.pages,
           });
+          if (closed) return;
+          if (!refreshed.allowed) {
+            vaultMsg.dataset.tone = 'error';
+            vaultMsg.textContent = refreshed.reason || t('settings.editionActivateFailed');
+            return;
+          }
           vaultMsg.dataset.tone = 'ok';
           vaultMsg.textContent = t('studioGate.unlockedOk');
           cleanup();
@@ -273,7 +281,7 @@ function showExportGateDialog(
             }),
             { variant: 'success' },
           );
-          await options.onProceed(refreshed.allowed ? 'clean' : 'preview', refreshed);
+          await options.onProceed('clean', refreshed);
         } catch (error: unknown) {
           vaultMsg.dataset.tone = 'error';
           vaultMsg.textContent = error instanceof ApiError

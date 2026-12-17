@@ -17,7 +17,9 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use super::l1_skeleton::{calibrated_token_count, utf8_prefix_by_bytes};
+use super::l1_skeleton::{
+    calibrated_token_count, failure_evidence, utf8_prefix_by_bytes, utf8_suffix_by_bytes,
+};
 use super::span_ledger::{
     ArchiveOrigin, EpisodeBlock, EraBlock, FrameId, SeqNo, SpanRecord, SpanRole,
 };
@@ -140,6 +142,24 @@ fn extract_tool_call_brief(
     tool_name.to_owned()
 }
 
+/// Retain an earlier diagnostic alongside the actual conclusion. Share the
+/// existing excerpt budget equally only when neither side fits in its entirety.
+fn failure_excerpt(anchor: &str, conclusion: &str) -> String {
+    const BUDGET: usize = 220;
+    const GAP: &str = " … ";
+    let end = utf8_suffix_by_bytes(conclusion, BUDGET);
+    if anchor.is_empty() || end.contains(anchor) {
+        return end.replace(['\n', '\r'], " ");
+    }
+    if end.is_empty() {
+        return utf8_prefix_by_bytes(anchor, BUDGET).to_owned();
+    }
+    let available = BUDGET - GAP.len();
+    let start = utf8_prefix_by_bytes(anchor, available - conclusion.len().min(available / 2));
+    let end = utf8_suffix_by_bytes(conclusion, available - start.len());
+    format!("{start}{GAP}{end}").replace(['\n', '\r'], " ")
+}
+
 /// 100% successful, zero-wait `EpisodeBlock` synthesis. Covers user text,
 /// assistant prose, tool-only assistant steps, sub-frame receipts and failed
 /// tool receipts.
@@ -213,10 +233,9 @@ pub fn synthesize_deterministic_episode(
                 is_error,
                 ..
             } if *is_error && unresolved.len() < 8 => {
-                let error_excerpt =
-                    utf8_prefix_by_bytes(span.l1_stub_text.trim(), 220).replace('\n', " ");
-                let dedup_key = format!("{tool_name}\0{}", error_excerpt.to_ascii_lowercase());
-                if seen_unresolved.insert(dedup_key) {
+                let (anchor, conclusion) = failure_evidence(span.seq_no, &span.l1_stub_text);
+                if seen_unresolved.insert((tool_name, anchor, conclusion)) {
+                    let error_excerpt = failure_excerpt(anchor, conclusion);
                     unresolved.push(format!(
                         "[seq={} tool_err:{}] {}",
                         span.seq_no, tool_name, error_excerpt

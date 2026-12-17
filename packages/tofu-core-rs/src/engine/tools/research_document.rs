@@ -14,7 +14,7 @@ use tofu_contracts::research_document as doc_contract;
 pub(in crate::engine) fn specification() -> Value {
     json!({"type":"function","function":{
         "name":"research_document",
-        "description":"Start a paper from title, direction, accepted idea, survey_md, sources_text (experiment results), verified references_bib, page_limit and judge_model distinct from the writer. Or supply only a returned task_id to read progress, evidence, missing experiments and delivery. Treat proposed experiments as untested. Inspect gate failures before starting a corrected run.",
+        "description":"Start a paper from title, direction, accepted idea, survey_md, sources_text (experiment results), verified references_bib and page_limit. Omit judge_model for separate self-review calls on the current model. Or supply only a returned task_id to read progress, evidence, missing experiments and delivery. Treat proposed experiments as untested. Inspect gate failures before starting a corrected run.",
         "parameters":{"type":"object","properties":{
             "task_id":{"type":"string","description":"Only for checking an existing paper run. Omit every other parameter."},
             "title":{"type":"string"},"direction":{"type":"string"},
@@ -37,6 +37,28 @@ pub(in crate::engine) fn specification() -> Value {
     }})
 }
 
+fn review_route<'a>(
+    writer: &'a str,
+    args: &'a Value,
+) -> Result<(&'a str, Option<&'a str>), &'static str> {
+    let judge = match args.get("judge_model") {
+        None => writer,
+        Some(value) => value.as_str().unwrap_or("").trim(),
+    };
+    if writer.trim().is_empty() || judge.is_empty() {
+        return Err("Model names must be nonempty");
+    }
+    let provider = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let preferred = provider("judge_provider_id").or_else(|| {
+        if writer == judge {
+            provider("writer_provider_id")
+        } else {
+            None
+        }
+    });
+    Ok((judge, preferred))
+}
+
 fn progress(record: &Value, owner: u64, task: &str) -> Option<Value> {
     if record["task_id"] != task || record["owner_user_id"] != owner {
         return None;
@@ -45,6 +67,8 @@ fn progress(record: &Value, owner: u64, task: &str) -> Option<Value> {
     let stage = record["stage"].as_str()?;
     Some(
         json!({"ok":true,"task_id":task,"stage":stage,"status":record["status"],
+        "self_review":artifacts["intake"].get("self_review").cloned().unwrap_or_else(|| json!(record["brief"]["writer_model"] == record["brief"]["judge_model"])),
+        "overview_page":artifacts["render"]["compile_qa"]["overview_page"],
         "error":record["error"],"errors":artifacts[stage]["errors"],
         "claims":artifacts["evidence"]["claims"],"experiment_requests":artifacts["evidence"]["experiment_requests"],
         "delivery":artifacts["deliver"]["dir"]}),
@@ -99,10 +123,10 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
     if !args["idea"].is_object() {
         return error("idea object is required".into());
     }
-    let judge_model = args["judge_model"].as_str().unwrap_or("");
-    if judge_model.is_empty() || judge_model == model {
-        return error("judge_model must differ from the writer model".into());
-    }
+    let (judge_model, judge_provider) = match review_route(model, args) {
+        Ok(route) => route,
+        Err(reason) => return error(reason.into()),
+    };
     let page_limit = args["page_limit"].as_u64().unwrap_or(0);
     if !(1..=40).contains(&page_limit) {
         return error("page_limit must be in 1..=40".into());
@@ -139,7 +163,7 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
             "paper_type":args.get("paper_type").cloned().unwrap_or(Value::Null),
             "template_draft_on":args.get("template_draft_on").cloned().unwrap_or(Value::Null),
             "writer_provider_id":args.get("writer_provider_id").cloned().unwrap_or(Value::Null),
-            "judge_provider_id":args.get("judge_provider_id").cloned().unwrap_or(Value::Null),
+            "judge_provider_id":judge_provider,
             "page_limit":page_limit,"writer_model":model,"judge_model":judge_model
         },
         "artifacts":{},
@@ -190,7 +214,7 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
         None,
     ) {
         Ok(receipt) => ToolRun::Finished {
-            output: json!({"ok":true,"task_id":task,"job":receipt["job"]}).to_string(),
+            output: json!({"ok":true,"task_id":task,"self_review":model==judge_model,"job":receipt["job"]}).to_string(),
             is_error: false,
         },
         Err(storage_error) => error(format!(
@@ -203,6 +227,23 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_review_defaults_to_the_current_route_and_identifies_self_review() {
+        let writer = "muse-ember-1.1";
+        let args = json!({"writer_provider_id":"opencode_go"});
+        let review = review_route(writer, &args).unwrap();
+        assert_eq!(review, (writer, Some("opencode_go")));
+        let explicit = json!({"judge_model": writer,"writer_provider_id":"opencode_go"});
+        assert_eq!(review_route(writer, &explicit).unwrap(), review);
+        let other = json!({"judge_model":"other","writer_provider_id":"opencode_go"});
+        assert_eq!(review_route(writer, &other).unwrap(), ("other", None));
+        assert!(review_route("", &args).is_err());
+        assert!(review_route(writer, &json!({"judge_model":"  "})).is_err());
+        let record = json!({"owner_user_id":5,"task_id":"t","stage":"intake",
+            "brief":{"writer_model":writer,"judge_model":writer}});
+        assert_eq!(progress(&record, 5, "t").unwrap()["self_review"], true);
+    }
 
     #[test]
     fn research_document_progress_exposes_open_experiments_only_to_the_owner() {

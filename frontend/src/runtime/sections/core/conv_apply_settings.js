@@ -50,6 +50,15 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
       ? settings.disabledTools.filter(item => typeof item === 'string' && item.trim())
       : [];
   }
+  if (settings.toolProfile !== undefined) {
+    const rawProfile = typeof settings.toolProfile === 'string'
+      ? settings.toolProfile.trim().toLowerCase() : '';
+    conv.toolProfile = (rawProfile === 'minimal' || rawProfile === 'minimal_coding' || rawProfile === 'minimal-coding')
+      ? 'minimal'
+      : (rawProfile === 'coding' || rawProfile === 'coding_with_search' || rawProfile === 'coding-with-search')
+        ? 'coding'
+        : 'full';
+  }
   if (settings.autoApply !== undefined) conv.autoApply = settings.autoApply !== false;
   if (settings.imageGenProviderId !== undefined) conv.imageGenProviderId = settings.imageGenProviderId || '';
   if (settings._coordinatorSource !== undefined)

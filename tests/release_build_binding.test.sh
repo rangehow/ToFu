@@ -496,6 +496,22 @@ assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
 assert_absent "$(derive_json "$CASE_F")" "tests_extra_coverage.rs" \
     "case F: derive ignores tests_*.rs modules"
 
+CASE_TARGETS="$(new_fixture cargoTargets)"
+crate="$CASE_TARGETS/project/packages/alpha"
+mkdir -p "$crate/examples" "$crate/benches" "$crate/src/examples"
+printf 'fn main() { println!("standalone demonstration message"); }\n' > "$crate/examples/demo.rs"
+printf 'fn main() { println!("isolated benchmark diagnostic"); }\n' > "$crate/benches/measure.rs"
+printf 'pub const HELP: &str = "runtime example catalog unavailable";\n' > "$crate/src/examples/mod.rs"
+printf '\nmod examples;\n' >> "$crate/src/main.rs"
+commit_in "$CASE_TARGETS/project" "add sibling Cargo targets and an ordinary application module"
+DERIVE_TARGETS="$(derive_json "$CASE_TARGETS")"
+assert_absent "$DERIVE_TARGETS" "standalone demonstration message" \
+    "case F: separate Cargo example never contributes a release literal"
+assert_absent "$DERIVE_TARGETS" "isolated benchmark diagnostic" \
+    "case F: separate Cargo benchmark never contributes a release literal"
+assert_contains "$DERIVE_TARGETS" "runtime example catalog unavailable" \
+    "case F: a runtime module named examples stays in scope"
+
 # ════════════════════════════════════════════════════════════════════════════
 # case G: merge-commit comments (combined diff `++`) & inline `//` comments
 # ════════════════════════════════════════════════════════════════════════════

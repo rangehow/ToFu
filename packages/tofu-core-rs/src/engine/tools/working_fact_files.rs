@@ -354,7 +354,7 @@ fn check(cancel: &CancelToken, deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
-fn receipt_capacity() -> usize {
+pub(super) fn receipt_capacity() -> usize {
     const ENV: &str = "TOFU_TOOL_RESULT_CACHE_CAPACITY";
     static DEFAULT: OnceLock<usize> = OnceLock::new();
     std::env::var(ENV)

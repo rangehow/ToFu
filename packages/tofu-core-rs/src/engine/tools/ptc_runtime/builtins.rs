@@ -1,6 +1,6 @@
 //! Pure data operations in the task VM. No wall clock, local timezone or external handles.
 use super::{EvalResult, EvalSignal, JsValue};
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Timelike, Utc};
 use indexmap::IndexSet;
 use std::{cell::RefCell, rc::Rc};
 
@@ -9,7 +9,8 @@ pub(super) fn construct(kind: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
         "Date" => {
             let date = match args.as_slice() {
                 [JsValue::String(s)] => JsDate::parse(s),
-                [JsValue::Date(date)] => *date,
+                [JsValue::Date(date)] => date.get(),
+                [_, _, ..] => JsDate::utc(&args),
                 [JsValue::Number(ms)] => JsDate(
                     ms.is_finite()
                         .then(|| DateTime::from_timestamp_millis(*ms as i64))
@@ -19,11 +20,11 @@ pub(super) fn construct(kind: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
                 [JsValue::Undefined] => JsDate(None),
                 _ => {
                     return Err(EvalSignal::Fatal(
-                        "new Date requires one explicit ISO timestamp or epoch milliseconds".into(),
+                        "new Date requires an explicit ISO timestamp, epoch milliseconds or calendar components".into(),
                     ))
                 }
             };
-            Ok(JsValue::Date(date))
+            Ok(JsValue::Date(Rc::new(std::cell::Cell::new(date))))
         }
         "Set" => {
             let values = match args.into_iter().next() {
@@ -51,6 +52,50 @@ pub(super) fn construct(kind: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
 pub(super) struct JsDate(Option<DateTime<Utc>>);
 
 impl JsDate {
+    /// Date.UTC uses a zero-based month. Normalize month before day/time so
+    /// day zero and overflow carry through leap years in the UTC calendar.
+    pub(super) fn utc(args: &[JsValue]) -> Self {
+        let [mut year, month, day, hour, minute, second, ms] = std::array::from_fn(|i| {
+            args.get(i).map_or(
+                match i {
+                    0 => f64::NAN,
+                    2 => 1.0,
+                    _ => 0.0,
+                },
+                |v| v.to_number().trunc(),
+            )
+        });
+        if (0.0..=99.0).contains(&year) {
+            year += 1900.0;
+        }
+        Self::from_parts([year, month, day, hour, minute, second, ms])
+    }
+
+    fn from_parts(parts: [f64; 7]) -> Self {
+        let [mut year, month, day, hour, minute, second, ms] = parts;
+        year += month.div_euclid(12.0);
+        if !year.is_finite() {
+            return Self(None);
+        }
+        let Some(first) =
+            NaiveDate::from_ymd_opt(year as i32, month.rem_euclid(12.0) as u32 + 1, 1)
+        else {
+            return Self(None);
+        };
+        let base = first
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc()
+            .timestamp_millis();
+        let millis = base as f64
+            + ((((day - 1.0) * 24.0 + hour) * 60.0 + minute) * 60.0 + second) * 1000.0
+            + ms;
+        Self(if millis.is_finite() {
+            DateTime::from_timestamp_millis(millis as i64)
+        } else {
+            None
+        })
+    }
+
     pub(super) fn parse(text: &str) -> Self {
         let text = text.trim();
         let timestamp = DateTime::parse_from_rfc3339(text)
@@ -74,13 +119,61 @@ impl JsDate {
         )
     }
 
-    pub(super) fn method(self, method: &str) -> EvalResult<JsValue> {
+    pub(super) fn method(&mut self, method: &str, args: &[JsValue]) -> EvalResult<JsValue> {
+        // The deterministic guest's calendar zone is UTC. Setters use the
+        // original full year, including years 0..99, unlike constructors.
+        if let Some(field) = method.strip_prefix("setUTC") {
+            let (index, count) = match field {
+                "FullYear" => (0, 3),
+                "Month" => (1, 2),
+                "Date" => (2, 1),
+                "Hours" => (3, 4),
+                "Minutes" => (4, 3),
+                "Seconds" => (5, 2),
+                "Milliseconds" => (6, 1),
+                _ => return Err(EvalSignal::Fatal(format!("Date.{method} is not supported"))),
+            };
+            let Some(date) = self
+                .0
+                .or_else(|| (index == 0).then_some(DateTime::<Utc>::UNIX_EPOCH))
+            else {
+                return Ok(JsValue::Number(f64::NAN));
+            };
+            let mut parts = [
+                f64::from(date.year()),
+                f64::from(date.month0()),
+                f64::from(date.day()),
+                f64::from(date.hour()),
+                f64::from(date.minute()),
+                f64::from(date.second()),
+                f64::from(date.timestamp_subsec_millis()),
+            ];
+            parts[index] = f64::NAN;
+            for (component, v) in parts[index..index + count].iter_mut().zip(args) {
+                *component = v.to_number().trunc();
+            }
+            *self = Self::from_parts(parts);
+            return Ok(JsValue::Number(self.millis()));
+        }
         match method {
             "getTime" | "valueOf" => Ok(JsValue::Number(self.millis())),
             "toISOString" if self.0.is_none() => Err(EvalSignal::Throw(JsValue::String(
                 "RangeError: Invalid time value".into(),
             ))),
             "toISOString" => Ok(JsValue::String(self.display())),
+            "getUTCFullYear" | "getUTCMonth" | "getUTCDate" | "getUTCDay" | "getUTCHours"
+            | "getUTCMinutes" | "getUTCSeconds" | "getUTCMilliseconds" => {
+                Ok(JsValue::Number(self.0.map_or(f64::NAN, |d| match method {
+                    "getUTCFullYear" => f64::from(d.year()),
+                    "getUTCMonth" => f64::from(d.month0()),
+                    "getUTCDate" => f64::from(d.day()),
+                    "getUTCDay" => f64::from(d.weekday().num_days_from_sunday()),
+                    "getUTCHours" => f64::from(d.hour()),
+                    "getUTCMinutes" => f64::from(d.minute()),
+                    "getUTCSeconds" => f64::from(d.second()),
+                    _ => f64::from(d.timestamp_subsec_millis()),
+                })))
+            }
             _ => Err(EvalSignal::Fatal(format!("Date.{method} is not supported"))),
         }
     }

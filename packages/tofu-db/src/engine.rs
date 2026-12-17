@@ -1066,6 +1066,8 @@ impl Engine {
             };
             control.publish(&next)?;
             state = next;
+        } else {
+            control.confirm_rotation_on_reopen(data_dir, vfs.as_ref(), &state)?;
         }
         profile.advance(Phase::RuntimeInit);
         check_cancelled()?;
@@ -3980,6 +3982,56 @@ impl Engine {
             })
     }
 
+    pub(crate) fn require_embedded_checkpoint(&self) -> io::Result<()> {
+        self.require_usable_authority()?;
+        if self.rotation_driver_attached
+            || self.rotation_in_flight
+            || self.async_publication_in_flight
+            || self.state.sealed_log.is_some()
+            || self.pending_rotation.is_some()
+            || self.deferred_rotation.is_some()
+            || self.blocks.background_packer_running()
+            || self.blocks.background_pack_active()?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "online maintenance owns checkpoint publication",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exclusive entity writers can use the same indexed history and CONTROL
+    /// transition as rotation. Raw Engine::checkpoint still materializes the
+    /// independent block store for callers that require it.
+    pub(crate) fn checkpoint_indexed(&mut self) -> io::Result<u64> {
+        let _timer =
+            crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CHECKPOINT_TOTAL);
+        self.require_embedded_checkpoint()?;
+        let snapshot = match self.try_prepare_rotation_checkpoint()? {
+            RotationCheckpointPreparation::Empty => return Ok(self.state.checkpoint_sequence),
+            RotationCheckpointPreparation::Busy => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "rotation in progress",
+                ));
+            }
+            RotationCheckpointPreparation::Ready(snapshot) => snapshot,
+        };
+        // Always return the snapshot to the installer, including on failure.
+        // It owns the GC window, reader pins and restart fence.
+        let mut writes =
+            crate::history_payload::HistoryWrites::batched(self.checkpoint_materialize_batch_bytes);
+        let outcome = encode_rotation_segments_with(&snapshot, &mut writes).and_then(|outcome| {
+            // A raw write_block may have staged data outside the envelopes.
+            // Only carried bytes have the indexed copy as a durability proof.
+            self.blocks
+                .flush_pending_outside_history(&outcome.indexed_payload_ids)?;
+            Ok(outcome)
+        });
+        self.finish_rotation_checkpoint_with(snapshot, outcome, writes)
+    }
+
     pub fn checkpoint(&mut self) -> io::Result<u64> {
         let _timer =
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CHECKPOINT_TOTAL);
@@ -4435,7 +4487,20 @@ impl Engine {
         snapshot: Box<PreparedRotationCheckpoint>,
         outcome: io::Result<RotationSegmentOutcome>,
     ) -> io::Result<u64> {
-        let result = self.finish_rotation_checkpoint_inner(snapshot, outcome);
+        self.finish_rotation_checkpoint_with(
+            snapshot,
+            outcome,
+            crate::history_payload::HistoryWrites::default(),
+        )
+    }
+
+    fn finish_rotation_checkpoint_with(
+        &mut self,
+        snapshot: Box<PreparedRotationCheckpoint>,
+        outcome: io::Result<RotationSegmentOutcome>,
+        writes: crate::history_payload::HistoryWrites,
+    ) -> io::Result<u64> {
+        let result = self.finish_rotation_checkpoint_inner(snapshot, outcome, writes);
         if let Err(error) = &result {
             if error.kind() != io::ErrorKind::WouldBlock || self.deferred_rotation.is_none() {
                 self.restart_required
@@ -4453,6 +4518,7 @@ impl Engine {
         &mut self,
         snapshot: Box<PreparedRotationCheckpoint>,
         outcome: io::Result<RotationSegmentOutcome>,
+        writes: crate::history_payload::HistoryWrites,
     ) -> io::Result<u64> {
         if snapshot.sealed_log.is_some() {
             return self.finish_predecessor_checkpoint(snapshot, outcome);
@@ -4554,45 +4620,20 @@ impl Engine {
             payload_index_root_id,
             segments,
         };
-        let manifest_block_id = {
-            let _stage = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
-            );
-            let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
-            manifest.store_skipping_present(&self.blocks, &self.present_history_pages())?
-        };
         let next_active_generation = self
             .state
             .active_log_generation
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow"))?;
-        let wal_stage = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_ROTATION_INSTALL_WAL,
-        );
-        let next_wal = match ActiveLog::initialize_generation_with_vfs(
+        let (manifest_block_id, next_wal) = publish_rotation_artifacts(
             &self.data_dir,
+            &self.vfs,
             next_active_generation,
-            Arc::clone(&self.vfs),
-        ) {
-            Ok(log) => log,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut log = ActiveLog::open_generation_with_vfs(
-                    &self.data_dir,
-                    next_active_generation,
-                    Arc::clone(&self.vfs),
-                )?;
-                if !log.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "orphan next-generation WAL is not empty",
-                    ));
-                }
-                log.resync_empty_generation(&self.data_dir, self.vfs.as_ref())?;
-                log
-            }
-            Err(error) => return Err(error),
-        };
-        drop(wal_stage);
+            &self.blocks,
+            &mut manifest,
+            &self.present_history_pages(),
+            writes,
+        )?;
         let previous_wal_generation = self.state.active_log_generation;
         let next =
             ControlState {
@@ -5451,23 +5492,7 @@ pub(crate) struct PreStagedWal {
 pub(crate) fn prestage_rotation_handover(
     plan: &RotationHandoverPrestage,
 ) -> io::Result<PreStagedWal> {
-    let log = match ActiveLog::initialize_generation_with_vfs(
-        &plan.data_dir,
-        plan.next_generation,
-        Arc::clone(&plan.vfs),
-    ) {
-        Ok(log) => log,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let mut log = ActiveLog::open_generation_with_vfs(
-                &plan.data_dir,
-                plan.next_generation,
-                Arc::clone(&plan.vfs),
-            )?;
-            log.resync_empty_generation(&plan.data_dir, plan.vfs.as_ref())?;
-            log
-        }
-        Err(error) => return Err(error),
-    };
+    let log = prepare_empty_successor(&plan.data_dir, plan.next_generation, &plan.vfs)?;
     if let Some(barrier) = &plan.wal_barrier {
         let _ = barrier.wait_synced(
             plan.wal_len,
@@ -5477,6 +5502,69 @@ pub(crate) fn prestage_rotation_handover(
     Ok(PreStagedWal {
         generation: plan.next_generation,
         log,
+    })
+}
+
+fn prepare_empty_successor(
+    data_dir: &Path,
+    generation: u64,
+    vfs: &Arc<dyn Vfs>,
+) -> io::Result<ActiveLog> {
+    match ActiveLog::initialize_generation_with_vfs(data_dir, generation, Arc::clone(vfs)) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut log =
+                ActiveLog::open_generation_with_vfs(data_dir, generation, Arc::clone(vfs))?;
+            log.resync_empty_generation(data_dir, vfs.as_ref())?;
+            Ok(log)
+        }
+        result => result,
+    }
+}
+
+/// Neither immutable files nor the empty successor expose a commit. Wait for
+/// both durability proofs before publishing CONTROL, even if one failed.
+fn publish_rotation_artifacts(
+    data_dir: &Path,
+    vfs: &Arc<dyn Vfs>,
+    generation: u64,
+    blocks: &BlockStore,
+    manifest: &mut HistoryManifest,
+    present: &BTreeSet<BlockId>,
+    writes: crate::history_payload::HistoryWrites,
+) -> io::Result<(BlockId, ActiveLog)> {
+    let concurrent = writes.is_batched() && vfs.supports_concurrent_file_publication();
+    let publish = || {
+        let _stage = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
+        );
+        let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
+        writes.publish_manifest(blocks, manifest, present)
+    };
+    let prepare = || {
+        let _stage = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_ROTATION_INSTALL_WAL,
+        );
+        prepare_empty_successor(data_dir, generation, vfs)
+    };
+    if !concurrent {
+        return Ok((publish()?, prepare()?));
+    }
+    let component = crate::fsync_stats::current_component();
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("tofu-db-successor".into())
+            .spawn_scoped(scope, || {
+                crate::fsync_stats::set_current_component(component);
+                prepare()
+            });
+        let published = publish();
+        let prepared = match worker {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => prepare(),
+        };
+        Ok((published?, prepared?))
     })
 }
 
@@ -5616,6 +5704,16 @@ pub(crate) struct RotationSegmentOutcome {
 pub(crate) fn encode_rotation_segments(
     snapshot: &PreparedRotationCheckpoint,
 ) -> io::Result<RotationSegmentOutcome> {
+    encode_rotation_segments_with(
+        snapshot,
+        &mut crate::history_payload::HistoryWrites::default(),
+    )
+}
+
+fn encode_rotation_segments_with(
+    snapshot: &PreparedRotationCheckpoint,
+    writes: &mut crate::history_payload::HistoryWrites,
+) -> io::Result<RotationSegmentOutcome> {
     snapshot.blocks.flush_pending_subset(&BTreeSet::new())?;
     let mut new_references = Vec::new();
     let mut locations = BTreeMap::new();
@@ -5623,7 +5721,7 @@ pub(crate) fn encode_rotation_segments(
     for reference in &snapshot.staged_history {
         let encoded = snapshot.blocks.get(reference.block_id)?;
         let (reference, index) =
-            crate::history_payload::persist_segment(&snapshot.blocks, &encoded, reference.clone())?;
+            writes.persist_segment(&snapshot.blocks, encoded, reference.clone())?;
         locations.extend(index.locations());
         indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
         indexed_payload_ids.insert(reference.block_id);
@@ -5642,11 +5740,8 @@ pub(crate) fn encode_rotation_segments(
                 parent_hash: segment.parent_hash,
                 terminal_hash: segment.terminal_hash,
             };
-            let (reference, index) = crate::history_payload::persist_segment(
-                &snapshot.blocks,
-                &segment.encoded,
-                reference,
-            )?;
+            let (reference, index) =
+                writes.persist_segment(&snapshot.blocks, segment.encoded, reference)?;
             locations.extend(index.locations());
             indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
             indexed_payload_ids.insert(reference.block_id);
@@ -5671,18 +5766,24 @@ pub(crate) fn encode_rotation_segments(
             .chain(&new_references)
             .map(|reference| reference.block_id)
             .collect();
-        Some(
-            previous
-                .unwrap_or_default()
-                .append(&snapshot.blocks, &locations, &retained)?,
-        )
+        Some(previous.unwrap_or_default().append_with(
+            &snapshot.blocks,
+            &locations,
+            &retained,
+            writes,
+        )?)
     } else {
         None
     };
-    let payload_index_root_id = payload_routing
-        .as_ref()
-        .map(|root| snapshot.blocks.put_loose(&root.encode()?))
-        .transpose()?;
+    let payload_index_root_id = if locations.is_empty() {
+        // An identifier-only suffix has not changed the published routing tree.
+        snapshot.history_payload_index_root_id
+    } else {
+        payload_routing
+            .as_ref()
+            .map(|root| writes.put(&snapshot.blocks, root.encode()?))
+            .transpose()?
+    };
     let preencoded_manifest = if let Some(sealed) = snapshot.sealed_log.as_ref() {
         let mut segments =
             Vec::with_capacity(snapshot.history_manifest_segments.len() + new_references.len());
@@ -5741,8 +5842,11 @@ fn append_rotation_suffix(
             parent_hash: segment.parent_hash,
             terminal_hash: segment.terminal_hash,
         };
-        let (reference, index) =
-            crate::history_payload::persist_segment(blocks, &segment.encoded, reference)?;
+        let (reference, index) = crate::history_payload::HistoryWrites::default().persist_segment(
+            blocks,
+            segment.encoded,
+            reference,
+        )?;
         locations.extend(index.locations());
         outcome
             .indexed_payload_ids

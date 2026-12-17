@@ -3991,6 +3991,16 @@ impl BlockStore {
         }
     }
 
+    /// An embedded checkpoint needs exclusive ownership through publication.
+    pub(crate) fn background_pack_active(&self) -> io::Result<bool> {
+        Ok(self
+            .background_pack
+            .lock()
+            .map_err(|_| io::Error::other("background pack state poisoned"))?
+            .active
+            .is_some())
+    }
+
     /// Test observation of a reservation still owned by an active create.
     #[cfg(test)]
     pub(crate) fn background_pack_creating(&self) -> io::Result<bool> {
@@ -4353,6 +4363,24 @@ impl BlockStore {
         include_all_sync_marks: bool,
         stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
+        self.flush_pending_matching(|id| materialize.contains(id), include_all_sync_marks, stop)
+    }
+
+    /// Only the exclusive checkpoint caller can prove there is no concurrent
+    /// pack reservation. Avoid cloning the common case of fully covered pages.
+    pub(crate) fn flush_pending_outside_history(
+        &self,
+        indexed: &BTreeSet<BlockId>,
+    ) -> io::Result<()> {
+        self.flush_pending_matching(|id| !indexed.contains(id), true, None)
+    }
+
+    fn flush_pending_matching(
+        &self,
+        selected: impl Fn(&BlockId) -> bool,
+        include_all_sync_marks: bool,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         let (payloads, sync_only) = {
             let pending = self
                 .pending
@@ -4363,14 +4391,14 @@ impl BlockStore {
                     .payloads
                     .iter()
                     .chain(pending.rotation_draining.iter())
-                    .filter(|(id, _)| materialize.contains(*id))
+                    .filter(|(id, _)| selected(id))
                     .map(|(id, payload)| (*id, Arc::clone(payload)))
                     .collect::<Vec<_>>(),
                 pending
                     .sync_only
                     .iter()
                     .copied()
-                    .filter(|id| include_all_sync_marks || materialize.contains(id))
+                    .filter(|id| include_all_sync_marks || selected(id))
                     .collect::<Vec<_>>(),
             )
         };

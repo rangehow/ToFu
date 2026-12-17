@@ -3172,6 +3172,81 @@ fn packaged_storage_preflight_checks_features_of_the_selected_data_root() {
 }
 
 #[test]
+fn manager_storage_preflight_keeps_the_environment_selected_before_spawn() {
+    use tofu_manager::{
+        certification::sha256_file,
+        envpolicy::Env,
+        preparation::{run_frontend_preflight, Parts},
+    };
+
+    let fixture = TempDir::new("manager-preflight-environment");
+    let project = fixture.path();
+    let data = project.join("data");
+    fs::create_dir(&data).unwrap();
+    let engine = project.join("tofu-db");
+    let source = "a".repeat(64);
+    write_executable_fixture(
+        &engine,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+        ),
+        0o700,
+    );
+    fs::write(project.join(".env"), "TOFU_DATA_LAYOUT=intree\n").unwrap();
+    let wrapper = project.join("preflight-tofu");
+    write_executable_fixture(
+        &wrapper,
+        "#!/bin/sh\nset -eu\n\
+         printf 'TOFU_STORAGE_CONNECTION_FILE=external.json\\n' >> .env\n\
+         printf 'TOFUDB_EXPECTED_SHA256=%064d\\n' 0 >> .env\n\
+         exec \"$TOFU_TEST_REAL_CLI\" \"$@\"\n",
+        0o700,
+    );
+    let mut env = Env::from([
+        (
+            "TOFU_CLI_BINARY".into(),
+            wrapper.to_string_lossy().into_owned(),
+        ),
+        ("TOFU_TEST_REAL_CLI".into(), tofu_bin().into()),
+        ("TOFU_DATA_DIR".into(), data.to_string_lossy().into_owned()),
+        ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into()),
+        ("TOFUDB_BIN".into(), engine.to_string_lossy().into_owned()),
+    ]);
+
+    let result = run_frontend_preflight(
+        project,
+        project,
+        &mut env,
+        "test",
+        Parts::StorageEngine,
+        None,
+    );
+    assert!(result.ready, "{}", result.error);
+    assert_eq!(
+        result.engine_decision.get("deployedBinarySha256"),
+        Some(&json!(sha256_file(&engine).unwrap())),
+        "the manager selected local TofuDB before the external slot was written"
+    );
+    assert!(!env.contains_key("TOFUDB_EXPECTED_SHA256"));
+
+    let standalone = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "prepare-frontend",
+            "--parts",
+            "storage-engine",
+            "--project",
+        ])
+        .arg(project)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(standalone.status.success(), "{standalone:?}");
+    assert!(String::from_utf8_lossy(&standalone.stdout)
+        .contains("External storage connection is configured"));
+}
+
+#[test]
 fn storage_preflight_requires_contract_evidence_and_deploys_a_verified_record() {
     use tofu_manager::{certification, native_engine};
 

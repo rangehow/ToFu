@@ -18,6 +18,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DECISION_PREFIX: &str = "TOFU_ENGINE_DECISION ";
+/// Value of TOFU_MANAGED_BY for the CLI child that receives the launch environment.
+pub const MANAGED_PREFLIGHT_OWNER: &str = "supervisor-preflight";
 const NATIVE_CHILD_SECONDS: f64 = 600.0 + 600.0 + 30.0;
 pub const STORAGE_ENGINE_PREFLIGHT_SECONDS: f64 = NATIVE_CHILD_SECONDS + 60.0;
 pub const FRONTEND_PREFLIGHT_SECONDS: f64 = 60.0 + 600.0 + 60.0;
@@ -171,6 +173,12 @@ pub fn run_frontend_preflight_with_cancel(
         };
     };
     let mut child_environment = environment.clone();
+    child_environment.insert("TOFU_MANAGED_BY".into(), MANAGED_PREFLIGHT_OWNER.into());
+    // Older CLIs also read .env. An absent connection in the launch snapshot
+    // must remain absent even with one of those preparation binaries.
+    child_environment
+        .entry("TOFU_STORAGE_CONNECTION_FILE".into())
+        .or_default();
     child_environment.insert(
         "TOFU_PROJECT_PATH".into(),
         std::fs::canonicalize(project)
@@ -178,7 +186,8 @@ pub fn run_frontend_preflight_with_cancel(
             .to_string_lossy()
             .into_owned(),
     );
-    let project_before = read_dotenv(&project.join(".env")).unwrap_or_default();
+    let project_before =
+        (parts != Parts::Frontend).then(|| read_dotenv(&project.join(".env")).unwrap_or_default());
     let label = if parts == Parts::StorageEngine {
         "storage engine preflight"
     } else {
@@ -249,8 +258,15 @@ pub fn run_frontend_preflight_with_cancel(
         .or_else(|| parse_engine_decision(&output.stderr))
         .unwrap_or_default();
     restart_preparation::log_phases(&output.stderr);
-    let project_after = read_dotenv(&project.join(".env")).unwrap_or_default();
-    adopt_prepared_engine_settings(environment, &project_before, &project_after);
+    if let Some(project_before) = project_before.filter(|_| {
+        matches!(
+            decision.str_of("decision"),
+            "deployed-certified" | "deployed-uncertified"
+        )
+    }) {
+        let project_after = read_dotenv(&project.join(".env")).unwrap_or_default();
+        adopt_prepared_engine_settings(environment, &project_before, &project_after);
+    }
     crate::mlog!(
         Info,
         "{label} passed in {:.1}s (operation={operation})",
@@ -457,7 +473,9 @@ mod tests {
              for arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\" >> '{rec}'; done\n\
              printf 'TOFUDB_BIN=/new/tofu-db\\nTOFUDB_EXPECTED_SHA256=new-pin\\n' > '{dotenv}'\n\
              printf 'TOFU_ENGINE_PROGRESS {{\"phase\":\"checking\"}}\\n' >&2\n\
-             printf 'TOFU_ENGINE_DECISION {{\"decision\":\"built\",\"message\":\"certified\"}}\\n' >&2\n\
+             printf 'TOFU_ENGINE_DECISION {{\"decision\":\"deployed-certified\",\"message\":\"certified\"}}\\n' >&2\n\
+             set -u\n\
+             printf 'OWNER=%s\\nCONNECTION=%s\\n' \"$TOFU_MANAGED_BY\" \"$TOFU_STORAGE_CONNECTION_FILE\" >> '{rec}'\n\
              exit 0\n",
             rec = record_file.display(),
             dotenv = dir.join(".env").display(),
@@ -486,7 +504,7 @@ mod tests {
         );
         assert!(outcome.ready, "preflight failed: {}", outcome.error);
         assert_eq!(outcome.error, "");
-        assert_eq!(outcome.engine_decision["decision"], "built");
+        assert_eq!(outcome.engine_decision["decision"], "deployed-certified");
         assert_eq!(outcome.engine_decision["message"], "certified");
         assert_eq!(
             env.get("TOFUDB_BIN").map(String::as_str),
@@ -510,6 +528,8 @@ mod tests {
         assert_eq!(lines[6], "ARG=storage-engine");
         assert_eq!(lines[7], "ARG=--uncertified-engine-override");
         assert_eq!(lines[8], "ARG={\"reason\": \"bench\", \"sha256\": \"abc\"}");
+        assert_eq!(lines[9], format!("OWNER={MANAGED_PREFLIGHT_OWNER}"));
+        assert_eq!(lines[10], "CONNECTION=");
 
         // Empty operation defaults to "manager worker spawn" and adopts missing env key.
         env.remove("TOFUDB_BIN");

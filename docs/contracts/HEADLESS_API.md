@@ -1310,10 +1310,11 @@ server when `--server URL` is passed:
   * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
   * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
     core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
-    `1,915 B` serialized OpenAI tools and `459 B` static coding guidance
+    `1,915 B` serialized OpenAI tools and `480 B` static coding guidance
     before workspace, project and request-specific content). The guidance
     recommends reading known paths directly, batching related reads with
-    `paths`, checking call sites and tests, and sending a
+    `paths`, checking call sites and tests, batching related edits with
+    short unique targets that preserve unrelated code, and sending a
     known, safe verification command after an edit in the same response.
     Commands wait for preceding edits. A failed edit can still be followed by
     a successful command on unchanged files. Inspect both results. Each tool

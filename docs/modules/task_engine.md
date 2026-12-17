@@ -69,8 +69,9 @@ Published refs and the atomic manifest remain authoritative.
 On a cold capture, serial file and directory syncs delayed the first tool.
 Git needs the derived exclusion rules before staging. Each capture checks
 their content and installs changes via atomic rename. It retains the exact
-file handle through sync. The workspace metadata write, exclusion sync and
-private manifest write can then proceed independently. Both setup results
+file handle through sync. The workspace metadata write and exclusion sync
+overlap Git staging, tree statistics, ref creation and the private manifest
+write. Neither depends on a tree ID. Both setup results
 must succeed before the manifest rename, including a synchronous fallback
 if a thread cannot start. A deduplicated capture still completes pending
 setup. A malformed history fails before staging. Treating it as a new store
@@ -100,8 +101,20 @@ original for rollback, and consumes only the edited buffer and match count.
 and drift-tolerant matcher, error construction and scoped newline handling
 with the journal API. Direct matches borrow both inputs. Only an explicit
 line scope needs a line count. The engine moves the completed string into
-the buffer. Atomic writes, post-edit diagnostics, hunk receipts and rollback
-are unchanged.
+the buffer.
+
+Multi-file local `edit_file` used to wait for a file flush and a directory
+flush at each path. After resolving aliases and validating all edits under
+the path locks, it stages each distinct final buffer independently. Every
+temp file retains its mode, syncs and closes before publication. The caller
+joins all staging work, then renames in sorted order and syncs each changed
+parent directory once, including a successful prefix on error. A failed
+thread launch runs that write inline. Pending names are cleaned up on
+failure. With `atomic` enabled, rollback restores the published prefix in
+reverse order. Without it, that prefix remains visible. A single destination
+keeps the direct writer. Checks and shifted-line receipts run on the same
+preimages and final buffers. Publishing from the worker threads could
+expose a later path after an earlier failure.
 
 **Alternatives considered.** A new exact-match shortcut would duplicate
 ambiguity and replacement rules. Removing reverse patches from the journal

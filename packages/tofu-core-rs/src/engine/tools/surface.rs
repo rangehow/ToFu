@@ -171,9 +171,10 @@ impl ToolProfile {
 /// for headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
 /// Strictly static and byte-immutable across every turn of a session.
 pub const MINIMAL_HEADLESS_CODING_PROMPT: &str = "\
-Read known paths directly with read_file (paths for a batch). Skip redundant listings. Check call sites and tests for API details.
-Use edit_file (path, target, replacement or edits) or write_file. When safe, send the edit then run_command in the same response. Commands wait for edits. Check both results.
-Run all required checks. Combine related checks and try small boundary cases. Once verified, stop immediately. Briefly report changes, evidence and gaps.";
+Read known paths directly with read_file (paths for batches). Check call sites and tests as needed.
+Use short unique targets in edit_file (path, target, replacement). Batch related edits. Keep unrelated code unchanged. Use write_file for new files.
+When safe, send edit and run_command together. Commands wait for edits. Check both results.
+Combine required checks and small boundary cases. Avoid redundant calls. Once verified, stop immediately. Report evidence and gaps briefly.";
 
 /// Whether `config` explicitly enables multi-node workspace placement
 /// (`workspace_candidates` parameter on `run_command`).

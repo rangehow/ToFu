@@ -20,6 +20,7 @@ path = "src/bin/research_quality_compare.rs"
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 base64.workspace = true
 crc32fast.workspace = true
+csv.workspace = true
 flate2.workspace = true
 hex.workspace = true
 percent-encoding = "2"

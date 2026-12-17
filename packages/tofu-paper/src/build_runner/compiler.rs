@@ -258,29 +258,81 @@ fn universal_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-pub(crate) fn artifact_metadata(path: &Path) -> Outcome<Value> {
-    let info = fs::symlink_metadata(path)?;
+fn is_non_regular_open_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        rustix::io::Errno::from_io_error(err),
+        Some(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO)
+    ) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn open_artifact_nofollow(path: &Path) -> Outcome<fs::File> {
+    let file = super::open_regular_nofollow(path).map_err(|err| {
+        if is_non_regular_open_error(&err) {
+            Fault::build(
+                "output_path",
+                "Paper artifact must be a nonempty regular file",
+            )
+        } else {
+            err.into()
+        }
+    })?;
+    let info = file.metadata()?;
     if !info.is_file() || info.len() == 0 {
         return Err(Fault::build(
             "output_path",
             "Paper artifact must be a nonempty regular file",
         ));
     }
+    Ok(file)
+}
+
+fn artifact_metadata_json(path: &Path, digest_hex: &str, size_bytes: u64) -> Value {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    json!({"name": name, "sha256": digest_hex, "size_bytes": size_bytes})
+}
+
+pub(crate) fn artifact_metadata_from_bytes(path: &Path, bytes: &[u8]) -> Value {
+    artifact_metadata_json(
+        path,
+        &hex::encode(Sha256::digest(bytes)),
+        bytes.len() as u64,
+    )
+}
+
+pub(crate) fn artifact_metadata(path: &Path) -> Outcome<Value> {
+    let mut file = open_artifact_nofollow(path)?;
     let mut digest = Sha256::new();
-    let mut file = fs::File::open(path)?;
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut size_bytes = 0u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         digest.update(&buffer[..count]);
+        size_bytes += count as u64;
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Ok(json!({"name": name, "sha256": hex::encode(digest.finalize()), "size_bytes": info.len()}))
+    if size_bytes == 0 {
+        return Err(Fault::build(
+            "output_path",
+            "Paper artifact must be a nonempty regular file",
+        ));
+    }
+    Ok(artifact_metadata_json(
+        path,
+        &hex::encode(digest.finalize()),
+        size_bytes,
+    ))
 }
 
 /// The envelope check of `pdf_validation.validate_pdf`.
@@ -415,6 +467,35 @@ pub fn compile_snapshot(
     })
 }
 
+fn read_diagnostic_log(
+    returncode: i64,
+    final_log: &Path,
+    logfile: &Path,
+    log_bytes: Option<u64>,
+) -> Outcome<String> {
+    let mut file = if returncode == 0 {
+        match super::open_regular_nofollow(final_log) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                super::open_regular_nofollow(logfile)?
+            }
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        super::open_regular_nofollow(logfile)?
+    };
+    let mut bytes = Vec::new();
+    match log_bytes {
+        Some(max_bytes) => {
+            file.take(max_bytes).read_to_end(&mut bytes)?;
+        }
+        None => {
+            file.read_to_end(&mut bytes)?;
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn compile(
     snapshot: &SourceSnapshot,
     directory: &Path,
@@ -462,6 +543,7 @@ fn compile(
     .collect();
     let logfile = directory.join("build.log");
     let inspect = || output_bytes(directory).map(|_| ());
+    let log_bytes = None;
     let returncode = run_command(
         &command,
         &main_dir,
@@ -469,7 +551,7 @@ fn compile(
         &logfile,
         Bounds {
             timeout: None,
-            log_bytes: None,
+            log_bytes,
             inspect_output: Some(&inspect),
         },
         cancel,
@@ -483,12 +565,7 @@ fn compile(
     // latexmk's transcript includes warnings from intermediate passes; the
     // final TeX log describes the PDF actually published.
     let final_log = out.join(format!("{stem}.log"));
-    let diagnostic_log = if returncode == 0 && final_log.is_file() {
-        final_log
-    } else {
-        logfile
-    };
-    let text = String::from_utf8_lossy(&fs::read(&diagnostic_log)?).into_owned();
+    let text = read_diagnostic_log(returncode, &final_log, &logfile, log_bytes)?;
     let mut rows = diagnostics(&text, &snapshot.root, &main_dir);
     let files: Vec<String> = snapshot.files.iter().map(|row| row.path.clone()).collect();
     // The audit is advisory; the TeX log diagnostics stay authoritative.
@@ -657,5 +734,124 @@ mod tests {
             .unwrap_err();
         let _ = handle.join();
         assert_eq!(fifo_err.code(), Some("pdf_invalid"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_diagnostic_log_rejects_symlink_and_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let final_log = root.join("main.log");
+        let build_log = root.join("build.log");
+        let missing = root.join("missing.log");
+
+        // Regular files work and `log_bytes: None` imposes no arbitrary cap.
+        let large_len = limit("source_view_bytes") as usize + 128;
+        let large_body = "x".repeat(large_len);
+        fs::write(&final_log, &large_body).expect("write final_log");
+        fs::write(&build_log, b"fallback-build-log").expect("write build_log");
+        assert_eq!(
+            read_diagnostic_log(0, &final_log, &build_log, None)
+                .expect("read large final_log")
+                .len(),
+            large_len
+        );
+        assert_eq!(
+            read_diagnostic_log(0, &final_log, &build_log, Some(5)).expect("bounded final_log"),
+            "xxxxx"
+        );
+        assert_eq!(
+            read_diagnostic_log(0, &missing, &build_log, None).expect("fallback to build_log"),
+            "fallback-build-log"
+        );
+        assert_eq!(
+            read_diagnostic_log(1, &final_log, &build_log, None).expect("nonzero uses build_log"),
+            "fallback-build-log"
+        );
+
+        let link = root.join("link.log");
+        std::os::unix::fs::symlink(&build_log, &link).expect("symlink");
+        assert!(
+            read_diagnostic_log(0, &link, &build_log, None).is_err(),
+            "symlink final_log must be refused"
+        );
+        assert!(
+            read_diagnostic_log(1, &missing, &link, None).is_err(),
+            "symlink build_log must be refused"
+        );
+        assert!(
+            read_diagnostic_log(0, &missing, &link, None).is_err(),
+            "symlink fallback build_log must be refused"
+        );
+        assert_eq!(
+            read_diagnostic_log(1, &link, &build_log, None).expect("nonzero ignores final_log"),
+            "fallback-build-log"
+        );
+
+        let dangling = root.join("dangling.log");
+        std::os::unix::fs::symlink(root.join("nope.log"), &dangling).expect("dangling");
+        assert!(
+            read_diagnostic_log(0, &dangling, &build_log, None).is_err(),
+            "dangling symlink final_log must be refused"
+        );
+
+        let fifo = root.join("pipe.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        for (rc, use_final) in [(0, true), (1, false)] {
+            let (tx, rx) = mpsc::channel();
+            let fifo_clone = fifo.clone();
+            let build_clone = build_log.clone();
+            let missing_clone = missing.clone();
+            let handle = std::thread::spawn(move || {
+                let res = if use_final {
+                    read_diagnostic_log(rc, &fifo_clone, &build_clone, None)
+                } else {
+                    read_diagnostic_log(rc, &missing_clone, &fifo_clone, None)
+                };
+                let _ = tx.send(res);
+            });
+            let res = match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(val) => val,
+                Err(_) => {
+                    let _ = rustix::fs::open(
+                        &fifo,
+                        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                        rustix::fs::Mode::empty(),
+                    );
+                    let _ = handle.join();
+                    panic!("read_diagnostic_log blocked on FIFO (rc={rc}, use_final={use_final})");
+                }
+            };
+            let _ = handle.join();
+            assert!(
+                res.is_err(),
+                "FIFO diagnostic log must be refused (rc={rc}, use_final={use_final})"
+            );
+        }
+
+        // artifact_metadata also rejects symlinks and FIFOs without blocking.
+        assert_eq!(
+            artifact_metadata(&link)
+                .expect_err("symlink artifact")
+                .code(),
+            Some("output_path")
+        );
+        assert_eq!(
+            artifact_metadata(&dangling)
+                .expect_err("dangling artifact")
+                .code(),
+            Some("output_path")
+        );
+        assert_eq!(
+            artifact_metadata(&fifo).expect_err("fifo artifact").code(),
+            Some("output_path")
+        );
     }
 }

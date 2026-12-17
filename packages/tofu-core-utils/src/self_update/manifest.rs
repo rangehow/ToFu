@@ -19,6 +19,11 @@ use ring::rand::SystemRandom;
 use ring::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+use crate::json_store::{
+    read_regular_nofollow_bounded, sync_parent_dir, write_bytes_atomic_with_mode,
+};
 
 use super::platform::HostPlatform;
 use super::version::parse_semver;
@@ -541,8 +546,8 @@ impl ReleaseSigningKeypair {
     }
 
     pub fn load_secret_file(path: &Path) -> Result<Self, ReleaseError> {
-        let raw =
-            fs::read(path).map_err(|err| ReleaseError::Io(format!("{}: {err}", path.display())))?;
+        let raw = read_regular_nofollow_bounded(path, MAX_FRAME_BODY_BYTES)
+            .map_err(|err| ReleaseError::Io(format!("{}: {err}", path.display())))?;
         let doc: SecretKeyDoc = serde_json::from_slice(&raw)
             .map_err(|err| ReleaseError::InvalidKey(format!("{}: {err}", path.display())))?;
         if doc.format != RELEASE_SECRET_KEY_FORMAT {
@@ -564,12 +569,6 @@ impl ReleaseSigningKeypair {
     }
 
     pub fn save_secret_file(&self, path: &Path) -> Result<(), ReleaseError> {
-        if path.exists() {
-            return Err(ReleaseError::InvalidKey(format!(
-                "refusing to overwrite existing secret key: {}",
-                path.display()
-            )));
-        }
         let doc = SecretKeyDoc {
             format: RELEASE_SECRET_KEY_FORMAT.to_owned(),
             key_id: self.key_id(),
@@ -578,7 +577,7 @@ impl ReleaseSigningKeypair {
         };
         let bytes = serde_json::to_vec_pretty(&doc)
             .map_err(|err| ReleaseError::Io(format!("serialize secret key: {err}")))?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .map_err(|err| ReleaseError::Io(format!("{}: {err}", parent.display())))?;
         }
@@ -586,23 +585,36 @@ impl ReleaseSigningKeypair {
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
+            use rustix::fs::OFlags;
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600)
+                .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
         }
         use std::io::Write;
-        let mut file = opts
-            .open(path)
-            .map_err(|err| ReleaseError::Io(format!("{}: {err}", path.display())))?;
-        file.write_all(&bytes)
-            .map_err(|err| ReleaseError::Io(format!("{}: {err}", path.display())))?;
+        let mut file = opts.open(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                ReleaseError::InvalidKey(format!(
+                    "refusing to overwrite existing secret key: {}",
+                    path.display()
+                ))
+            } else {
+                ReleaseError::Io(format!("{}: {err}", path.display()))
+            }
+        })?;
+        let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(path);
+            return Err(ReleaseError::Io(format!("{}: {err}", path.display())));
+        }
+        if let Some(parent) = path.parent() {
+            sync_parent_dir(parent)
+                .map_err(|err| ReleaseError::Io(format!("{}: {err}", parent.display())))?;
+        }
         Ok(())
     }
 
     pub fn save_public_file(&self, path: &Path) -> Result<(), ReleaseError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| ReleaseError::Io(format!("{}: {err}", parent.display())))?;
-        }
         let doc = serde_json::json!({
             "format": RELEASE_PUBLIC_KEY_FORMAT,
             "keys": [{
@@ -614,7 +626,7 @@ impl ReleaseSigningKeypair {
         });
         let bytes = serde_json::to_vec_pretty(&doc)
             .map_err(|err| ReleaseError::Io(format!("serialize public key: {err}")))?;
-        fs::write(path, bytes)
+        write_bytes_atomic_with_mode(path, &bytes, 0o644)
             .map_err(|err| ReleaseError::Io(format!("{}: {err}", path.display())))?;
         Ok(())
     }
@@ -681,7 +693,7 @@ impl TrustedReleaseKeys {
         env_keys: Option<&str>,
     ) -> Result<Self, ReleaseError> {
         let mut registry = if let Some(path) = explicit_file {
-            let raw = fs::read(path)
+            let raw = read_regular_nofollow_bounded(path, MAX_FRAME_BODY_BYTES)
                 .map_err(|err| ReleaseError::Io(format!("{}: {err}", path.display())))?;
             Self::parse_json(&raw)?
         } else {
@@ -1038,5 +1050,140 @@ mod tests {
             "https://cdn.example.invalid/tofu/tofu-0.20.0-linux-x86_64-musl.tar.zst"
         );
         assert_eq!(urls.len(), 3);
+    }
+
+    #[test]
+    fn key_files_enforce_nofollow_bounds_and_atomic_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keypair = ReleaseSigningKeypair::generate().unwrap();
+        let secret_path = dir.path().join("keys").join("release.secret.json");
+        keypair.save_secret_file(&secret_path).unwrap();
+        let loaded = ReleaseSigningKeypair::load_secret_file(&secret_path).unwrap();
+        assert_eq!(loaded.key_id(), keypair.key_id());
+
+        let original_secret = fs::read(&secret_path).unwrap();
+        assert!(matches!(
+            keypair.save_secret_file(&secret_path),
+            Err(ReleaseError::InvalidKey(_))
+        ));
+        assert_eq!(fs::read(&secret_path).unwrap(), original_secret);
+
+        let oversized_secret = dir.path().join("oversized.secret.json");
+        let mut padded_secret = original_secret.clone();
+        padded_secret.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        fs::write(&oversized_secret, &padded_secret).unwrap();
+        assert!(matches!(
+            ReleaseSigningKeypair::load_secret_file(&oversized_secret),
+            Err(ReleaseError::Io(_))
+        ));
+
+        let public_path = dir.path().join("pub").join("release.public.json");
+        keypair.save_public_file(&public_path).unwrap();
+        let trusted = TrustedReleaseKeys::load_with_overrides(Some(&public_path), None).unwrap();
+        assert_eq!(trusted.keys.len(), 1);
+        assert_eq!(trusted.keys[0].key_id, keypair.key_id());
+
+        let other = ReleaseSigningKeypair::generate().unwrap();
+        other.save_public_file(&public_path).unwrap();
+        let trusted_other =
+            TrustedReleaseKeys::load_with_overrides(Some(&public_path), None).unwrap();
+        assert_eq!(trusted_other.keys[0].key_id, other.key_id());
+
+        let oversized_public = dir.path().join("oversized.public.json");
+        let mut padded_public = fs::read(&public_path).unwrap();
+        padded_public.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        fs::write(&oversized_public, &padded_public).unwrap();
+        assert!(matches!(
+            TrustedReleaseKeys::load_with_overrides(Some(&oversized_public), None),
+            Err(ReleaseError::Io(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            assert_eq!(
+                fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&public_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+
+            let dangling_secret = dir.path().join("dangling.secret.json");
+            let dangling_target = dir.path().join("must-not-exist.secret.json");
+            symlink(&dangling_target, &dangling_secret).unwrap();
+            assert!(matches!(
+                keypair.save_secret_file(&dangling_secret),
+                Err(ReleaseError::InvalidKey(_))
+            ));
+            assert!(fs::symlink_metadata(&dangling_secret)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!dangling_target.exists());
+
+            let secret_link = dir.path().join("link.secret.json");
+            symlink(&secret_path, &secret_link).unwrap();
+            assert!(matches!(
+                ReleaseSigningKeypair::load_secret_file(&secret_link),
+                Err(ReleaseError::Io(_))
+            ));
+
+            let public_victim = dir.path().join("victim.public.json");
+            fs::write(&public_victim, b"do-not-overwrite").unwrap();
+            let public_link = dir.path().join("link.public.json");
+            symlink(&public_victim, &public_link).unwrap();
+            assert!(matches!(
+                keypair.save_public_file(&public_link),
+                Err(ReleaseError::Io(_))
+            ));
+            assert_eq!(fs::read(&public_victim).unwrap(), b"do-not-overwrite");
+            assert!(fs::symlink_metadata(&public_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let dangling_public = dir.path().join("dangling.public.json");
+            let dangling_pub_target = dir.path().join("must-not-exist.public.json");
+            symlink(&dangling_pub_target, &dangling_public).unwrap();
+            assert!(matches!(
+                keypair.save_public_file(&dangling_public),
+                Err(ReleaseError::Io(_))
+            ));
+            assert!(!dangling_pub_target.exists());
+
+            let valid_public_link = dir.path().join("valid-link.public.json");
+            symlink(&public_path, &valid_public_link).unwrap();
+            assert!(matches!(
+                TrustedReleaseKeys::load_with_overrides(Some(&valid_public_link), None),
+                Err(ReleaseError::Io(_))
+            ));
+
+            let fifo = dir.path().join("key.fifo");
+            crate::json_store::test_make_fifo(&fifo);
+            let fifo_a = fifo.clone();
+            assert!(matches!(
+                crate::json_store::test_run_nonblocking(&fifo, "load_secret_file", move || {
+                    ReleaseSigningKeypair::load_secret_file(&fifo_a)
+                }),
+                Err(ReleaseError::Io(_))
+            ));
+            let fifo_b = fifo.clone();
+            assert!(matches!(
+                crate::json_store::test_run_nonblocking(&fifo, "load_with_overrides", move || {
+                    TrustedReleaseKeys::load_with_overrides(Some(&fifo_b), None)
+                }),
+                Err(ReleaseError::Io(_))
+            ));
+
+            for entry in fs::read_dir(dir.path()).unwrap().flatten() {
+                assert!(
+                    !entry.file_name().to_string_lossy().ends_with(".tmp"),
+                    "leftover temp file: {}",
+                    entry.path().display()
+                );
+            }
+        }
     }
 }

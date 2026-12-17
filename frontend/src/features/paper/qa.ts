@@ -555,11 +555,13 @@ export function askAboutPaperSelection(): void {
   scheduleSendQuestion();
 }
 
+function setBarDisplay(bar: HTMLElement | null, display: 'none' | 'flex'): void {
+  if (bar && bar.style.display !== display) bar.style.display = display;
+}
+
 export function hidePaperQuoteBar(): void {
-  const pdfBar = document.getElementById('paperQuoteBtn');
-  const reportBar = document.getElementById('paperReportQuoteBtn');
-  if (pdfBar) pdfBar.style.display = 'none';
-  if (reportBar) reportBar.style.display = 'none';
+  setBarDisplay(document.getElementById('paperQuoteBtn'), 'none');
+  setBarDisplay(document.getElementById('paperReportQuoteBtn'), 'none');
 }
 
 export function handlePaperTextSelection(): void {
@@ -567,17 +569,24 @@ export function handlePaperTextSelection(): void {
   const text = selection?.toString().trim();
   const pdfBar = document.getElementById('paperQuoteBtn');
   const reportBar = document.getElementById('paperReportQuoteBtn');
-  if (reportBar) reportBar.style.display = 'none';
-  if (pdfBar) pdfBar.style.display = 'none';
-  if (!selection || !text || text.length < 3 || selection.rangeCount === 0) return;
+  if (!selection || !text || text.length < 3 || selection.rangeCount === 0) {
+    setBarDisplay(reportBar, 'none');
+    setBarDisplay(pdfBar, 'none');
+    return;
+  }
 
   const viewer = document.getElementById('paperPdfViewer');
   if (pdfBar && viewer?.contains(selection.anchorNode) && viewer.contains(selection.focusNode)) {
-    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const left = document.querySelector<HTMLElement>('.paper-left');
-    if (!left) return;
+    if (!left) {
+      setBarDisplay(reportBar, 'none');
+      setBarDisplay(pdfBar, 'none');
+      return;
+    }
+    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const bounds = left.getBoundingClientRect();
-    pdfBar.style.display = 'flex';
+    setBarDisplay(reportBar, 'none');
+    setBarDisplay(pdfBar, 'flex');
     pdfBar.style.top = `${rect.top - bounds.top - 40}px`;
     pdfBar.style.left = `${Math.max(
       4, rect.left - bounds.left + rect.width / 2 - 80,
@@ -588,16 +597,27 @@ export function handlePaperTextSelection(): void {
   const report = [...document.querySelectorAll('.paper-report-article')]
     .find(article => article.contains(selection.anchorNode) && article.contains(selection.focusNode));
   if (reportBar && report) {
-    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const right = document.querySelector<HTMLElement>('.paper-right');
-    if (!right) return;
+    if (!right) {
+      setBarDisplay(reportBar, 'none');
+      setBarDisplay(pdfBar, 'none');
+      return;
+    }
+    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const bounds = right.getBoundingClientRect();
-    reportBar.style.display = 'flex';
+    const rightWidth = right.clientWidth;
+    setBarDisplay(pdfBar, 'none');
+    setBarDisplay(reportBar, 'flex');
+    const barWidth = reportBar.offsetWidth;
     reportBar.style.top = `${Math.max(4, rect.top - bounds.top - 40)}px`;
-    reportBar.style.left = `${Math.min(Math.max(4, right.clientWidth - reportBar.offsetWidth - 4), Math.max(
+    reportBar.style.left = `${Math.min(Math.max(4, rightWidth - barWidth - 4), Math.max(
       4, rect.left - bounds.left + rect.width / 2 - 80,
     ))}px`;
+    return;
   }
+
+  setBarDisplay(reportBar, 'none');
+  setBarDisplay(pdfBar, 'none');
 }
 
 export function destroyPaperQA(): void {

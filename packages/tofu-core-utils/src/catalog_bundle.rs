@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
+use crate::json_store::read_regular_nofollow_bounded;
 use crate::self_update::{
     ReleaseError, ReleaseSignature, ReleaseSigningKeypair, TrustedReleaseKeys,
 };
@@ -401,9 +403,10 @@ pub fn load_trusted_catalog_keys(
                     resolved_file = Some(as_path.to_path_buf());
                 } else {
                     // Extract public_hex entries from additional public-key JSON files.
-                    let raw = fs::read(as_path).map_err(|e| {
-                        CatalogBundleError::Io(format!("{}: {e}", as_path.display()))
-                    })?;
+                    let raw = read_regular_nofollow_bounded(as_path, MAX_FRAME_BODY_BYTES)
+                        .map_err(|e| {
+                            CatalogBundleError::Io(format!("{}: {e}", as_path.display()))
+                        })?;
                     let parsed: Value = serde_json::from_slice(&raw).map_err(|e| {
                         CatalogBundleError::InvalidBundle(format!("{}: {e}", as_path.display()))
                     })?;
@@ -534,7 +537,7 @@ pub fn persist_overlay_meta_atomic(
 
 pub fn load_overlay_meta(config_dir: &Path) -> CatalogOverlayMeta {
     let path = overlay_meta_path(config_dir);
-    fs::read(&path)
+    read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<CatalogOverlayMeta>(&bytes).ok())
         .unwrap_or_default()
@@ -547,11 +550,11 @@ pub fn load_and_verify_persisted_overlay(
     trusted: &TrustedReleaseKeys,
 ) -> Result<Option<(VerifiedCatalogBundle, CatalogOverlayMeta)>, CatalogBundleError> {
     let path = overlay_bundle_path(config_dir);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let raw =
-        fs::read(&path).map_err(|e| CatalogBundleError::Io(format!("{}: {e}", path.display())))?;
+    let raw = match read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CatalogBundleError::Io(format!("{}: {e}", path.display()))),
+    };
     let verified = verify_bundle_bytes(&raw, None, trusted)?;
     let meta = load_overlay_meta(config_dir);
     Ok(Some((verified, meta)))
@@ -710,5 +713,145 @@ mod tests {
             load_and_verify_persisted_overlay(dir.path(), &trusted),
             Err(CatalogBundleError::InvalidSignature(_))
         ));
+    }
+
+    #[test]
+    fn overlay_and_trusted_key_reads_enforce_nofollow_bounds_and_not_found() {
+        struct EnvRestore {
+            release: Option<String>,
+            catalog: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.release {
+                    Some(v) => std::env::set_var("TOFU_RELEASE_PUBLIC_KEYS", v),
+                    None => std::env::remove_var("TOFU_RELEASE_PUBLIC_KEYS"),
+                }
+                match &self.catalog {
+                    Some(v) => std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", v),
+                    None => std::env::remove_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keypair = ReleaseSigningKeypair::generate().expect("keygen");
+        let trusted = TrustedReleaseKeys::from_single_public_bytes(
+            keypair.public_key_bytes(),
+            "test-catalog-key",
+        );
+
+        // Missing overlay returns Ok(None).
+        assert!(load_and_verify_persisted_overlay(dir.path(), &trusted)
+            .expect("missing ok")
+            .is_none());
+
+        let mut bundle = sample_unsigned_bundle();
+        sign_bundle_value(&mut bundle, &keypair).expect("sign");
+        let signed_raw = serde_json::to_vec(&bundle).unwrap();
+        let meta = CatalogOverlayMeta {
+            etag: Some("\"v1\"".into()),
+            ..CatalogOverlayMeta::default()
+        };
+        let meta_raw = serde_json::to_vec(&meta).unwrap();
+
+        let overlay_path = overlay_bundle_path(dir.path());
+        let meta_path = overlay_meta_path(dir.path());
+
+        // Oversized overlay and meta are rejected.
+        let mut big_overlay = signed_raw.clone();
+        big_overlay.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        fs::write(&overlay_path, &big_overlay).unwrap();
+        assert!(matches!(
+            load_and_verify_persisted_overlay(dir.path(), &trusted),
+            Err(CatalogBundleError::Io(_))
+        ));
+
+        let mut big_meta = meta_raw.clone();
+        big_meta.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        fs::write(&meta_path, &big_meta).unwrap();
+        assert_eq!(load_overlay_meta(dir.path()), CatalogOverlayMeta::default());
+
+        // Directory at overlay path fails closed as Io (not Ok(None)).
+        fs::remove_file(&overlay_path).unwrap();
+        fs::create_dir(&overlay_path).unwrap();
+        assert!(matches!(
+            load_and_verify_persisted_overlay(dir.path(), &trusted),
+            Err(CatalogBundleError::Io(_))
+        ));
+        fs::remove_dir(&overlay_path).unwrap();
+
+        // Additional env key file obeys size bound (line 404).
+        let primary_pub = dir.path().join("primary.public.json");
+        let secondary_pub = dir.path().join("secondary.public.json");
+        let other = ReleaseSigningKeypair::generate().expect("other keygen");
+        keypair.save_public_file(&primary_pub).unwrap();
+        other.save_public_file(&secondary_pub).unwrap();
+        let _guard = EnvRestore {
+            release: std::env::var("TOFU_RELEASE_PUBLIC_KEYS").ok(),
+            catalog: std::env::var("TOFU_MODEL_CATALOG_PUBLIC_KEYS").ok(),
+        };
+        std::env::remove_var("TOFU_RELEASE_PUBLIC_KEYS");
+        std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", &secondary_pub);
+        let both = load_trusted_catalog_keys(Some(&primary_pub)).expect("both keys");
+        assert_eq!(both.keys.len(), 2);
+
+        let big_secondary = dir.path().join("big-secondary.public.json");
+        let mut padded_sec = fs::read(&secondary_pub).unwrap();
+        padded_sec.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        fs::write(&big_secondary, &padded_sec).unwrap();
+        std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", &big_secondary);
+        assert!(matches!(
+            load_trusted_catalog_keys(Some(&primary_pub)),
+            Err(CatalogBundleError::Io(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_overlay = dir.path().join("real-overlay.json");
+            fs::write(&real_overlay, &signed_raw).unwrap();
+            symlink(&real_overlay, &overlay_path).unwrap();
+            assert!(matches!(
+                load_and_verify_persisted_overlay(dir.path(), &trusted),
+                Err(CatalogBundleError::Io(_))
+            ));
+
+            let real_meta = dir.path().join("real-meta.json");
+            fs::write(&real_meta, &meta_raw).unwrap();
+            fs::remove_file(&meta_path).unwrap();
+            symlink(&real_meta, &meta_path).unwrap();
+            assert_eq!(load_overlay_meta(dir.path()), CatalogOverlayMeta::default());
+
+            let sec_link = dir.path().join("sec-link.public.json");
+            symlink(&secondary_pub, &sec_link).unwrap();
+            std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", &sec_link);
+            assert!(matches!(
+                load_trusted_catalog_keys(Some(&primary_pub)),
+                Err(CatalogBundleError::Io(_))
+            ));
+
+            fs::remove_file(&overlay_path).unwrap();
+            crate::json_store::test_make_fifo(&overlay_path);
+            let dir_path = dir.path().to_path_buf();
+            let trusted_clone = trusted.clone();
+            let fifo_res = crate::json_store::test_run_nonblocking(
+                &overlay_path,
+                "load_and_verify_persisted_overlay",
+                move || load_and_verify_persisted_overlay(&dir_path, &trusted_clone).err(),
+            );
+            assert!(matches!(fifo_res, Some(CatalogBundleError::Io(_))));
+
+            fs::remove_file(&meta_path).unwrap();
+            crate::json_store::test_make_fifo(&meta_path);
+            let dir_path = dir.path().to_path_buf();
+            let fifo_meta = crate::json_store::test_run_nonblocking(
+                &meta_path,
+                "load_overlay_meta",
+                move || load_overlay_meta(&dir_path),
+            );
+            assert_eq!(fifo_meta, CatalogOverlayMeta::default());
+        }
     }
 }

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 use tofu_core_utils::network_auth::sync_http::MAX_ERROR_BODY_BYTES;
 use tofu_paper::build_runner::toolchain::{subprocess_output_max_bytes, BoundedOutput};
 
@@ -1303,15 +1304,16 @@ pub fn expand_at_file_references(input: &str, workspace: &Path) -> (String, Vec<
             let raw = input[start..end].trim_end_matches(['.', ':', '?', '!']);
             if !raw.is_empty() && !raw.contains(".git") {
                 if let Ok(resolved) = resolve_confined_path(workspace, raw) {
-                    if resolved.is_file() {
-                        let rel = workspace_relative_display(&canonical_ws, &resolved);
-                        if !rel.contains(".git") && seen.insert(rel.clone()) {
-                            if let Ok(content) = fs::read_to_string(&resolved) {
-                                attached.push(rel.clone());
-                                blocks.push(format!(
-                                    "<attached_file path=\"{rel}\">\n{content}\n</attached_file>"
-                                ));
-                            }
+                    let rel = workspace_relative_display(&canonical_ws, &resolved);
+                    if !rel.contains(".git") && !seen.contains(&rel) {
+                        if let Ok(content) =
+                            read_regular_nofollow_to_string_bounded(&resolved, MAX_FRAME_BODY_BYTES)
+                        {
+                            seen.insert(rel.clone());
+                            attached.push(rel.clone());
+                            blocks.push(format!(
+                                "<attached_file path=\"{rel}\">\n{content}\n</attached_file>"
+                            ));
                         }
                     }
                 }
@@ -2713,7 +2715,9 @@ fn probe_local_loopback_server(port: u16) -> Option<(String, Option<String>)> {
     let first_model = req
         .call()
         .ok()
-        .and_then(|resp| resp.into_string().ok())
+        .and_then(|resp| {
+            read_to_string_bounded(resp.into_reader(), MAX_FRAME_BODY_BYTES, "models response").ok()
+        })
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| {
             v.get("data")
@@ -3866,15 +3870,18 @@ fn run_remote_server_agent(
     }
     let body_str = payload.to_string();
     let resp_str = match req.send_string(&body_str) {
-        Ok(resp) => match resp.into_string() {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("tofu run --server: failed reading response: {e}");
-                return 1;
+        Ok(resp) => {
+            match read_to_string_bounded(resp.into_reader(), MAX_FRAME_BODY_BYTES, "response body")
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("tofu run --server: failed reading response: {e}");
+                    return 1;
+                }
             }
-        },
+        }
         Err(ureq::Error::Status(code, resp)) => {
-            let err_body = resp.into_string().unwrap_or_default();
+            let err_body = read_error_body_bounded(resp.into_reader(), MAX_ERROR_BODY_BYTES);
             eprintln!("tofu run --server: HTTP {code}: {err_body}");
             return 1;
         }
@@ -4449,7 +4456,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
 
     // Validate explicit `--output-schema`, `--hooks`, and `--mcp-config` files up front.
     let output_schema: Option<Value> = if let Some(ref schema_path) = output_schema_path {
-        let raw = match fs::read_to_string(schema_path) {
+        let raw = match read_regular_nofollow_to_string_bounded(schema_path, MAX_FRAME_BODY_BYTES) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!(
@@ -4487,7 +4494,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         }
     }
     for mcp_file in &mcp_config_paths {
-        let raw = match fs::read_to_string(mcp_file) {
+        let raw = match read_regular_nofollow_to_string_bounded(mcp_file, MAX_FRAME_BODY_BYTES) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!(
@@ -5203,7 +5210,7 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
         }
     }
     for mcp_file in &mcp_config_paths {
-        let raw = match fs::read_to_string(mcp_file) {
+        let raw = match read_regular_nofollow_to_string_bounded(mcp_file, MAX_FRAME_BODY_BYTES) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!(
@@ -6707,5 +6714,318 @@ mod bounded_subprocess_tests {
         let err = read_to_string_bounded(&[0xff, 0xfe][..], 8, "stdin").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    fn w32_padded_json(prefix: &[u8], suffix: &[u8], total: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(prefix);
+        out.resize(total - suffix.len(), b' ');
+        out.extend_from_slice(suffix);
+        out
+    }
+
+    #[cfg(unix)]
+    fn w32_run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_cli_configs_and_at_file_reject_symlink_fifo_and_oversize() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let session_dir = dir.path().join("s.jsonl");
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(&session_dir).unwrap();
+        let ws_s = ws.to_string_lossy().into_owned();
+        let sess_s = session_dir.to_string_lossy().into_owned();
+        let mkfifo = |p: &Path| {
+            assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+        };
+
+        let run_with = |flag: &str, path: &Path| {
+            run_headless_cli_code(&[
+                "--cwd".into(),
+                ws_s.clone(),
+                "--no-hooks".into(),
+                "--model".into(),
+                "m".into(),
+                "--session".into(),
+                sess_s.clone(),
+                "-p".into(),
+                "hi".into(),
+                flag.into(),
+                path.to_string_lossy().into_owned(),
+            ])
+        };
+        let chat_with = |path: &Path| {
+            let mut cursor = io::Cursor::new(b"/quit\n".as_slice());
+            run_chat_cli_with_reader(
+                &[
+                    "--cwd".into(),
+                    ws_s.clone(),
+                    "--no-hooks".into(),
+                    "--model".into(),
+                    "m".into(),
+                    "--provider-url".into(),
+                    "http://127.0.0.1:1/v1".into(),
+                    "--resume".into(),
+                    sess_s.clone(),
+                    "--mcp-config".into(),
+                    path.to_string_lossy().into_owned(),
+                ],
+                &mut cursor,
+                false,
+            )
+        };
+
+        // --output-schema
+        let schema_ok = dir.path().join("schema.json");
+        fs::write(&schema_ok, r#"{"type":"object"}"#).unwrap();
+        let schema_link = dir.path().join("schema-link.json");
+        symlink(&schema_ok, &schema_link).unwrap();
+        let schema_fifo = dir.path().join("schema.fifo");
+        mkfifo(&schema_fifo);
+        let schema_big = dir.path().join("schema-big.json");
+        fs::write(
+            &schema_big,
+            w32_padded_json(br#"{"type":"object""#, b"}", MAX_FRAME_BODY_BYTES + 1),
+        )
+        .unwrap();
+        assert_eq!(run_with("--output-schema", &schema_ok), 1);
+        assert_eq!(run_with("--output-schema", &schema_link), 2);
+        assert_eq!(run_with("--output-schema", &schema_big), 2);
+        let (ws_c, sess_c, f_c) = (ws_s.clone(), sess_s.clone(), schema_fifo.clone());
+        let code = w32_run_nonblocking(&schema_fifo, "--output-schema fifo", move || {
+            run_headless_cli_code(&[
+                "--cwd".into(),
+                ws_c,
+                "--no-hooks".into(),
+                "--model".into(),
+                "m".into(),
+                "--session".into(),
+                sess_c,
+                "-p".into(),
+                "hi".into(),
+                "--output-schema".into(),
+                f_c.to_string_lossy().into_owned(),
+            ])
+        });
+        assert_eq!(code, 2);
+
+        // --mcp-config (both `tofu run` and `tofu chat`)
+        let mcp_ok = dir.path().join("mcp.json");
+        fs::write(&mcp_ok, r#"{"mcpServers":{}}"#).unwrap();
+        let mcp_link = dir.path().join("mcp-link.json");
+        symlink(&mcp_ok, &mcp_link).unwrap();
+        let mcp_fifo = dir.path().join("mcp.fifo");
+        mkfifo(&mcp_fifo);
+        let mcp_big = dir.path().join("mcp-big.json");
+        fs::write(
+            &mcp_big,
+            w32_padded_json(br#"{"mcpServers":{}"#, b"}", MAX_FRAME_BODY_BYTES + 1),
+        )
+        .unwrap();
+        assert_eq!(run_with("--mcp-config", &mcp_ok), 1);
+        assert_eq!(run_with("--mcp-config", &mcp_link), 2);
+        assert_eq!(run_with("--mcp-config", &mcp_big), 2);
+        assert_eq!(chat_with(&mcp_ok), 1);
+        assert_eq!(chat_with(&mcp_link), 2);
+        assert_eq!(chat_with(&mcp_big), 2);
+        let (ws_c, sess_c, f_c) = (ws_s.clone(), sess_s.clone(), mcp_fifo.clone());
+        assert_eq!(
+            w32_run_nonblocking(&mcp_fifo, "run --mcp-config fifo", move || {
+                run_headless_cli_code(&[
+                    "--cwd".into(),
+                    ws_c,
+                    "--no-hooks".into(),
+                    "--model".into(),
+                    "m".into(),
+                    "--session".into(),
+                    sess_c,
+                    "-p".into(),
+                    "hi".into(),
+                    "--mcp-config".into(),
+                    f_c.to_string_lossy().into_owned(),
+                ])
+            }),
+            2
+        );
+        let (ws_c, sess_c, f_c) = (ws_s, sess_s, mcp_fifo.clone());
+        assert_eq!(
+            w32_run_nonblocking(&mcp_fifo, "chat --mcp-config fifo", move || {
+                let mut cursor = io::Cursor::new(b"/quit\n".as_slice());
+                run_chat_cli_with_reader(
+                    &[
+                        "--cwd".into(),
+                        ws_c,
+                        "--no-hooks".into(),
+                        "--model".into(),
+                        "m".into(),
+                        "--provider-url".into(),
+                        "http://127.0.0.1:1/v1".into(),
+                        "--resume".into(),
+                        sess_c,
+                        "--mcp-config".into(),
+                        f_c.to_string_lossy().into_owned(),
+                    ],
+                    &mut cursor,
+                    false,
+                )
+            }),
+            2
+        );
+
+        // @file expansion
+        fs::write(ws.join("ok.txt"), "hi").unwrap();
+        let (_, attached) = expand_at_file_references("@ok.txt", &ws);
+        assert_eq!(attached, vec!["ok.txt"]);
+        let big_at = ws.join("big.txt");
+        fs::File::create(&big_at)
+            .unwrap()
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        let (_, attached) = expand_at_file_references("@big.txt", &ws);
+        assert!(attached.is_empty(), "oversize @file must be skipped");
+        let pipe_at = ws.join("pipe.txt");
+        mkfifo(&pipe_at);
+        let ws_bg = ws.clone();
+        let (_, attached) = w32_run_nonblocking(&pipe_at, "@file fifo", move || {
+            expand_at_file_references("@pipe.txt", &ws_bg)
+        });
+        assert!(attached.is_empty(), "FIFO @file must be skipped");
+        let outside = dir.path().join("outside-secret.txt");
+        fs::write(&outside, "secret").unwrap();
+        symlink(&outside, ws.join("esc.txt")).unwrap();
+        let (_, attached) = expand_at_file_references("@esc.txt", &ws);
+        assert!(
+            attached.is_empty(),
+            "escaping symlink @file must be skipped"
+        );
+    }
+
+    #[test]
+    fn w32_http_probe_and_remote_agent_bound_responses() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawn_response = |status: &'static str, body: Vec<u8>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                while let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 4096];
+                    if s.read(&mut req).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&body);
+                    let _ = s.flush();
+                    break;
+                }
+            });
+            (addr, handle)
+        };
+
+        let (ok_addr, h1) = spawn_response("200 OK", br#"{"data":[{"id":"ok-model"}]}"#.to_vec());
+        let probed = probe_local_loopback_server(ok_addr.port());
+        let _ = h1.join();
+        assert_eq!(probed.and_then(|(_, m)| m).as_deref(), Some("ok-model"));
+
+        let big_models = w32_padded_json(
+            br#"{"data":[{"id":"big-model"}]"#,
+            b"}",
+            MAX_FRAME_BODY_BYTES + 1,
+        );
+        let (big_addr, h2) = spawn_response("200 OK", big_models);
+        let probed = probe_local_loopback_server(big_addr.port());
+        let _ = h2.join();
+        assert_eq!(
+            probed.and_then(|(_, m)| m),
+            None,
+            "oversize /v1/models must be ignored"
+        );
+
+        let big_agent = w32_padded_json(
+            br#"{"data":{"output":"ok"}"#,
+            b"}",
+            MAX_FRAME_BODY_BYTES + 1,
+        );
+        let (ag_addr, h3) = spawn_response("200 OK", big_agent);
+        let code = run_remote_server_agent(
+            &format!("http://{ag_addr}"),
+            &[],
+            "c1",
+            dir.path(),
+            "m",
+            ToolProfile::CodingWithSearch,
+            None,
+            OutputMode::Json,
+            None,
+        );
+        let _ = h3.join();
+        assert_eq!(code, 1, "oversize remote agent response must fail");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_addr = listener.local_addr().unwrap();
+        let (rel_tx, rel_rx) = mpsc::channel::<()>();
+        let h4 = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let _ = s.read(&mut req);
+                let hdr = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&vec![b'e'; MAX_ERROR_BODY_BYTES * 2]);
+                let _ = s.flush();
+                let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let cwd = dir.path().to_path_buf();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let c = run_remote_server_agent(
+                &format!("http://{err_addr}"),
+                &[],
+                "c2",
+                &cwd,
+                "m",
+                ToolProfile::CodingWithSearch,
+                None,
+                OutputMode::Json,
+                None,
+            );
+            let _ = done_tx.send(c);
+        });
+        let res = done_rx.recv_timeout(Duration::from_secs(2));
+        let _ = rel_tx.send(());
+        let _ = h4.join();
+        assert_eq!(
+            res.expect("remote agent error body read must stop at MAX_ERROR_BODY_BYTES"),
+            1
+        );
     }
 }

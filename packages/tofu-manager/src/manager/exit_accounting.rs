@@ -20,7 +20,11 @@ impl LifecycleManager {
             Self::remember_replacement_data_directory(s, directory);
         }
         if let Some(selection) = worker.get("storageSelectionSha256").and_then(Value::as_str) {
-            Self::remember_replacement_storage_selection(s, selection);
+            Self::remember_replacement_storage_selection(
+                s,
+                selection,
+                worker.get("localStorageLease").and_then(Value::as_bool),
+            );
         }
     }
 

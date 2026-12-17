@@ -5,6 +5,9 @@
 //! byte-for-byte.
 
 use crate::auth_mode::AuthMode;
+use crate::routes::database_panel::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
+};
 use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
 use crate::static_http::{accepts_gzip, gzip_if_smaller};
 use crate::{full_body, BoxBody};
@@ -262,7 +265,10 @@ fn html_escape_attr(s: &str) -> String {
 type FileStamp = Option<(SystemTime, u64)>;
 
 fn file_stamp(path: &Path) -> FileStamp {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
     let mtime = meta.modified().ok()?;
     Some((mtime, meta.len()))
 }
@@ -293,34 +299,37 @@ fn resolve_ui_lang(project_root: &Path, cookies: &HashMap<String, String>) -> St
     let (default_lang, allowed) = match cached {
         Some(pair) => pair,
         None => {
-            let parsed = std::fs::read_to_string(&manifest_path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .map(|v| {
-                    let def = v
-                        .get("default")
-                        .and_then(Value::as_str)
-                        .unwrap_or("zh")
-                        .to_owned();
-                    let list: HashSet<String> = v
-                        .get("languages")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|e| {
-                                    e.get("code").and_then(Value::as_str).map(str::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (def, list)
-                })
-                .unwrap_or_else(|| {
-                    let mut set = HashSet::new();
-                    set.insert("zh".to_owned());
-                    set.insert("en".to_owned());
-                    ("zh".to_owned(), set)
-                });
+            let parsed = read_regular_nofollow_to_string_bounded(
+                &manifest_path,
+                crate::MAX_NATIVE_JSON_BODY_BYTES,
+            )
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| {
+                let def = v
+                    .get("default")
+                    .and_then(Value::as_str)
+                    .unwrap_or("zh")
+                    .to_owned();
+                let list: HashSet<String> = v
+                    .get("languages")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| {
+                                e.get("code").and_then(Value::as_str).map(str::to_owned)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (def, list)
+            })
+            .unwrap_or_else(|| {
+                let mut set = HashSet::new();
+                set.insert("zh".to_owned());
+                set.insert("en".to_owned());
+                ("zh".to_owned(), set)
+            });
             if let Ok(mut guard) = ui_lang_cache().lock() {
                 guard.insert(manifest_path, (stamp, parsed.0.clone(), parsed.1.clone()));
             }
@@ -459,7 +468,9 @@ pub(crate) fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> S
         }
     } else {
         let mut entries = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(&authoring) {
+        if let Ok(text) =
+            read_regular_nofollow_to_string_bounded(&authoring, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        {
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
                 if let Some(obj) = val.get("entries").and_then(Value::as_object) {
                     for (k, v) in obj {
@@ -539,8 +550,9 @@ fn load_parsed_manifest(
             }
         }
     }
-    let text = std::fs::read_to_string(manifest_path)
-        .map_err(|e| format!("Vite manifest missing: {e}"))?;
+    let text =
+        read_regular_nofollow_to_string_bounded(manifest_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            .map_err(|e| format!("Vite manifest missing: {e}"))?;
     let manifest: serde_json::Map<String, Value> =
         serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
     let parsed = Arc::new(manifest);
@@ -750,31 +762,86 @@ fn css_tag_cache() -> &'static Mutex<CssTagCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn write_public_asset_if_absent(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "asset path has no parent",
+        ));
+    };
+    let open_new = |target: &Path| -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o644).custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32,
+            );
+        }
+        opts.open(target)
+    };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
+    let nonce = random_hex(8).unwrap_or_else(|_| format!("{}", std::process::id()));
+    let tmp_path = parent.join(format!(".{name}.{nonce}.tmp"));
+    let mut tmp = open_new(&tmp_path)?;
+    if let Err(err) = tmp.write_all(bytes) {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp);
+    let link_res = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => match open_new(path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 fn css_link_tag(project_root: &Path, stem: &str) -> String {
     let static_dir = project_root.join("static");
     let src_path = static_dir.join(format!("{stem}.css"));
-    let meta = std::fs::metadata(&src_path).ok();
-    let stamp = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+    let stamp = file_stamp(&src_path);
     if let Some((mtime, len)) = stamp {
         if let Ok(cache) = css_tag_cache().lock() {
             if let Some((c_mtime, c_len, tag, hashed_path)) = cache.get(&src_path) {
-                if *c_mtime == mtime && *c_len == len && hashed_path.is_file() {
+                if *c_mtime == mtime
+                    && *c_len == len
+                    && std::fs::symlink_metadata(hashed_path).is_ok_and(|m| m.file_type().is_file())
+                {
                     return tag.clone();
                 }
             }
         }
     }
-    let Ok(bytes) = std::fs::read(&src_path) else {
+    let Ok(bytes) = read_regular_nofollow_bounded(&src_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return format!("<link rel=\"stylesheet\" href=\"static/{stem}.css\">");
     };
     let hash = &sha256_hex(&bytes)[..8];
     let hashed_name = format!("{stem}-{hash}.css");
     let hashed_path = static_dir.join(&hashed_name);
-    if !hashed_path.exists() {
-        let _ = std::fs::write(&hashed_path, &bytes);
-    }
+    let _ = write_public_asset_if_absent(&hashed_path, &bytes);
     let tag = format!("<link rel=\"stylesheet\" href=\"static/{hashed_name}\">");
     if let Some((mtime, len)) = stamp {
         if let Ok(mut cache) = css_tag_cache().lock() {
@@ -869,7 +936,10 @@ fn inject_named_markers_tracked(
                 let frag_path = dir.join(format!("{name}.html"));
                 let stamp = file_stamp(&frag_path);
                 tracked.push((frag_path.clone(), stamp));
-                if let Ok(content) = std::fs::read_to_string(&frag_path) {
+                if let Ok(content) = read_regular_nofollow_to_string_bounded(
+                    &frag_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                ) {
                     let trimmed = content.trim_end_matches('\n');
                     html.replace_range(start..end, trimmed);
                     search_from = start + trimmed.len();
@@ -921,8 +991,9 @@ fn load_assembled_index_template(project_root: &Path) -> Result<Arc<str>, String
     }
 
     let mut tracked_files = vec![(index_path.clone(), file_stamp(&index_path))];
-    let mut html = std::fs::read_to_string(&index_path)
-        .map_err(|e| format!("Failed to read index.html: {e}"))?;
+    let mut html =
+        read_regular_nofollow_to_string_bounded(&index_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            .map_err(|e| format!("Failed to read index.html: {e}"))?;
     if html.matches(APP_ASSET_MARKER).count() != 1 {
         return Err("index.html must contain exactly one app asset marker".to_owned());
     }
@@ -983,8 +1054,11 @@ fn frontend_unavailable_response(method: &Method) -> Response<BoxBody> {
 /// usable application, so readiness must fail before the manager marks it
 /// ready.
 pub(crate) fn application_shell_health(project_root: &Path) -> Result<(), String> {
-    let index = std::fs::read_to_string(project_root.join("index.html"))
-        .map_err(|error| format!("index.html: {error}"))?;
+    let index = read_regular_nofollow_to_string_bounded(
+        &project_root.join("index.html"),
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .map_err(|error| format!("index.html: {error}"))?;
     if index.matches(APP_ASSET_MARKER).count() != 1 {
         return Err("index.html must contain exactly one app asset marker".to_owned());
     }
@@ -1067,8 +1141,9 @@ fn load_admin_template(project_root: &Path) -> Result<Arc<str>, String> {
             }
         }
     }
-    let html = std::fs::read_to_string(&admin_path)
-        .map_err(|e| format!("Failed to read static/admin.html: {e}"))?;
+    let html =
+        read_regular_nofollow_to_string_bounded(&admin_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            .map_err(|e| format!("Failed to read static/admin.html: {e}"))?;
     if html.matches(ADMIN_ASSET_MARKER).count() != 1 {
         return Err("admin.html must contain exactly one app asset marker".to_owned());
     }
@@ -1223,7 +1298,14 @@ pub(crate) async fn handle(
                 _ => {
                     // Fallback to raw pre-rendered index.html if present without marker
                     let idx = root.join("index.html");
-                    if let Ok(raw) = tokio::fs::read_to_string(&idx).await {
+                    if let Ok(Ok(raw)) = crate::spawn_blocking(move || {
+                        read_regular_nofollow_to_string_bounded(
+                            &idx,
+                            crate::MAX_NATIVE_JSON_BODY_BYTES,
+                        )
+                    })
+                    .await
+                    {
                         if !raw.contains(APP_ASSET_MARKER) {
                             return Some(html_page_response(
                                 method,
@@ -1867,5 +1949,334 @@ mod trading_replay_page_tests {
             !html.contains("/frontend/src/i18n/generated/"),
             "raw unserved frontend/src path must never be emitted: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn pages_reads_and_hashed_css_reject_symlink_fifo_oversize_and_clobber() {
+        use crate::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+        use http::{HeaderMap, Method, StatusCode};
+        use serde_json::{Map, Value};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        struct NoopStore;
+        impl ApiStoragePort for NoopStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let limit = crate::MAX_NATIVE_JSON_BODY_BYTES;
+        let padded = |prefix: &str, suffix: &str| {
+            format!(
+                "{prefix}{}{suffix}",
+                " ".repeat(limit + 1 - prefix.len() - suffix.len())
+            )
+        };
+
+        // 1. resolve_ui_lang (languages.json)
+        let ok_lang_root = tmp.path().join("lang_ok");
+        std::fs::create_dir_all(ok_lang_root.join("frontend/src/i18n")).unwrap();
+        let ok_lang_file = ok_lang_root.join("frontend/src/i18n/languages.json");
+        std::fs::write(
+            &ok_lang_file,
+            r#"{"default":"fr","languages":[{"code":"fr"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::resolve_ui_lang(&ok_lang_root, &HashMap::new()), "fr");
+
+        let big_lang_root = tmp.path().join("lang_big");
+        std::fs::create_dir_all(big_lang_root.join("frontend/src/i18n")).unwrap();
+        std::fs::write(
+            big_lang_root.join("frontend/src/i18n/languages.json"),
+            padded(r#"{"default":"fr","languages":[{"code":"fr"}]"#, "}"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_ui_lang(&big_lang_root, &HashMap::new()),
+            "zh"
+        );
+
+        // 2. resolve_vite_entry_key (authoring-inputs.json)
+        let ok_auth_root = tmp.path().join("auth_ok");
+        std::fs::create_dir_all(ok_auth_root.join("frontend")).unwrap();
+        let ok_auth_file = ok_auth_root.join("frontend/authoring-inputs.json");
+        std::fs::write(&ok_auth_file, r#"{"entries":{"main":"custom/main.ts"}}"#).unwrap();
+        assert_eq!(
+            super::resolve_vite_entry_key(&ok_auth_root, "main"),
+            "custom/main.ts"
+        );
+
+        let big_auth_root = tmp.path().join("auth_big");
+        std::fs::create_dir_all(big_auth_root.join("frontend")).unwrap();
+        std::fs::write(
+            big_auth_root.join("frontend/authoring-inputs.json"),
+            padded(r#"{"entries":{"main":"custom/main.ts"}"#, "}"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_vite_entry_key(&big_auth_root, "main"),
+            "frontend/src/main.ts"
+        );
+
+        // 3. load_parsed_manifest
+        let ok_manifest = outside.join("manifest.json");
+        std::fs::write(&ok_manifest, r#"{"a":1}"#).unwrap();
+        assert!(super::load_parsed_manifest(&ok_manifest).is_ok());
+        let big_manifest = tmp.path().join("big_manifest.json");
+        std::fs::write(&big_manifest, padded(r#"{"a":1"#, "}")).unwrap();
+        assert!(super::load_parsed_manifest(&big_manifest).is_err());
+
+        // 4. css_link_tag read oversize & hashed_path no-clobber
+        let big_css_root = tmp.path().join("css_big");
+        std::fs::create_dir_all(big_css_root.join("static")).unwrap();
+        std::fs::write(
+            big_css_root.join("static/styles.css"),
+            "a".repeat(limit + 1),
+        )
+        .unwrap();
+        assert_eq!(
+            super::css_link_tag(&big_css_root, "styles"),
+            r#"<link rel="stylesheet" href="static/styles.css">"#
+        );
+
+        let css_bytes = b"body{color:green}";
+        let hash = &super::sha256_hex(css_bytes)[..8];
+        let hashed_name = format!("styles-{hash}.css");
+        let existing_css_root = tmp.path().join("css_existing");
+        std::fs::create_dir_all(existing_css_root.join("static")).unwrap();
+        std::fs::write(existing_css_root.join("static/styles.css"), css_bytes).unwrap();
+        let existing_hashed = existing_css_root.join("static").join(&hashed_name);
+        std::fs::write(&existing_hashed, b"keep-existing").unwrap();
+        let _ = super::css_link_tag(&existing_css_root, "styles");
+        assert_eq!(std::fs::read(&existing_hashed).unwrap(), b"keep-existing");
+
+        // 5. inject_named_markers_tracked, load_assembled_index_template, application_shell_health, load_admin_template
+        let frag_dir = tmp.path().join("frags");
+        std::fs::create_dir_all(&frag_dir).unwrap();
+        let ok_frag = outside.join("ok_frag.html");
+        std::fs::write(&ok_frag, "<p>hi</p>").unwrap();
+        std::fs::write(frag_dir.join("big.html"), "x".repeat(limit + 1)).unwrap();
+        let mut tracked = Vec::new();
+        let rendered_big_frag = super::inject_named_markers_tracked(
+            "<!-- P:big -->".to_owned(),
+            "P:",
+            &frag_dir,
+            &mut tracked,
+        );
+        assert_eq!(rendered_big_frag, "<!-- P:big -->");
+
+        let big_idx_root = tmp.path().join("idx_big");
+        std::fs::create_dir_all(big_idx_root.join("static")).unwrap();
+        std::fs::write(
+            big_idx_root.join("index.html"),
+            padded("<!doctype html><!-- TOFU_APP_ASSETS -->", ""),
+        )
+        .unwrap();
+        assert!(super::load_assembled_index_template(&big_idx_root).is_err());
+        assert!(super::application_shell_health(&big_idx_root).is_err());
+
+        let big_raw_root = tmp.path().join("raw_big");
+        std::fs::create_dir_all(big_raw_root.join("static")).unwrap();
+        std::fs::write(
+            big_raw_root.join("index.html"),
+            padded("<!doctype html>", ""),
+        )
+        .unwrap();
+        let routes_raw_big =
+            NativeRoutes::with_store(Arc::new(NoopStore)).with_project_root(&big_raw_root);
+        let resp_raw_big = super::handle(
+            &routes_raw_big,
+            &Method::GET,
+            "/",
+            &HeaderMap::new(),
+            "req-raw-big",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_raw_big.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let big_admin_root = tmp.path().join("admin_big");
+        std::fs::create_dir_all(big_admin_root.join("static")).unwrap();
+        std::fs::write(
+            big_admin_root.join("static/admin.html"),
+            padded("<!-- TOFU_ADMIN_ASSETS -->", ""),
+        )
+        .unwrap();
+        assert!(super::load_admin_template(&big_admin_root).is_err());
+
+        #[cfg(unix)]
+        {
+            // Symlinks rejected for all page reads.
+            let link_lang_root = tmp.path().join("lang_link");
+            std::fs::create_dir_all(link_lang_root.join("frontend/src/i18n")).unwrap();
+            std::os::unix::fs::symlink(
+                &ok_lang_file,
+                link_lang_root.join("frontend/src/i18n/languages.json"),
+            )
+            .unwrap();
+            assert_eq!(
+                super::resolve_ui_lang(&link_lang_root, &HashMap::new()),
+                "zh"
+            );
+
+            let link_auth_root = tmp.path().join("auth_link");
+            std::fs::create_dir_all(link_auth_root.join("frontend")).unwrap();
+            std::os::unix::fs::symlink(
+                &ok_auth_file,
+                link_auth_root.join("frontend/authoring-inputs.json"),
+            )
+            .unwrap();
+            assert_eq!(
+                super::resolve_vite_entry_key(&link_auth_root, "main"),
+                "frontend/src/main.ts"
+            );
+
+            let link_manifest = tmp.path().join("link_manifest.json");
+            std::os::unix::fs::symlink(&ok_manifest, &link_manifest).unwrap();
+            assert!(super::load_parsed_manifest(&link_manifest).is_err());
+
+            let link_css_src = outside.join("src.css");
+            std::fs::write(&link_css_src, css_bytes).unwrap();
+            let link_css_root = tmp.path().join("css_link");
+            std::fs::create_dir_all(link_css_root.join("static")).unwrap();
+            std::os::unix::fs::symlink(&link_css_src, link_css_root.join("static/styles.css"))
+                .unwrap();
+            assert_eq!(
+                super::css_link_tag(&link_css_root, "styles"),
+                r#"<link rel="stylesheet" href="static/styles.css">"#
+            );
+
+            // hashed_path live symlink, dangling symlink, and FIFO must never be clobbered or block.
+            let victim = outside.join("css_victim.css");
+            std::fs::write(&victim, b"keep-victim").unwrap();
+            let live_hash_root = tmp.path().join("css_live_hash");
+            std::fs::create_dir_all(live_hash_root.join("static")).unwrap();
+            std::fs::write(live_hash_root.join("static/styles.css"), css_bytes).unwrap();
+            std::os::unix::fs::symlink(&victim, live_hash_root.join("static").join(&hashed_name))
+                .unwrap();
+            let _ = super::css_link_tag(&live_hash_root, "styles");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep-victim");
+
+            let dangling_target = outside.join("css_dangling_target.css");
+            let dangling_hash_root = tmp.path().join("css_dangling_hash");
+            std::fs::create_dir_all(dangling_hash_root.join("static")).unwrap();
+            std::fs::write(dangling_hash_root.join("static/styles.css"), css_bytes).unwrap();
+            std::os::unix::fs::symlink(
+                &dangling_target,
+                dangling_hash_root.join("static").join(&hashed_name),
+            )
+            .unwrap();
+            let _ = super::css_link_tag(&dangling_hash_root, "styles");
+            assert!(!dangling_target.exists());
+
+            let fifo_hash_root = tmp.path().join("css_fifo_hash");
+            std::fs::create_dir_all(fifo_hash_root.join("static")).unwrap();
+            std::fs::write(fifo_hash_root.join("static/styles.css"), css_bytes).unwrap();
+            let fifo_hashed = fifo_hash_root.join("static").join(&hashed_name);
+            crate::test_fs_helpers::make_fifo(&fifo_hashed);
+            let root_for_t = fifo_hash_root.clone();
+            let _ = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_hashed,
+                true,
+                "css_link_tag hashed FIFO",
+                move || super::css_link_tag(&root_for_t, "styles"),
+            );
+
+            std::os::unix::fs::symlink(&ok_frag, frag_dir.join("link.html")).unwrap();
+            let mut tracked = Vec::new();
+            assert_eq!(
+                super::inject_named_markers_tracked(
+                    "<!-- P:link -->".to_owned(),
+                    "P:",
+                    &frag_dir,
+                    &mut tracked,
+                ),
+                "<!-- P:link -->"
+            );
+
+            let real_idx = outside.join("index.html");
+            std::fs::write(&real_idx, "<!-- TOFU_APP_ASSETS -->").unwrap();
+            let link_idx_root = tmp.path().join("idx_link");
+            std::fs::create_dir_all(link_idx_root.join("static")).unwrap();
+            std::os::unix::fs::symlink(&real_idx, link_idx_root.join("index.html")).unwrap();
+            assert!(super::load_assembled_index_template(&link_idx_root).is_err());
+            assert!(super::application_shell_health(&link_idx_root).is_err());
+
+            let real_raw_idx = outside.join("raw_index.html");
+            std::fs::write(&real_raw_idx, "<!doctype html><p>raw</p>").unwrap();
+            let link_raw_root = tmp.path().join("raw_link");
+            std::fs::create_dir_all(link_raw_root.join("static")).unwrap();
+            std::os::unix::fs::symlink(&real_raw_idx, link_raw_root.join("index.html")).unwrap();
+            let routes_raw_link =
+                NativeRoutes::with_store(Arc::new(NoopStore)).with_project_root(&link_raw_root);
+            let resp_raw_link = super::handle(
+                &routes_raw_link,
+                &Method::GET,
+                "/",
+                &HeaderMap::new(),
+                "req-raw-link",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp_raw_link.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let real_admin = outside.join("admin.html");
+            std::fs::write(&real_admin, "<!-- TOFU_ADMIN_ASSETS -->").unwrap();
+            let link_admin_root = tmp.path().join("admin_link");
+            std::fs::create_dir_all(link_admin_root.join("static")).unwrap();
+            std::os::unix::fs::symlink(&real_admin, link_admin_root.join("static/admin.html"))
+                .unwrap();
+            assert!(super::load_admin_template(&link_admin_root).is_err());
+
+            // Non-blocking FIFO check on async raw index fallback and sync manifest read.
+            let fifo_manifest = tmp.path().join("fifo_manifest.json");
+            crate::test_fs_helpers::make_fifo(&fifo_manifest);
+            let fm = fifo_manifest.clone();
+            let err = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_manifest,
+                false,
+                "load_parsed_manifest FIFO",
+                move || super::load_parsed_manifest(&fm).is_err(),
+            );
+            assert!(err);
+
+            let fifo_raw_root = tmp.path().join("raw_fifo");
+            std::fs::create_dir_all(fifo_raw_root.join("static")).unwrap();
+            let fifo_idx = fifo_raw_root.join("index.html");
+            crate::test_fs_helpers::make_fifo(&fifo_idx);
+            let routes_fifo =
+                NativeRoutes::with_store(Arc::new(NoopStore)).with_project_root(&fifo_raw_root);
+            let resp_fifo = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_idx,
+                false,
+                "pages handle raw index FIFO",
+                super::handle(
+                    &routes_fifo,
+                    &Method::GET,
+                    "/",
+                    &HeaderMap::new(),
+                    "req-raw-fifo",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp_fifo.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 }

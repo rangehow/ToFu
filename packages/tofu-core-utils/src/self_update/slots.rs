@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tempfile::NamedTempFile;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 use super::archive::{extract_tar_archive, sha256_file_with_len, verify_file_sha256};
 use super::manifest::{
@@ -35,6 +35,10 @@ use super::manifest::{
 };
 use super::platform::HostPlatform;
 use super::version::parse_semver;
+use crate::json_store::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
+    write_bytes_atomic_with_mode,
+};
 use crate::network_auth::sync_http::MAX_HEADER_BYTES;
 
 pub const RELEASE_SLOT_SCHEMA: &str = "tofu.release-slot/v1";
@@ -227,12 +231,17 @@ impl ReleaseSlotStore {
     /// if no state file exists yet.
     pub fn load_or_init_state(&self) -> Result<ReleaseInstallState, ReleaseError> {
         let path = self.state_path();
-        if path.is_file() {
-            let raw = fs::read(&path)
-                .map_err(|err| ReleaseError::Io(format!("read {}: {err}", path.display())))?;
-            let state: ReleaseInstallState = serde_json::from_slice(&raw)
-                .map_err(|err| ReleaseError::Slot(format!("parse {}: {err}", path.display())))?;
-            return Ok(state);
+        match read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES) {
+            Ok(raw) => {
+                let state: ReleaseInstallState = serde_json::from_slice(&raw).map_err(|err| {
+                    ReleaseError::Slot(format!("parse {}: {err}", path.display()))
+                })?;
+                return Ok(state);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ReleaseError::Io(format!("read {}: {err}", path.display())));
+            }
         }
         let mut state = ReleaseInstallState::fresh();
         if let Some(meta) = self.active_slot_metadata() {
@@ -257,14 +266,12 @@ impl ReleaseSlotStore {
             return Some(fs::canonicalize(&current).unwrap_or(current));
         }
         let state_path = self.state_path();
-        if state_path.is_file() {
-            if let Ok(raw) = fs::read(&state_path) {
-                if let Ok(state) = serde_json::from_slice::<ReleaseInstallState>(&raw) {
-                    if let Some(ver) = state.active_version {
-                        if let Ok(dir) = self.slot_dir(&ver) {
-                            if dir.is_dir() {
-                                return Some(dir);
-                            }
+        if let Ok(raw) = read_regular_nofollow_bounded(&state_path, MAX_FRAME_BODY_BYTES) {
+            if let Ok(state) = serde_json::from_slice::<ReleaseInstallState>(&raw) {
+                if let Some(ver) = state.active_version {
+                    if let Ok(dir) = self.slot_dir(&ver) {
+                        if dir.is_dir() {
+                            return Some(dir);
                         }
                     }
                 }
@@ -782,12 +789,14 @@ pub fn preflight_slot(
     expected_version: &str,
     run_binary_probe: bool,
 ) -> Result<(), ReleaseError> {
-    let version_text = fs::read_to_string(slot_dir.join("VERSION")).map_err(|err| {
-        ReleaseError::Slot(format!(
-            "staged slot missing VERSION at {}: {err}",
-            slot_dir.display()
-        ))
-    })?;
+    let version_text =
+        read_regular_nofollow_to_string_bounded(&slot_dir.join("VERSION"), MAX_FRAME_BODY_BYTES)
+            .map_err(|err| {
+                ReleaseError::Slot(format!(
+                    "staged slot missing VERSION at {}: {err}",
+                    slot_dir.display()
+                ))
+            })?;
     if version_text.trim() != expected_version {
         return Err(ReleaseError::Slot(format!(
             "staged VERSION {:?} does not match manifest {expected_version:?}",
@@ -821,12 +830,13 @@ pub fn preflight_slot(
 pub fn validate_packaged_vite_manifest(root: &Path) -> Result<(), ReleaseError> {
     let live = root.join("static/vite");
     let manifest_path = live.join("manifest.json");
-    let text = fs::read_to_string(&manifest_path).map_err(|err| {
-        ReleaseError::Slot(format!(
-            "missing packaged Vite manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
+    let text = read_regular_nofollow_to_string_bounded(&manifest_path, MAX_FRAME_BODY_BYTES)
+        .map_err(|err| {
+            ReleaseError::Slot(format!(
+                "missing packaged Vite manifest {}: {err}",
+                manifest_path.display()
+            ))
+        })?;
     let doc: Value = serde_json::from_str(&text)
         .map_err(|err| ReleaseError::Slot(format!("invalid Vite manifest JSON: {err}")))?;
     let rows = doc
@@ -1075,7 +1085,7 @@ fn run_bounded_version_probe(binary: &Path, slot_dir: &Path) -> Result<(), Relea
 
 pub fn read_slot_metadata(slot_dir: &Path) -> Result<ReleaseSlotMetadata, ReleaseError> {
     let path = slot_dir.join(RELEASE_SLOT_FILE);
-    let raw = fs::read(&path)
+    let raw = read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES)
         .map_err(|err| ReleaseError::Io(format!("read {}: {err}", path.display())))?;
     let meta: ReleaseSlotMetadata = serde_json::from_slice(&raw)
         .map_err(|err| ReleaseError::Slot(format!("parse {}: {err}", path.display())))?;
@@ -1264,21 +1274,8 @@ fn atomic_update_link(link_path: &Path, target: &Path) -> Result<(), ReleaseErro
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ReleaseError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| ReleaseError::Io(format!("path {} has no parent", path.display())))?;
-    fs::create_dir_all(parent)
-        .map_err(|err| ReleaseError::Io(format!("mkdir {}: {err}", parent.display())))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .map_err(|err| ReleaseError::Io(format!("tempfile in {}: {err}", parent.display())))?;
-    temp.write_all(bytes)
-        .map_err(|err| ReleaseError::Io(format!("write {}: {err}", path.display())))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|err| ReleaseError::Io(format!("fsync {}: {err}", path.display())))?;
-    temp.persist(path)
-        .map_err(|err| ReleaseError::Io(format!("persist {}: {}", path.display(), err.error)))?;
-    Ok(())
+    write_bytes_atomic_with_mode(path, bytes, 0o644)
+        .map_err(|err| ReleaseError::Io(format!("write {}: {err}", path.display())))
 }
 
 fn validate_slot_version(version: &str) -> Result<(), ReleaseError> {
@@ -1859,5 +1856,167 @@ mod tests {
         let overflow_err = run_bounded_probe_command(&mut noop, Duration::MAX)
             .expect_err("Duration::MAX timeout must be rejected");
         assert_eq!(overflow_err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_slots_reject_symlinks_fifos_and_oversized_metadata() {
+        use crate::json_store::{test_make_fifo, test_run_nonblocking};
+        use std::os::unix::fs::symlink;
+        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        let tmp = TempDir::new().unwrap();
+        let oversize = (MAX_FRAME_BODY_BYTES + 1) as u64;
+        let make_sparse = |p: &Path| {
+            File::create(p).unwrap().set_len(oversize).unwrap();
+        };
+
+        // 1 & 2. load_or_init_state and active_slot_dir.
+        let root = tmp.path().join("install");
+        fs::create_dir_all(root.join("releases/1.2.3")).unwrap();
+        let store = ReleaseSlotStore::new(&root);
+        let mut valid_state = ReleaseInstallState::fresh();
+        valid_state.machine_id = "victim-machine".into();
+        valid_state.active_version = Some("1.2.3".into());
+        let state_target = tmp.path().join("state-target.json");
+        fs::write(&state_target, serde_json::to_vec(&valid_state).unwrap()).unwrap();
+        symlink(&state_target, store.state_path()).unwrap();
+        assert!(matches!(
+            store.load_or_init_state(),
+            Err(ReleaseError::Io(_))
+        ));
+        assert_eq!(store.active_slot_dir(), None);
+
+        fs::remove_file(store.state_path()).unwrap();
+        let state_fifo = store.state_path();
+        test_make_fifo(&state_fifo);
+        let root_bg = root.clone();
+        let fifo_res = test_run_nonblocking(&state_fifo, "load_or_init_state", move || {
+            let s = ReleaseSlotStore::new(&root_bg);
+            (s.load_or_init_state(), s.active_slot_dir())
+        });
+        assert!(matches!(fifo_res.0, Err(ReleaseError::Io(_))));
+        assert_eq!(fifo_res.1, None);
+
+        fs::remove_file(store.state_path()).unwrap();
+        make_sparse(&store.state_path());
+        match store.load_or_init_state() {
+            Err(ReleaseError::Io(msg)) => assert!(msg.contains("exceeds maximum size"), "{msg}"),
+            other => panic!("expected oversize Io error, got {other:?}"),
+        }
+        let mut big_state = serde_json::to_vec(&valid_state).unwrap();
+        let suffix = big_state.pop().unwrap();
+        big_state.resize(MAX_FRAME_BODY_BYTES, b' ');
+        big_state.push(suffix);
+        fs::write(store.state_path(), &big_state).unwrap();
+        assert_eq!(store.active_slot_dir(), None);
+
+        // 3. preflight_slot VERSION.
+        let slot = tmp.path().join("slot");
+        fs::create_dir(&slot).unwrap();
+        let ver_target = tmp.path().join("ver-target");
+        fs::write(&ver_target, "1.2.3\n").unwrap();
+        symlink(&ver_target, slot.join("VERSION")).unwrap();
+        match preflight_slot(&slot, "1.2.3", false) {
+            Err(ReleaseError::Slot(msg)) => assert!(msg.contains("VERSION"), "{msg}"),
+            other => panic!("expected VERSION rejection, got {other:?}"),
+        }
+        fs::remove_file(slot.join("VERSION")).unwrap();
+        let ver_fifo = slot.join("VERSION");
+        test_make_fifo(&ver_fifo);
+        let slot_bg = slot.clone();
+        let ver_res = test_run_nonblocking(&ver_fifo, "preflight_slot VERSION", move || {
+            preflight_slot(&slot_bg, "1.2.3", false)
+        });
+        assert!(matches!(ver_res, Err(ReleaseError::Slot(m)) if m.contains("VERSION")));
+        fs::remove_file(&ver_fifo).unwrap();
+        make_sparse(&slot.join("VERSION"));
+        match preflight_slot(&slot, "1.2.3", false) {
+            Err(ReleaseError::Slot(msg)) => {
+                assert!(msg.contains("exceeds maximum size"), "{msg}");
+            }
+            other => panic!("expected oversize VERSION error, got {other:?}"),
+        }
+
+        // 4. validate_packaged_vite_manifest.
+        let vite_dir = slot.join("static/vite");
+        fs::create_dir_all(vite_dir.join("assets")).unwrap();
+        fs::write(vite_dir.join("assets/main.js"), "ok").unwrap();
+        let manifest_target = tmp.path().join("manifest-target.json");
+        fs::write(
+            &manifest_target,
+            r#"{"frontend/src/main.ts":{"file":"assets/main.js","isEntry":true}}"#,
+        )
+        .unwrap();
+        let manifest_path = vite_dir.join("manifest.json");
+        symlink(&manifest_target, &manifest_path).unwrap();
+        assert!(validate_packaged_vite_manifest(&slot).is_err());
+        fs::remove_file(&manifest_path).unwrap();
+        test_make_fifo(&manifest_path);
+        let slot_bg = slot.clone();
+        let man_res = test_run_nonblocking(
+            &manifest_path,
+            "validate_packaged_vite_manifest",
+            move || validate_packaged_vite_manifest(&slot_bg),
+        );
+        assert!(man_res.is_err());
+        fs::remove_file(&manifest_path).unwrap();
+        make_sparse(&manifest_path);
+        match validate_packaged_vite_manifest(&slot) {
+            Err(ReleaseError::Slot(msg)) => {
+                assert!(msg.contains("exceeds maximum size"), "{msg}");
+            }
+            other => panic!("expected oversize manifest error, got {other:?}"),
+        }
+
+        // 5. read_slot_metadata.
+        let meta = ReleaseSlotMetadata {
+            schema: RELEASE_SLOT_SCHEMA.into(),
+            version: "1.2.3".into(),
+            tag: "v1.2.3".into(),
+            channel: ReleaseChannel::Stable,
+            platform: "linux-x86_64".into(),
+            git_commit: None,
+            frontend_sha256: None,
+            verified_key_id: None,
+            installed_at_unix: 1,
+            binaries: BTreeMap::new(),
+        };
+        let meta_target = tmp.path().join("meta-target.json");
+        fs::write(&meta_target, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let meta_path = slot.join(RELEASE_SLOT_FILE);
+        symlink(&meta_target, &meta_path).unwrap();
+        assert!(matches!(
+            read_slot_metadata(&slot),
+            Err(ReleaseError::Io(_))
+        ));
+        fs::remove_file(&meta_path).unwrap();
+        test_make_fifo(&meta_path);
+        let slot_bg = slot.clone();
+        let meta_res = test_run_nonblocking(&meta_path, "read_slot_metadata", move || {
+            read_slot_metadata(&slot_bg)
+        });
+        assert!(matches!(meta_res, Err(ReleaseError::Io(_))));
+        fs::remove_file(&meta_path).unwrap();
+        make_sparse(&meta_path);
+        match read_slot_metadata(&slot) {
+            Err(ReleaseError::Io(msg)) => assert!(msg.contains("exceeds maximum size"), "{msg}"),
+            other => panic!("expected oversize metadata error, got {other:?}"),
+        }
+
+        // 6. write_file_atomic refuses symlink targets.
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let write_link = tmp.path().join("write-link");
+        symlink(&victim, &write_link).unwrap();
+        assert!(matches!(
+            write_file_atomic(&write_link, b"clobber"),
+            Err(ReleaseError::Io(_))
+        ));
+        assert!(fs::symlink_metadata(&write_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
     }
 }

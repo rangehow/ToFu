@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_model_routing::subscriptions::{
-    classify_provider, known_plan_subscription_ids, ProviderRole,
+    classify_provider, is_local_cli_provider, known_plan_subscription_ids, ProviderRole,
 };
 use tofu_resource_fabric::colab::{
     Authorization as ColabAuth, AUTHORIZATION_NAMESPACE as COLAB_NS,
@@ -418,12 +418,61 @@ pub fn collect_owner_supply_units_with_authority(
         let doc = authority.get("document").unwrap_or(authority);
         let plan_ids = known_plan_subscription_ids();
 
+        // Index canonical `tofu.model-routing/v2` `provider_access_id -> provider_id`
+        // (skipping explicitly disabled accesses) and fall back to legacy `provider_id`
+        // only when `provider_access_id` is absent.
+        let mut access_to_provider: BTreeMap<&str, &str> = BTreeMap::new();
+        if let Some(accesses) = doc.get("provider_accesses").and_then(Value::as_array) {
+            for access in accesses {
+                if access.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                if let (Some(aid), Some(pid)) = (
+                    access
+                        .get("provider_access_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    access
+                        .get("provider_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    access_to_provider.insert(aid, pid);
+                }
+            }
+        }
+        fn resolve_provider_id<'a>(
+            access_to_provider: &BTreeMap<&'a str, &'a str>,
+            row: &'a Value,
+        ) -> Option<&'a str> {
+            if let Some(access_id) = row
+                .get("provider_access_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return access_to_provider.get(access_id).copied();
+            }
+            row.get("provider_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }
+
         let mut provider_urls: BTreeMap<String, String> = BTreeMap::new();
         if let Some(conns) = doc.get("connections").and_then(Value::as_array) {
             for conn in conns {
+                if conn.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
                 if let (Some(pid), Some(url)) = (
-                    conn.get("provider_id").and_then(Value::as_str),
-                    conn.get("base_url").and_then(Value::as_str),
+                    resolve_provider_id(&access_to_provider, conn),
+                    conn.get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
                 ) {
                     provider_urls
                         .entry(pid.to_owned())
@@ -436,19 +485,21 @@ pub fn collect_owner_supply_units_with_authority(
         let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
         if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
             for off in offerings {
-                if off.get("enabled").and_then(Value::as_bool) == Some(false) {
+                if off.get("enabled").and_then(Value::as_bool) == Some(false)
+                    || off.get("stale").and_then(Value::as_bool) == Some(true)
+                {
                     continue;
                 }
-                let pid = off
-                    .get("provider_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let Some(pid) = resolve_provider_id(&access_to_provider, off) else {
+                    continue;
+                };
                 let mid = off
                     .get("model")
                     .and_then(|m| m.get("model_id").and_then(Value::as_str))
                     .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
+                    .map(str::trim)
                     .unwrap_or_default();
-                if pid.is_empty() || mid.is_empty() {
+                if mid.is_empty() {
                     continue;
                 }
                 let inp = off
@@ -506,8 +557,19 @@ pub fn collect_owner_supply_units_with_authority(
             if !enabled {
                 continue;
             }
-            let (role, linked_sub) = classify_provider(&pid, &plan_ids);
-            let local = is_local_hosted_provider(&pid, url.as_deref());
+            let pid_lower = pid.to_ascii_lowercase();
+            let local_cli = is_local_cli_provider(&pid_lower);
+            let (role, linked_sub) = if local_cli {
+                classify_provider(&pid_lower, &plan_ids)
+            } else {
+                classify_provider(&pid, &plan_ids)
+            };
+            let local = !local_cli && is_local_hosted_provider(&pid, url.as_deref());
+            let runtime = if local_cli {
+                "local_cli"
+            } else {
+                "tofu_native"
+            };
             let tier = if local {
                 SupplyTier::LocalHosted
             } else {
@@ -524,7 +586,7 @@ pub fn collect_owner_supply_units_with_authority(
                     label: label.clone(),
                     provider: label.clone(),
                     tier,
-                    runtime: Some("tofu_native".into()),
+                    runtime: Some(runtime.into()),
                     model_id: None,
                     family: linked_sub.or_else(|| Some(pid.clone())),
                     local_only: local,
@@ -536,7 +598,7 @@ pub fn collect_owner_supply_units_with_authority(
                 });
             }
             if let Some(free_models) = free_offerings_by_provider.get(&pid) {
-                for mid in free_models.iter().take(12) {
+                for mid in free_models {
                     let fsid = format!("free_api:{pid}:{mid}");
                     if seen_ids.insert(fsid.clone()) {
                         units.push(SupplyUnit {
@@ -544,7 +606,7 @@ pub fn collect_owner_supply_units_with_authority(
                             label: format!("{label} (Free) · {mid}"),
                             provider: label.clone(),
                             tier: SupplyTier::Free,
-                            runtime: Some("tofu_native".into()),
+                            runtime: Some(runtime.into()),
                             model_id: Some(mid.clone()),
                             family: Some(pid.clone()),
                             local_only: false,
@@ -919,5 +981,122 @@ mod tests {
         let b = supply_health_command_id("fail", 1, "openai:gpt-5", 1_700_000_000_000, 3, &payload);
         assert_ne!(a, b);
         assert!(a.contains(":v3:"));
+    }
+
+    #[test]
+    fn collect_owner_supply_units_classifies_local_cli_joins_v2_accesses_and_drops_12_cap() {
+        use tofu_storage_client::ClientConfig;
+
+        assert_eq!(
+            tofu_resource_fabric::supply::LOCAL_CLI_PROVIDER_PREFIX,
+            tofu_model_routing::subscriptions::LOCAL_CLI_PROVIDER_PREFIX
+        );
+
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            1,
+            b"resource-brief-test-secret-0123456789",
+            1,
+            Some(1),
+        ))
+        .expect("build unused client for preloaded authority");
+
+        let mut offerings = vec![
+            json!({
+                "offering_id": "off-ag-free",
+                "provider_access_id": "pa-ag",
+                "enabled": true,
+                "model": {"model_id": "gemini-2.5-flash:free"},
+            }),
+            json!({
+                "offering_id": "off-or-disabled-flag",
+                "provider_access_id": "pa-or",
+                "enabled": false,
+                "model": {"model_id": "disabled-model:free"},
+            }),
+            json!({
+                "offering_id": "off-or-stale",
+                "provider_access_id": "pa-or",
+                "enabled": true,
+                "stale": true,
+                "model": {"model_id": "stale-model:free"},
+            }),
+            json!({
+                "offering_id": "off-or-disabled-access",
+                "provider_access_id": "pa-or-disabled",
+                "enabled": true,
+                "model": {"model_id": "blocked-access-model:free"},
+            }),
+        ];
+        for i in 1..=15 {
+            offerings.push(json!({
+                "offering_id": format!("off-or-{i:02}"),
+                "provider_access_id": "pa-or",
+                "enabled": true,
+                "model": {"model_id": format!("open-model-{i:02}:free")},
+            }));
+        }
+
+        let authority = json!({
+            "document": {
+                "providers": [
+                    {"provider_id": "local_cli:antigravity", "name": "Antigravity CLI", "enabled": true},
+                    {"provider_id": "custom_vllm", "name": "Local vLLM", "enabled": true},
+                    {"provider_id": "openrouter", "name": "OpenRouter", "enabled": true},
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-ag", "provider_id": "local_cli:antigravity", "enabled": true},
+                    {"provider_access_id": "pa-vllm", "provider_id": "custom_vllm", "enabled": true},
+                    {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true},
+                    {"provider_access_id": "pa-or-disabled", "provider_id": "openrouter", "enabled": false},
+                ],
+                "connections": [
+                    {"connection_id": "c-ag", "provider_access_id": "pa-ag", "base_url": "http://127.0.0.1:9999", "enabled": true},
+                    {"connection_id": "c-vllm", "provider_access_id": "pa-vllm", "base_url": "http://127.0.0.1:8000", "enabled": true},
+                    {"connection_id": "c-or", "provider_access_id": "pa-or", "base_url": "https://openrouter.ai/api/v1", "enabled": true},
+                ],
+                "offerings": offerings,
+            }
+        });
+
+        let units = collect_owner_supply_units_with_authority(&client, None, 1, Some(&authority));
+
+        let ag_provider = units
+            .iter()
+            .find(|u| u.id == "provider:local_cli:antigravity")
+            .expect("antigravity provider unit");
+        assert_eq!(ag_provider.runtime.as_deref(), Some("local_cli"));
+        assert_ne!(ag_provider.tier, SupplyTier::LocalHosted);
+        assert_eq!(ag_provider.tier, SupplyTier::Subscription);
+        assert!(!ag_provider.local_only);
+        assert_eq!(ag_provider.model_id, None);
+
+        let ag_free = units
+            .iter()
+            .find(|u| u.id == "free_api:local_cli:antigravity:gemini-2.5-flash:free")
+            .expect("antigravity free unit");
+        assert_eq!(ag_free.runtime.as_deref(), Some("local_cli"));
+        assert_ne!(ag_free.tier, SupplyTier::LocalHosted);
+
+        let vllm = units
+            .iter()
+            .find(|u| u.id == "provider:custom_vllm")
+            .expect("vllm provider unit");
+        assert_eq!(vllm.tier, SupplyTier::LocalHosted);
+        assert!(vllm.local_only);
+        assert_eq!(vllm.runtime.as_deref(), Some("tofu_native"));
+
+        let or_free: Vec<&SupplyUnit> = units
+            .iter()
+            .filter(|u| u.id.starts_with("free_api:openrouter:"))
+            .collect();
+        assert_eq!(
+            or_free.len(),
+            15,
+            "all 15 enabled non-stale free offerings must be emitted without a 12-item cap: {or_free:?}"
+        );
+        assert!(or_free
+            .iter()
+            .all(|u| u.runtime.as_deref() == Some("tofu_native") && u.model_id.is_some()));
     }
 }

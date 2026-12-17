@@ -31,6 +31,14 @@ resolved against public scholarly indexes — the manubot model:
    verified/mismatch/not_found/retracted/skipped plus duplicate keys,
    undefined citations and unused entries.
 
+Verification keeps the manuscript's `evidence.claimed_doi` separate from the
+record's `evidence.doi`. A supplied DOI must match the record even on a title
+search or fallback. Comparison ignores ASCII case and the `doi:` or
+`http(s)://doi.org/` prefix. A missing or conflicting DOI prevents verification
+even for an identical title. Title-only entries require a record with a DOI or
+OpenAlex work ID. The arXiv fallback derives its DOI only from a complete
+supported Atom identifier.
+
 Source checks, frozen builds and paged audits share the LaTeX key scanner in
 `packages/tofu-paper/src/bib_citations.rs`. It reads comma-separated keys
 from starred and capitalized natbib commands such as `\citep*` and `\Citet*`,

@@ -580,28 +580,32 @@ pub(crate) fn retention_refusal_for_source(
     )
 }
 
+fn deployment_contract_binding(
+    project: &Path,
+    binary_path: &Path,
+    binary_sha256: &str,
+) -> Option<String> {
+    binary_path.file_name()?;
+    let resolved_binary = realpath_non_strict(binary_path);
+    if !resolved_binary.starts_with(managed_engine_root(project)) {
+        return None;
+    }
+    let receipt = deployment_receipt(&resolved_binary);
+    let contract = receipt.str_of("storage_contract_sha256");
+    (receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(contract))
+        .then(|| contract.to_owned())
+}
+
 fn storage_contract_refusal(
     project: &Path,
     binary_path: &Path,
     binary_sha256: &str,
     contract: &str,
 ) -> String {
-    let mut bound: Option<String> = None;
-    if binary_path.file_name().is_some() {
-        let resolved_binary = realpath_non_strict(binary_path);
-        if resolved_binary.starts_with(managed_engine_root(project)) {
-            let receipt = deployment_receipt(&resolved_binary);
-            let receipt_contract = receipt.str_of("storage_contract_sha256");
-            if receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(receipt_contract) {
-                bound = Some(receipt_contract.to_owned());
-            }
-        }
-    }
-    if bound.is_none()
-        && certification::record_for_binary(project, binary_sha256, contract).is_some()
-    {
-        bound = Some(contract.to_owned());
-    }
+    let bound = deployment_contract_binding(project, binary_path, binary_sha256).or_else(|| {
+        certification::record_for_binary(project, binary_sha256, contract)
+            .map(|_| contract.to_owned())
+    });
     let short_bin: String = binary_sha256.chars().take(12).collect();
     let short_contract: String = contract.chars().take(12).collect();
     match bound {
@@ -630,7 +634,7 @@ fn copy2(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Exact port of `NativeStorageService.retain_known_good`.
+/// Keep a verified copy of the engine that reached readiness with its proven contract.
 pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Object, String> {
     if storage_record.str_of("state") != "ready" {
         return Ok(Object::new());
@@ -643,16 +647,23 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
         .and_then(Value::as_str)
         .unwrap_or("");
     let binary_str = plan_val.get("binary").and_then(Value::as_str).unwrap_or("");
-    if digest.is_empty() || binary_str.is_empty() {
+    if !is_sha256(digest) || binary_str.is_empty() {
         return Ok(Object::new());
     }
-    if !retention_refusal(project, plan_val).is_empty() {
-        return Ok(Object::new());
-    }
-    let contract = storage_contract_sha256(project)?;
-    if contract.is_empty() {
-        return Ok(Object::new());
-    }
+    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let deployment = deployment_binary(plan_val);
+    // The deployed digest has already been admitted. Bind its rollback copy
+    // to the same contract even if the working checkout has since changed.
+    let contract = match deployment_contract_binding(&project, Path::new(deployment), digest) {
+        Some(contract) => contract,
+        None => {
+            let contract = storage_contract_sha256(&project)?;
+            if certification::record_for_binary(&project, digest, &contract).is_none() {
+                return Ok(Object::new());
+            }
+            contract
+        }
+    };
     let binary = Path::new(binary_str);
     let binary_name = binary
         .file_name()
@@ -660,7 +671,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     let root = project.join("data").join("native-storage-known-good");
     let target = root.join(digest);
     let copy = target.join(binary_name);
-    if !copy.is_file() {
+    if !copy.is_file() || sha256_file(&copy).ok().as_deref() != Some(digest) {
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let staging = root.join(format!(
             ".staging-{}-{}",
@@ -678,8 +689,8 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
                     binary.display()
                 ));
             }
-            let _ = fs::remove_dir_all(&target);
-            fs::rename(&staging, &target).map_err(|e| e.to_string())
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            fs::rename(&staged_bin, &copy).map_err(|e| e.to_string())
         })();
         let _ = fs::remove_dir_all(&staging);
         outcome?;
@@ -698,7 +709,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     }
     let mut out = Object::new();
     out.insert("binarySha256".into(), json!(digest));
-    out.insert("binary".into(), json!(deployment_binary(plan_val)));
+    out.insert("binary".into(), json!(deployment));
     out.insert("copy".into(), json!(copy.to_string_lossy()));
     out.insert("storageContractSha256".into(), json!(contract));
     Ok(out)
@@ -770,7 +781,12 @@ fn atomic_write_bytes(path: &Path, content: &[u8], _mode: Option<u32>) -> Result
     Ok(())
 }
 
-fn atomic_install_file(source: &Path, dest: &Path, _mode: u32) -> Result<(), String> {
+fn atomic_install_engine(
+    source: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+    today: &str,
+) -> Result<(), String> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -785,25 +801,44 @@ fn atomic_install_file(source: &Path, dest: &Path, _mode: u32) -> Result<(), Str
         (now() * 1e6) as u64
     ));
     let res = (|| -> std::io::Result<()> {
-        let mut reader = File::open(source)?;
+        let mut reader = File::open(source)?.take(MAX_ENGINE_BYTES + 1);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
         let mut writer = options.open(&temporary)?;
         let mut buf = vec![0u8; 1024 * 1024];
+        let mut sha256 = Sha256::new();
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             writer.write_all(&buf[..n])?;
+            sha256.update(&buf[..n]);
+        }
+        let copied_sha256 = hex::encode(sha256.finalize());
+        if reader.limit() == 0 || copied_sha256 != expected_sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Storage engine {} changed before publication \
+                     (expected {expected_sha256}, copied {copied_sha256}).",
+                    source.display()
+                ),
+            ));
         }
         writer.flush()?;
         writer.sync_all()?;
         drop(writer);
         #[cfg(unix)]
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(_mode))?;
+        fs::set_permissions(
+            &temporary,
+            fs::Permissions::from_mode(INSTALLED_ARTIFACT_MODE),
+        )?;
+        if dest.exists() {
+            copy2(dest, &backup_path(dest, today))?;
+        }
         fs::rename(&temporary, dest)
     })();
     if res.is_err() {
@@ -1131,12 +1166,12 @@ pub fn store_features_require_readable(
     Err(message)
 }
 
-/// Exact port of `packages/tofu-xtask/src` as invoked by
-/// `NativeStorageService.deploy_engine`.
-pub fn deploy_engine(
+/// Publish only the engine bytes approved by preparation or rollback.
+fn deploy_engine(
     project: &Path,
     copy: &Path,
     dest_input: &Path,
+    digest: &str,
     contract: &str,
     note: &str,
 ) -> Result<(), String> {
@@ -1176,8 +1211,6 @@ pub fn deploy_engine(
         ));
     }
     smoke_check_candidate(&candidate)?;
-    let digest = sha256_file(&candidate).map_err(|e| e.to_string())?;
-    let same_file = candidate == dest;
     let previous = read_previous_pin(&dest);
     let now_iso = utc_iso8601(now(), true);
     let today: String = now_iso[..10].replace('-', "");
@@ -1189,12 +1222,15 @@ pub fn deploy_engine(
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
 
-    if !same_file {
-        if dest.exists() {
-            let bak = backup_path(&dest, &today);
-            copy2(&dest, &bak).map_err(|e| e.to_string())?;
+    if candidate == dest {
+        if sha256_file(&candidate).map_err(|e| e.to_string())? != digest {
+            return Err(format!(
+                "Storage engine {} changed before publication (expected {digest}).",
+                candidate.display()
+            ));
         }
-        atomic_install_file(&candidate, &dest, INSTALLED_ARTIFACT_MODE)?;
+    } else {
+        atomic_install_engine(&candidate, &dest, digest, &today)?;
     }
 
     let dest_name = dest
@@ -1221,7 +1257,7 @@ pub fn deploy_engine(
         .or_insert_with(|| json!(now_iso));
     fields.insert("binary_sha256".into(), json!(digest));
     if let Some(prev) = &previous {
-        if prev != &digest || !fields.contains_key("previous_binary_sha256") {
+        if prev != digest || !fields.contains_key("previous_binary_sha256") {
             fields.insert("previous_binary_sha256".into(), json!(prev));
         }
     } else if !fields.contains_key("previous_binary_sha256") {
@@ -1252,7 +1288,7 @@ pub fn deploy_engine(
     if let Ok(values) = envpolicy::read_dotenv(&env_file) {
         if values.contains_key(ENV_PIN_KEY) {
             let mut updates = Env::new();
-            updates.insert(ENV_PIN_KEY.to_owned(), digest.clone());
+            updates.insert(ENV_PIN_KEY.to_owned(), digest.to_owned());
             envpolicy::update_dotenv_file(&env_file, &updates, &[])?;
             env_synced = true;
         }
@@ -1267,7 +1303,7 @@ pub fn deploy_engine(
         ));
     }
     let sidecar_text = fs::read_to_string(&sidecar).map_err(|e| e.to_string())?;
-    if sidecar_text.split_whitespace().next() != Some(digest.as_str()) {
+    if sidecar_text.split_whitespace().next() != Some(digest) {
         return Err(format!(
             "postcondition failed: sidecar {} does not pin {digest}",
             sidecar.display()
@@ -1277,7 +1313,7 @@ pub fn deploy_engine(
         let declared = envpolicy::read_dotenv(&env_file)
             .ok()
             .and_then(|v| v.get(ENV_PIN_KEY).cloned());
-        if declared.as_deref() != Some(digest.as_str()) {
+        if declared.as_deref() != Some(digest) {
             return Err(format!(
                 "postcondition failed: {} declares {}, expected {digest}",
                 env_file.display(),
@@ -1326,7 +1362,7 @@ pub fn restore_known_good(
     let short_failed: String = failed.chars().take(12).collect();
     let short_digest: String = digest.chars().take(12).collect();
     let note = format!("automatic rollback from {short_failed}, whose first start never served");
-    deploy_engine(project, copy, Path::new(dest_str), &contract, &note)?;
+    deploy_engine(project, copy, Path::new(dest_str), digest, &contract, &note)?;
     Ok(format!(
         "storage engine rolled back from {short_failed} to the last known-good {short_digest}"
     ))
@@ -1591,6 +1627,7 @@ pub fn prepare_managed_engine(
                 project,
                 &record.binary,
                 &binary,
+                &record.binary_sha256,
                 &contract,
                 &record.summary(),
             )?;
@@ -1626,7 +1663,7 @@ pub fn prepare_managed_engine(
             let decision = approval["decisionId"].as_str().unwrap_or_default();
             let operator = approval["operator"].as_str().unwrap_or_default();
             let note = format!("uncertified engine authorized by {operator} ({decision})");
-            deploy_engine(project, &candidate, &binary, &contract, &note)?;
+            deploy_engine(project, &candidate, &binary, &digest, &contract, &note)?;
             append_audit_event(
                 project,
                 "storage_engine.uncertified_deployed",
@@ -1751,6 +1788,57 @@ esac
         assert!(
             audit.contains("storage_engine.uncertified_deployed") && audit.contains("owner-policy")
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preparation_refuses_replacement_during_publication_without_changing_the_deployment() {
+        let root = temp("publication-digest");
+        let installed = make_mini_project(&root);
+        let original_digest = sha256_file(&installed).unwrap();
+        let receipt_path = installed.with_file_name("build.json");
+        let original_receipt = fs::read(&receipt_path).unwrap();
+        let pin_path = installed.with_file_name("tofu-db.sha256");
+        let pin = format!("{original_digest}  tofu-db\n");
+        fs::write(&pin_path, &pin).unwrap();
+        let dotenv = format!("TOFUDB_EXPECTED_SHA256={original_digest}\n");
+        fs::write(root.join(".env"), &dotenv).unwrap();
+
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let candidate = root.join("candidate");
+        let replacement = root.join("candidate.replacement");
+        fs::write(
+            &candidate,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
+    init) ;;
+    serve)
+        echo '{{"type":"storage.ready","protocol":2,"backend":"tofudb","port":41234}}'
+        while read -r line; do :; done
+        ;;
+    "") mv -- "$0.replacement" "$0"; echo tofu-db ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(&replacement, "#!/bin/sh\necho tofu-db replacement\n").unwrap();
+        for path in [&candidate, &replacement] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let replacement_digest = sha256_file(&replacement).unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        let prepared = prepare_managed_engine(&root, &root, &env, None, || Ok(candidate.clone()));
+        assert_eq!(sha256_file(&candidate).unwrap(), replacement_digest);
+        assert_eq!(sha256_file(&installed).unwrap(), original_digest);
+        assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+        assert_eq!(fs::read_to_string(&pin_path).unwrap(), pin);
+        assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), dotenv);
+        let error = prepared.unwrap_err();
+        assert!(error.contains("changed before publication"), "{error}");
+        assert!(!root.join("logs/audit.log").exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1926,6 +2014,37 @@ esac
             missing.contains("whose storage contract is not recorded"),
             "{missing}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn known_good_copy_uses_the_serving_digest_contract_and_repairs_corruption() {
+        let root = temp("known-good-proof");
+        let engine = make_mini_project(&root);
+        let serving_contract = storage_contract_sha256(&root).unwrap();
+        let digest = sha256_file(&engine).unwrap();
+        let staged =
+            crate::runtime_binaries::stage_storage_binary(&root, &engine, &digest).unwrap();
+        let record = serde_json::from_value::<Object>(json!({
+            "state": "ready",
+            "plan": {"binary": staged, "deploymentBinary": engine, "binarySha256": digest},
+        }))
+        .unwrap();
+        let copy = retain_known_good(&root, &record).unwrap();
+        let copy_path = Path::new(copy.str_of("copy"));
+        fs::set_permissions(copy_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(copy_path, "corrupted cache").unwrap();
+        fs::write(
+            root.join("contracts/tofudb_ir_v1.json"),
+            "{\"uncommitted\":true}",
+        )
+        .unwrap();
+        assert_ne!(storage_contract_sha256(&root).unwrap(), serving_contract);
+
+        let retained = retain_known_good(&root, &record).unwrap();
+        assert_eq!(retained.str_of("storageContractSha256"), serving_contract);
+        assert_eq!(retained.str_of("copy"), copy.str_of("copy"));
+        assert_eq!(sha256_file(copy_path).unwrap(), digest);
         let _ = fs::remove_dir_all(&root);
     }
 

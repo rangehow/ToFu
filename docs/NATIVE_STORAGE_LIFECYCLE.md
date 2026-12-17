@@ -708,7 +708,11 @@ without service until the owner restarted by hand).
 Decision: the lifecycle manager restores service itself.
 - When a worker becomes ready, the manager keeps a private copy of its storage
   host's engine under `data/native-storage-known-good/` (only the newest; a
-  reconstructible copy) and records it as `knownGood`.
+  reconstructible copy) and records it as `knownGood`. A managed engine's
+  deployment receipt binds the serving digest to its storage contract even if
+  the checkout has since changed. The manager verifies the cached copy's
+  digest and replaces a damaged copy with verified bytes from the immutable
+  running generation.
 - When a worker this manager spawned is live but has never been ready and its
   storage host publishes `failed`, `_recover_generation_that_never_served`
   redeploys the known-good engine through `scripts/`
@@ -883,7 +887,9 @@ stability, verifies the candidate identity and embedded library, probes startup
 on a disposable authority, re-checks the candidate hash, and publishes through
 the same engine deployment path used by rollback. The deployment is audited as
 `storage_engine.uncertified_deployed` and reports one `TOFU_ENGINE_DECISION`
-line. Configured external engines remain under their owner's publication path.
+line. The publisher verifies the staged bytes against the approved digest
+before replacing the deployed executable, its pins and the build receipt.
+Configured external engines remain under their owner's publication path.
 When preparation uses a separate committed source snapshot, preflight uses
 that snapshot's storage contract. An older engine can be kept
 only if its digest is bound to that contract by its deployment receipt or a

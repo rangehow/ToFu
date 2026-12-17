@@ -2018,14 +2018,42 @@ function _conversationReadState(conversationOrId) {
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
 function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
-  return createAuthenticatedChoiceInteractionPorts({
-    conversationId, turnId,
-    commandId: createTurnCommandId,
-    text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
-    replyInChat,
-    displayTranslation: (request) => _guidanceDisplayTranslation(request),
-    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
-  });
+  const commandId = createTurnCommandId;
+  const text = (key, fallback) => {
+    const value = typeof t === 'function' ? t(key) : '';
+    return value && value !== key ? value : fallback;
+  };
+  const deferDisplayTranslation = Boolean(options.deferDisplayTranslation);
+  let portsPromise = null;
+  const ensurePorts = () => {
+    if (!portsPromise) {
+      portsPromise = loadLazyFeature(
+        'choiceInteraction', () => import('../conversation/application/choice-interaction'),
+      ).then(({ createAuthenticatedChoiceInteractionPorts }) => createAuthenticatedChoiceInteractionPorts({
+        conversationId, turnId, commandId, text, replyInChat,
+        displayTranslation: (request) => _guidanceDisplayTranslation(request),
+        deferDisplayTranslation,
+      })).catch((error) => {
+        portsPromise = null;
+        throw error;
+      });
+    }
+    return portsPromise;
+  };
+  return {
+    commandId,
+    text,
+    async load(interactionId, signal) {
+      return (await ensurePorts()).load(interactionId, signal);
+    },
+    async display(interactionId, signal) {
+      const ports = await ensurePorts();
+      return ports.display ? ports.display(interactionId, signal) : null;
+    },
+    async submit(interactionId, response, submitCommandId, signal) {
+      return (await ensurePorts()).submit(interactionId, response, submitCommandId, signal);
+    },
+  };
 }
 runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {

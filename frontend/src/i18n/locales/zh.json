@@ -2965,6 +2965,8 @@
   "mobile.knowledgeDesc": "管理和检索本地资料",
   "mobile.low": "低",
   "mobile.lowest": "最低",
+  "mobile.persistent": "持续推理",
+  "mobile.persistentHint": "最长 24 小时，可能增加用量",
   "mobile.max": "最大",
   "mobile.medium": "中",
   "mobile.modeChatDesc": "全能助手，默认",

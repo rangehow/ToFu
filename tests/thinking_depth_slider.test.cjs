@@ -523,3 +523,33 @@ test('unroutable Opus keeps its native ladder visible, disabled and explained', 
   s.event(s.inputs[0], 'change', 1);
   assert.deepEqual(s.commits, []);
 });
+
+test('Persistent is an explicit route capability, never a range stop or a silent fallback', t => {
+  const s = setup(t);
+  const { projectReasoningControl } = moduleUnderTest.exports;
+  const ref = { creator_id: 'test', model_id: 'm' };
+  const row = { ...ref, provider_id: '', offering_id: '', support: 'supported', can_disable: false,
+    depths: ['default', 'low', 'medium', 'max'], default_depth: 'medium', persistent: true };
+  const project = overrides => projectReasoningControl([{ ...row, ...overrides }], ref);
+  const options = project({});
+  s.controller.sync('max', options);
+  const buttons = [...s.document.querySelectorAll('[data-depth-persistent]')];
+  assert.equal(buttons.length, 2);
+  assert.ok(s.inputs.every(input => input.max === '2' && input.value === '2'));
+  buttons[0].click();
+  assert.deepEqual(s.commits, ['persistent']);
+  assert.ok(buttons.every(b => b.getAttribute('aria-pressed') === 'true'));
+  assert.equal(effectiveThinkingDepth('persistent', options), 'persistent');
+  s.language(zh);
+  assert.ok(buttons.every(b => b.textContent.includes('持续推理')));
+  buttons[1].click();
+  assert.deepEqual(s.commits, ['persistent', 'max']);
+  for (const unsupported of [project({persistent: undefined}), project({availability: 'no_route'}), true]) {
+    s.controller.sync('persistent', unsupported);
+    assert.ok(buttons.every(b => b.hidden));
+    assert.notEqual(effectiveThinkingDepth('persistent', unsupported), 'persistent');
+  }
+  s.controller.sync('persistent', options);
+  assert.ok(buttons.every(b => !b.hidden && b.getAttribute('aria-pressed') === 'true'));
+  assert.deepEqual(s.commits, ['persistent', 'max']);
+});

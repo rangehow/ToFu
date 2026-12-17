@@ -2965,6 +2965,8 @@
   "mobile.knowledgeDesc": "로컬 자료 관리 및 검색",
   "mobile.low": "낮음",
   "mobile.lowest": "최저",
+  "mobile.persistent": "지속 추론",
+  "mobile.persistentHint": "최대 24시간. 사용량이 늘어날 수 있습니다.",
   "mobile.max": "최대",
   "mobile.medium": "중간",
   "mobile.modeChatDesc": "다용도 도우미, 기본값",

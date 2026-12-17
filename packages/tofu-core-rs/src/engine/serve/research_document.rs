@@ -651,22 +651,28 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                         Ok(value) => value,
                         Err(code) => return Err(fail(&record, &code)),
                     };
-                let mut audit = gates::ground_claims(facts, &parsed["claims"]);
-                if audit["errors"] != json!([]) {
+                let review = gates::review_claims(facts, &parsed["claims"]);
+                let fixes = review.repair_requests();
+                let audit = if fixes.is_empty() {
+                    review.audit
+                } else {
+                    let repair_sys = r#"Repair only the requested fields. Return JSON {"repairs":[{"row":0,"fact_ids":["results_id"]},{"row":1,"experiment":{"comparison":"...","metric":"...","falsifier":"..."}}]}. Each patch must contain exactly the original numeric row index and the requested field. Cite distinct result IDs that directly support the unchanged claim. For a hypothesis, specify a matched control, measured outcome and observation that would refute it. Omit a patch if the evidence is insufficient."#;
                     let retry_user = format!(
-                        "{ev_user}\nPrevious rows: {}\nProblems: {}\nCorrect the links and preserve all open experiments. Never increase a rating to pass this check.", parsed["claims"],audit["errors"]
+                        "{ev_user}\nRequested fields: {}\nErrors: {}",
+                        json!(fixes),
+                        review.audit["errors"]
                     );
-                    if let Ok(retried) =
-                        session.call_json(&writer, ev_sys, &retry_user, 0.0, WRITER_MAX_OUTPUT)
-                    {
-                        let revised = gates::ground_claims(facts, &retried["claims"]);
-                        if revised["errors"] == json!([])
-                            || audit["experiment_requests"] == json!([])
-                        {
-                            audit = revised;
-                        }
+                    match session.call_json(
+                        &writer,
+                        repair_sys,
+                        &retry_user,
+                        0.0,
+                        WRITER_MAX_OUTPUT,
+                    ) {
+                        Ok(response) => review.apply_repairs(&response["repairs"]),
+                        Err(_) => review.audit,
                     }
-                }
+                };
                 let ok = audit["errors"] == json!([]);
                 advance(&mut record, "evidence", audit);
                 if !ok {
@@ -817,20 +823,16 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
             }
             "visuals" => {
                 let outline = record["artifacts"]["outline"].clone();
-                let facts_text = extract_facts_text(&record);
-                let mut corpus = facts_text.clone();
-                corpus.push(sources_text.clone());
-                corpus.push(gates::extract_bib_years_corpus(&references_bib));
+                let evidence = manuscript_evidence(&record, &sources_text, &references_bib);
                 let palette = PalettePreset::from_name(brief["palette"].as_str());
                 let visuals = plan_and_verify_visuals(
                     &session,
                     &writer,
                     &brief,
                     &outline,
-                    &facts_text,
+                    evidence.section("experiments"),
                     &sources_text,
                     &references_bib,
-                    &corpus,
                     palette,
                 );
                 advance(&mut record, "visuals", visuals);
@@ -839,10 +841,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
             "draft" => {
                 let outline = record["artifacts"]["outline"].clone();
                 let sections = outline["sections"].as_array().cloned().unwrap_or_default();
-                let facts_text = extract_facts_text(&record);
-                let mut corpus = facts_text.clone();
-                corpus.push(sources_text.clone());
-                corpus.push(gates::extract_bib_years_corpus(&references_bib));
+                let evidence = manuscript_evidence(&record, &sources_text, &references_bib);
                 let bib_summary = format_bib_summary(&references_bib);
                 let available_labels =
                     collect_planned_labels(&brief, &outline, &record["artifacts"]["visuals"]);
@@ -870,9 +869,8 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                         &writer,
                         &brief,
                         section,
-                        &facts_text,
+                        evidence.section(sid),
                         &bib,
-                        &corpus,
                         &coherence,
                         None,
                         0,
@@ -1754,22 +1752,24 @@ fn source_errors(brief: &Value, record: &Value) -> Vec<String> {
     let facts = &record["artifacts"]["dossier"]["facts"];
     let mut errors = gates::dossier_errors(facts, &dossier_sources(brief));
     let evidence = &record["artifacts"]["evidence"];
-    let audit = gates::ground_claims(facts, &evidence["claims"]);
-    if audit["errors"] != json!([]) || evidence["claims"] != audit["claims"] {
-        errors.push("evidence table does not match the cited results".into());
+    if !gates::evidence_matches(facts, evidence) {
+        errors.push("evidence links or pending experiments failed verification".into());
     }
     errors
 }
 
-fn extract_facts_text(record: &Value) -> Vec<String> {
-    record["artifacts"]["dossier"]["facts"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|f| f["text"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+fn manuscript_evidence<'a>(
+    record: &'a Value,
+    results: &'a str,
+    bib: &str,
+) -> gates::ManuscriptEvidence<'a> {
+    let artifacts = &record["artifacts"];
+    gates::ManuscriptEvidence::new(
+        &artifacts["dossier"]["facts"],
+        &artifacts["evidence"]["claims"],
+        results,
+        bib,
+    )
 }
 
 fn format_bib_summary(references_bib: &str) -> String {
@@ -1875,17 +1875,16 @@ fn standalone_figure_compiles(tex_body: &str, palette: PalettePreset) -> bool {
 /// Generates grounded pure-vector figures (`architecture_flow`/`staged_pipeline`,
 /// empirical `line`/`bar`/`pareto`/`stacked_bar`/`heatmap`), structured `booktabs`
 /// main results table, and optional `algorithm` block — validating every figure with
-/// standalone `pdflatex` and every plotted/tabulated number against `corpus`.
+/// standalone `pdflatex` and every plotted/tabulated number against the measured results.
 #[allow(clippy::too_many_arguments)]
 fn plan_and_verify_visuals(
     session: &Session<'_>,
     writer: &str,
     brief: &Value,
     outline: &Value,
-    facts_text: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     sources_text: &str,
     references_bib: &str,
-    corpus: &[String],
     palette: PalettePreset,
 ) -> Value {
     let has_manual_figs = brief["figures_spec"]
@@ -1952,7 +1951,7 @@ fn plan_and_verify_visuals(
         serde_json::to_string(&brief["idea"]).unwrap_or_default(),
         serde_json::to_string(&outline["notation"]).unwrap_or_default(),
         bib_keys_list,
-        facts_text.join("\n- "),
+        evidence.facts.join("\n- "),
         sources_text,
     );
 
@@ -1989,7 +1988,7 @@ fn plan_and_verify_visuals(
             // Enforce strict numeric provenance on empirical chart specs before rendering!
             if is_empirical {
                 let spec_str = serde_json::to_string(spec_val).unwrap_or_default();
-                let unsourced = gates::unsourced_numbers(&spec_str, corpus);
+                let unsourced = evidence.unsourced(&spec_str);
                 if !unsourced.is_empty() {
                     skipped_figs.push(json!({"index": idx, "kind": kind, "reason": format!("unsourced numbers: {unsourced:?}")}));
                     continue;
@@ -2038,7 +2037,7 @@ fn plan_and_verify_visuals(
                         }
                     }
                     let tex = figures::render_booktabs_table_tex(&spec);
-                    if !tex.trim().is_empty() && gates::unsourced_numbers(&tex, corpus).is_empty() {
+                    if !tex.trim().is_empty() && evidence.unsourced(&tex).is_empty() {
                         let mut clean_item =
                             serde_json::to_value(&spec).unwrap_or_else(|_| item.clone());
                         clean_item["section"] = item
@@ -2196,7 +2195,7 @@ fn build_coherence_context(
     }
     if matches!(
         sid,
-        "abstract" | "introduction" | "experiments" | "limitations"
+        "abstract" | "introduction" | "experiments" | "limitations" | "conclusion"
     ) {
         if let Some(claims) = record["artifacts"]["evidence"]["claims"].as_array() {
             if !claims.is_empty() {
@@ -2254,7 +2253,7 @@ fn validate_section_latex(
     sid: &str,
     latex: &str,
     bib: &HashSet<String>,
-    corpus: &[String],
+    evidence: &gates::SectionEvidence<'_>,
 ) -> Vec<String> {
     let mut errors = gates::latex_syntax_errors(latex);
     for err in document_engine::latex_syntax_audit(sid, latex, true) {
@@ -2262,7 +2261,7 @@ fn validate_section_latex(
             errors.push(err);
         }
     }
-    for unsourced in gates::unsourced_numbers(latex, corpus) {
+    for unsourced in evidence.unsourced(latex) {
         errors.push(format!("unsourced number {unsourced}"));
     }
     for key in gates::cited_keys(latex) {
@@ -2280,9 +2279,8 @@ fn draft_section(
     writer: &str,
     brief: &Value,
     section: &Value,
-    facts_text: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     bib: &HashSet<String>,
-    corpus: &[String],
     coherence: &str,
     repair: Option<&[String]>,
     attempt: usize,
@@ -2302,13 +2300,13 @@ fn draft_section(
          {coherence}\n\n\
          Hard rules:\n\
          - Escape % as \\% and _ as \\_ in prose (math mode $...$ and \\ref{{\\dots}} labels may use _).\n\
-         - Every empirical number MUST trace to the Sourced Facts above; never invent numbers.\n\
+         - Every empirical number MUST trace to the Sourced Facts above. In the abstract and conclusion copy exact numeric tokens, signs and percent units from the linked results. Do not report untested hypotheses as results.\n\
          - Cite ONLY listed BibTeX keys.\n\
          - Reference every relevant generated figure, table, and algorithm label via Figure~\\ref{{...}}, Table~\\ref{{...}}, Algorithm~\\ref{{...}}.\n\
          - Write like a top human CCF-A author: crisp, causal, analytical scientific prose (NO 'In recent years' abstract openers, NO AI clichés like 'rich tapestry'/'delve into'/'seamlessly integrates', NO additive transition stuffing with furthermore/moreover/additionally/crucially, NO defensive fences outside limitations, NO universal overclaims).",
         brief["title"].as_str().unwrap_or(""),
         brief["direction"].as_str().unwrap_or(""),
-        facts_text.join("\n- "),
+        evidence.facts.join("\n- "),
     );
     if let Some(errors) = repair {
         user.push_str(&format!(
@@ -2332,7 +2330,7 @@ fn draft_section(
     // Zero-cost deterministic LaTeX sanitizer repairs fences, bare %/_/&, Unicode math,
     // markdown bold/code, and unique bib-key typos BEFORE hard gates run!
     let latex = gates::sanitize_section_latex(&text, bib);
-    let errors = validate_section_latex(sid, &latex, bib, corpus);
+    let errors = validate_section_latex(sid, &latex, bib, evidence);
     if errors.is_empty() && !latex.trim().is_empty() {
         Ok(latex)
     } else if attempt < 2 {
@@ -2345,9 +2343,8 @@ fn draft_section(
             writer,
             brief,
             section,
-            facts_text,
+            evidence,
             bib,
-            corpus,
             coherence,
             Some(&errs),
             attempt + 1,
@@ -2470,10 +2467,7 @@ fn revise_sections(
         .collect();
     let bib = gates::bib_keys(references_bib);
     let bib_summary = format_bib_summary(references_bib);
-    let facts_text = extract_facts_text(record);
-    let mut corpus = facts_text.clone();
-    corpus.push(sources_text.to_string());
-    corpus.push(gates::extract_bib_years_corpus(references_bib));
+    let evidence = manuscript_evidence(record, sources_text, references_bib);
     let venue_label = brief["venue_label"].as_str().unwrap_or("");
     let notation = record["artifacts"]["outline"]
         .get("notation")
@@ -2506,10 +2500,9 @@ fn revise_sections(
             &section_findings,
             &blueprint,
             &notation,
-            &facts_text,
+            evidence.section(&sid),
             &bib_summary,
             &bib,
-            &corpus,
             None,
             0,
         )?;
@@ -2527,10 +2520,9 @@ fn revise_one_section(
     section_findings: &[String],
     blueprint: &str,
     notation: &Value,
-    facts_text: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     bib_summary: &str,
     bib: &HashSet<String>,
-    corpus: &[String],
     repair: Option<&[String]>,
     attempt: usize,
 ) -> Result<String, String> {
@@ -2539,13 +2531,13 @@ fn revise_one_section(
          ## CURRENT LATEX\n{}\n\n\
          ## CCF-A SECTION BLUEPRINT\n{blueprint}\n\n\
          ## SHARED NOTATION\n{}\n\n\
-         ## SOURCED FACTS (never invent numbers)\n- {}\n\n\
+         ## SOURCED FACTS (keep null and negative findings. In the abstract and conclusion copy exact numbers with signs and units. Do not turn hypotheses into findings.)\n- {}\n\n\
          ## ALLOWED CITATIONS\n{bib_summary}",
         section["title"].as_str().unwrap_or(sid),
         section_findings.join("\n- "),
         section["latex"].as_str().unwrap_or(""),
         serde_json::to_string(notation).unwrap_or_default(),
-        facts_text.join("\n- "),
+        evidence.facts.join("\n- "),
     );
     if let Some(errs) = repair {
         prompt.push_str(&format!(
@@ -2567,7 +2559,7 @@ fn revise_one_section(
         None,
     )?;
     let latex = gates::sanitize_section_latex(&text, bib);
-    let errors = validate_section_latex(sid, &latex, bib, corpus);
+    let errors = validate_section_latex(sid, &latex, bib, evidence);
     if errors.is_empty() && !latex.trim().is_empty() {
         Ok(latex)
     } else if attempt < 2 {
@@ -2579,10 +2571,9 @@ fn revise_one_section(
             section_findings,
             blueprint,
             notation,
-            facts_text,
+            evidence,
             bib_summary,
             bib,
-            corpus,
             Some(&errors),
             attempt + 1,
         )
@@ -3474,16 +3465,16 @@ fn check_deliverable(
         }
     }
 
-    // LaTeX-aware numeric provenance check across the full manuscript (cited publication years only, never .bib volume/pages).
-    let mut corpus = extract_facts_text(record);
-    corpus.push(sources_text.to_string());
-    corpus.push(gates::extract_bib_years_corpus(references_bib));
-    let unsourced = gates::unsourced_numbers(&full_text, &corpus);
-    if !unsourced.is_empty() {
-        errors.push(format!(
-            "unsourced numbers in deliverable: {:?}",
-            unsourced.iter().take(8).collect::<Vec<_>>()
-        ));
+    // Resume checks must retain section boundaries. A prior result in related
+    // work cannot validate a number reported as this experiment’s outcome.
+    let evidence = manuscript_evidence(record, sources_text, references_bib);
+    for section in sections {
+        let sid = section["id"].as_str().unwrap_or("");
+        let source = sections_text(std::slice::from_ref(section));
+        let unsourced = evidence.section(sid).unsourced(&source);
+        if !unsourced.is_empty() {
+            errors.push(format!("unsourced numbers in {sid}: {unsourced:?}"));
+        }
     }
 
     // Promise-to-table & ablation completeness audit when required_arms specified.
@@ -3631,6 +3622,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delivery_scopes_empirical_numbers_to_their_section_even_after_resume() {
+        let brief = json!({"sources_text":"Accuracy fell to 72.16%. Unselected run 93.47%.",
+            "survey_md":"Prior work achieved 86.29%.", "verify_citations_online":false});
+        let facts = json!([{"id":"e","source":"results","text":"Accuracy fell to 72.16%."},
+            {"id":"s","source":"survey","text":"Prior work achieved 86.29%."}]);
+        let claims =
+            json!([{"claim":"Accuracy fell to 72.16%.","fact_ids":["e"],"strength":"strong"}]);
+        let record = json!({"artifacts":{"dossier":{"facts":facts},"evidence":gates::ground_claims(&facts,&claims)}});
+        let errors = |id: &str, latex: &str| {
+            check_deliverable(
+                &brief,
+                &record,
+                &[json!({"id":id,"latex":latex})],
+                "",
+                brief["sources_text"].as_str().unwrap(),
+            )
+            .0
+        };
+        assert!(errors("related_work", r"Prior work achieved 86.29\%.").is_empty());
+        assert!(errors("experiments", r"Other run 93.47\%.").is_empty());
+        assert!(errors("abstract", r"Accuracy fell to 72.16\%.").is_empty());
+        for (section, value) in [
+            ("experiments", "86.29"),
+            ("abstract", "93.47"),
+            ("conclusion", "86.29"),
+        ] {
+            let rejected = errors(section, &format!("We obtain {value}\\%."));
+            assert!(
+                rejected
+                    .iter()
+                    .any(|e| e.contains(section) && e.contains(value)),
+                "{section} {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn resumed_evidence_is_bound_to_results_and_excludes_bibliography_metadata() {
         let brief = json!({"sources_text":"Accuracy fell to 72%.","survey_md":"Prior work.","references_bib":"pages=777"});
         let facts = json!([{"id":"e","source":"results","text":"Accuracy fell to 72%."}]);
@@ -3638,6 +3666,15 @@ mod tests {
             json!([{"claim":"Accuracy fell to 72%.","fact_ids":["e"],"strength":"strong"}]);
         let mut record = json!({"artifacts":{"dossier":{"facts":facts},"evidence":gates::ground_claims(&facts,&claims)}});
         assert!(source_errors(&brief, &record).is_empty());
+        for (key, invalid) in [
+            ("errors", json!(["unresolved link"])),
+            ("experiment_requests", json!([{"claim":"No falsifier"}])),
+            ("experiment_requests", Value::Null),
+        ] {
+            let mut damaged = record.clone();
+            damaged["artifacts"]["evidence"][key] = invalid;
+            assert!(!source_errors(&brief, &damaged).is_empty(), "{key}");
+        }
         let mut swapped = record.clone();
         swapped["artifacts"]["evidence"]["claims"][0]["evidence"] = json!("Accuracy rose to 72%.");
         assert!(!source_errors(&brief, &swapped).is_empty());

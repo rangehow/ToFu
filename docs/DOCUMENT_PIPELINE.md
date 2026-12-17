@@ -12,6 +12,8 @@ reference result IDs, including for null findings and refutations. The engine
 reconstructs the supporting text and checks the claim's numeric tokens against
 those quotes. This checks provenance. Reviewers still judge causal interpretation,
 scope, whether a quotation is representative and whether evidence is sufficient.
+The quote must start and end on complete numeric tokens at the same occurrence.
+A second mention of the truncated value elsewhere cannot certify the quote.
 
 Weak and unsupported ideas require a comparison, a metric and an observation
 that would falsify the hypothesis. Only the limitations context receives these
@@ -19,6 +21,29 @@ as open experiments. Call `research_document` with just the returned `task_id`
 to read the current stage, errors, evidence and `experiment_requests` from the
 owner's existing record, including when the evidence stage fails. This operation
 does not launch work. A proposed experiment requires a separate protocol decision.
+
+### Evidence through revision
+
+Replacing the evidence table on retry could erase a refutation or promote a
+hypothesis without an experiment. The writer now receives only the fields it
+can repair. A patch can replace failed result links or supply a missing
+experiment design. The engine freezes claim text, strength, order and all
+accepted rows. An invalid patch leaves the original audit intact. A table
+containing only open questions remains available for inspection and stops
+before writing. Delivery replays the checks over findings and requests.
+
+A single pool of numbers across the paper allowed a survey result to validate
+an experimental score. The same section selection now drives authoring,
+revision and delivery. Abstracts and conclusions use exact numeric tokens
+from linked result excerpts. Related work uses surveyed excerpts. Experiment
+sections and generated empirical visuals draw on the supplied results, so
+an author can still report secondary measurements. Bibliography years are
+accepted literally and excluded from arithmetic. Each scope parses its
+numeric sources on demand and computes derived statistics only after a direct
+match fails. This identifies candidate sources, while reviewers must still
+check which model, dataset and experimental condition each value describes.
+
+### Revision identity
 
 A review rollback used to replace only the section list, leaving the later PDF
 and reports in place. Each draft now renders under its section digest within

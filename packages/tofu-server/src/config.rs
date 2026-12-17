@@ -313,17 +313,8 @@ fn validate_upstream(raw: &str) -> Result<(), ConfigError> {
 }
 
 fn parse_owner_id(raw: Option<&str>) -> Result<u64, ConfigError> {
-    let value = raw
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("1");
-    let parsed: u64 = value
-        .parse()
-        .map_err(|_| ConfigError::InvalidOwnerId(value.to_owned()))?;
-    if parsed == 0 {
-        return Err(ConfigError::InvalidOwnerId(value.to_owned()));
-    }
-    Ok(parsed)
+    tofu_storage_client::parse_configured_scope_id(raw)
+        .ok_or_else(|| ConfigError::InvalidOwnerId(raw.unwrap_or_default().trim().to_owned()))
 }
 
 #[cfg(test)]

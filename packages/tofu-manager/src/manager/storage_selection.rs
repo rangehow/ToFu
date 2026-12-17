@@ -23,16 +23,7 @@ impl StorageSelection {
 }
 
 pub(super) fn configured_scope_id(environment: &Env, key: &str) -> Result<u64, String> {
-    let Some(raw) = environment
-        .get(key)
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(1);
-    };
-    raw.parse()
-        .ok()
-        .filter(|id| *id > 0)
+    tofu_storage_client::parse_configured_scope_id(environment.get(key).map(String::as_str))
         .ok_or_else(|| format!("{key} must be a positive integer"))
 }
 

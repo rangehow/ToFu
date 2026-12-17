@@ -1883,7 +1883,10 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
     if let Some(ticks) = manager_start {
         cmd.args(["--manager-start", &ticks.to_string()]);
     }
-    cmd.stdin(Stdio::null())
+    // An independent lifecycle supervisor still uses the connection-file owner.
+    cmd.env_remove("TOFU_MANAGED_BY")
+        .env("TOFUDB_OWNER_ID", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file));
 

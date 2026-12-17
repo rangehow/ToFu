@@ -247,6 +247,13 @@ The resident mock providers share a header for serving one SSE response
 per HTTP/1.1 connection. They send `Connection: close` so the next model round
 opens a fresh socket even if the previous peer's FIN has yet to arrive.
 
+For the scripted `process-recovery` crash cut, handing text to the streaming
+callback can precede its asynchronous storage commit. On a text-only cut the
+initial process emits `fault_ready` from the publication of the final committed
+byte. Tool announcements already drain preceding deltas. The SIGKILL test reads
+the durable Turn before starting the successor and then checks the full replay
+against the golden result. A sleep cannot establish this ordering.
+
 ```sh
 cargo test --locked --offline -p tofu-engine-e2e --test engine_resident_serve \
   -- --test-threads=1 background handoff hands_off handed_off

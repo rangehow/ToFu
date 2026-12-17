@@ -284,6 +284,9 @@ Cinema audio analysis detects onsets only for `pick`, `strokes` and `cuts`.
 The `notes` report tracks pitch directly, and `arc` measures per-second levels
 and a short frequency profile around the title drop. A score render therefore
 runs one full-track onset scan with cut verification and zero without it.
+Each scan for onsets, chroma or spectral averages reuses one FFT buffer and
+scratch space. Onset detection keeps the previous log magnitudes and one
+flux value per window for median thresholds, avoiding a full track of spectra.
 
 Subtitle burn evidence is preserved through the subtitle node into the final
 owner-facing result: `safe_box_checked` counts verified samples and

@@ -20,6 +20,7 @@ import {
   computeSubmenuPlacement,
   isPointInSafeTriangle,
 } from './position';
+import { createProviderMenu } from './provider-menu';
 
 const TRANSLATIONS: Record<string, string> = {
   'modelPicker.groupByCreator': '按模型厂商',
@@ -802,5 +803,254 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     picker.destroy();
     btnBeforeDestroy.click();
     expect(postDestroy).toBe(0);
+  });
+
+  function spyStyleWrites(style: CSSStyleDeclaration, props: readonly string[], events: string[]) {
+    const proto = Object.getPrototypeOf(style);
+    for (const prop of props) {
+      const desc = Object.getOwnPropertyDescriptor(style, prop) ?? Object.getOwnPropertyDescriptor(proto, prop);
+      Object.defineProperty(style, prop, {
+        configurable: true,
+        get() { return desc?.get?.call(style) ?? ''; },
+        set(value: string) {
+          events.push(`write:${prop}=${value}`);
+          desc?.set?.call(style, value);
+        },
+      });
+    }
+  }
+
+  function makePickerPorts(list: HTMLElement, win: Window = window): ModelPickerPorts {
+    return {
+      document,
+      window: win,
+      list,
+      selection: () => ({ modelId: 'muse-ember-1.1', preferredProviderId: '', modelRef: null, externalRuntime: null }),
+      hiddenModels: () => new Set(),
+      isChatModel: () => true,
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Other',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: m => m.brand || 'generic',
+      icon: () => '<svg></svg>',
+      text: translate,
+      select: () => {},
+      openSettings: () => {},
+    };
+  }
+
+  it('reads chip/panel rects and configures detached max-size before appending provider menu or setting aria-expanded', () => {
+    document.body.innerHTML = `<div id="panel"><div class="preset-dropdown-item"><button id="chip"></button></div><div id="list"></div></div>`;
+    const panel = document.getElementById('panel')!;
+    const chip = document.getElementById('chip')!;
+    const list = document.getElementById('list')!;
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    const origAppend = document.body.append.bind(document.body);
+    const origSetAttribute = chip.setAttribute.bind(chip);
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 720 });
+
+    const events: string[] = [];
+    let maxHeightAtAppend = '';
+    let maxWidthAtAppend = '';
+    window.getComputedStyle = (el => {
+      if (el === document.documentElement) events.push('read:tokens');
+      return origGetComputedStyle(el);
+    }) as typeof window.getComputedStyle;
+    chip.getBoundingClientRect = () => {
+      events.push('read:chip');
+      return { top: 200, left: 260, right: 380, bottom: 224, width: 120, height: 24 } as DOMRect;
+    };
+    panel.getBoundingClientRect = () => {
+      events.push('read:panel');
+      return { top: 100, left: 40, right: 488, bottom: 600, width: 448, height: 500 } as DOMRect;
+    };
+    document.body.append = ((...nodes: Array<Node | string>) => {
+      const first = nodes[0];
+      if (first instanceof HTMLElement && first.id === 'psProviderMenu') {
+        events.push('write:append');
+        maxHeightAtAppend = first.style.maxHeight;
+        maxWidthAtAppend = first.style.maxWidth;
+      }
+      return origAppend(...nodes);
+    }) as typeof document.body.append;
+    chip.setAttribute = ((name: string, value: string) => {
+      if (name === 'aria-expanded') events.push(`write:aria-expanded=${value}`);
+      return origSetAttribute(name, value);
+    }) as typeof chip.setAttribute;
+
+    const menuCtrl = createProviderMenu(makePickerPorts(list), () => {}, { getPanel: () => panel });
+    const model = projectModelPickerCatalog(buildRealisticRoutingDoc(), []).find(m => m.model_id === 'muse-ember-1.1')!;
+    try {
+      menuCtrl.open(chip, model, 'click');
+      const appendIdx = events.indexOf('write:append');
+      const expandedIdx = events.indexOf('write:aria-expanded=true');
+      expect(appendIdx).toBeGreaterThan(-1);
+      expect(expandedIdx).toBeGreaterThan(-1);
+      const firstMutation = Math.min(appendIdx, expandedIdx);
+      expect(events.indexOf('read:tokens')).toBeGreaterThan(-1);
+      expect(events.indexOf('read:tokens')).toBeLessThan(firstMutation);
+      expect(events.indexOf('read:chip')).toBeGreaterThan(-1);
+      expect(events.indexOf('read:chip')).toBeLessThan(firstMutation);
+      expect(events.indexOf('read:panel')).toBeGreaterThan(-1);
+      expect(events.indexOf('read:panel')).toBeLessThan(firstMutation);
+      expect(maxHeightAtAppend).toBe('704px');
+      expect(maxWidthAtAppend).toBe('1264px');
+
+      const menu = document.getElementById('psProviderMenu')!;
+      expect(menu.dataset.side).toBe('right');
+      expect(menu.style.left).toBe('492px');
+      expect(menu.style.top).toBe('196px');
+    } finally {
+      menuCtrl.close();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origHeight });
+      document.body.append = origAppend;
+      window.getComputedStyle = origGetComputedStyle;
+    }
+  });
+
+  it('skips post-write dropdown read without a containing-block ancestor, skips unchanged writes, and compensates parent/grandparent transforms', () => {
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    const origRaf = window.requestAnimationFrame;
+    const origCaf = window.cancelAnimationFrame;
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 720 });
+    window.requestAnimationFrame = cb => { cb(0); return 1; };
+    window.cancelAnimationFrame = () => {};
+
+    const mount = () => {
+      document.body.style.transform = '';
+      document.body.innerHTML = `
+        <div id="grandparent">
+          <div id="presetWrapper">
+            <button id="presetToggle" aria-expanded="false"></button>
+            <div id="presetDropdown">
+              <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+              <div id="presetDropdownList"></div>
+            </div>
+          </div>
+        </div>
+      `;
+      return {
+        grandparent: document.getElementById('grandparent')!,
+        wrapper: document.getElementById('presetWrapper')!,
+        trigger: document.getElementById('presetToggle')!,
+        dropdown: document.getElementById('presetDropdown')!,
+        list: document.getElementById('presetDropdownList')!,
+      };
+    };
+
+    try {
+      // 1. No containing-block ancestor (document.body transform is excluded): 0 dropdown reads & 0 repeat writes.
+      const plain = mount();
+      document.body.style.transform = 'translate(99px, 99px)';
+      plain.trigger.getBoundingClientRect = () => ({ top: 90, left: 40, right: 180, bottom: 118, width: 140, height: 28 }) as DOMRect;
+      let dropdownReads = 0;
+      plain.dropdown.getBoundingClientRect = () => {
+        dropdownReads += 1;
+        return { top: 124, left: 40, right: 488, bottom: 424, width: 448, height: 300 } as DOMRect;
+      };
+      const events: string[] = [];
+      spyStyleWrites(plain.dropdown.style, ['width', 'maxHeight', 'left', 'top', 'bottom'], events);
+      const plainPicker = createModelPicker(makePickerPorts(plain.list));
+      plainPicker.toggle(new MouseEvent('click'));
+      expect(dropdownReads).toBe(0);
+      expect(plain.dropdown.dataset.placement).toBe('below');
+      expect(plain.dropdown.style.left).toBe('40px');
+      expect(plain.dropdown.style.top).toBe('124px');
+
+      events.length = 0;
+      window.dispatchEvent(new Event('resize'));
+      expect(events).toEqual([]);
+      expect(dropdownReads).toBe(0);
+      plainPicker.destroy();
+
+      // 2. Parent transform: checks computed style before writing, compensates offset, and skips repeat writes/reads.
+      const parentCase = mount();
+      parentCase.wrapper.style.transform = 'translate(40px, 25px)';
+      parentCase.trigger.getBoundingClientRect = () => ({ top: 90, left: 100, right: 240, bottom: 118, width: 140, height: 28 }) as DOMRect;
+      const parentEvents: string[] = [];
+      window.getComputedStyle = (el => {
+        if (el === parentCase.wrapper) parentEvents.push('read:wrapperStyle');
+        return origGetComputedStyle(el);
+      }) as typeof window.getComputedStyle;
+      spyStyleWrites(parentCase.dropdown.style, ['width', 'maxHeight', 'left', 'top', 'bottom'], parentEvents);
+      parentCase.dropdown.getBoundingClientRect = () => {
+        parentEvents.push('read:dropdownRect');
+        const left = parseFloat(parentCase.dropdown.style.left) + 40;
+        const top = parseFloat(parentCase.dropdown.style.top) + 25;
+        return { top, left, right: left + 448, bottom: top + 300, width: 448, height: 300 } as DOMRect;
+      };
+      const parentPicker = createModelPicker(makePickerPorts(parentCase.list));
+      parentPicker.toggle(new MouseEvent('click'));
+      expect(parentEvents.indexOf('read:wrapperStyle')).toBeGreaterThan(-1);
+      expect(parentEvents.indexOf('read:wrapperStyle')).toBeLessThan(parentEvents.findIndex(e => e.startsWith('write:')));
+      expect(parentEvents.filter(e => e === 'read:dropdownRect')).toHaveLength(1);
+      expect(parentCase.dropdown.style.left).toBe('60px');
+      expect(parentCase.dropdown.style.top).toBe('99px');
+
+      parentEvents.length = 0;
+      window.dispatchEvent(new Event('resize'));
+      expect(parentEvents.filter(e => e.startsWith('write:'))).toEqual([]);
+      expect(parentEvents.filter(e => e === 'read:dropdownRect')).toEqual([]);
+      expect(parentCase.dropdown.style.left).toBe('60px');
+      expect(parentCase.dropdown.style.top).toBe('99px');
+      parentPicker.destroy();
+      window.getComputedStyle = origGetComputedStyle;
+
+      // 3. Grandparent transform (above placement): compensates both left and bottom.
+      const grandCase = mount();
+      grandCase.grandparent.style.transform = 'translate(60px, -20px)';
+      grandCase.trigger.getBoundingClientRect = () => ({ top: 660, left: 100, right: 240, bottom: 688, width: 140, height: 28 }) as DOMRect;
+      let grandReads = 0;
+      grandCase.dropdown.getBoundingClientRect = () => {
+        grandReads += 1;
+        const left = parseFloat(grandCase.dropdown.style.left) + 60;
+        const bottom = (720 - parseFloat(grandCase.dropdown.style.bottom)) - 20;
+        return { top: bottom - 300, left, right: left + 448, bottom, width: 448, height: 300 } as DOMRect;
+      };
+      const grandPicker = createModelPicker(makePickerPorts(grandCase.list));
+      grandPicker.toggle(new MouseEvent('click'));
+      expect(grandReads).toBe(1);
+      expect(grandCase.dropdown.dataset.placement).toBe('above');
+      // Uncompensated left=100, bottom=66; dy=-20 -> bottom=46.
+      expect(grandCase.dropdown.style.left).toBe('40px');
+      expect(grandCase.dropdown.style.bottom).toBe('46px');
+      grandPicker.destroy();
+
+      // 4. Stubbed minimal getComputedStyle and grandparent contain/will-change behave cleanly.
+      const stubCase = mount();
+      stubCase.trigger.getBoundingClientRect = () => ({ top: 90, left: 40, right: 180, bottom: 118, width: 140, height: 28 }) as DOMRect;
+      let stubReads = 0;
+      stubCase.dropdown.getBoundingClientRect = () => {
+        stubReads += 1;
+        return { top: 124, left: 40, right: 488, bottom: 424, width: 448, height: 300 } as DOMRect;
+      };
+      window.getComputedStyle = (() => ({ getPropertyValue: () => '' })) as unknown as typeof window.getComputedStyle;
+      const stubPicker = createModelPicker(makePickerPorts(stubCase.list));
+      stubPicker.toggle(new MouseEvent('click'));
+      expect(stubReads).toBe(0);
+      stubPicker.destroy();
+
+      stubCase.grandparent.style.contain = 'layout';
+      window.getComputedStyle = origGetComputedStyle;
+      const containPicker = createModelPicker(makePickerPorts(stubCase.list));
+      containPicker.toggle(new MouseEvent('click'));
+      expect(stubReads).toBe(1);
+      containPicker.destroy();
+    } finally {
+      document.body.style.transform = '';
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origHeight });
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCaf;
+      window.getComputedStyle = origGetComputedStyle;
+    }
   });
 });

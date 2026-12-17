@@ -562,6 +562,8 @@ fn brief_signature_description(desc: &str) -> String {
 }
 
 fn extract_docstring_arg_notes(desc: &str) -> Option<String> {
+    #[cfg(test)]
+    NOTE_SCANS.set(NOTE_SCANS.get() + 1);
     let cleaned = strip_mcp_description_prefix(desc);
     let mut in_args = false;
     let mut entries: Vec<String> = Vec::new();
@@ -625,6 +627,7 @@ fn simplify_optional_ts_type(ty: String) -> String {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SIGNATURE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static NOTE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Compile a tool's parameter schema and description into a TypeScript-style signature.
@@ -711,17 +714,14 @@ fn is_namespace_browse_query_for_ns(qlower: &str, ns_filter: &str) -> bool {
     })
 }
 
-fn split_describe_names(describe_text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+fn split_describe_names(describe_text: &str) -> indexmap::IndexMap<String, &str> {
+    let mut out = indexmap::IndexMap::new();
     for raw in describe_text.split([',', '\n', ';']) {
         let trimmed = raw.trim().trim_start_matches('+');
         if trimmed.is_empty() {
             continue;
         }
-        if seen.insert(trimmed.to_lowercase()) {
-            out.push(trimmed.to_owned());
-        }
+        out.entry(trimmed.to_lowercase()).or_insert(trimmed);
     }
     out
 }
@@ -816,28 +816,46 @@ fn projected_search_tool(name: &str, tool: &Value, catalog: &[Value]) -> Option<
         .next()
 }
 
-struct SignatureReceipt {
+struct DiscoveryReceipt {
     source: [u8; 32],
     signature: String,
+    notes: ArgumentNotes,
 }
 
-/// A task can reuse the rendered text, never the previous search or its authority.
-#[derive(Default)]
-pub(crate) struct SignatureReceipts(Mutex<HashMap<String, SignatureReceipt>>);
+// A signature-only search never examined the argument notes. Absence of
+// notes in a completed description, on the other hand, is a reusable result.
+#[derive(Clone)]
+enum ArgumentNotes {
+    Unchecked,
+    Checked(Option<String>),
+}
 
-impl SignatureReceipts {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Signature,
+    Description,
+    Full,
+}
+
+/// Only per-tool projections are reusable. The current request owns name
+/// resolution, disclosure, output order, pagination and missing names.
+#[derive(Default)]
+pub(crate) struct DiscoveryReceipts(Mutex<HashMap<String, DiscoveryReceipt>>);
+
+impl DiscoveryReceipts {
     pub(crate) fn search(&self, req: &SearchRequest<'_>) -> Value {
         search_catalog(req, Some(self))
     }
 }
 
-fn project_signature(
+fn project_item(
     name: &str,
+    namespace: String,
     parameters: Option<&Value>,
     description: &str,
-    full: bool,
-    receipts: Option<&SignatureReceipts>,
-) -> (String, Option<Value>) {
+    detail: Detail,
+    receipts: Option<&DiscoveryReceipts>,
+) -> (Map<String, Value>, Option<Value>) {
     let fallback;
     let parameters =
         match parameters.filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty)) {
@@ -850,44 +868,62 @@ fn project_signature(
     // Object equality ignores property order. Signatures preserve it, so use
     // the ordered JSON of the effective inputs *after* contract projection.
     let key = receipts.map(|receipts| {
-        let input = serde_json::to_vec(&(description, parameters)).expect("JSON values");
+        let input =
+            serde_json::to_vec(&(&namespace, description, parameters)).expect("JSON values");
         let digest: [u8; 32] = Sha256::digest(input).into();
         (receipts, digest)
     });
+    let full = detail == Detail::Full;
+    let mut schema = full.then(|| crate::schema::inline_schema_defs(parameters));
+    let mut signature = None;
+    let mut notes = ArgumentNotes::Unchecked;
     if let Some((receipts, source)) = key {
-        let hit = receipts
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .filter(|r| r.source == source)
-            .map(|r| r.signature.clone());
-        if let Some(signature) = hit {
-            return (
-                signature,
-                full.then(|| crate::schema::inline_schema_defs(parameters)),
+        let entries = receipts.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = entries.get(name).filter(|r| r.source == source) {
+            signature = Some(hit.signature.clone());
+            if detail != Detail::Signature {
+                notes = hit.notes.clone();
+            }
+        }
+    }
+    let need_notes = detail != Detail::Signature && matches!(notes, ArgumentNotes::Unchecked);
+    let changed = signature.is_none() || need_notes;
+    let signature = signature.unwrap_or_else(|| {
+        let schema = schema.get_or_insert_with(|| crate::schema::inline_schema_defs(parameters));
+        render_signature(name, schema, description)
+    });
+    if need_notes {
+        notes = ArgumentNotes::Checked(extract_docstring_arg_notes(description));
+    }
+    if let Some((receipts, source)) = key.filter(|_| changed) {
+        let mut entries = receipts.0.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent compact lookup must not downgrade a completed description.
+        if detail != Detail::Signature || entries.get(name).is_none_or(|r| r.source != source) {
+            entries.insert(
+                name.to_owned(),
+                DiscoveryReceipt {
+                    source,
+                    signature: signature.clone(),
+                    notes: notes.clone(),
+                },
             );
         }
     }
-    let schema = crate::schema::inline_schema_defs(parameters);
-    let signature = render_signature(name, &schema, description);
-    if let Some((receipts, source)) = key {
-        receipts.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            name.to_owned(),
-            SignatureReceipt {
-                source,
-                signature: signature.clone(),
-            },
-        );
+    let mut item = Map::new();
+    item.insert("name".into(), Value::String(name.to_owned()));
+    item.insert("namespace".into(), Value::String(namespace));
+    item.insert("signature".into(), Value::String(signature));
+    if let ArgumentNotes::Checked(Some(notes)) = notes {
+        item.insert("notes".into(), Value::String(notes));
     }
-    (signature, full.then_some(schema))
+    (item, if full { schema } else { None })
 }
 
 pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
     search_catalog(req, None)
 }
 
-fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&SignatureReceipts>) -> Value {
+fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>) -> Value {
     let describe_text = req.describe.trim();
     let describe_mode = !describe_text.is_empty();
     let query_text = if describe_mode {
@@ -1127,19 +1163,30 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&SignatureReceipts>)
             let mut seen_resolved: HashSet<String> = HashSet::new();
             let mut total = 0usize;
 
-            for token in &requested_tokens {
-                let tok_low = token.to_lowercase();
-                let mut resolved = name_case.get(&tok_low).cloned();
+            // Resolve short names against the current catalog even on a receipt
+            // hit. A new server can make a previously unique alias ambiguous.
+            // One pass suffices for all unresolved names in this batch.
+            let mut tails: HashMap<&str, Vec<String>> = requested_tokens
+                .keys()
+                .filter(|lower| !name_case.contains_key(*lower))
+                .map(|lower| (lower.as_str(), Vec::new()))
+                .collect();
+            if !tails.is_empty() {
+                for name in name_case.values() {
+                    let tail = mcp_tail_name(name).to_lowercase();
+                    if let Some(matches) = tails.get_mut(tail.as_str()) {
+                        if ns_filter.is_empty()
+                            || namespace_matches_tool(&ns_filter, name, &ns_of(name))
+                        {
+                            matches.push(name.clone());
+                        }
+                    }
+                }
+            }
+            for (tok_low, &token) in &requested_tokens {
+                let mut resolved = name_case.get(tok_low).cloned();
                 if resolved.is_none() {
-                    let mut tail_matches: Vec<String> = name_case
-                        .values()
-                        .filter(|name| {
-                            mcp_tail_name(name).to_lowercase() == tok_low
-                                && (ns_filter.is_empty()
-                                    || namespace_matches_tool(&ns_filter, name, &ns_of(name)))
-                        })
-                        .cloned()
-                        .collect();
+                    let mut tail_matches = tails.remove(tok_low.as_str()).unwrap_or_default();
                     tail_matches.sort();
                     tail_matches.dedup();
                     if tail_matches.len() == 1 {
@@ -1153,14 +1200,14 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&SignatureReceipts>)
                     }
                 }
                 let Some(exact_name) = resolved else {
-                    missing_names.push(token.clone());
+                    missing_names.push(token.to_owned());
                     continue;
                 };
                 if !seen_resolved.insert(exact_name.clone()) {
                     continue;
                 }
                 let Some(tool_ref) = indexed_catalog.get(&exact_name) else {
-                    missing_names.push(token.clone());
+                    missing_names.push(token.to_owned());
                     continue;
                 };
                 total += 1;
@@ -1181,21 +1228,18 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&SignatureReceipts>)
                     .and_then(|f| f.get("description"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let (signature, arguments_schema) = project_signature(
+                let (mut item, arguments_schema) = project_item(
                     &exact_name,
+                    ns_of(&exact_name),
                     fn_obj.and_then(|f| f.get("parameters")),
                     desc,
-                    emit_full_schema,
+                    if emit_full_schema {
+                        Detail::Full
+                    } else {
+                        Detail::Description
+                    },
                     receipts,
                 );
-
-                let mut item = Map::new();
-                item.insert("name".into(), Value::String(exact_name.clone()));
-                item.insert("namespace".into(), Value::String(ns_of(&exact_name)));
-                item.insert("signature".into(), Value::String(signature));
-                if let Some(notes) = extract_docstring_arg_notes(desc) {
-                    item.insert("notes".into(), Value::String(notes));
-                }
                 if let Some(arguments_schema) = arguments_schema {
                     insert_full_schema(&mut item, desc, arguments_schema);
                     item.insert("detail_level".into(), Value::String("full".into()));
@@ -1660,24 +1704,26 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&SignatureReceipts>)
             .and_then(|c| c.get("arguments_schema"))
             .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
             .or_else(|| fn_obj.and_then(|f| f.get("parameters")));
-        let (signature, arguments_schema) = project_signature(
+        let (mut item, arguments_schema) = project_item(
             &row.name,
+            row.ns.clone(),
             raw_arguments_schema,
             desc,
-            emit_full_schema,
+            if emit_full_schema {
+                Detail::Full
+            } else {
+                Detail::Signature
+            },
             receipts,
         );
 
-        let mut item = Map::new();
-        item.insert("name".into(), Value::String(row.name.clone()));
-        item.insert("namespace".into(), Value::String(row.ns.clone()));
-        item.insert("signature".into(), Value::String(signature));
-
         if let Some(arguments_schema) = arguments_schema {
             let score_rounded = ((-row.neg_score) * 1_000_000.0).round() / 1_000_000.0;
+            // Ranked full results put the summary before argument notes.
+            let notes = item.remove("notes");
             item.insert("summary".into(), Value::String(summary.clone()));
-            if let Some(notes) = extract_docstring_arg_notes(desc) {
-                item.insert("notes".into(), Value::String(notes));
+            if let Some(notes) = notes {
+                item.insert("notes".into(), notes);
             }
             insert_full_schema(&mut item, desc, arguments_schema);
             item.insert("score".into(), json!(score_rounded));
@@ -2697,6 +2743,46 @@ pub fn finalize_gateway_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_is_not_a_complete_description_and_full_results_stay_explicit() {
+        let receipts = DiscoveryReceipts::default();
+        let parameters = json!({
+            "type":"object","properties":{"key":{"$ref":"#/$defs/Key"}},
+            "$defs":{"Key":{"type":"integer"}}
+        });
+        let project = |namespace: &str, detail| {
+            project_item(
+                "lookup",
+                namespace.to_owned(),
+                Some(&parameters),
+                "Lookup.\nArgs:\n    key: Record number.",
+                detail,
+                Some(&receipts),
+            )
+        };
+        NOTE_SCANS.set(0);
+        let compact = project("first", Detail::Signature);
+        assert!(!compact.0.contains_key("notes"));
+        assert_eq!(NOTE_SCANS.get(), 0);
+        let description = project("first", Detail::Description);
+        assert_eq!(description.0["notes"], "key: Record number.");
+        assert!(description.1.is_none());
+        assert_eq!(NOTE_SCANS.get(), 1);
+        let (item, schema) = project("first", Detail::Full);
+        assert_eq!(item, description.0);
+        assert_eq!(
+            schema.unwrap()["properties"]["key"],
+            json!({"type":"integer"})
+        );
+        assert_eq!(project("first", Detail::Signature), compact);
+        assert_eq!(project("first", Detail::Description), description);
+        assert_eq!(NOTE_SCANS.get(), 1);
+        assert_eq!(
+            project("second", Detail::Description).0["namespace"],
+            "second"
+        );
+    }
 
     fn discovery_page(
         description: &str,

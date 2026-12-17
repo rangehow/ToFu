@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** Chrome geometry defers to ResizeObserver when present and avoids hidden/zero-height boot thrash. */
 import { afterEach, expect, it, vi } from 'vitest';
-import { createLifecycleScope } from '../../lifecycle';
+import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 import { installChromeGeometry } from './chrome-geometry';
 
 const cleanups: Array<() => void> = [];
@@ -80,10 +80,35 @@ function setupDom(initialHeight = 96) {
   };
 }
 
+function stubFrames() {
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+    const id = nextId++;
+    frames.set(id, callback);
+    return id;
+  });
+  const cafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => {
+    frames.delete(id);
+  });
+  cleanups.push(() => { rafSpy.mockRestore(); cafSpy.mockRestore(); });
+  return {
+    frames,
+    rafSpy,
+    cafSpy,
+    flush: () => {
+      const queued = [...frames.entries()];
+      frames.clear();
+      for (const [, callback] of queued) callback(0);
+    },
+  };
+}
+
 it('defers initial measurement to ResizeObserver and ignores initial zero-height entries when unset', () => {
   Object.defineProperty(document.defaultView!, 'ResizeObserver', {
     value: FakeResizeObserver, configurable: true, writable: true,
   });
+  const raf = stubFrames();
   const f = setupDom(96);
   installChromeGeometry(f.scope, document, f.ports);
 
@@ -93,26 +118,35 @@ it('defers initial measurement to ResizeObserver and ignores initial zero-height
 
   // Initial zero-height delivery with --input-area-h unset is a no-op.
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 0 }] }]);
+  expect(raf.frames.size).toBe(0);
   expect(f.offsetHeightReads).toBe(0);
   expect(f.ports.updateScrollButton).not.toHaveBeenCalled();
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
 
-  // Positive height updates --input-area-h after reading scroll state, without touching offsetHeight.
+  // Positive height defers DOM writes to rAF and updates --input-area-h after reading scroll state, without touching offsetHeight.
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 112.4 }] }]);
   expect(f.offsetHeightReads).toBe(0);
+  expect(f.ports.updateScrollButton).not.toHaveBeenCalled();
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+  expect(raf.frames.size).toBe(1);
+  raf.flush();
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('112px');
   expect(f.events).toEqual(['updateScrollButton', 'set:--input-area-h=112px']);
 
-  // Same rounded height is skipped.
+  // Same rounded height is skipped without scheduling a frame.
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 112.2 }] }]);
+  expect(raf.frames.size).toBe(0);
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
 
-  // Transitioning from >0 back to 0 while visible resets to 0px once (existing contract).
+  // Transitioning from >0 back to 0 while visible resets to 0px once on rAF (existing contract).
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 0 }] }]);
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('112px');
+  raf.flush();
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(2);
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('0px');
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 0 }] }]);
+  expect(raf.frames.size).toBe(0);
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(2);
 
   // Teardown restores the property and disconnects the observer.
@@ -120,11 +154,13 @@ it('defers initial measurement to ResizeObserver and ignores initial zero-height
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
   expect(FakeResizeObserver.live[0].observed.size).toBe(0);
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 140 }] }]);
+  expect(raf.frames.size).toBe(0);
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(2);
 });
 
 it('falls back synchronously when ResizeObserver is absent and skips hidden world workspace or unset zero height', () => {
   delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  const raf = stubFrames();
 
   const hidden = setupDom(96);
   document.body.dataset.workspace = 'world';
@@ -150,28 +186,34 @@ it('falls back synchronously when ResizeObserver is absent and skips hidden worl
   expect(visible.offsetHeightReads).toBe(1);
   expect(visible.ports.updateScrollButton).toHaveBeenCalledTimes(1);
   expect(visible.wrapper.style.getPropertyValue('--input-area-h')).toBe('88px');
+  expect(raf.rafSpy).not.toHaveBeenCalled();
 });
 
 it('guards entry-less callbacks and zero-height transitions while hidden under the world workspace', () => {
   Object.defineProperty(document.defaultView!, 'ResizeObserver', {
     value: FakeResizeObserver, configurable: true, writable: true,
   });
+  const raf = stubFrames();
   const f = setupDom(96);
   document.body.dataset.workspace = 'world';
   delete document.body.dataset.conversationDock;
   installChromeGeometry(f.scope, document, f.ports);
 
   FakeResizeObserver.deliver([]);
+  expect(raf.frames.size).toBe(0);
   expect(f.offsetHeightReads).toBe(0);
   expect(f.ports.updateScrollButton).not.toHaveBeenCalled();
 
   document.body.dataset.workspace = 'chat';
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 96 }] }]);
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+  raf.flush();
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('96px');
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
 
   document.body.dataset.workspace = 'world';
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 0 }] }]);
+  expect(raf.frames.size).toBe(0);
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('96px');
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
 });
@@ -202,6 +244,7 @@ it('scopes --input-area-h writes and teardown cleanup to #scrollToBottomBtn with
   Object.defineProperty(document.defaultView!, 'ResizeObserver', {
     value: FakeResizeObserver, configurable: true, writable: true,
   });
+  const raf = stubFrames();
   const f = setupDom(96);
   const button = document.createElement('button');
   button.id = 'scrollToBottomBtn';
@@ -217,6 +260,8 @@ it('scopes --input-area-h writes and teardown cleanup to #scrollToBottomBtn with
 
   installChromeGeometry(f.scope, document, f.ports);
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 124.6 }] }]);
+  expect(button.style.getPropertyValue('--input-area-h')).toBe('');
+  raf.flush();
 
   expect(button.style.getPropertyValue('--input-area-h')).toBe('125px');
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
@@ -226,6 +271,7 @@ it('scopes --input-area-h writes and teardown cleanup to #scrollToBottomBtn with
 
   // Duplicate rounded height stays a no-op on the leaf button.
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 125.1 }] }]);
+  expect(raf.frames.size).toBe(0);
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
 
   f.scope.destroy();
@@ -245,6 +291,7 @@ it('scopes --input-area-h writes and teardown cleanup to #scrollToBottomBtn with
   cleanups.push(() => { getPriority.mockRestore(); secondScope.destroy(); });
   installChromeGeometry(secondScope, document, f.ports);
   FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 132 }] }]);
+  raf.flush();
   expect(button.style.getPropertyValue('--input-area-h')).toBe('132px');
   secondScope.destroy();
   getPriority.mockRestore();
@@ -344,4 +391,98 @@ it('skips #chatContainer scroll callbacks while hidden by world workspace and pr
   flush();
   expect(f.ports.updateActiveTurn).toHaveBeenCalledTimes(2);
   expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(2);
+});
+
+it('coalesces ResizeObserver deliveries into one rAF flush and cancels writes on revert or abort', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const raf = stubFrames();
+  const f = setupDom(96);
+  installChromeGeometry(f.scope, document, f.ports);
+
+  // Two ResizeObserver deliveries before rAF cause zero synchronous writes and coalesce into one frame.
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 104.2 }] }]);
+  expect(f.ports.updateScrollButton).not.toHaveBeenCalled();
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+  expect(f.events).toEqual([]);
+  expect(raf.frames.size).toBe(1);
+
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 128.7 }] }]);
+  expect(raf.frames.size).toBe(1);
+  expect(raf.rafSpy).toHaveBeenCalledTimes(1);
+  expect(f.ports.updateScrollButton).not.toHaveBeenCalled();
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+
+  raf.flush();
+  expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('129px');
+  expect(f.events).toEqual(['updateScrollButton', 'set:--input-area-h=129px']);
+
+  // Unchanged subsequent delivery schedules no frame and skips redundant setProperty.
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 129.1 }] }]);
+  expect(raf.frames.size).toBe(0);
+  expect(f.events).toEqual(['updateScrollButton', 'set:--input-area-h=129px']);
+
+  // Reverting to the already-applied height before rAF cancels the pending flush.
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 150 }] }]);
+  expect(raf.frames.size).toBe(1);
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 129 }] }]);
+  expect(raf.frames.size).toBe(0);
+  raf.flush();
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('129px');
+  expect(f.events).toEqual(['updateScrollButton', 'set:--input-area-h=129px']);
+
+  // Aborting the scope before rAF cancels the frame and performs zero writes even if the callback fires.
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 160 }] }]);
+  expect(raf.frames.size).toBe(1);
+  const queued = [...raf.frames.values()][0];
+  f.events.length = 0;
+  f.scope.destroy();
+  expect(raf.frames.size).toBe(0);
+  queued(0);
+  expect(f.events).toEqual([]);
+  expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+
+  // A queued frame firing after scope.signal.aborted without host cancelFrame still performs zero writes.
+  f.wrapper.remove();
+  FakeResizeObserver.live = [];
+  const manual = setupDom(96);
+  const controller = new AbortController();
+  const manualFrames: FrameRequestCallback[] = [];
+  const manualScope: LifecycleScope = {
+    signal: controller.signal,
+    pendingTasks: { timeouts: 0, intervals: 0, frames: 0 },
+    listen() {},
+    interval: () => 0,
+    timeout: () => 0,
+    frame: callback => { manualFrames.push(callback); return manualFrames.length; },
+    cancelTimeout() {},
+    cancelInterval() {},
+    cancelFrame() {},
+    add() {},
+    destroy() { controller.abort(); },
+  };
+  installChromeGeometry(manualScope, document, manual.ports);
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 140 }] }]);
+  expect(manualFrames).toHaveLength(1);
+  controller.abort();
+  manualFrames[0](0);
+  expect(manual.events).toEqual([]);
+  expect(manual.ports.updateScrollButton).not.toHaveBeenCalled();
+  expect(manual.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+
+  // Returning to zero while --input-area-h is still unset cancels the pending frame.
+  manual.wrapper.remove();
+  FakeResizeObserver.live = [];
+  const unset = setupDom(96);
+  installChromeGeometry(unset.scope, document, unset.ports);
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 140 }] }]);
+  expect(raf.frames.size).toBe(1);
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 0 }] }]);
+  expect(raf.frames.size).toBe(0);
+  raf.flush();
+  expect(unset.events).toEqual([]);
+  expect(unset.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
 });

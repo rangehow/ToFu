@@ -827,14 +827,6 @@ pub(super) fn ordinary_config(
         ordinary.insert("modelRef".into(), Value::Object(reference));
     }
     ordinary.insert("chatMode".into(), json!("chat"));
-    ordinary.insert(
-        tofu_contracts::working_facts_records::ATTEMPT_SCOPE.into(),
-        tofu_contracts::working_facts_records::capture_attempt_scope(
-            owner as u64,
-            principal.tenant_id.as_deref(),
-            conversation_id,
-        ),
-    );
     let identity = match capture_execution_identity(
         identity_contract(),
         &ordinary,
@@ -870,6 +862,18 @@ pub(super) fn ordinary_config(
     let Some(mut config) = resolved["config"].as_object().cloned() else {
         return Err(AdmissionError::Unavailable);
     };
+    // Stamp after `capture_execution_identity`, which strips `reservedConfigFields`.
+    // Keep `principal.tenant_id` (not `tenant`): personal TofuDB mode depends on
+    // `tenant: null` here while `_turnPrincipalTenantId` carries the storage
+    // partition (see `packages/tofu-core-rs/src/engine/serve/execute_job.rs:21-26`).
+    config.insert(
+        tofu_contracts::working_facts_records::ATTEMPT_SCOPE.into(),
+        tofu_contracts::working_facts_records::capture_attempt_scope(
+            owner as u64,
+            principal.tenant_id.as_deref(),
+            conversation_id,
+        ),
+    );
     if let Some(account) = external.and_then(|external| external.account.as_deref()) {
         config.insert(antigravity::ATTEMPT_ACCOUNT.into(), json!(account));
     }
@@ -3318,5 +3322,113 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn working_facts_scope_is_stripped_from_public_fields_and_stamped_after_identity_capture() {
+        use tofu_contracts::working_facts_records::{capture_attempt_scope, ATTEMPT_SCOPE};
+        use tofu_conversation_sync::execution_identity::public_execution_fields;
+
+        let forged = capture_attempt_scope(999, Some("spoofed-tenant"), "forged-conv");
+        let mut raw = Map::new();
+        raw.insert("model".into(), json!("mock-model"));
+        raw.insert(ATTEMPT_SCOPE.into(), forged.clone());
+
+        let contract = identity_contract();
+        let public = public_execution_fields(&raw, &contract.reserved_fields);
+        assert!(
+            !public.contains_key(ATTEMPT_SCOPE),
+            "public_execution_fields must strip client-supplied {ATTEMPT_SCOPE}"
+        );
+        assert!(
+            tofu_storage_client::contract::contract()
+                .private_conversation_setting_keys
+                .contains(ATTEMPT_SCOPE),
+            "private_conversation_setting_keys must include {ATTEMPT_SCOPE}"
+        );
+        let captured = capture_execution_identity(
+            contract,
+            &raw,
+            7,
+            "user",
+            "user:7",
+            Some("1"),
+            &["chat".to_owned()],
+            CapabilityIssuance::None,
+        )
+        .expect("capture_execution_identity");
+        assert!(
+            !captured.contains_key(ATTEMPT_SCOPE),
+            "capture_execution_identity must strip client-supplied {ATTEMPT_SCOPE}"
+        );
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 1,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(data_dir.path());
+
+        // Personal TofuDB mode: `principal.tenant_id` is `None` while `tenant` carries the
+        // storage partition `"1"`; `_workingFactsScope.tenant` must stay `null`.
+        let personal_principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: ["chat".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: true,
+            owner_user_id: Some(7),
+            account_user_id: "account-seven".into(),
+            tenant_id: None,
+        };
+        let personal_cfg = ordinary_config(
+            &routes,
+            &personal_principal,
+            7,
+            "conv-personal",
+            Some("1"),
+            &raw,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("ordinary_config personal failed"));
+        assert_eq!(
+            personal_cfg.get("_turnPrincipalTenantId"),
+            Some(&json!("1"))
+        );
+        assert_eq!(
+            personal_cfg.get(ATTEMPT_SCOPE),
+            Some(&capture_attempt_scope(7, None, "conv-personal")),
+            "ordinary_config must stamp authoritative {ATTEMPT_SCOPE} with principal.tenant_id=None after capture_execution_identity"
+        );
+
+        // Named tenant principal: `_workingFactsScope.tenant` preserves `principal.tenant_id`.
+        let tenanted_principal = AuthContext {
+            via_open_mode: false,
+            tenant_id: Some("acme".into()),
+            ..personal_principal
+        };
+        let tenanted_cfg = ordinary_config(
+            &routes,
+            &tenanted_principal,
+            7,
+            "conv-acme",
+            Some("acme"),
+            &raw,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("ordinary_config tenanted failed"));
+        assert_eq!(
+            tenanted_cfg.get("_turnPrincipalTenantId"),
+            Some(&json!("acme"))
+        );
+        assert_eq!(
+            tenanted_cfg.get(ATTEMPT_SCOPE),
+            Some(&capture_attempt_scope(7, Some("acme"), "conv-acme")),
+            "ordinary_config must stamp authoritative {ATTEMPT_SCOPE} with principal.tenant_id"
+        );
     }
 }

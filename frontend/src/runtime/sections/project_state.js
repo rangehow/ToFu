@@ -178,6 +178,97 @@ function _enrichConvProjectContext(conv, eligible) {
 let _projectBarFolders = [];
 
 let _projectContextView = null;
+let _projectContextHost = null;
+let _projectContextModule = null;
+let _projectContextPromise = null;
+let _projectContextTrigger = null;
+let _projectContextLatest = { roots: [], status: '' };
+let _projectContextSeq = 0;
+
+function _onProjectBarTriggerClick() {
+  if (!_projectContextView && !projectState?.active) {
+    runtimeScope.openProjectModal?.();
+  }
+}
+
+function _detachProjectBarTrigger() {
+  if (_projectContextTrigger) {
+    _projectContextTrigger.removeEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = null;
+  }
+}
+
+function _syncProjectBarTrigger(bar) {
+  const trigger = (!_projectContextView && bar)
+    ? bar.querySelector('#projectBarFolders') : null;
+  if (trigger === _projectContextTrigger) return;
+  _detachProjectBarTrigger();
+  if (trigger) {
+    trigger.addEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = trigger;
+  }
+}
+
+function _applyProjectContextView(bar) {
+  if (!bar) {
+    if (_projectContextView) {
+      _projectContextView.destroy();
+      _projectContextView = null;
+      _projectContextHost = null;
+    }
+    _detachProjectBarTrigger();
+    return;
+  }
+  if (_projectContextView && _projectContextHost !== bar) {
+    _projectContextView.destroy();
+    _projectContextView = null;
+    _projectContextHost = null;
+  }
+  if (_projectContextView) {
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  if (!projectState?.active) {
+    bar.dataset.active = 'false';
+    const auto = bar.querySelector('#autoApplyToggle');
+    if (auto instanceof HTMLElement) auto.hidden = true;
+    _syncProjectBarTrigger(bar);
+    return;
+  }
+  if (_projectContextModule) {
+    _detachProjectBarTrigger();
+    _projectContextHost = bar;
+    _projectContextView = _projectContextModule.createProjectContext({
+      bar, t,
+      manage: () => runtimeScope.openProjectModal(),
+      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
+      clear: () => { void clearProject(); },
+      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
+    });
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  _syncProjectBarTrigger(bar);
+  if (!_projectContextPromise) {
+    const loadSeq = _projectContextSeq;
+    _projectContextPromise = loadLazyFeature(
+      'projectContext', () => import('../features/conversation-bar/project-context'),
+    ).then((mod) => {
+      _projectContextModule = mod;
+      _projectContextPromise = null;
+      const currentBar = document.getElementById('projectBar');
+      if (loadSeq !== _projectContextSeq && !projectState?.active) {
+        _syncProjectBarTrigger(currentBar);
+        return mod;
+      }
+      _applyProjectContextView(currentBar);
+      return mod;
+    }).catch((error) => {
+      _projectContextPromise = null;
+      console.warn('[projectContext] lazy load failed:', error);
+    });
+  }
+}
 
 async function clearProject() {
   // Detach this conversation locally; do not clear another worker's registry.
@@ -274,16 +365,6 @@ function _updateProjectUI() {
   const toggle = document.getElementById("projectToggle");
   badge?.classList.toggle('visible', !!projectState.active);
   toggle?.classList.toggle('active', !!projectState.active);
-  if (bar && !_projectContextView) {
-    _projectContextView = createProjectContext({
-      bar, t,
-      manage: () => runtimeScope.openProjectModal(),
-
-      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
-      clear: () => { void clearProject(); },
-      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
-    });
-  }
 
   // ── Render folder badges ──
   // BUG FIX: Build badge list directly from projectState instead of
@@ -307,11 +388,13 @@ function _updateProjectUI() {
   }
   _projectBarFolders = _barFolders;
   const dc = projectState.active && projectState.crossDC;
-  _projectContextView?.update({
+  _projectContextSeq += 1;
+  _projectContextLatest = {
     roots: _barFolders,
     status: dc && dc.latencyClass !== 'local'
       ? t('conversationBar.remoteStatus', { cluster: dc.cluster || '', latency: dc.latencyMs || '?' }) : '',
-  });
+  };
+  _applyProjectContextView(bar);
   _updateAutoApplyUI();
 }
 

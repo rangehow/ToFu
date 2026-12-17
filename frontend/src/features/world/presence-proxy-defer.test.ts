@@ -4,6 +4,8 @@ import proxySource from '../../runtime/sections/presence_proxy.js?raw';
 import presenceSource from '../../runtime/sections/presence.js?raw';
 import bgProxySource from '../../runtime/sections/background_activity_proxy.js?raw';
 import coreSource from '../../runtime/sections/core.js?raw';
+import projectStateSource from '../../runtime/sections/project_state.js?raw';
+import conversationTurnStoreSource from '../../runtime/sections/main/conversation_turn_store.js?raw';
 import { createSameTaskReadJoin } from '../project-coordination-read-join';
 
 interface ProgressObservation {
@@ -854,6 +856,7 @@ describe('application.ts world-return stale async guards', () => {
         getModel: () => { activityBadge: number; hasLiveWork: boolean };
       };
     }>;
+    turnIntentLoader?: () => Promise<Record<string, unknown>>;
   } = {}) {
     vi.resetModules();
     document.body.innerHTML =
@@ -949,7 +952,9 @@ describe('application.ts world-return stale async guards', () => {
     vi.doMock('../../core/page-wake-coordinator', () => ({
       getSharedPageWakeCoordinator: () => ({ subscribe: () => () => {} }),
     }));
-    vi.doMock('../../conversation/application/turn-intent', () => ({}));
+    vi.doMock('../../conversation/application/turn-intent', async () => (
+      options.turnIntentLoader ? options.turnIntentLoader() : {}
+    ));
     vi.doMock('../../boot-splash', () => ({ startBootSplash: vi.fn() }));
     vi.doMock('../../features/background', () => ({ preload: vi.fn(async () => {}) }));
     vi.doMock('../../features/world', () => ({
@@ -1180,5 +1185,430 @@ describe('application.ts world-return stale async guards', () => {
 
     expect(dockCtrl.setOpen).toHaveBeenCalledWith(true);
     expect(document.body.classList.contains('conv-dock-open')).toBe(true);
+  });
+
+  it('defers turn-intent until used and forwards submitTurnIntent with retry after failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let loads = 0;
+    let shouldFail = true;
+    const submitImpl = vi.fn(async (convId: string, input: unknown) => ({ ok: true, convId, input }));
+    const harness = await bootApplicationHarness({
+      turnIntentLoader: async () => {
+        loads += 1;
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error('turn-intent load failed');
+        }
+        return {
+          submitTurnIntent: submitImpl,
+          attachPendingComposerIntent: vi.fn(),
+          peekPendingComposerIntent: vi.fn(() => null),
+          consumePendingComposerIntent: vi.fn(() => null),
+          clearPendingComposerIntent: vi.fn(),
+        };
+      },
+    });
+
+    const peek = harness.services.get('peekPendingComposerIntent') as () => unknown;
+    const consume = harness.services.get('consumePendingComposerIntent') as () => unknown;
+    const clear = harness.services.get('clearPendingComposerIntent') as () => void;
+    const submit = harness.services.get('submitTurnIntent') as (
+      convId: string,
+      input: { intent: string; displayLabel?: string },
+    ) => Promise<unknown>;
+
+    expect(loads).toBe(0);
+    expect(peek()).toBeNull();
+    expect(consume()).toBeNull();
+    clear();
+    expect(loads).toBe(0);
+
+    const firstErr = await submit('conv-1', { intent: 'deliverables.start' }).catch((err: unknown) => err) as
+      (Error & { cause?: Error }) | undefined;
+    expect(firstErr).toBeInstanceOf(Error);
+    expect(`${firstErr?.message ?? ''} ${firstErr?.cause?.message ?? ''}`).toContain('turn-intent load failed');
+    expect(loads).toBe(1);
+
+    const res = await submit('conv-1', { intent: 'deliverables.start', displayLabel: 'Deck' });
+    expect(loads).toBe(2);
+    expect(submitImpl).toHaveBeenCalledTimes(1);
+    expect(submitImpl).toHaveBeenCalledWith('conv-1', { intent: 'deliverables.start', displayLabel: 'Deck' });
+    expect(res).toEqual({ ok: true, convId: 'conv-1', input: { intent: 'deliverables.start', displayLabel: 'Deck' } });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('cancels in-flight turn-intent attach on clear or consume and replays only the latest attach', async () => {
+    const gate = deferred<void>();
+    let booted = false;
+    let loads = 0;
+    let stored: Record<string, unknown> | null = null;
+    const attachImpl = vi.fn((intent: Record<string, unknown>, _options?: unknown) => {
+      stored = { ...intent, badgeLabel: intent.displayLabel ?? intent.intent };
+      return stored;
+    });
+    const clearImpl = vi.fn(() => { stored = null; });
+    const harness = await bootApplicationHarness({
+      turnIntentLoader: async () => {
+        loads += 1;
+        if (!booted) throw new Error('turn-intent loaded eagerly');
+        await gate.promise;
+        return {
+          submitTurnIntent: vi.fn(),
+          attachPendingComposerIntent: attachImpl,
+          peekPendingComposerIntent: vi.fn(() => stored),
+          consumePendingComposerIntent: vi.fn(() => {
+            const cur = stored;
+            stored = null;
+            return cur;
+          }),
+          clearPendingComposerIntent: clearImpl,
+        };
+      },
+    });
+
+    booted = true;
+    const attach = harness.services.get('attachPendingComposerIntent') as (
+      intent: { intent: string; displayLabel?: string; params?: Record<string, unknown> },
+      options?: { focusComposer?: boolean },
+    ) => unknown;
+    const peek = harness.services.get('peekPendingComposerIntent') as () => Record<string, unknown> | null;
+    const consume = harness.services.get('consumePendingComposerIntent') as () => Record<string, unknown> | null;
+    const clear = harness.services.get('clearPendingComposerIntent') as () => void;
+
+    attach({ intent: 'deliverables.start', displayLabel: 'First' }, { focusComposer: false });
+    expect(peek()).toEqual({ intent: 'deliverables.start', displayLabel: 'First', badgeLabel: 'First' });
+    clear();
+    expect(peek()).toBeNull();
+
+    attach({ intent: 'deliverables.start', displayLabel: 'Consumed', params: { topic: 'a', skip: undefined } });
+    expect(consume()).toEqual({ intent: 'deliverables.start', displayLabel: 'Consumed', params: { topic: 'a' } });
+    expect(peek()).toBeNull();
+
+    gate.resolve();
+    await flushModuleLoads();
+    expect(loads).toBe(1);
+    expect(attachImpl).not.toHaveBeenCalled();
+
+    attach({ intent: 'slides.from_plan', displayLabel: 'After load' });
+    expect(attachImpl).toHaveBeenCalledTimes(1);
+    expect(attachImpl).toHaveBeenCalledWith({ intent: 'slides.from_plan', displayLabel: 'After load' }, undefined);
+    clear();
+    expect(clearImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('replays only the newest queued attach when turn-intent resolves', async () => {
+    const gate = deferred<void>();
+    let booted = false;
+    let stored: Record<string, unknown> | null = null;
+    const attachImpl = vi.fn((intent: Record<string, unknown>, _options?: unknown) => {
+      stored = { ...intent, badgeLabel: intent.displayLabel ?? intent.intent };
+      return stored;
+    });
+    const harness = await bootApplicationHarness({
+      turnIntentLoader: async () => {
+        if (!booted) throw new Error('turn-intent loaded eagerly');
+        await gate.promise;
+        return {
+          submitTurnIntent: vi.fn(),
+          attachPendingComposerIntent: attachImpl,
+          peekPendingComposerIntent: vi.fn(() => stored),
+          consumePendingComposerIntent: vi.fn(() => null),
+          clearPendingComposerIntent: vi.fn(() => { stored = null; }),
+        };
+      },
+    });
+
+    booted = true;
+    const attach = harness.services.get('attachPendingComposerIntent') as (
+      intent: { intent: string; displayLabel?: string },
+      options?: { placeholder?: string },
+    ) => unknown;
+
+    attach({ intent: 'deliverables.start', displayLabel: 'Old' }, { placeholder: 'old' });
+    attach({ intent: 'deliverables.start', displayLabel: 'New' }, { placeholder: 'new' });
+    gate.resolve();
+    await vi.waitFor(() => expect(attachImpl).toHaveBeenCalledTimes(1), { timeout: 1000 });
+    expect(attachImpl).toHaveBeenCalledWith(
+      { intent: 'deliverables.start', displayLabel: 'New' },
+      { placeholder: 'new' },
+    );
+  });
+
+  it('clears queued turn-intent attach when lazy import rejects', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let shouldFail = true;
+    const attachImpl = vi.fn((intent: Record<string, unknown>) => intent);
+    const harness = await bootApplicationHarness({
+      turnIntentLoader: async () => {
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error('network error');
+        }
+        return {
+          submitTurnIntent: vi.fn(),
+          attachPendingComposerIntent: attachImpl,
+          peekPendingComposerIntent: vi.fn(() => null),
+          consumePendingComposerIntent: vi.fn(() => null),
+          clearPendingComposerIntent: vi.fn(),
+        };
+      },
+    });
+
+    const attach = harness.services.get('attachPendingComposerIntent') as (
+      intent: { intent: string; displayLabel?: string },
+    ) => unknown;
+    const peek = harness.services.get('peekPendingComposerIntent') as () => unknown;
+
+    attach({ intent: 'deliverables.start', displayLabel: 'Oops' });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1), { timeout: 1000 });
+    expect(peek()).toBeNull();
+
+    attach({ intent: 'deliverables.start', displayLabel: 'Retry' });
+    await vi.waitFor(() => expect(attachImpl).toHaveBeenCalledTimes(1), { timeout: 1000 });
+  });
+});
+
+describe('project_state.js lazy project-context loading', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  function mountProjectState(loadLazyFeature: (feature: string, load: () => Promise<unknown>) => Promise<unknown>) {
+    document.body.innerHTML =
+      '<div class="project-bar" id="projectBar" data-active="false">'
+      + '<button type="button" id="projectBarFolders">'
+      + '<span class="project-location-name">Attach project</span>'
+      + '<span class="project-location-count" hidden></span>'
+      + '</button>'
+      + '<button type="button" id="autoApplyToggle" hidden><span class="autoapply-label">Auto</span></button>'
+      + '</div>'
+      + '<span id="projectBadge"></span>'
+      + '<button id="projectToggle"></button>';
+
+    const projectState: Record<string, unknown> = {
+      active: false, path: '', extraRoots: [], readOnly: false, crossDC: null,
+    };
+    const openProjectModal = vi.fn();
+    const runtimeScope: Record<string, unknown> = { openProjectModal };
+    const { _updateProjectUI } = new Function(
+      'runtimeScope', 'projectState', 'autoApplyWrites', 'activeConvId', 'conversations',
+      'pendingImages', 'pendingPdfTexts', 'pendingVideos', 't',
+      'createConversationProjectController', 'loadLazyFeature',
+      'getActiveConv', 'captureActiveConversationSettings', 'debugLog',
+      'noteConversationProjectChoice', 'reconcileConversationCatalogMetadata',
+      'persistConversationSettings', 'projectStatusMatchesWorkspace', 'Api',
+      `${projectStateSource}\nreturn { _updateProjectUI };`,
+    )(
+      runtimeScope, projectState, true, 'conv-1', [],
+      [], [], [], (key: string) => key,
+      () => ({ begin: vi.fn(), chooseDraft: vi.fn(), restore: vi.fn(), beginEnrichment: () => () => true, beginMutation: () => () => true, capture: () => () => true }),
+      loadLazyFeature,
+      () => null, vi.fn(), vi.fn(),
+      vi.fn(), vi.fn(), vi.fn(), () => true, { project: { rescan: vi.fn(), status: vi.fn(), setPaths: vi.fn() } },
+    ) as { _updateProjectUI: () => void };
+
+    return {
+      projectState,
+      openProjectModal,
+      _updateProjectUI,
+      bar: document.getElementById('projectBar')!,
+      trigger: document.getElementById('projectBarFolders')!,
+    };
+  }
+
+  it('stays unloaded while inactive, opens modal once on trigger click, and does not double-fire after mount', async () => {
+    const updates: Array<{ roots: unknown[]; status: string }> = [];
+    let currentRoots: unknown[] = [];
+    let triggerToggle: (() => void) | null = null;
+    const createProjectContext = vi.fn((ports: { bar: HTMLElement; manage: () => void }) => {
+      const btn = ports.bar.querySelector('#projectBarFolders')!;
+      triggerToggle = () => { if (!currentRoots.length) ports.manage(); };
+      btn.addEventListener('click', triggerToggle);
+      return {
+        update: vi.fn((value: { roots: unknown[]; status: string }) => {
+          currentRoots = value.roots;
+          updates.push(value);
+          ports.bar.dataset.active = String(value.roots.length > 0);
+        }),
+        destroy: vi.fn(() => {
+          if (triggerToggle) btn.removeEventListener('click', triggerToggle);
+        }),
+      };
+    });
+    const gate = deferred<{ createProjectContext: typeof createProjectContext }>();
+    const loadLazyFeature = vi.fn(() => gate.promise);
+    const { projectState, openProjectModal, _updateProjectUI, trigger } = mountProjectState(loadLazyFeature);
+
+    _updateProjectUI();
+    _updateProjectUI();
+    expect(loadLazyFeature).not.toHaveBeenCalled();
+
+    trigger.click();
+    expect(openProjectModal).toHaveBeenCalledTimes(1);
+
+    projectState.active = true;
+    projectState.path = '/repo-a';
+    _updateProjectUI();
+    expect(loadLazyFeature).toHaveBeenCalledTimes(1);
+    expect(loadLazyFeature).toHaveBeenCalledWith('projectContext', expect.any(Function));
+
+    // Switch to another repo before the chunk resolves; only the latest state should be applied.
+    projectState.path = '/repo-b';
+    _updateProjectUI();
+    expect(loadLazyFeature).toHaveBeenCalledTimes(1);
+
+    gate.resolve({ createProjectContext });
+    await flushMicrotasks(8);
+    expect(createProjectContext).toHaveBeenCalledTimes(1);
+    expect(updates).toEqual([{ roots: [{ path: '/repo-b', readOnly: false }], status: '' }]);
+
+    // After clearing back to inactive, clicking trigger still fires openProjectModal only once.
+    projectState.active = false;
+    projectState.path = '';
+    _updateProjectUI();
+    trigger.click();
+    expect(openProjectModal).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips mounting when switched back to inactive before resolve and retries after load failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const createProjectContext = vi.fn(() => ({ update: vi.fn(), destroy: vi.fn() }));
+    const gate = deferred<{ createProjectContext: typeof createProjectContext }>();
+    let failFirst = true;
+    const loadLazyFeature = vi.fn(async () => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error('chunk failed');
+      }
+      return gate.promise;
+    });
+    const { projectState, openProjectModal, _updateProjectUI, bar, trigger } = mountProjectState(loadLazyFeature);
+
+    projectState.active = true;
+    projectState.path = '/repo-a';
+    _updateProjectUI();
+    await flushMicrotasks(8);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(createProjectContext).not.toHaveBeenCalled();
+
+    // Retry starts a fresh import; deactivate before it resolves.
+    _updateProjectUI();
+    expect(loadLazyFeature).toHaveBeenCalledTimes(2);
+    projectState.active = false;
+    projectState.path = '';
+    _updateProjectUI();
+    gate.resolve({ createProjectContext });
+    await flushMicrotasks(8);
+
+    expect(createProjectContext).not.toHaveBeenCalled();
+    expect(bar.dataset.active).toBe('false');
+    trigger.click();
+    expect(openProjectModal).toHaveBeenCalledTimes(1);
+
+    // Re-activating mounts synchronously using the cached module without re-fetching.
+    projectState.active = true;
+    projectState.path = '/repo-c';
+    _updateProjectUI();
+    expect(loadLazyFeature).toHaveBeenCalledTimes(2);
+    expect(createProjectContext).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('conversation_turn_store.js lazy choice-interaction ports', () => {
+  function mountGuidanceAnswerPorts(loadLazyFeature: (feature: string, load: () => Promise<unknown>) => Promise<unknown>) {
+    const start = conversationTurnStoreSource.indexOf('function _guidanceAnswerPorts(');
+    const end = conversationTurnStoreSource.indexOf('const _GUIDANCE_TRANSLATION_SEPARATOR');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const slice = conversationTurnStoreSource.slice(start, end);
+    const runtimeScope: Record<string, unknown> = {};
+    const createTurnCommandId = vi.fn(() => 'cmd-123');
+    const t = vi.fn((key: string) => (key === 'rich.submit' ? 'Send' : key));
+    const loadConversation = vi.fn(async () => {});
+    const replyToGuidanceInChat = vi.fn(async () => 'sent' as const);
+    const _guidanceDisplayTranslation = vi.fn(async () => null);
+    new Function(
+      'runtimeScope', 'createTurnCommandId', 't', 'loadLazyFeature',
+      '_guidanceDisplayTranslation', 'getActiveConv', 'loadConversation', 'replyToGuidanceInChat',
+      slice,
+    )(
+      runtimeScope, createTurnCommandId, t, loadLazyFeature,
+      _guidanceDisplayTranslation, () => ({ id: 'conv-1' }), loadConversation, replyToGuidanceInChat,
+    );
+    return {
+      guidanceAnswerPorts: runtimeScope.guidanceAnswerPorts as (
+        convId: string,
+        turnId: string,
+        options?: { deferDisplayTranslation?: boolean },
+      ) => {
+        commandId: () => string;
+        text: (key: string, fallback: string) => string;
+        load: (id: string, signal: AbortSignal) => Promise<unknown>;
+        display: (id: string, signal: AbortSignal) => Promise<unknown>;
+        submit: (id: string, response: string, cmdId: string, signal: AbortSignal) => Promise<unknown>;
+      },
+      createTurnCommandId,
+    };
+  }
+
+  it('forwards commandId/text synchronously, memoizes load/display/submit per instance, and resets on failure', async () => {
+    let shouldFail = true;
+    const factories: Array<Record<string, unknown>> = [];
+    const innerLoad = vi.fn(async (id: string) => ({ interactionId: id, state: 'pending' }));
+    const innerDisplay = vi.fn(async (id: string) => ({ displayQuestion: `Q:${id}` }));
+    const innerSubmit = vi.fn(async (id: string, response: string, cmdId: string) => ({ id, response, cmdId }));
+    const createAuthenticatedChoiceInteractionPorts = vi.fn((deps: Record<string, unknown>) => {
+      factories.push(deps);
+      return {
+        commandId: deps.commandId,
+        text: deps.text,
+        load: innerLoad,
+        display: innerDisplay,
+        submit: innerSubmit,
+      };
+    });
+    const loadLazyFeature = vi.fn(async () => {
+      if (shouldFail) {
+        shouldFail = false;
+        throw new Error('choice chunk failed');
+      }
+      return { createAuthenticatedChoiceInteractionPorts };
+    });
+
+    const { guidanceAnswerPorts } = mountGuidanceAnswerPorts(loadLazyFeature);
+    const opts = { deferDisplayTranslation: true };
+    const ports = guidanceAnswerPorts('conv-1', 'turn-1', opts);
+    opts.deferDisplayTranslation = false;
+
+    expect(loadLazyFeature).not.toHaveBeenCalled();
+    expect(ports.commandId()).toBe('cmd-123');
+    expect(ports.text('rich.submit', 'Submit')).toBe('Send');
+    expect(ports.text('missing.key', 'Fallback')).toBe('Fallback');
+    expect(loadLazyFeature).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    await expect(ports.load('g-1', controller.signal)).rejects.toThrow('choice chunk failed');
+    expect(loadLazyFeature).toHaveBeenCalledTimes(1);
+
+    // Retry succeeds and spread callers keep sharing the same memoized inner port instance.
+    const spread = { ...ports };
+    await expect(spread.load('g-1', controller.signal)).resolves.toEqual({ interactionId: 'g-1', state: 'pending' });
+    await expect(spread.display('g-1', controller.signal)).resolves.toEqual({ displayQuestion: 'Q:g-1' });
+    await expect(spread.submit('g-1', 'yes', 'cmd-1', controller.signal)).resolves.toEqual({
+      id: 'g-1', response: 'yes', cmdId: 'cmd-1',
+    });
+    expect(loadLazyFeature).toHaveBeenCalledTimes(2);
+    expect(createAuthenticatedChoiceInteractionPorts).toHaveBeenCalledTimes(1);
+    expect(factories[0]).toMatchObject({
+      conversationId: 'conv-1',
+      turnId: 'turn-1',
+      deferDisplayTranslation: true,
+    });
+
+    // A second wrapper instance instantiates its own inner port state.
+    const other = guidanceAnswerPorts('conv-2', 'turn-2');
+    await other.load('g-2', controller.signal);
+    expect(createAuthenticatedChoiceInteractionPorts).toHaveBeenCalledTimes(2);
   });
 });

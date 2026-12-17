@@ -142,6 +142,63 @@ const folded = (container: HTMLElement) => [...container.querySelectorAll<HTMLEl
   '[data-program-batch-folded="true"]')].map(node => node.dataset.blockId);
 const memberIds = [...ids.map(id => `program:${id}`), 'tool:child-1', 'tool:child-2'];
 
+it('updates live call search when a queued call becomes a program and keeps focus on surviving hits', () => {
+  const { container, surface, render } = mountTurn('running', [['call-1', running]], 8);
+  try {
+    const search = container.querySelector<HTMLInputElement>('.conversation-round-search')!;
+    search.value = 'call-';
+    search.dispatchEvent(new Event('input'));
+    const hit = (id: string) => container.querySelector<HTMLButtonElement>(
+      `.conversation-round-matches button[title="${id}"]`);
+    const retained = hit('program:call-1')!;
+    retained.focus();
+    expect(hit('tool:call-2')).not.toBeNull();
+    render('running', [['call-1', completed], ['call-2', running]], 7);
+    expect(hit('tool:call-2')).toBeNull();
+    expect(document.activeElement).toBe(retained);
+    hit('program:call-2')!.click();
+    expect(document.activeElement).toBe(blockNode(container, 'program:call-2'));
+    expect(heads(container)[0].getAttribute('aria-expanded')).toBe('true');
+  } finally { surface.dispose(); container.remove(); }
+});
+
+it('refreshes the current search page and returns focus to the query when a match disappears', () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const reveal = vi.fn();
+  const outline = new RoundOutline(host, translate, reveal);
+  const render = (lastPath: string) => {
+    const blocks = Array.from({ length: 21 }, (_, index): ToolBlockViewModel => ({
+      ...block('running'), blockId: `tool-${index}`, toolCallId: `call-${index}`,
+      round: { llmRound: 0, toolName: 'read_file', toolArgs: { path: index === 20 ? lastPath : 'src/a.ts' } },
+    }));
+    outline.update({ ...turnWith(blocks[0]), blocks }, blocks);
+  };
+  try {
+    render('src/b.ts');
+    host.append(...outline.beforeBlock('tool-0'));
+    const search = host.querySelector('input')!;
+    search.value = 'src/';
+    search.dispatchEvent(new Event('input'));
+    const results = host.querySelector('.conversation-round-matches')!;
+    const count = results.querySelector('[role="status"]')!;
+    expect(count.textContent).toBe(translate('roundOutline.matches', 21));
+    results.querySelector<HTMLButtonElement>('button:last-child')!.click();
+    const hit = results.querySelector('button')!;
+    expect(document.activeElement).toBe(hit);
+    render('src/c.ts');
+    expect(hit.textContent).toContain('src/c.ts');
+    expect(document.activeElement).toBe(hit);
+    render('lib/c.ts');
+    expect(count.textContent).toBe(translate('roundOutline.matches', 20));
+    expect(document.activeElement).toBe(search);
+    expect(search.value).toBe('src/');
+    expect(hit.isConnected).toBe(false);
+    hit.click();
+    expect(reveal).not.toHaveBeenCalled();
+  } finally { outline.dispose(); host.remove(); }
+});
+
 it('groups unified execute programs while live calls become replayed parents', () => {
   const { container, surface, render } = mountTurn('running', [['call-1', running]], 2, running, 'execute');
   try {

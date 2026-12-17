@@ -1119,7 +1119,8 @@ impl LifecycleManager {
     }
 
     pub(super) fn status_locked(&self, s: &mut Inner, probe_health: bool) -> Object {
-        let low = self.lock_status(s);
+        let worker_data_dir = self.worker_data_directory(s);
+        let low = crate::lockstatus::read_lock_status(&self.project, &worker_data_dir);
         let (conflict, foreign) = self.port_conflict(s, &low);
         let worker = Self::worker(s);
         let recent = self.recent_failure_times(s, now()).len() as i64;
@@ -1287,6 +1288,7 @@ impl LifecycleManager {
             "lastError": last_error, "environmentQuarantine": s.state.obj_of("environmentQuarantine"),
             "launchSource": s.state.str_of("launchSource"), "serverArgs": s.state.get("serverArgs").cloned().unwrap_or(json!([])),
             "serverEnv": s.state.obj_of("serverEnv"), "foreignListenerPids": foreign,
+            "workerDataDir": worker_data_dir.to_string_lossy(),
             "workerLog": self.worker_log.to_string_lossy(),
             "managerLog": self.logs_dir.join("server-manager.log").to_string_lossy(),
             "stateFile": self.state_path.to_string_lossy(),

@@ -14,8 +14,8 @@
 
 use crate::{bounded_exec, dispatch, login_url, update};
 use serde_json::{json, Value};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -1129,39 +1129,58 @@ fn run_bounded_tool(
     Ok(out)
 }
 
-fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Open `path` read-only without following symlinks or blocking on FIFOs,
+/// verifying via `fstat` that the opened descriptor refers to a regular file.
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32);
     }
     #[cfg(not(unix))]
     {
-        let meta =
-            fs::symlink_metadata(path).map_err(|e| format!("inspect {}: {e}", path.display()))?;
+        let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
-            return Err(format!("refusing to follow symlink {}", path.display()));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink {}", path.display()),
+            ));
         }
     }
     let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
         if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-            return format!("refusing to follow symlink {}", path.display());
+            return io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink {}", path.display()),
+            );
         }
-        format!("open {}: {e}", path.display())
+        e
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let file = open_regular_nofollow(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            e.to_string()
+        } else {
+            format!("open {}: {e}", path.display())
+        }
     })?;
     let meta = file
         .metadata()
         .map_err(|e| format!("inspect {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing to read non-regular file {}",
-            path.display()
-        ));
-    }
     if meta.len() > max_bytes as u64 {
         return Err(format!("file exceeds {max_bytes} bytes"));
     }
@@ -2469,5 +2488,52 @@ mod tests {
                 "{dir_err}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w28_open_regular_nofollow_rejects_symlink_dir_and_fifo() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular = dir.path().join("ok.log");
+        fs::write(&regular, b"hello").expect("write");
+        let mut content = String::new();
+        open_regular_nofollow(&regular)
+            .expect("regular file opens")
+            .read_to_string(&mut content)
+            .expect("read");
+        assert_eq!(content, "hello");
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+        let sym_err = open_regular_nofollow(&link).unwrap_err();
+        assert!(sym_err.to_string().contains("symlink"), "{sym_err}");
+
+        let dir_err = open_regular_nofollow(dir.path()).unwrap_err();
+        assert!(dir_err.to_string().contains("non-regular"), "{dir_err}");
+
+        let fifo = dir.path().join("pipe.log");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(open_regular_nofollow(&fifo_clone).map_err(|e| e.to_string()));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("open_regular_nofollow blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        let fifo_err = res.unwrap_err();
+        assert!(fifo_err.contains("non-regular"), "{fifo_err}");
+
+        let bounded_err = read_bounded_file_nofollow(&fifo, 64).unwrap_err();
+        assert!(bounded_err.contains("non-regular"), "{bounded_err}");
     }
 }

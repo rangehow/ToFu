@@ -1282,63 +1282,39 @@ pub fn view_state_watermark(meta: &FrameMeta) -> (u64, u64, u64) {
     )
 }
 
-/// Materialize spans for `metas`: spans where `needs_full[i]` is false use the
-/// inline `SpanMeta` preview (zero `SPAN_NAMESPACE` I/O); when exactly one span
-/// requires its full blob, use a direct point lookup; when multiple spans
-/// require full blobs, execute ONE contiguous `scan_spans_range` and merge-join
-/// in O(N) without N+1 point lookups or intermediate `Value` trees.
+/// Scan each contiguous run of required blobs once. A scan across an inline
+/// receipt would load its entire tool log just to discard it during the join.
 fn materialize_selected_spans(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
     metas: &[SpanMeta],
     needs_full: &[bool],
 ) -> io::Result<Vec<SpanRecord>> {
-    let mut needed_count = 0usize;
-    let mut first_seq: Option<SeqNo> = None;
-    let mut last_seq: SeqNo = 0;
-    for (span_meta, &need) in metas.iter().zip(needs_full.iter()) {
-        if need {
-            needed_count = needed_count.saturating_add(1);
-            if first_seq.is_none() {
-                first_seq = Some(span_meta.seq_no);
-            }
-            last_seq = span_meta.seq_no;
-        }
-    }
+    debug_assert_eq!(metas.len(), needs_full.len());
     let mut spans = Vec::with_capacity(metas.len());
-    if needed_count == 0 {
-        for span_meta in metas {
-            spans.push(span_meta.to_inline_span_record(owner));
+    let single_blob = needs_full.iter().filter(|&&need| need).count() == 1;
+    let mut remaining = metas;
+    for run in needs_full.chunk_by(|a, b| a == b) {
+        let (batch, rest) = remaining.split_at(run.len());
+        remaining = rest;
+        if !run[0] {
+            spans.extend(batch.iter().map(|meta| meta.to_inline_span_record(owner)));
+            continue;
         }
-        return Ok(spans);
-    }
-    if needed_count == 1 {
-        for (span_meta, &need) in metas.iter().zip(needs_full.iter()) {
-            if need {
-                if let Some(full) = read_span(store, owner, span_meta.seq_no)? {
-                    spans.push(full);
-                }
-            } else {
-                spans.push(span_meta.to_inline_span_record(owner));
-            }
+        let start_seq = batch[0].seq_no;
+        if single_blob {
+            spans.extend(read_span(store, owner, start_seq)?);
+            continue;
         }
-        return Ok(spans);
-    }
-    let start_seq = first_seq.unwrap_or(0);
-    let full_spans = scan_spans_range(store, owner, start_seq, last_seq)?;
-    let mut scanned = full_spans.into_iter().peekable();
-    for (span_meta, &need) in metas.iter().zip(needs_full.iter()) {
-        if need {
+        // Keep the bounded range read for every part of a multi-blob request.
+        let last_seq = batch[batch.len() - 1].seq_no;
+        let full_spans = scan_spans_range(store, owner, start_seq, last_seq)?;
+        let mut scanned = full_spans.into_iter().peekable();
+        for span_meta in batch {
             while scanned.peek().is_some_and(|s| s.seq_no < span_meta.seq_no) {
                 let _ = scanned.next();
             }
-            if scanned.peek().is_some_and(|s| s.seq_no == span_meta.seq_no) {
-                if let Some(full) = scanned.next() {
-                    spans.push(full);
-                }
-            }
-        } else {
-            spans.push(span_meta.to_inline_span_record(owner));
+            spans.extend(scanned.next_if(|s| s.seq_no == span_meta.seq_no));
         }
     }
     Ok(spans)
@@ -3405,6 +3381,7 @@ mod tests {
         span_point_reads: usize,
         span_range_scans: usize,
         span_value_scans: usize,
+        span_bytes_read: usize,
     }
 
     impl LedgerStore for CountingByteStore {
@@ -3428,13 +3405,14 @@ mod tests {
             namespace: &str,
             logical_key: &str,
         ) -> io::Result<Option<(Vec<u8>, u64)>> {
+            let row = self
+                .raw_docs
+                .get(&(namespace.to_owned(), logical_key.to_owned()));
             if namespace == SPAN_NAMESPACE {
                 self.span_point_reads += 1;
+                self.span_bytes_read += row.map_or(0, |(bytes, _)| bytes.len());
             }
-            Ok(self
-                .raw_docs
-                .get(&(namespace.to_owned(), logical_key.to_owned()))
-                .cloned())
+            Ok(row.cloned())
         }
 
         fn write_doc(
@@ -3514,6 +3492,9 @@ mod tests {
                 if bytes.len() > maximum_bytes {
                     return Err(invalid_input("row exceeds bound"));
                 }
+                if namespace == SPAN_NAMESPACE {
+                    self.span_bytes_read += bytes.len();
+                }
                 out.push((key.clone(), bytes.clone()));
             }
             Ok(out)
@@ -3578,6 +3559,73 @@ mod tests {
             self.inner
                 .delete_ledger_archive_mirrors(conversation_id, archive_ids)
         }
+    }
+
+    #[test]
+    fn compile_view_skips_inline_failure_blob_between_verbatim_spans() {
+        let mut store = CountingByteStore::default();
+        let payload = json!({
+            "conversation_id": "mixed-spans", "owner_user_id": 7, "created_at_ms": 1,
+            "b_hist_tokens": 120_000,
+            "spans": [
+                {"role": "user", "content_text": "Run tests and inspect status"},
+                {"role": "assistant", "reasoning_blocks": [{"signature": "signed"}],
+                 "tool_calls": [{"id": "a", "name": "run_command"}, {"id": "b", "name": "git_status"}]},
+                {"role": "tool_result", "tool_call_id": "a", "tool_name": "run_command",
+                 "is_error": true, "content_text": format!("error: missing crate\n{}\nexit 101", ".".repeat(1 << 20))},
+                {"role": "tool_result", "tool_call_id": "b", "tool_name": "git_status", "content_text": "clean"}
+            ]
+        });
+        let Some(LedgerOp::AppendGroup(request)) =
+            parse("turn.ledger.append_group", payload.as_object().unwrap(), 7).unwrap()
+        else {
+            panic!("expected append_group");
+        };
+        let owner = request.owner.clone();
+        LedgerOp::AppendGroup(request)
+            .execute_on(&mut store)
+            .unwrap();
+        let meta = load_meta(&mut store, &owner).unwrap();
+        assert!(meta.forced_stub_seqs.contains(&3));
+
+        // Compare the entire wire view (including signatures and receipt) to
+        // rendering from all four raw spans, but charge only spans 1, 2 and 4.
+        store.span_bytes_read = 0;
+        let all = scan_spans_range(&mut store, &owner, 1, 4).unwrap();
+        let expected = compile_view_readonly(
+            "",
+            CompileMode::Normal,
+            &meta,
+            &RuleBoard::default(),
+            &[],
+            &[],
+            &all,
+        );
+        let key = span_key(&owner.conversation_id, owner.frame_id, 3).unwrap();
+        let required_bytes =
+            store.span_bytes_read - store.raw_docs[&(SPAN_NAMESPACE.into(), key)].0.len();
+
+        store.span_bytes_read = 0;
+        store.span_range_scans = 0;
+        let compile = LedgerOp::CompileView(CompileViewRequest {
+            owner,
+            mode: CompileMode::Normal,
+            system_prompt: String::new(),
+        });
+        let compiled = compile.execute_on(&mut store).unwrap();
+        assert_eq!(compiled["messages"], json!(expected.messages));
+        assert_eq!(store.span_bytes_read, required_bytes);
+        assert_eq!(store.span_range_scans, 2);
+
+        // A corrupt required row in the second range must still fail the view.
+        let last = span_key("mixed-spans", FrameId(0), 4).unwrap();
+        store
+            .write_doc(SPAN_NAMESPACE, &last, &json!({}), 2)
+            .unwrap();
+        assert_eq!(
+            compile.execute_on(&mut store).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

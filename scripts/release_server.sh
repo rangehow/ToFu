@@ -115,7 +115,7 @@ say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { say "ERROR: $*"; exit 1; }
 
 if [ "$REQUIRE_CLEAN" -eq 1 ]; then
-    dirty="$(git -C "$PROJECT" status --porcelain --untracked-files=no -- . ':(exclude)static/vite' ':(exclude)static/.vite-build-*')"
+    dirty="$(git -C "$PROJECT" status --porcelain --untracked-files=no -- . ':(exclude)static/vite' ':(exclude)static/.vite-build-*' ':(exclude)static/.vite-restore-*' ':(exclude)static/.vite-old-*')"
     [ -z "$dirty" ] || die "refusing a release from a modified checkout:
 $dirty"
 fi
@@ -198,6 +198,7 @@ if (sourceClean === "1") {
       [
         "-C", project, "status", "--porcelain", "--untracked-files=no",
         "--", ".", ":(exclude)static/vite", ":(exclude)static/.vite-build-*",
+        ":(exclude)static/.vite-restore-*", ":(exclude)static/.vite-old-*",
       ],
       { encoding: "utf8" },
     );

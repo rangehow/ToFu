@@ -32,10 +32,17 @@ pub const RUNTIME_STATE_PREFIXES: &[&str] = &[
     "lib/.project_sessions/",
 ];
 
-/// Tracked, reproducible build output. A dirty tree here is expected after
-/// every frontend build and is safe to restore from the base revision before a
-/// fast-forward; it never blocks an update on its own.
-pub const GENERATED_OUTPUT_PREFIXES: &[&str] = &["static/vite/", "static/.vite-build-"];
+/// Tracked, reproducible build output and transient Vite staging/swap
+/// directories (`.vite-build-`, `.vite-restore-`, `.vite-old-`). A dirty tree
+/// here is expected after a frontend build or publish/rollback and is safe to
+/// restore from the base revision before a fast-forward; it never blocks an
+/// update on its own.
+pub const GENERATED_OUTPUT_PREFIXES: &[&str] = &[
+    "static/vite/",
+    "static/.vite-build-",
+    "static/.vite-restore-",
+    "static/.vite-old-",
+];
 
 /// VCS and tool/build directories that must never be overwritten by a
 /// whole-tree overlay. They are usually untracked, so they do not participate
@@ -187,6 +194,8 @@ mod tests {
             "static/vite/manifest.json",
             "static/vite/assets/main-abc.js",
             "static/.vite-build-7yjnAN/index.html",
+            "static/.vite-restore-123/manifest.json",
+            "static/.vite-old-123/assets/a.js",
         ] {
             assert_eq!(
                 classify_working_tree_path(path),
@@ -213,6 +222,21 @@ mod tests {
             classify_working_tree_path("static/.vite-buildx/file"),
             WorkingTreeClass::Source
         );
+        for path in [
+            "static/app.js",
+            "static/.vite-other/x",
+            "static/.vite-restorex/file",
+            "static/.vite-oldx/file",
+        ] {
+            assert_eq!(
+                classify_working_tree_path(path),
+                WorkingTreeClass::Source,
+                "{path}"
+            );
+            assert!(!is_generated_output(path), "{path}");
+            assert!(!is_tolerated_working_tree_change(path), "{path}");
+            assert!(!is_overlay_skipped(path), "{path}");
+        }
         assert_eq!(
             classify_working_tree_path("static/vitest/setup.ts"),
             WorkingTreeClass::Source

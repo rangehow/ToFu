@@ -112,6 +112,83 @@ fn same_history_source_allows_two_actual_reads_before_either_completes() {
 }
 
 #[test]
+fn interleaved_history_chunks_share_the_byte_budget_and_recheck_the_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = BlockStore::initialize(directory.path()).unwrap();
+    let source: Vec<_> = (0..V2_CHUNK_BYTES * 3).map(|n| (n % 251) as u8).collect();
+    let source_id = store.put_loose(&source).unwrap();
+    let path = store.path(source_id);
+    let location = |offset| crate::history_payload::PayloadLocation {
+        source: source_id,
+        source_bytes: source.len() as u32,
+        offset,
+        length: 4096,
+    };
+    let read = |offset: usize| {
+        let expected = &source[offset..offset + 4096];
+        store.read_history_location(BlockId::for_payload(expected), location(offset as u32))
+    };
+    let first_chunk = || {
+        store
+            .cache
+            .read()
+            .unwrap()
+            .get_key(BlockCacheKey::HistoryChunk {
+                source: source_id,
+                source_bytes: source.len() as u32,
+                index: 0,
+            })
+    };
+    let id = BlockId::for_payload(&source[..4096]);
+    let traversal = store
+        .read_history_location_for(id, location(0), HistoryRead::Uncached)
+        .unwrap();
+    assert_eq!(traversal, source[..4096]);
+    assert!(first_chunk().is_none());
+    assert_eq!(read(0).unwrap(), source[..4096]);
+    let first = first_chunk().unwrap();
+    assert!(store.cache.read().unwrap().peek_shared(source_id).is_none());
+    for offset in [V2_CHUNK_BYTES * 2, V2_CHUNK_BYTES - 71, 4096] {
+        assert_eq!(read(offset).unwrap(), source[offset..offset + 4096]);
+    }
+    assert!(Arc::ptr_eq(&first, &first_chunk().unwrap()));
+    assert!(store.cache.read().unwrap().resident_bytes >= 3 * V2_CHUNK_BYTES);
+    store
+        .set_cache_capacity_bytes(cache_charge(&first))
+        .unwrap();
+    assert!(store.cache.read().unwrap().resident_bytes <= cache_charge(&first));
+    assert_eq!(read(0).unwrap(), source[..4096]);
+    assert!(first_chunk().is_some());
+    store
+        .set_cache_capacity_bytes(DEFAULT_BLOCK_CACHE_BYTES)
+        .unwrap();
+    let clean = std::fs::read(&path).unwrap();
+    let mut corrupted = clean.clone();
+    corrupted[V2_HEADER_BYTES + 1] ^= 1;
+    std::fs::write(&path, &corrupted).unwrap();
+    assert_eq!(read(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(first_chunk().is_none());
+    std::fs::write(&path, &clean).unwrap();
+    assert_eq!(read(0).unwrap(), source[..4096]);
+    assert_eq!(
+        store
+            .read_history_location(BlockId([0; 32]), location(0))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(first_chunk().is_none());
+    assert_eq!(read(0).unwrap(), source[..4096]);
+    std::fs::write(&path, &clean[..V2_HEADER_BYTES]).unwrap();
+    assert_eq!(read(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    std::fs::write(&path, &clean).unwrap();
+    store.set_cache_capacity_bytes(0).unwrap();
+    assert_eq!(read(0).unwrap(), source[..4096]);
+    assert!(first_chunk().is_none());
+    assert_eq!(store.cache.read().unwrap().resident_bytes, 0);
+}
+
+#[test]
 fn seekable_v2_loose_block_compresses_history_source_and_supports_random_access() {
     let directory = tempfile::tempdir().unwrap();
     let store = BlockStore::initialize(directory.path()).unwrap();
@@ -1194,6 +1271,41 @@ fn segment_holding(
     .unwrap();
     store.verify_payload_segment(&reference).unwrap();
     reference
+}
+
+#[test]
+fn a_hint_read_never_overwrites_a_newer_location_learned_during_verification() {
+    let (vfs, store) = race_store();
+    let payload = b"same bytes, two verified locations";
+    let id = BlockId::for_payload(payload);
+    let first = segment_holding(&store, 1, payload);
+    let second = segment_holding(&store, 2, payload);
+    let manifest = PayloadManifest::new(vec![first, second]).unwrap();
+    store
+        .read_hints
+        .write()
+        .unwrap()
+        .remember(id, first.segment_id);
+    store.save_read_hints().unwrap();
+    let reopened = Arc::new(BlockStore::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
+    reopened
+        .install_recovery_payload_manifest(manifest.clone())
+        .unwrap();
+    let updating = Arc::clone(&reopened);
+    let path =
+        Path::new("/data/payload-segments").join(format!("{}.pseg", first.segment_id.simple()));
+    vfs.arm_before_metadata(path, move || {
+        updating
+            .read_hints
+            .write()
+            .unwrap()
+            .remember(id, second.segment_id);
+    });
+    assert_eq!(reopened.get_from_read_hint(id).unwrap(), payload);
+    assert_eq!(
+        reopened.read_hints.read().unwrap().candidate(id, &manifest),
+        Some(second)
+    );
 }
 
 /// Read order for a block that is both loose and packed while the catalog

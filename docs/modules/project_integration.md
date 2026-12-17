@@ -247,6 +247,35 @@ the prepared index, then advances the target branch by compare-and-swap. The
 receipt names the previous `HEAD` and carried paths. Unrelated staged changes
 and the source branch are retained.
 
+### Worker checkout discovery and admission
+
+**Problem.** Checking one writer enumerated every linked checkout and
+repeated separate Git path queries. A fresh DAG worker also paid for an
+inventory scan before attempting exclusive branch creation.
+
+**Decision.** The integration reader asks Git for the top level, common
+directory and private Git directory together. Newline-containing paths use
+separately framed queries. A linked writer must belong to the same repository
+and have a different canonical checkout. Its Git-resolved administrative
+directory under the common `worktrees/` must link back to that checkout's
+`.git` file. Other layouts use Git's NUL-delimited inventory. The checkpoint
+lease uses the same verified common directory. For a fresh lane, Git checks
+branch uniqueness during `worktree add -b` under the repository lock. Spare
+reuse checks the branch before moving the spare. Replay and failed creation
+still search for an existing owned lane. Branch locks retire after the final
+holder or waiter leaves. Coordinator workers pin the base before taking the
+registration lock. Swarm uses the commit returned by lane creation.
+
+Landing, lane and checkpoint Git calls drain both output pipes while sending
+batch input. Writing the full input first can deadlock if Git fills its output
+pipe before consuming the remaining requests. The shared blob decoder checks
+the requested object IDs, type, size and framing before applying any file.
+
+**Alternatives considered.** Caching the repository inventory between calls
+could miss external moves or removals. Trusting a forward pointer alone would
+accept a copied `.git` file. Run `bench_integration_writer` in a linked
+development checkout with `cargo test --locked --offline --release -p tofu-project --lib bench_integration_writer -- --ignored --nocapture`.
+
 ### Lock narrowing and batching decisions (2026-12-11)
 
 - **Problem**: Slow private work (verification gates, worktree checkouts/deletions,

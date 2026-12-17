@@ -38,6 +38,37 @@ still exists, recovery confirms an uncertain rotation with a file barrier
 before admitting writes. Otherwise a later power loss could select the
 predecessor after new commits reached the successor.
 
+### Publishing the previous WAL deletion with the successor
+
+After reopen, the retirement slot names the generation before the active
+WAL. A missing file can mean a process died between unlink and directory
+sync. Previously this path synced the database directory immediately, then
+synced it again when the empty successor was ready.
+
+For an unsealed manual rotation without a retirement worker, preparation
+unlinks the exact predecessor before taking the committed prefix. It keeps
+the slot occupied even when the name was already missing. Successful
+publication of the immutable files and the empty successor proves that
+the same directory was synced after the unlink. The installer checks the
+successor generation and path before releasing the slot and publishing
+CONTROL. A failed publication leaves the slot available for a retry on
+reopen. Both a newly created successor and an existing empty one require
+the file and directory barriers.
+
+Skipping the barrier on a missing name alone would rely on volatile
+filesystem state. Sealed installations keep their existing active WAL,
+so they still drain independently. Retirement workers retain their own
+barriers. The just-checkpointed WAL can be removed only after durable
+CONTROL publication and still requires a separate directory sync.
+
+[Rotation fault tests](../packages/tofu-db/src/engine_tests.rs) exercise
+both present and already unlinked predecessors on a simulated crash image.
+[Process tests](../packages/tofu-db/tests/checkpoint_process.rs) interrupt
+a second checkpoint after block rename, before the successor directory
+barrier and on both sides of WAL removal.
+
+### Verification
+
 [Checkpoint tests](../packages/tofu-db/src/entity_checkpoint_tests.rs)
 exercise the durable image after injected errors and short writes, a live
 reopen and retry followed by power loss, process death after a later commit,

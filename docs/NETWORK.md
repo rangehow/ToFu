@@ -25,6 +25,15 @@ forwards application credentials or invokes an arbitrary business POST.
 Generic HTTP probes use HEAD on the credential-free origin; the documented
 subscription health probe retains its provider-specific policy.
 
+Native model calls and token refreshes explicitly request `subscription`
+scope. Previously a fast direct probe could win even when an operator supplied
+a proxy, sending a model POST over a different egress path. After bypass
+checks, an eligible pool, Settings or environment proxy excludes direct
+access for this scope, including from a warm cache. If all such routes fail,
+admission fails. With no configured proxy, direct remains available. Adding
+provider names to the legacy host list would still leave direct in the race.
+Generic requests keep their adaptive routing.
+
 Cold routes share a concurrent probe race and return the first usable path.
 Healthy cached routes return immediately while due alternatives recover.
 Configuration changes invalidate measurements; unchanged settings preserve
@@ -184,6 +193,11 @@ The server now binds each connection pool to its owner and policy directory.
 Normal rounds and lazy compaction in one factory share that pool. Compaction
 OAuth refresh also uses the same routing service. The resident engine and
 the live Paper Studio test construct the same binding with `OwnerProviderNetwork`.
+The engine reports the signed route, route ID and original URL together so
+the authority can validate each observation. Proxy authentication failures
+count against the route. HTTP/1.1 and HTTP/2 pools include the proxy scheme
+and credentials in their hashed identity. A lost response after a pooled
+write cannot trigger a second implicit POST on a fresh socket.
 An HTTP 403 carrying the structured provider code `RegionError` ends the
 current dispatch before credential rotation or connection recovery. An
 ordinary account-level rejection retains its existing failover behavior.

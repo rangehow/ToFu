@@ -425,7 +425,11 @@ impl OutboundRouteService {
                 latency_ms: payload["latency_ms"].as_f64(),
                 quality: 0,
             },
-            Some(false) => RouteObservation::Failed(RouteFailure::Network),
+            Some(false) => RouteObservation::Failed(match payload["failure"].as_str() {
+                Some("proxy_authentication") => RouteFailure::ProxyAuthentication,
+                Some("midstream") => RouteFailure::Midstream,
+                _ => RouteFailure::Network,
+            }),
             None => return Err(RouteServiceError::InvalidReport),
         };
         let mut state = self.lock_state();

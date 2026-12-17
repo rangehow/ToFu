@@ -2843,6 +2843,8 @@ struct ParsedProxy {
     host: String,
     port: u16,
     protocol: ProxyProtocol,
+    // Include proxy scheme and credentials without retaining a URL in either pool.
+    pool_identity: [u8; 32],
 }
 
 impl std::fmt::Debug for ParsedProxy {
@@ -2893,6 +2895,7 @@ impl ParsedProxy {
     }
 
     fn parse(raw: &str) -> Result<Self, TransportFailure> {
+        use sha2::{Digest, Sha256};
         let trimmed = raw.trim();
         let url = url::Url::parse(trimmed)
             .map_err(|err| TransportFailure::Internal(format!("invalid proxy URL: {err}")))?;
@@ -2959,15 +2962,8 @@ impl ParsedProxy {
             host,
             port,
             protocol,
+            pool_identity: Sha256::digest(url.as_str().as_bytes()).into(),
         })
-    }
-
-    fn authority(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
     }
 
     fn http_authorization(&self) -> Option<&str> {
@@ -3434,8 +3430,11 @@ impl OwnerProviderNetwork {
             ));
         }
         let routes = build_engine_route_service(owner_id, config_dir)?;
-        let transport =
-            HttpStreamingTransport::new()?.with_route_service(owner_id, Arc::clone(&routes));
+        let transport = HttpStreamingTransport::new()?.with_route_service_scope(
+            owner_id,
+            Arc::clone(&routes),
+            "subscription",
+        );
         Ok(Self {
             transport: Arc::new(transport),
             routes,
@@ -3505,7 +3504,7 @@ struct KeepAliveKey {
     scheme: HttpScheme,
     host: String,
     port: u16,
-    proxy: Option<String>,
+    proxy: Option<[u8; 32]>,
 }
 
 enum PooledTransportStream {
@@ -4574,7 +4573,7 @@ impl HttpStreamingTransport {
             scheme: target.scheme,
             host: target.host.clone(),
             port: target.port,
-            proxy: proxy.map(ParsedProxy::authority),
+            proxy: proxy.map(|p| p.pool_identity),
         };
         let keep_alive = true;
 
@@ -4693,21 +4692,16 @@ impl HttpStreamingTransport {
                 if cancel.is_cancelled() {
                     return Err(TransportFailure::Cancelled);
                 }
-                match self.send_on_stream(
+                // Once a pooled POST enters write_all, a lost response is ambiguous.
+                return self.send_on_stream(
                     stream,
                     &headers,
                     &request.payload,
                     guard,
                     cancel,
-                    pool_key.clone(),
+                    pool_key,
                     true,
-                ) {
-                    Ok(body) => return Ok(body),
-                    Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
-                    // Pooled idle connection closed by peer before response headers -> redial fresh.
-                    Err(TransportFailure::Dropped(_)) => {}
-                    Err(other) => return Err(other),
-                }
+                );
             }
         }
 
@@ -4725,36 +4719,17 @@ impl HttpStreamingTransport {
             keep_alive,
         )
     }
-
-    fn report_route(
-        binding: &EngineRouteBinding,
-        report_token: &str,
-        ok: bool,
-        latency_ms: Option<f64>,
-        failure: Option<&str>,
-    ) {
-        if report_token.is_empty() {
-            return;
-        }
-        let mut payload = serde_json::Map::new();
-        payload.insert("report_token".into(), json!(report_token));
-        payload.insert("ok".into(), json!(ok));
-        if let Some(ms) = latency_ms {
-            payload.insert("latency_ms".into(), json!(ms));
-        }
-        if let Some(kind) = failure {
-            payload.insert("failure".into(), json!(kind));
-        }
-        let _ =
-            binding
-                .service
-                .dispatch(binding.owner_id, "network.report", &Value::Object(payload));
-    }
 }
 
 impl StreamingTransportPort for HttpStreamingTransport {
     fn heal_geo_blocked(&self, url: &str) -> bool {
-        if self.route_service.is_none() {
+        // An explicitly scoped route can only use its admitted proxy set.
+        if self.proxy.is_some()
+            || self
+                .route_service
+                .as_ref()
+                .is_none_or(|binding| binding.scope.is_some())
+        {
             return false;
         }
         let outcome =
@@ -4803,33 +4778,40 @@ impl StreamingTransportPort for HttpStreamingTransport {
         if let Some(ref proxy) = self.proxy {
             return self.open_stream_with_proxy(&target, request, trace_id, cancel, Some(proxy));
         }
-        let origin_key = format!(
-            "{}://{}",
-            match target.scheme {
-                HttpScheme::Http => "http",
-                HttpScheme::Https => "https",
-            },
-            target.host_header()
-        );
-        if let Some(healed_proxy) = self
-            .healed_proxies
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&origin_key).cloned())
+        if self
+            .route_service
+            .as_ref()
+            .is_some_and(|binding| binding.scope.is_none())
         {
-            match self.open_stream_with_proxy(
-                &target,
-                request,
-                trace_id,
-                cancel,
-                Some(&healed_proxy),
-            ) {
-                Ok(body) => return Ok(body),
-                Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
-                Err(_) => {
-                    // Evict stale healed listener and fall through to route authority.
-                    if let Ok(mut guard) = self.healed_proxies.lock() {
-                        guard.remove(&origin_key);
+            let origin_key = format!(
+                "{}://{}",
+                match target.scheme {
+                    HttpScheme::Http => "http",
+                    HttpScheme::Https => "https",
+                },
+                target.host_header()
+            );
+            let cached = self
+                .healed_proxies
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&origin_key).cloned());
+            if let Some(healed_proxy) = cached {
+                match self.open_stream_with_proxy(
+                    &target,
+                    request,
+                    trace_id,
+                    cancel,
+                    Some(&healed_proxy),
+                ) {
+                    Ok(body) => return Ok(body),
+                    Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                    Err(error) => {
+                        // Future requests will readmit. This one may already have been written.
+                        if let Ok(mut guard) = self.healed_proxies.lock() {
+                            guard.remove(&origin_key);
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -4872,15 +4854,35 @@ impl StreamingTransportPort for HttpStreamingTransport {
             if cancel.is_cancelled() {
                 return Err(TransportFailure::Cancelled);
             }
-            let report_token = entry
-                .get("report_token")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let started = Instant::now();
+            // The signed ticket binds the original URL, route ID and exact proxy.
+            // Never log the entry, which may contain vault credentials.
+            let report = |failure: Option<&str>| {
+                let payload = json!({
+                    "url": request.url,
+                    "route_id": entry["route_id"],
+                    "route": entry,
+                    "ok": failure.is_none(),
+                    "failure": failure,
+                    "latency_ms": started.elapsed().as_secs_f64() * 1000.0,
+                });
+                if let Err(error) =
+                    binding
+                        .service
+                        .dispatch(binding.owner_id, "network.report", &payload)
+                {
+                    eprintln!("tofu-engine network report rejected: {error:?}");
+                }
+            };
+            let received = |body: &StreamingHttpBody| {
+                let auth_failed = body.status == 407 && entry["mode"] == "proxy";
+                report(auth_failed.then_some("proxy_authentication"));
+            };
             let proxy = match entry.get("proxy_url").and_then(Value::as_str) {
                 Some(raw) if !raw.trim().is_empty() => match ParsedProxy::parse(raw) {
                     Ok(p) => Some(p),
                     Err(err) => {
-                        Self::report_route(binding, report_token, false, None, Some("network"));
+                        report(Some("network"));
                         last_err = Some(err);
                         continue;
                     }
@@ -4913,9 +4915,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                 scheme: target.scheme,
                 host: target.host.clone(),
                 port: target.port,
-                proxy: proxy.as_ref().map(ParsedProxy::authority),
+                proxy: proxy.as_ref().map(|p| p.pool_identity),
             };
-            let started = Instant::now();
 
             // 0. Prefer multiplexed HTTP/2 over ALPN on admitted HTTPS routes (direct
             //    or proxied) before falling back to HTTP/1.1 keep-alive.
@@ -4930,13 +4931,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                         H2Acquire::Ready { conn_id, send } => {
                             match send_on_h2(send, &target, request, trace_id, cancel) {
                                 Ok(body) => {
-                                    Self::report_route(
-                                        binding,
-                                        report_token,
-                                        true,
-                                        Some(started.elapsed().as_secs_f64() * 1000.0),
-                                        None,
-                                    );
+                                    received(&body);
                                     return Ok(body);
                                 }
                                 Err(H2SendError::StaleBeforeSend(_)) => {
@@ -4947,13 +4942,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     return Err(TransportFailure::Cancelled);
                                 }
                                 Err(H2SendError::Dropped(detail)) => {
-                                    Self::report_route(
-                                        binding,
-                                        report_token,
-                                        false,
-                                        None,
-                                        Some("midstream"),
-                                    );
+                                    report(Some("midstream"));
                                     return Err(TransportFailure::Dropped(detail));
                                 }
                                 Err(H2SendError::Internal(detail)) => {
@@ -4974,24 +4963,12 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     let _ = dial_guard.finish_h2(send.clone());
                                     match send_on_h2(send, &target, request, trace_id, cancel) {
                                         Ok(body) => {
-                                            Self::report_route(
-                                                binding,
-                                                report_token,
-                                                true,
-                                                Some(started.elapsed().as_secs_f64() * 1000.0),
-                                                None,
-                                            );
+                                            received(&body);
                                             return Ok(body);
                                         }
                                         Err(H2SendError::StaleBeforeSend(detail)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                            Self::report_route(
-                                                binding,
-                                                report_token,
-                                                false,
-                                                None,
-                                                Some("network"),
-                                            );
+                                            report(Some("network"));
                                             last_err = Some(TransportFailure::Dropped(detail));
                                             route_failed_advance = true;
                                             break;
@@ -5000,13 +4977,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                             return Err(TransportFailure::Cancelled);
                                         }
                                         Err(H2SendError::Dropped(detail)) => {
-                                            Self::report_route(
-                                                binding,
-                                                report_token,
-                                                false,
-                                                None,
-                                                Some("midstream"),
-                                            );
+                                            report(Some("midstream"));
                                             return Err(TransportFailure::Dropped(detail));
                                         }
                                         Err(H2SendError::Internal(detail)) => {
@@ -5023,25 +4994,13 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     return Err(TransportFailure::Cancelled);
                                 }
                                 Err(DialFailure::ProxyAuth(err)) => {
-                                    Self::report_route(
-                                        binding,
-                                        report_token,
-                                        false,
-                                        None,
-                                        Some("proxy_authentication"),
-                                    );
+                                    report(Some("proxy_authentication"));
                                     last_err = Some(err);
                                     route_failed_advance = true;
                                     break;
                                 }
                                 Err(DialFailure::Network(err)) => {
-                                    Self::report_route(
-                                        binding,
-                                        report_token,
-                                        false,
-                                        None,
-                                        Some("network"),
-                                    );
+                                    report(Some("network"));
                                     last_err = Some(err);
                                     route_failed_advance = true;
                                     break;
@@ -5057,8 +5016,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
             }
 
             // Reuse keep-alive stream for direct and proxied routes keyed by
-            // (scheme, host, port, proxy); a stale pooled socket falls through
-            // to a fresh dial on the same admitted route.
+            // (scheme, host, port, proxy identity). Only redial before writing.
             if fallback_tls_stream.is_none() {
                 let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
                 if let Some(stream) = cached {
@@ -5079,20 +5037,16 @@ impl StreamingTransportPort for HttpStreamingTransport {
                             true,
                         ) {
                             Ok(body) => {
-                                Self::report_route(
-                                    binding,
-                                    report_token,
-                                    true,
-                                    Some(started.elapsed().as_secs_f64() * 1000.0),
-                                    None,
-                                );
+                                received(&body);
                                 return Ok(body);
                             }
                             Err(TransportFailure::Cancelled) => {
                                 return Err(TransportFailure::Cancelled);
                             }
-                            Err(TransportFailure::Dropped(_)) => {}
-                            Err(other) => return Err(other),
+                            Err(error) => {
+                                report(Some("midstream"));
+                                return Err(error);
+                            }
                         }
                     }
                 }
@@ -5115,18 +5069,12 @@ impl StreamingTransportPort for HttpStreamingTransport {
                     Ok(pair) => pair,
                     Err(DialFailure::Cancelled) => return Err(TransportFailure::Cancelled),
                     Err(DialFailure::ProxyAuth(err)) => {
-                        Self::report_route(
-                            binding,
-                            report_token,
-                            false,
-                            None,
-                            Some("proxy_authentication"),
-                        );
+                        report(Some("proxy_authentication"));
                         last_err = Some(err);
                         continue;
                     }
                     Err(DialFailure::Network(err)) => {
-                        Self::report_route(binding, report_token, false, None, Some("network"));
+                        report(Some("network"));
                         last_err = Some(err);
                         continue;
                     }
@@ -5145,28 +5093,12 @@ impl StreamingTransportPort for HttpStreamingTransport {
                 keep_alive,
             ) {
                 Ok(body) => {
-                    if body.status == 407 && proxy.is_some() {
-                        Self::report_route(
-                            binding,
-                            report_token,
-                            false,
-                            None,
-                            Some("proxy_authentication"),
-                        );
-                    } else {
-                        Self::report_route(
-                            binding,
-                            report_token,
-                            true,
-                            Some(started.elapsed().as_secs_f64() * 1000.0),
-                            None,
-                        );
-                    }
+                    received(&body);
                     return Ok(body);
                 }
                 Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
                 Err(err) => {
-                    Self::report_route(binding, report_token, false, None, Some("midstream"));
+                    report(Some("midstream"));
                     return Err(err);
                 }
             }
@@ -9252,6 +9184,24 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
 mod context_overflow_classification_tests {
     use super::*;
     use crate::stream::{Raised, StreamOutcome};
+
+    #[test]
+    fn owner_model_transport_declares_subscription_scope_before_probing() {
+        let network = OwnerProviderNetwork::new(1, std::env::temp_dir()).unwrap();
+        let binding = network.transport.route_service.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&binding.service, &network.routes));
+        assert_eq!(binding.scope, Some("subscription"));
+    }
+
+    #[test]
+    fn pooled_connections_do_not_cross_proxy_authentication_or_protocol_changes() {
+        let key = |url| ParsedProxy::parse(url).unwrap().pool_identity;
+        let original = key("http://alice:secret@proxy.test:8888");
+        assert_eq!(original, key("http://alice:secret@proxy.test:8888"));
+        assert_ne!(original, key("http://alice:other@proxy.test:8888"));
+        assert_ne!(original, key("socks5h://alice:secret@proxy.test:8888"));
+        assert!(!format!("{original:?}").contains("secret"));
+    }
 
     #[test]
     fn classifies_413_400_context_length_and_prompt_too_long_as_context_overflow() {

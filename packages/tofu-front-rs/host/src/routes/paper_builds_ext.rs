@@ -2352,14 +2352,10 @@ pub(crate) async fn handle(
             {
                 Ok(value) => value,
                 Err(error) => {
-                    return Some(v4_problem_with_code(
-                        method,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "paper_runtime_unavailable",
-                        &format!("The paper task store is unavailable: {error:?}"),
-                        path,
-                        request_id,
-                    ));
+                    eprintln!(
+                        "[paper_builds_ext] record.get failed owner_id={owner} task_id={task_id} request_id={request_id} detail={error:?}"
+                    );
+                    return Some(paper_task_storage_problem(method, path, request_id));
                 }
             };
             if record.is_null() || record["value"]["owner_user_id"].as_i64() != Some(owner) {
@@ -2476,11 +2472,14 @@ pub(crate) async fn handle(
                         ));
                     }
                     Err(error) => {
+                        eprintln!(
+                            "[paper_builds_ext] conversation.get failed owner_id={owner} conv_id={conv_id} request_id={request_id} detail={error:?}"
+                        );
                         return Some(v4_problem_with_code(
                             method,
                             StatusCode::SERVICE_UNAVAILABLE,
                             "paper_runtime_unavailable",
-                            &format!("The paper project settings are unavailable: {error:?}"),
+                            "The paper project settings are unavailable",
                             path,
                             request_id,
                         ));
@@ -3453,5 +3452,87 @@ mod tests {
             vec![format!("{}/paper/main.tex", out_zip.rel_dir)]
         );
         assert!(!root.join("outside.tex").exists());
+    }
+
+    #[tokio::test]
+    async fn storage_errors_return_503_without_debug_formatting() {
+        struct FailingPaperStore;
+        impl ApiStoragePort for FailingPaperStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Err(crate::routes::RouteStorageError::new(
+                    "database_unavailable",
+                    format!("SECRET_PAPER_SENTINEL /srv/internal/{operation}"),
+                    true,
+                    None,
+                    Some(operation.to_owned()),
+                ))
+            }
+            fn command(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Err(crate::routes::RouteStorageError::new(
+                    "database_unavailable",
+                    format!("SECRET_PAPER_SENTINEL /srv/internal/{operation}"),
+                    true,
+                    None,
+                    Some(operation.to_owned()),
+                ))
+            }
+        }
+
+        let routes = NativeRoutes::with_store(Arc::new(FailingPaperStore));
+        let user = principal();
+        let headers = json_headers();
+
+        let status_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/paper/builds/tasks/task-1",
+            &HeaderMap::new(),
+            b"",
+            Some(&user),
+            "req-paper-status-err",
+        )
+        .await
+        .expect("matched build status");
+        let (st, body) = read_json(status_resp).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+        assert_eq!(body["code"], "paper_runtime_unavailable");
+        let text = body.to_string();
+        assert!(!text.contains("RouteStorageError"), "leaked Debug: {text}");
+        assert!(
+            !text.contains("SECRET_PAPER_SENTINEL"),
+            "leaked msg: {text}"
+        );
+        assert!(!text.contains("/srv/internal/"), "leaked path: {text}");
+
+        let start_resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/paper/builds",
+            &headers,
+            br#"{"source":"local","main_file":"main.tex","conv_id":"c-1","request_id":"r-1","subscriber_id":"s-1"}"#,
+            Some(&user),
+            "req-paper-start-err",
+        )
+        .await
+        .expect("matched build start");
+        let (st, body) = read_json(start_resp).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+        assert_eq!(body["code"], "paper_runtime_unavailable");
+        let text = body.to_string();
+        assert!(!text.contains("RouteStorageError"), "leaked Debug: {text}");
+        assert!(
+            !text.contains("SECRET_PAPER_SENTINEL"),
+            "leaked msg: {text}"
+        );
+        assert!(!text.contains("/srv/internal/"), "leaked path: {text}");
     }
 }

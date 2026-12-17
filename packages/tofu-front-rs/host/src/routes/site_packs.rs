@@ -6,7 +6,7 @@
 //! Layers are resolved in exact precedence order:
 //! `lib/site_packs/data/` (core) < `bundles/*/site_packs/` (bundle) <
 //! `<data_dir>/config/site_packs/` (user).
-//! Also exports `pack_auth_catalog()` for `routes/auth_sources.rs`.
+//! Also exports `pack_auth_catalog_async()` for `routes/auth_sources.rs`.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -449,14 +449,6 @@ pub(crate) fn load_offline_adapter_rows_from(
     rows
 }
 
-pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
-    load_packs_from(
-        &routes.data_dir(),
-        &routes.project_root(),
-        &routes.config_dir(),
-    )
-}
-
 async fn load_packs_async(routes: &NativeRoutes) -> Option<Vec<LoadedSitePack>> {
     let data_dir = routes.data_dir();
     let project_root = routes.project_root();
@@ -524,10 +516,13 @@ fn load_packs_from(data_dir: &Path, project_root: &Path, config_dir: &Path) -> V
 
 /// Project site-pack `auth` sections into `auth_sources` catalog entries
 /// (mirrors `packages/tofu-browser/src`).
-pub(crate) fn pack_auth_catalog(routes: &NativeRoutes) -> Vec<Map<String, Value>> {
+pub(crate) async fn pack_auth_catalog_async(
+    routes: &NativeRoutes,
+) -> Option<Vec<Map<String, Value>>> {
+    let packs = load_packs_async(routes).await?;
     let mut order: Vec<String> = Vec::new();
     let mut by_domain: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for pack in load_packs(routes) {
+    for pack in packs {
         let Some(auth_obj) = pack.auth.as_ref().and_then(Value::as_object) else {
             continue;
         };
@@ -594,10 +589,12 @@ pub(crate) fn pack_auth_catalog(routes: &NativeRoutes) -> Vec<Map<String, Value>
         }
         by_domain.insert(domain, entry);
     }
-    order
-        .into_iter()
-        .filter_map(|d| by_domain.remove(&d))
-        .collect()
+    Some(
+        order
+            .into_iter()
+            .filter_map(|d| by_domain.remove(&d))
+            .collect(),
+    )
 }
 
 fn is_valid_op_name(name: &str) -> bool {
@@ -1381,18 +1378,42 @@ pub async fn handle(
             .config_dir()
             .join("site_packs")
             .join(format!("{pack_id}.json"));
-        if let Err(err) = update_json_file_atomic(
-            &target,
-            Value::Null,
-            true,
-            move |_| -> Result<(Option<Value>, ()), ()> { Ok((Some(Value::Object(data)), ())) },
-        ) {
-            return Some(v4_bad_request(
-                method,
-                &format!("could not persist pack: {err:?}"),
-                path,
-                request_id,
-            ));
+        let target_for_write = target.clone();
+        let write_res = crate::spawn_blocking(move || {
+            update_json_file_atomic(
+                &target_for_write,
+                Value::Null,
+                true,
+                move |_| -> Result<(Option<Value>, ()), ()> { Ok((Some(Value::Object(data)), ())) },
+            )
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[site_packs] persist failed pack_id={pack_id} path={} request_id={request_id} detail={err:?}",
+                    target.display()
+                );
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to persist site pack",
+                    path,
+                    request_id,
+                ));
+            }
+            Err(err) => {
+                eprintln!(
+                    "[site_packs] persist task failed pack_id={pack_id} path={} request_id={request_id} detail={err:?}",
+                    target.display()
+                );
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to persist site pack",
+                    path,
+                    request_id,
+                ));
+            }
         }
         let Some(after_packs) = load_packs_async(routes).await else {
             return Some(v4_internal_error(
@@ -1642,5 +1663,57 @@ mod tests {
             StatusCode::OK
         );
         assert!(!demo_path.exists());
+    }
+
+    #[tokio::test]
+    async fn post_site_pack_persist_failure_returns_500_without_debug_formatting() {
+        use http_body_util::BodyExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        std::fs::create_dir_all(
+            routes
+                .config_dir()
+                .join("site_packs")
+                .join("demo_fail.json"),
+        )
+        .unwrap();
+        let admin = principal(&["admin"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let valid_pack = json!({
+            "pack": "tofu.site-pack/v1",
+            "id": "demo_fail",
+            "name": "Demo Fail",
+            "version": 1,
+            "domains": ["example.org"],
+            "operations": [{
+                "name": "open-home",
+                "description": "Navigate",
+                "access": "read",
+                "steps": [{"do": "navigate", "url": "https://example.org/"}]
+            }]
+        });
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/site-packs",
+            &headers,
+            serde_json::to_vec(&valid_pack).unwrap().as_slice(),
+            Some(&admin),
+            "r-persist-fail",
+        )
+        .await
+        .expect("matched POST site-packs");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        let tmp_str = tmp.path().to_string_lossy();
+        assert!(!text.contains("Io("), "leaked Debug Io: {text}");
+        assert!(!text.contains("os error"), "leaked os error: {text}");
+        assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
     }
 }

@@ -1316,6 +1316,7 @@ pub(crate) async fn handle(
             let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
             let now = now_seconds();
             let ttl = approved_ttl_sec();
+            let approval_id_for_task = approval_id.clone();
             let result = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &approvals_path,
@@ -1348,7 +1349,9 @@ pub(crate) async fn handle(
                             let Some(obj) = rec.as_object_mut() else {
                                 continue;
                             };
-                            if obj.get("id").and_then(Value::as_str) != Some(approval_id.as_str()) {
+                            if obj.get("id").and_then(Value::as_str)
+                                != Some(approval_id_for_task.as_str())
+                            {
                                 continue;
                             }
                             let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
@@ -1402,12 +1405,17 @@ pub(crate) async fn handle(
                 Ok(Err(JsonFileError::Mutator(msg))) => {
                     Some(v4_internal_error(method, &msg, path, request_id))
                 }
-                Ok(Err(err)) => Some(v4_internal_error(
-                    method,
-                    &format!("{err:?}"),
-                    path,
-                    request_id,
-                )),
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "[config_surface] lifecycle_approval_decide persist failed owner_id={owner_id} approval_id={approval_id} request_id={request_id} detail={err:?}"
+                    );
+                    Some(v4_internal_error(
+                        method,
+                        "Failed to persist lifecycle approval decision",
+                        path,
+                        request_id,
+                    ))
+                }
                 Err(err) => Some(v4_internal_error(
                     method,
                     &err.to_string(),
@@ -1552,5 +1560,72 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_approval_decide_persist_failure_omits_debug_formatting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("lifecycle_approvals.json")).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(&data_dir);
+        let principal = crate::auth::local_admin_context();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::HeaderName::from_static("sec-fetch-site"),
+            http::HeaderValue::from_static("same-origin"),
+        );
+
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/update/lifecycle-approvals/appr-1/decide",
+            None,
+            &headers,
+            br#"{"approved":true}"#,
+            None,
+            Some(&principal),
+            "req-appr-err",
+        )
+        .await
+        .expect("matched lifecycle approval decide");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        let tmp_str = tmp.path().to_string_lossy();
+        assert!(!text.contains("Io("), "leaked Debug Io: {text}");
+        assert!(!text.contains("Corrupt("), "leaked Debug Corrupt: {text}");
+        assert!(!text.contains("os error"), "leaked os error: {text}");
+        assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
     }
 }

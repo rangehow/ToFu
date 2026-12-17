@@ -349,16 +349,18 @@ pub fn explains_overview(latex: &str) -> bool {
     .any(|reference| text.contains(reference))
 }
 
-fn strip_tex_comments_only(latex: &str) -> String {
+pub(super) fn strip_tex_comments_only(latex: &str) -> String {
     let mut out = String::with_capacity(latex.len());
     for line in latex.lines() {
         let bytes = line.as_bytes();
         let mut cut = bytes.len();
+        let mut escaped = false;
         for (i, &b) in bytes.iter().enumerate() {
-            if b == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
+            if b == b'%' && !escaped {
                 cut = i;
                 break;
             }
+            escaped = b == b'\\' && !escaped;
         }
         out.push_str(&line[..cut]);
         out.push('\n');

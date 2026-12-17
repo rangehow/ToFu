@@ -12,7 +12,7 @@
 //!    `scripts/deploy_*`, `tests/*.test.*`, `docs/`, `clients/typescript/`).
 //! 3. Concurrent execution across all selected tracks (Rust via `test-parallel`,
 //!    contract/doc/architecture gates, parallel frontend checks, Vitest
-//!    `--related` module-graph specs, and targeted Node/shell checks).
+//!    `related` module-graph specs, and targeted Node/shell checks).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
@@ -523,7 +523,7 @@ pub(crate) fn plan_behavior(
                     .insert("tests/vite_asset_publication.test.cjs".to_owned());
             }
             reasons.insert(format!(
-                "{path} -> frontend behavioral checks + Vitest --related"
+                "{path} -> frontend behavioral checks + Vitest related"
             ));
             continue;
         }
@@ -931,18 +931,17 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
 
         if !vitest_files.is_empty() {
             let vitest_bin = root.join("node_modules/.bin/vitest");
-            if vitest_bin.is_file() {
-                let mut v_args = vec![
-                    "run".to_owned(),
-                    "--passWithNoTests".to_owned(),
-                    "--related".to_owned(),
-                ];
-                v_args.extend(vitest_files);
-                let prog = vitest_bin.to_string_lossy().into_owned();
-                handles.push(scope.spawn(move || {
+            let mut v_args = vec![
+                "related".to_owned(),
+                "--run".to_owned(),
+                "--passWithNoTests".to_owned(),
+            ];
+            v_args.extend(vitest_files);
+            let prog = vitest_bin.to_string_lossy().into_owned();
+            handles
+                .push(scope.spawn(move || {
                     run_subprocess(root, "frontend:vitest-related", &prog, &v_args)
                 }));
-            }
         }
 
         if !node_tests.is_empty() {

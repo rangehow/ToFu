@@ -49,9 +49,10 @@ For change-scoped behavioral verification, run `make test-behavior`
 `packages/tofu-xtask/src/test_behavior.rs`). It maps changed paths through the
 exact `cargo metadata` package graph (with target-level integration precision
 such as `packages/<crate>/tests/<target>.rs`), contract rules, frontend surface
-rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
+rules (`scripts/check_frontend_parallel.mjs` + `vitest related --run`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
-track concurrently across available cores.
+track concurrently across available cores. A selected Vitest track requires
+the checkout's Vitest executable even when no specs import the changed module.
 
 For crate source changes the default plan tests the owner and its direct
 normal, build, and development dependents. `--direct-only` selects the

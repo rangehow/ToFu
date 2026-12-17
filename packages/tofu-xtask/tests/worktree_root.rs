@@ -90,3 +90,47 @@ cat "$TOFU_XTASK_CARGO_REPORT"
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Use --root"));
 }
+
+#[test]
+fn behavior_runs_related_specs_from_the_selected_checkout_and_requires_vitest() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    checkout(root);
+    let bin = root.join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script("cargo", r#"echo '{"packages":[]}'"#);
+    script("node", "exit 0");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_tofu-xtask"))
+            .current_dir(root)
+            .env("CARGO", bin.join("cargo"))
+            .env("PATH", &bin)
+            .args(["test-behavior", "--files", "frontend/src/工具 test.ts"])
+            .output()
+            .unwrap()
+    };
+    let missing = run();
+    assert!(
+        !missing.status.success(),
+        "a missing Vitest must fail the selected track"
+    );
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("vitest"));
+    script("vitest", r#"printf '%s\n' "$@" > received"#);
+    let ok = run();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("received")).unwrap(),
+        "related\n--run\n--passWithNoTests\nfrontend/src/工具 test.ts\n"
+    );
+    script("vitest", "exit 1");
+    assert!(!run().status.success());
+}

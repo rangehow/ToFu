@@ -7,7 +7,7 @@ use super::ptc_runtime::{
 use super::{CancelToken, ProductionToolPort, ToolCall, ToolRun};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 type Key = [u8; 32];
 const MISSING: &str = "retained_result_unavailable";
@@ -149,16 +149,20 @@ impl Workflow {
             .find(|r| r.name == name)
     }
 
+    fn take_receipt(&mut self, key: &Key) -> Option<Receipt> {
+        let index = self.entries.iter().position(|entry| entry.matches(key))?;
+        let entry = self.entries.remove(index)?;
+        self.bytes -= entry.charge();
+        entry.receipt
+    }
+
     fn capture(&mut self, mut receipt: Receipt, input: Option<Snapshot>, capacity: usize) {
         if receipt.state == "failed" {
             receipt.consecutive_failures = 1 + self
                 .latest(&receipt.name)
                 .map_or(0, |r| r.consecutive_failures);
         }
-        if let Some(index) = self.entries.iter().position(|e| e.matches(&receipt.key)) {
-            let prev = self.entries.remove(index).unwrap();
-            self.bytes -= prev.charge();
-            let old = prev.receipt.unwrap();
+        if let Some(old) = self.take_receipt(&receipt.key) {
             receipt.attempts += old.attempts;
             receipt.successes += old.successes;
             // An uncertain prior effect still requires verification after a retry.
@@ -179,31 +183,53 @@ impl Workflow {
     }
 
     fn summary(&self, keys: &[Key], detailed: bool) -> Value {
-        let mut out = json!({"total":keys.len(),"confirmed":0,"failed":0,"unknown":0,"missing":0,"repeated":0,"historyIncomplete":self.incomplete});
+        // Single-key status can stop at the first hit. Index a plan once,
+        // keeping the plan itself as the authority for order and duplicates.
+        let receipts = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.receipt.as_ref());
+        let by_key = match keys {
+            [] | [_] => None,
+            _ => Some(
+                receipts
+                    .clone()
+                    .map(|r| (&r.key, r))
+                    .collect::<HashMap<_, _>>(),
+            ),
+        };
+        let absent = if self.incomplete {
+            "unknown"
+        } else {
+            "missing"
+        };
+        let [mut confirmed, mut failed, mut unknown, mut missing, mut repeated] = [0usize; 5];
         let mut items = Vec::new();
         for (index, key) in keys.iter().enumerate() {
-            let receipt = self
-                .entries
-                .iter()
-                .find(|e| e.matches(key))
-                .and_then(|e| e.receipt.as_ref());
-            let state = receipt.map_or(
-                if self.incomplete {
-                    "unknown"
-                } else {
-                    "missing"
-                },
-                |r| r.state,
-            );
-            out[state] = json!(out[state].as_u64().unwrap() + 1);
-            let attempts = receipt.map_or(0, |r| r.attempts);
-            if attempts > 1 {
-                out["repeated"] = json!(out["repeated"].as_u64().unwrap() + 1);
+            let receipt = match &by_key {
+                Some(map) => map.get(key).copied(),
+                None => receipts.clone().find(|r| &r.key == key),
+            };
+            let state = receipt.map_or(absent, |r| r.state);
+            match state {
+                "confirmed" => confirmed += 1,
+                "failed" => failed += 1,
+                "missing" => missing += 1,
+                _ => unknown += 1,
             }
+            let attempts = receipt.map_or(0, |r| r.attempts);
+            repeated += usize::from(attempts > 1);
             if detailed {
-                items.push(json!({"index":index,"state":state,"attempts":attempts,"successes":receipt.map_or(0,|r|r.successes)}));
+                items.push(json!({
+                    "index": index, "state": state, "attempts": attempts,
+                    "successes": receipt.map_or(0, |r| r.successes),
+                }));
             }
         }
+        let mut out = json!({
+            "total": keys.len(), "confirmed": confirmed, "failed": failed, "unknown": unknown,
+            "missing": missing, "repeated": repeated, "historyIncomplete": self.incomplete,
+        });
         if detailed {
             out["items"] = Value::Array(items);
         }
@@ -615,6 +641,29 @@ mod tests {
         }
         assert_eq!(bank.entries.len(), capacity);
         assert_eq!(bank.bytes, capacity * (ENTRY_OVERHEAD + 1));
+    }
+
+    #[test]
+    fn summary_counts_each_planned_occurrence_in_order() {
+        let mut bank = Workflow::default();
+        for (name, state) in [("a", "failed"), ("a", "confirmed"), ("b", "failed")] {
+            bank.capture(observed(name, state), None, 4);
+        }
+        let keys = ["b", "a", "absent", "a"].map(|name| binding(name, &json!({})));
+        let mut detail = bank.summary(&keys, true);
+        let items = detail.as_object_mut().unwrap().remove("items").unwrap();
+        assert_eq!(items[0]["state"], "failed");
+        assert_eq!(items[2]["state"], "missing");
+        assert_eq!(
+            items[3],
+            json!({"index":3,"state":"confirmed","attempts":2,"successes":1})
+        );
+        assert_eq!(detail, bank.summary(&keys, false));
+        assert_eq!(
+            detail,
+            json!({"total":4,"confirmed":2,"failed":1,"unknown":0,
+            "missing":1,"repeated":2,"historyIncomplete":false})
+        );
     }
 
     #[test]

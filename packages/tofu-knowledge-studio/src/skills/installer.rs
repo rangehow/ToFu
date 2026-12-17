@@ -17,11 +17,13 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use uuid::Uuid;
 
+#[cfg(unix)]
+use rustix::fs::{open as open_fd, Mode, OFlags};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
@@ -159,13 +161,57 @@ pub fn walk_validated_files(
     Ok(out)
 }
 
+fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    #[cfg(unix)]
+    let file = {
+        let fd = open_fd(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let link_meta = fs::symlink_metadata(path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_bytes<R: Read>(reader: R, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut raw = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(raw))
+    }
+}
+
 fn bounded_copy_file(
     src_path: &Path,
     dst_path: &Path,
     expected: u64,
     max_bytes: u64,
 ) -> StudioResult<u64> {
-    let mut src = File::open(src_path)
+    let (mut src, _) = open_regular_file_nofollow(src_path)
         .map_err(|e| StudioError::installer_error(format!("Cannot read package file: {e}")))?;
     let mut dst = OpenOptions::new()
         .write(true)
@@ -284,15 +330,15 @@ pub fn find_skill_root(start_dir: &Path) -> StudioResult<Option<PathBuf>> {
 }
 
 pub fn validate_skill_md(path: &Path) -> StudioResult<Map<String, Value>> {
-    let meta = fs::metadata(path)
-        .map_err(|_| StudioError::installer_error("Cannot read package SKILL.md"))?;
+    let read_err = || StudioError::installer_error("Cannot read package SKILL.md");
+    let size_err = || StudioError::installer_error("SKILL.md exceeds the 2 MiB instruction limit");
+    let (file, meta) = open_regular_file_nofollow(path).map_err(|_| read_err())?;
     if meta.len() > MAX_SKILL_MD_BYTES {
-        return Err(StudioError::installer_error(
-            "SKILL.md exceeds the 2 MiB instruction limit",
-        ));
+        return Err(size_err());
     }
-    let raw =
-        fs::read(path).map_err(|_| StudioError::installer_error("Cannot read package SKILL.md"))?;
+    let raw = read_bounded_bytes(file, MAX_SKILL_MD_BYTES)
+        .map_err(|_| read_err())?
+        .ok_or_else(size_err)?;
     let text = String::from_utf8(raw)
         .map_err(|_| StudioError::installer_error("SKILL.md is not valid UTF-8"))?;
     let (fm, _body) = parse_frontmatter(&text);
@@ -352,7 +398,7 @@ pub fn skill_package_seal(
         digest.update(encoded_path);
         digest.update(size.to_be_bytes());
 
-        let mut file = File::open(full)
+        let (mut file, _) = open_regular_file_nofollow(full)
             .map_err(|e| StudioError::os_error(format!("Cannot read {}: {e}", full.display())))?;
         let mut hashed: u64 = 0;
         let mut file_digest = if include_manifest {
@@ -517,7 +563,7 @@ fn verify_file_manifest(
                 "Registry file manifest size does not match the package",
             ));
         }
-        let mut file = File::open(full)
+        let (mut file, _) = open_regular_file_nofollow(full)
             .map_err(|e| StudioError::os_error(format!("Cannot read {}: {e}", full.display())))?;
         let mut hasher = Sha256::new();
         let mut hashed: u64 = 0;
@@ -637,13 +683,7 @@ fn existing_catalog_target(
             continue;
         };
         let marker = path.join(".catalog_id");
-        let Ok(m_meta) = fs::symlink_metadata(&marker) else {
-            continue;
-        };
-        if m_meta.file_type().is_symlink() || !m_meta.is_file() {
-            continue;
-        }
-        let Ok(f) = File::open(&marker) else {
+        let Ok((f, _)) = open_regular_file_nofollow(&marker) else {
             continue;
         };
         let mut raw = Vec::new();
@@ -1559,6 +1599,80 @@ mod tests {
             }))
             .unwrap_err();
             assert_eq!(sym_err.message, "Symlink package entry rejected: escape");
+        }
+    }
+
+    #[test]
+    fn test_validate_skill_md_rejects_symlink_directory_and_oversized_sparse_file() {
+        let tmp = TempDir::new("tofu-inst-nofollow");
+
+        let target = tmp.0.join("real_skill.md");
+        fs::write(
+            &target,
+            "---\nname: real-skill\ndescription: Valid real skill\n---\nHello.\n",
+        )
+        .unwrap();
+        assert_eq!(validate_skill_md(&target).unwrap()["name"], "real-skill");
+
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("SKILL.md");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = validate_skill_md(&link).unwrap_err();
+            assert_eq!(err.message, "Cannot read package SKILL.md");
+        }
+
+        let dir_path = tmp.0.join("dir_skill.md");
+        fs::create_dir(&dir_path).unwrap();
+        assert_eq!(
+            validate_skill_md(&dir_path).unwrap_err().message,
+            "Cannot read package SKILL.md"
+        );
+
+        let sparse_boundary = tmp.0.join("sparse_boundary.md");
+        File::create(&sparse_boundary)
+            .unwrap()
+            .set_len(MAX_SKILL_MD_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            validate_skill_md(&sparse_boundary).unwrap_err().message,
+            "SKILL.md exceeds the 2 MiB instruction limit"
+        );
+
+        let sparse_huge = tmp.0.join("sparse_huge.md");
+        File::create(&sparse_huge)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            validate_skill_md(&sparse_huge).unwrap_err().message,
+            "SKILL.md exceeds the 2 MiB instruction limit"
+        );
+
+        let header = "---\nname: exact-limit\ndescription: Exactly at limit\n---\n";
+        let mut exact = header.as_bytes().to_vec();
+        exact.resize(MAX_SKILL_MD_BYTES as usize, b'a');
+        let exact_path = tmp.0.join("exact.md");
+        fs::write(&exact_path, &exact).unwrap();
+        assert_eq!(
+            validate_skill_md(&exact_path).unwrap()["name"],
+            "exact-limit"
+        );
+
+        assert_eq!(
+            read_bounded_bytes(b"abcd".as_slice(), 4).unwrap(),
+            Some(b"abcd".to_vec())
+        );
+        assert_eq!(read_bounded_bytes(b"abcde".as_slice(), 4).unwrap(), None);
+        assert_eq!(read_bounded_bytes(io::repeat(b'x'), 64).unwrap(), None);
+
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("copy_link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = bounded_copy_file(&link, &tmp.0.join("copied.txt"), 64, DEFAULT_MAX_BYTES)
+                .unwrap_err();
+            assert!(err.message.starts_with("Cannot read package file:"));
         }
     }
 }

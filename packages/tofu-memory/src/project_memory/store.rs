@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -407,12 +408,65 @@ impl ProjectMemoryStore {
         Ok(items)
     }
 
+    /// Resolve a normalized workspace-relative path, rejecting symlinks and any
+    /// ancestor symlink that escapes `workspace_root`.
+    fn resolve_workspace_entry(&self, rel: &str) -> Option<(String, PathBuf, fs::Metadata)> {
+        let norm = normalize_relative_repo_path(rel).ok()?;
+        let canonical_root = fs::canonicalize(&self.workspace_root).ok()?;
+        let mut prefix = self.workspace_root.clone();
+        if let Some(parent) = Path::new(&norm).parent() {
+            for comp in parent.components() {
+                prefix.push(comp);
+                let parent_meta = fs::symlink_metadata(&prefix).ok()?;
+                if parent_meta.file_type().is_symlink()
+                    && !fs::canonicalize(&prefix).ok()?.starts_with(&canonical_root)
+                {
+                    return None;
+                }
+            }
+        }
+        let joined = self.workspace_root.join(&norm);
+        let link_meta = fs::symlink_metadata(&joined).ok()?;
+        if link_meta.file_type().is_symlink() {
+            return None;
+        }
+        let canonical_joined = fs::canonicalize(&joined).ok()?;
+        if !canonical_joined.starts_with(&canonical_root) || canonical_joined == canonical_root {
+            return None;
+        }
+        Some((norm, joined, link_meta))
+    }
+
+    /// Open a regular file strictly inside `workspace_root`, rejecting
+    /// traversal, symlinks, escaping parent symlinks, and (on Unix) inode swaps
+    /// between `symlink_metadata` and `File::open`.
+    fn open_workspace_regular_file(&self, rel: &str) -> Option<(String, File, u64)> {
+        let (norm, joined, link_meta) = self.resolve_workspace_entry(rel)?;
+        if !link_meta.file_type().is_file() {
+            return None;
+        }
+        let file = File::open(&joined).ok()?;
+        let opened_meta = file.metadata().ok()?;
+        if !opened_meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened_meta.dev() != link_meta.dev() || opened_meta.ino() != link_meta.ino() {
+                return None;
+            }
+        }
+        Some((norm, file, opened_meta.len()))
+    }
+
     /// Compute exact Git blob OID (`sha1("blob <len>\0<bytes>")`) for a
     /// workspace-relative file without spawning a subprocess.
     pub fn git_blob_oid(&self, rel_path: &str) -> Option<String> {
-        let norm = normalize_relative_repo_path(rel_path).ok()?;
-        let bytes = fs::read(self.workspace_root.join(&norm)).ok()?;
-        Some(compute_git_blob_oid_bytes(&bytes))
+        let (_, file, len) = self.open_workspace_regular_file(rel_path)?;
+        stream_file_digests(file, len, true, false)
+            .ok()?
+            .git_blob_oid
     }
 
     /// Build a `repo_file` [`EvidenceAnchor`] carrying both SHA-256 and the
@@ -423,14 +477,10 @@ impl ProjectMemoryStore {
         rel_path: &str,
         note: Option<String>,
     ) -> Option<EvidenceAnchor> {
-        let norm = normalize_relative_repo_path(rel_path).ok()?;
-        let candidate = self.workspace_root.join(&norm);
-        if !candidate.is_file() {
-            return None;
-        }
-        let bytes = fs::read(&candidate).ok()?;
-        let sha = sha256_hex(&bytes);
-        let blob_oid = compute_git_blob_oid_bytes(&bytes);
+        let (norm, file, len) = self.open_workspace_regular_file(rel_path)?;
+        let digests = stream_file_digests(file, len, true, true).ok()?;
+        let sha = digests.sha256?;
+        let blob_oid = digests.git_blob_oid?;
         Some(EvidenceAnchor {
             kind: "repo_file".to_owned(),
             r#ref: Some(format!("git_blob:{blob_oid}")),
@@ -457,32 +507,48 @@ impl ProjectMemoryStore {
         };
 
         for rel in &item.related_paths {
-            let candidate = self.workspace_root.join(rel);
-            if !candidate.exists() {
+            let exists_inside = self
+                .resolve_workspace_entry(rel)
+                .is_some_and(|(_, _, meta)| meta.is_file() || meta.is_dir());
+            if !exists_inside {
                 push_stale(rel.clone(), "path_missing".to_owned());
             }
         }
         for anchor in &item.evidence {
             if matches!(anchor.kind.as_str(), "repo_file" | "git_blob") {
                 if let Some(rel) = anchor.path.as_deref() {
-                    let candidate = self.workspace_root.join(rel);
-                    match fs::read(&candidate) {
-                        Ok(bytes) => {
-                            if let Some(expected_blob) =
-                                anchor.r#ref.as_deref().and_then(extract_git_blob_oid)
-                            {
-                                let current_blob = compute_git_blob_oid_bytes(&bytes);
-                                if current_blob != expected_blob {
+                    let expected_blob = anchor.r#ref.as_deref().and_then(extract_git_blob_oid);
+                    let expected_sha = anchor.sha256.as_deref().filter(|s| !s.is_empty());
+                    let Some((_, file, len)) = self.open_workspace_regular_file(rel) else {
+                        push_stale(rel.to_owned(), "file_missing".to_owned());
+                        continue;
+                    };
+                    match stream_file_digests(
+                        file,
+                        len,
+                        expected_blob.is_some(),
+                        expected_sha.is_some(),
+                    ) {
+                        Ok(digests) => {
+                            if let Some(expected_blob) = expected_blob {
+                                if digests.git_blob_oid.as_deref() != Some(expected_blob) {
                                     push_stale(rel.to_owned(), "git_blob_changed".to_owned());
                                     continue;
                                 }
                             }
-                            if let Some(expected_sha) = anchor.sha256.as_deref() {
-                                let current = sha256_hex(&bytes);
-                                if !expected_sha.is_empty() && current != expected_sha {
+                            if let Some(expected_sha) = expected_sha {
+                                if digests.sha256.as_deref() != Some(expected_sha) {
                                     push_stale(rel.to_owned(), "file_content_changed".to_owned());
                                 }
                             }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                            let reason = if expected_blob.is_some() {
+                                "git_blob_changed"
+                            } else {
+                                "file_content_changed"
+                            };
+                            push_stale(rel.to_owned(), reason.to_owned());
                         }
                         Err(_) => {
                             push_stale(rel.to_owned(), "file_missing".to_owned());
@@ -929,8 +995,80 @@ fn extract_git_blob_oid(raw_ref: &str) -> Option<&str> {
     }
 }
 
+struct FileDigests {
+    git_blob_oid: Option<String>,
+    sha256: Option<String>,
+}
+
+/// Stream `reader` via [`BufReader`] in O(1) memory to compute the requested
+/// Git blob OID (`"blob <expected_len>\0<bytes>"`) and/or SHA-256 digest.
+/// Returns `InvalidData` if the stream yields fewer or more than `expected_len`
+/// bytes so a concurrent resize never produces a mismatched Git blob OID.
+fn stream_file_digests<R: Read>(
+    reader: R,
+    expected_len: u64,
+    compute_git_blob: bool,
+    compute_sha256: bool,
+) -> io::Result<FileDigests> {
+    if !compute_git_blob && !compute_sha256 {
+        return Ok(FileDigests {
+            git_blob_oid: None,
+            sha256: None,
+        });
+    }
+    use sha2::Digest;
+
+    let mut blob_hasher = compute_git_blob.then(|| {
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(format!("blob {expected_len}\0").as_bytes());
+        hasher
+    });
+    let mut sha_hasher = compute_sha256.then(sha2::Sha256::new);
+
+    let mut buffered = BufReader::new(reader);
+    let mut total_read: u64 = 0;
+    loop {
+        let consumed = {
+            let chunk = match buffered.fill_buf() {
+                Ok([]) => break,
+                Ok(buf) => buf,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            total_read = total_read
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+            if total_read > expected_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file grew while computing digest",
+                ));
+            }
+            if let Some(ref mut hasher) = blob_hasher {
+                hasher.update(chunk);
+            }
+            if let Some(ref mut hasher) = sha_hasher {
+                hasher.update(chunk);
+            }
+            chunk.len()
+        };
+        buffered.consume(consumed);
+    }
+    if total_read != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file size changed while computing digest",
+        ));
+    }
+    Ok(FileDigests {
+        git_blob_oid: blob_hasher.map(|h| format!("{:x}", h.finalize())),
+        sha256: sha_hasher.map(|h| format!("{:x}", h.finalize())),
+    })
+}
+
 /// Pure-Rust Git blob OID (`SHA-1("blob <len>\0<bytes>")`) matching
 /// `git hash-object` bit-for-bit without spawning a subprocess.
+#[cfg(test)]
 pub(crate) fn compute_git_blob_oid_bytes(data: &[u8]) -> String {
     use sha1::Digest;
     let digest = sha1::Sha1::new()
@@ -941,6 +1079,73 @@ pub(crate) fn compute_git_blob_oid_bytes(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod git_blob_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("tofu-pm-store-{label}-{}", Uuid::new_v4().simple()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_item(
+        related_paths: Vec<String>,
+        evidence: Vec<EvidenceAnchor>,
+    ) -> ProjectMemoryItem {
+        ProjectMemoryItem {
+            schema: PROJECT_MEMORY_SCHEMA.to_owned(),
+            id: "ctx-test-anchor".to_owned(),
+            kind: MemoryKind::Context,
+            title: "Anchor test".to_owned(),
+            summary: String::new(),
+            status: MemoryStatus::Active,
+            status_reason: None,
+            trust: TrustClass::Inferred,
+            review_state: ReviewState::Confirmed,
+            visibility: Visibility::RepoShared,
+            revision: 1,
+            owner_locked: false,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            valid_from: None,
+            invalidated_at: None,
+            superseded_by: None,
+            tags: Vec::new(),
+            related_paths,
+            evidence,
+            source_fingerprint: None,
+            recurrence_count: 1,
+            author_agent: String::new(),
+            updated_by: ActorClass::Coordinator,
+            body: "Body".to_owned(),
+        }
+    }
+
+    fn repo_anchor(path: &str, blob_oid: Option<&str>, sha256: Option<&str>) -> EvidenceAnchor {
+        EvidenceAnchor {
+            kind: "repo_file".to_owned(),
+            r#ref: blob_oid.map(|oid| format!("git_blob:{oid}")),
+            path: Some(path.to_owned()),
+            sha256: sha256.map(str::to_owned),
+            conversation_id: None,
+            turn_range: None,
+            seq_range: None,
+            episode_id: None,
+            era_id: None,
+            note: None,
+        }
+    }
+
     #[test]
     fn git_object_id_includes_decimal_byte_count_and_nul() {
         assert_eq!(
@@ -951,5 +1156,219 @@ mod git_blob_tests {
             super::compute_git_blob_oid_bytes(b"hello\n"),
             "ce013625030ba8dba906f756967f9e9ca394464a"
         );
+    }
+
+    #[test]
+    fn check_item_staleness_rejects_traversal_absolute_and_symlink_paths() {
+        let parent = TempDir::new("traversal");
+        let ws = parent.0.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/main.rs"), b"fn main() {}\n").unwrap();
+
+        let outside_bytes = b"outside workspace secret\n";
+        let outside_path = parent.0.join("outside.txt");
+        fs::write(&outside_path, outside_bytes).unwrap();
+        let outside_abs = outside_path.to_string_lossy().into_owned();
+        let outside_blob = compute_git_blob_oid_bytes(outside_bytes);
+        let outside_sha = sha256_hex(outside_bytes);
+
+        let hostname_path = "/etc/hostname";
+        let hostname_bytes = fs::read(hostname_path).ok();
+        let hostname_blob = hostname_bytes.as_deref().map(compute_git_blob_oid_bytes);
+        let hostname_sha = hostname_bytes.as_deref().map(sha256_hex);
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut related = vec![
+            "src".to_owned(),
+            "src/main.rs".to_owned(),
+            "../outside.txt".to_owned(),
+            outside_abs.clone(),
+            hostname_path.to_owned(),
+        ];
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut evidence = vec![
+            repo_anchor("../outside.txt", Some(&outside_blob), Some(&outside_sha)),
+            repo_anchor(&outside_abs, Some(&outside_blob), Some(&outside_sha)),
+            repo_anchor(
+                hostname_path,
+                hostname_blob.as_deref(),
+                hostname_sha.as_deref(),
+            ),
+        ];
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_path, ws.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(&parent.0, ws.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(ws.join("src/main.rs"), ws.join("inner_link")).unwrap();
+            related.push("escape_link".to_owned());
+            related.push("escape_dir/outside.txt".to_owned());
+            evidence.push(repo_anchor(
+                "escape_link",
+                Some(&outside_blob),
+                Some(&outside_sha),
+            ));
+            evidence.push(repo_anchor(
+                "escape_dir/outside.txt",
+                Some(&outside_blob),
+                Some(&outside_sha),
+            ));
+            evidence.push(repo_anchor(
+                "inner_link",
+                Some(&compute_git_blob_oid_bytes(b"fn main() {}\n")),
+                Some(&sha256_hex(b"fn main() {}\n")),
+            ));
+        }
+
+        let store = ProjectMemoryStore::new(&ws);
+        let item = make_test_item(related, evidence);
+        let stale = store.check_item_staleness(&item);
+        let stale_set: HashSet<(&str, &str)> = stale
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+
+        assert!(!stale
+            .iter()
+            .any(|s| s.path == "src" || s.path == "src/main.rs"));
+        assert!(stale_set.contains(&("../outside.txt", "path_missing")));
+        assert!(stale_set.contains(&("../outside.txt", "file_missing")));
+        assert!(stale_set.contains(&(outside_abs.as_str(), "path_missing")));
+        assert!(stale_set.contains(&(outside_abs.as_str(), "file_missing")));
+        assert!(stale_set.contains(&(hostname_path, "path_missing")));
+        assert!(stale_set.contains(&(hostname_path, "file_missing")));
+        assert!(store.git_blob_oid("../outside.txt").is_none());
+        assert!(store.git_blob_oid(&outside_abs).is_none());
+        assert!(store.git_blob_oid(hostname_path).is_none());
+        assert!(store
+            .build_repo_file_anchor("../outside.txt", None)
+            .is_none());
+
+        #[cfg(unix)]
+        {
+            assert!(stale_set.contains(&("escape_link", "path_missing")));
+            assert!(stale_set.contains(&("escape_link", "file_missing")));
+            assert!(stale_set.contains(&("escape_dir/outside.txt", "path_missing")));
+            assert!(stale_set.contains(&("escape_dir/outside.txt", "file_missing")));
+            assert!(stale_set.contains(&("inner_link", "file_missing")));
+            assert!(store.git_blob_oid("escape_link").is_none());
+            assert!(store.git_blob_oid("escape_dir/outside.txt").is_none());
+            assert!(store.git_blob_oid("inner_link").is_none());
+            assert!(store.build_repo_file_anchor("escape_link", None).is_none());
+            assert!(store
+                .build_repo_file_anchor("escape_dir/outside.txt", None)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn streaming_digests_match_git_hash_object_and_sha256_for_multi_chunk_file() {
+        use sha2::{Digest, Sha256};
+
+        let ws = TempDir::new("stream");
+        fs::create_dir_all(ws.0.join("data")).unwrap();
+        let payload: Vec<u8> = (0usize..(200 * 1024))
+            .map(|i| (i.wrapping_mul(31).wrapping_add(17) & 0xff) as u8)
+            .collect();
+        let file_path = ws.0.join("data/large.bin");
+        fs::write(&file_path, &payload).unwrap();
+        fs::write(ws.0.join("data/empty.bin"), b"").unwrap();
+        let exact_buf = vec![0x5au8; 8192];
+        fs::write(ws.0.join("data/exact_8k.bin"), &exact_buf).unwrap();
+
+        let expected_blob = compute_git_blob_oid_bytes(&payload);
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        if let Ok(output) = std::process::Command::new("git")
+            .args(["hash-object", &file_path.to_string_lossy()])
+            .output()
+        {
+            if output.status.success() {
+                let git_oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                assert_eq!(expected_blob, git_oid);
+            }
+        }
+
+        let store = ProjectMemoryStore::new(Path::new(&ws.0));
+        assert_eq!(
+            store.git_blob_oid("data/large.bin").as_deref(),
+            Some(expected_blob.as_str())
+        );
+        assert_eq!(
+            store.git_blob_oid("data/empty.bin").as_deref(),
+            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        );
+        assert_eq!(
+            store.git_blob_oid("data/exact_8k.bin").as_deref(),
+            Some(compute_git_blob_oid_bytes(&exact_buf).as_str())
+        );
+        assert!(store.git_blob_oid("data").is_none());
+
+        let anchor = store
+            .build_repo_file_anchor("data/large.bin", Some("chunked".to_owned()))
+            .unwrap();
+        assert_eq!(anchor.path.as_deref(), Some("data/large.bin"));
+        assert_eq!(
+            anchor.r#ref.as_deref(),
+            Some(format!("git_blob:{expected_blob}").as_str())
+        );
+        assert_eq!(anchor.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert!(store
+            .check_item_staleness(&make_test_item(
+                vec!["data/large.bin".to_owned()],
+                vec![anchor],
+            ))
+            .is_empty());
+
+        let bad_sha = store.check_item_staleness(&make_test_item(
+            vec![],
+            vec![repo_anchor("data/large.bin", None, Some(&"0".repeat(64)))],
+        ));
+        assert_eq!(bad_sha.len(), 1);
+        assert_eq!(bad_sha[0].reason, "file_content_changed");
+
+        let bad_blob = store.check_item_staleness(&make_test_item(
+            vec![],
+            vec![repo_anchor(
+                "data/large.bin",
+                Some(&"f".repeat(40)),
+                Some(&expected_sha),
+            )],
+        ));
+        assert_eq!(bad_blob.len(), 1);
+        assert_eq!(bad_blob[0].reason, "git_blob_changed");
+    }
+
+    #[test]
+    fn stream_file_digests_rejects_mid_read_size_mismatch() {
+        let data = b"hello world\n";
+        let grew = stream_file_digests(&data[..], (data.len() - 1) as u64, true, true);
+        assert_eq!(
+            grew.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        let shrank = stream_file_digests(&data[..], (data.len() + 1) as u64, true, true);
+        assert_eq!(
+            shrank.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        let grew_from_empty = stream_file_digests(&data[..], 0, true, false);
+        assert_eq!(
+            grew_from_empty.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        let exact = stream_file_digests(&data[..], data.len() as u64, true, true).unwrap();
+        assert_eq!(
+            exact.git_blob_oid.as_deref(),
+            Some(compute_git_blob_oid_bytes(data).as_str())
+        );
+        assert_eq!(exact.sha256.as_deref(), Some(sha256_hex(data).as_str()));
+
+        let skipped = stream_file_digests(io::repeat(0u8), 0, false, false).unwrap();
+        assert!(skipped.git_blob_oid.is_none());
+        assert!(skipped.sha256.is_none());
     }
 }

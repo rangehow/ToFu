@@ -2904,6 +2904,19 @@ impl Loop<'_> {
             let t_start = t_starts[index];
             let policy = RecoveryPolicy::from(self.ports.tools.effect_class(&raw_call.name));
             let op_id = operation_id(&self.config.attempt_id, round, index, &raw_call.id);
+            // Planning only uses the call identity. Every slot must settle, even if
+            // Stop arrived while an earlier call was waiting for approval.
+            let planned = plan_effect(
+                raw_call,
+                i64::from(tool_round_num),
+                policy,
+                EffectScope::Attempt,
+                op_id,
+            );
+            if cancel.is_cancelled() {
+                settled[index] = Some((planned.effect, ToolRun::Cancelled { entered: false }));
+                continue;
+            }
 
             // 1. Optional tool-input JSON salvage, alias normalization, and schema validation.
             //    When the provider ended at `finish_reason == "length"`, delimiter-balancing
@@ -2971,13 +2984,6 @@ impl Loop<'_> {
                         }
                     }
                     Err(failure) => {
-                        let planned = plan_effect(
-                            raw_call,
-                            i64::from(tool_round_num),
-                            policy,
-                            EffectScope::Attempt,
-                            op_id,
-                        );
                         let reason_code = if truncated_at_length {
                             "truncated_at_max_tokens"
                         } else {
@@ -3023,13 +3029,6 @@ impl Loop<'_> {
                     && serde_json::from_str::<Value>(trimmed).is_ok_and(|value| value.is_object());
                 if !valid_complete_object {
                     let failure = truncated_tool_call_error(&raw_call.name);
-                    let planned = plan_effect(
-                        raw_call,
-                        i64::from(tool_round_num),
-                        policy,
-                        EffectScope::Attempt,
-                        op_id,
-                    );
                     self.emit(
                         "tool_schema_rejected",
                         json!({
@@ -3091,15 +3090,8 @@ impl Loop<'_> {
                         );
                         self.flush_events();
                         match gate.await_approval(&guidance_id, call, self.cancel) {
-                            ApprovalDecision::Approved => {}
+                            ApprovalDecision::Approved if !cancel.is_cancelled() => {}
                             ApprovalDecision::Denied(reason) => {
-                                let planned = plan_effect(
-                                    call,
-                                    i64::from(tool_round_num),
-                                    policy,
-                                    EffectScope::Attempt,
-                                    op_id,
-                                );
                                 rejections[index] = Some(Value::Object(build_rejection_map(
                                     "approval_denied",
                                     &call.name,
@@ -3110,20 +3102,9 @@ impl Loop<'_> {
                                     Some((planned.effect, ToolRun::RefusedBeforeEntry { reason }));
                                 continue;
                             }
-                            ApprovalDecision::Cancelled => {
-                                let planned = plan_effect(
-                                    call,
-                                    i64::from(tool_round_num),
-                                    policy,
-                                    EffectScope::Attempt,
-                                    op_id,
-                                );
-                                settled[index] = Some((
-                                    planned.effect,
-                                    ToolRun::RefusedBeforeEntry {
-                                        reason: "cancelled before entry".to_owned(),
-                                    },
-                                ));
+                            ApprovalDecision::Cancelled | ApprovalDecision::Approved => {
+                                settled[index] =
+                                    Some((planned.effect, ToolRun::Cancelled { entered: false }));
                                 continue;
                             }
                         }
@@ -3141,13 +3122,6 @@ impl Loop<'_> {
                         HookDecision::Refuse { reason } => Some(reason),
                     })
             {
-                let planned = plan_effect(
-                    call,
-                    i64::from(tool_round_num),
-                    policy,
-                    EffectScope::Attempt,
-                    op_id,
-                );
                 rejections[index] = Some(Value::Object(build_rejection_map(
                     "hook_refused",
                     &call.name,
@@ -3158,16 +3132,13 @@ impl Loop<'_> {
                 continue;
             }
 
-            // 3. Plan durable effect intent and commit before entry.
-            let planned = plan_effect(
-                call,
-                i64::from(tool_round_num),
-                policy,
-                EffectScope::Attempt,
-                op_id,
-            );
-            // Events emitted before an effect enters are durable before it.
+            // 3. Stop may have arrived during hooks or the event flush. Check
+            // before writing an entered intent and again after its ACK.
             self.flush_events();
+            if cancel.is_cancelled() {
+                settled[index] = Some((planned.effect, ToolRun::Cancelled { entered: false }));
+                continue;
+            }
             let ack = planned
                 .intent
                 .as_ref()
@@ -3272,8 +3243,8 @@ impl Loop<'_> {
         let parsed_args_ref = &parsed_args_cache;
         let waves = partition_causal_waves(admitted, &effective_calls, tools);
         let mut runs: Vec<(usize, ExecutionEffect, ToolRun)> = Vec::new();
-        for (wave_idx, wave) in waves.into_iter().enumerate() {
-            if wave_idx > 0 && cancel.is_cancelled() {
+        for wave in waves {
+            if cancel.is_cancelled() {
                 for (index, effect, _guidance) in wave {
                     runs.push((index, effect, ToolRun::Cancelled { entered: false }));
                 }
@@ -3289,6 +3260,9 @@ impl Loop<'_> {
                         let tool_round_num = tool_round_nums_ref[index];
                         let events = events.clone();
                         scope.spawn(move || {
+                            if cancel.is_cancelled() {
+                                return (index, effect, ToolRun::Cancelled { entered: false });
+                            }
                             let run =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     match guidance {

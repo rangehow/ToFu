@@ -41,7 +41,11 @@ Turn vocabulary is generated from `contracts/events_v1.json` and
    model dispatch, and at settlement.
 4. `tofu-core-rs::engine::session` runs provider rounds and tool rounds. Tool
    effects carry intents; settlement publishes the canonical result after the
-   effect owner accepts it.
+   effect owner accepts it. A Stop during approval suppresses later approval
+   prompts and intent commits. The engine checks Stop before dispatching
+   each wave, including the first, and again at handler entry. Unstarted
+   calls settle as `not_started` in declaration order. Interrupted writes
+   that already entered retain their uncertain outcome.
 5. The terminal path writes Turn settlement, task events and artifact
    projections through the shared durable store, then releases the live task
    control plane.

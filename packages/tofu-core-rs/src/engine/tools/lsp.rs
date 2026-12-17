@@ -2003,6 +2003,10 @@ fn find_nearest_tsconfig(edited_file: &Path, canonical_root: &Path) -> Option<Pa
     None
 }
 
+fn create_pycheck_cache_dir() -> std::io::Result<tempfile::TempDir> {
+    super::domain_cli::create_private_temp_dir("tofu-pycheck-")
+}
+
 fn native_cold_syntax_diagnostics(
     workspace: &Path,
     edited_file: &Path,
@@ -2014,7 +2018,6 @@ fn native_cold_syntax_diagnostics(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
 
-    static PYCACHE_SEQ: AtomicI64 = AtomicI64::new(1);
     let cancel = CancelToken::new();
     let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
     let tc = WorkspaceToolchainSearch::collect(workspace, &tmp_roots);
@@ -2164,10 +2167,7 @@ fn native_cold_syntax_diagnostics(
         }
         "py" | "pyi" => {
             let py = tc.find_binary("python3")?;
-            let seq = PYCACHE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pycache_tmp =
-                std::env::temp_dir().join(format!("tofu-pycheck-{}-{seq}", std::process::id()));
-            let _ = fs::create_dir_all(&pycache_tmp);
+            let pycache_tmp = create_pycheck_cache_dir().ok()?;
             let mut cmd = Command::new(py);
             cmd.arg("-B")
                 .arg("-m")
@@ -2177,13 +2177,12 @@ fn native_cold_syntax_diagnostics(
             let mut extra_env = tc.env_updates;
             extra_env.insert(
                 "PYTHONPYCACHEPREFIX".to_owned(),
-                pycache_tmp.to_string_lossy().into_owned(),
+                pycache_tmp.path().to_string_lossy().into_owned(),
             );
             let output =
                 execute_native_program_with_env(&mut cmd, extra_env, LSP_REQUEST_TIMEOUT, &cancel)
-                    .ok();
-            let _ = fs::remove_dir_all(&pycache_tmp);
-            let output = output?;
+                    .ok()?;
+            drop(pycache_tmp);
             if output.status.success() {
                 return None;
             }
@@ -4685,5 +4684,30 @@ done
         )
         .expect("cat completes");
         assert_eq!(res, (0, "ok-line\n".to_owned(), String::new()));
+    }
+
+    #[test]
+    fn pycheck_cache_dir_is_unique_private_and_raii_cleaned() {
+        let dir_a = create_pycheck_cache_dir().expect("create pycheck dir a");
+        let dir_b = create_pycheck_cache_dir().expect("create pycheck dir b");
+        let path_a: PathBuf = AsRef::<Path>::as_ref(&dir_a).to_path_buf();
+        let path_b: PathBuf = AsRef::<Path>::as_ref(&dir_b).to_path_buf();
+        let pid_tag = format!("tofu-pycheck-{}-", std::process::id());
+        let name_a = path_a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert_ne!(path_a, path_b);
+        assert!(path_a.is_dir());
+        assert!(
+            !name_a.starts_with(&pid_tag),
+            "name must not be pid-based: {name_a}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::symlink_metadata(&path_a).unwrap().mode() & 0o777, 0o700);
+        }
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists());
+        assert!(!path_b.exists());
     }
 }

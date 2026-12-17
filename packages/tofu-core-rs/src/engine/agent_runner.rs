@@ -872,6 +872,11 @@ pub struct StandaloneRunConfig {
     pub auto_distill_memory: Option<bool>,
     /// Optional global data root for `My Context` and global skills.
     pub data_root: Option<PathBuf>,
+    _scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
+}
+
+fn create_agent_scratch_dir() -> std::io::Result<tempfile::TempDir> {
+    super::tools::domain_cli::create_private_temp_dir("tofu-agent-scratch-")
 }
 
 impl StandaloneRunConfig {
@@ -881,10 +886,27 @@ impl StandaloneRunConfig {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let scratch_dir = std::env::temp_dir().join(format!(
-            "tofu-agent-scratch-{}-{now_ms}",
-            std::process::id()
-        ));
+        let (scratch_dir, _scratch_dir_guard) = match create_agent_scratch_dir() {
+            Ok(dir) => (dir.path().to_path_buf(), Some(Arc::new(dir))),
+            Err(_) => {
+                static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+                let mut bytes = [0u8; 16];
+                if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+                    .is_err()
+                {
+                    let mut hasher = Sha256::new();
+                    hasher.update(std::process::id().to_le_bytes());
+                    hasher.update(now_ms.to_le_bytes());
+                    hasher.update(FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                    let digest = hasher.finalize();
+                    bytes.copy_from_slice(&digest[..16]);
+                }
+                (
+                    std::env::temp_dir().join(format!("tofu-agent-scratch-{}", hex::encode(bytes))),
+                    None,
+                )
+            }
+        };
         Self {
             workspace,
             model,
@@ -919,6 +941,7 @@ impl StandaloneRunConfig {
             enable_auto_hooks: None,
             auto_distill_memory: None,
             data_root: None,
+            _scratch_dir_guard,
         }
     }
 
@@ -4175,5 +4198,58 @@ done
         }
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn standalone_run_config_scratch_dir_is_unique_private_and_raii_cleaned() {
+        let ws = tempfile::tempdir().unwrap();
+        let cfg_a = StandaloneRunConfig::new(
+            ws.path().to_path_buf(),
+            "gpt-5.4".into(),
+            "http://127.0.0.1:1/v1".into(),
+            "sk-test".into(),
+        );
+        let cfg_b = StandaloneRunConfig::new(
+            ws.path().to_path_buf(),
+            "gpt-5.4".into(),
+            "http://127.0.0.1:1/v1".into(),
+            "sk-test".into(),
+        );
+        let path_a = cfg_a.scratch_dir.clone();
+        let path_b = cfg_b.scratch_dir.clone();
+        assert_ne!(path_a, path_b);
+        assert!(path_a.is_dir(), "scratch dir must be eagerly created 0700");
+        assert!(path_b.is_dir(), "scratch dir must be eagerly created 0700");
+        let pid_tag = format!("tofu-agent-scratch-{}-", std::process::id());
+        let name_a = path_a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !name_a.starts_with(&pid_tag),
+            "name must not be pid-based: {name_a}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&path_a).unwrap().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&path_b).unwrap().mode() & 0o777,
+                0o700
+            );
+        }
+        let cloned_a = cfg_a.clone();
+        drop(cfg_a);
+        assert!(path_a.is_dir(), "cloned config must keep scratch dir alive");
+        drop(cloned_a);
+        drop(cfg_b);
+        assert!(
+            !path_a.exists(),
+            "scratch dir must be cleaned when last owner drops"
+        );
+        assert!(
+            !path_b.exists(),
+            "scratch dir must be cleaned when last owner drops"
+        );
     }
 }

@@ -70,11 +70,11 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
         })
         .collect();
     let start = prior_messages.len().saturating_sub(HANDOFF_MAX_PRIOR_TURNS);
-    let mut prior_lines: Vec<String> = Vec::new();
-    let mut covered_ids: Vec<String> = Vec::new();
+    let mut selected = Vec::new();
     let mut total_chars: usize = 0;
 
-    for (index, msg) in prior_messages[start..].iter().enumerate() {
+    // Budget newest first, keeping fallback IDs relative to the original window.
+    for (index, msg) in prior_messages[start..].iter().enumerate().rev() {
         let mut text = external_message_text(msg.get("content"));
         if text.is_empty() {
             continue;
@@ -92,7 +92,6 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
         if total_chars + line_len > HANDOFF_MAX_TOTAL_CHARS {
             break;
         }
-        prior_lines.push(line);
         total_chars += line_len;
         let turn_id = {
             let mid = truthy_str_or_empty(msg.get("_msgId"));
@@ -102,11 +101,12 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
                 mid
             }
         };
-        covered_ids.push(turn_id);
+        selected.push((line, turn_id));
     }
-    let handoff = if prior_lines.is_empty() {
+    let handoff = if selected.is_empty() {
         Value::Null
     } else {
+        let (prior_lines, covered_ids): (Vec<_>, Vec<_>) = selected.into_iter().rev().unzip();
         json!({
             "objective": "Continue the existing conversation using the prior turns below.",
             "completed": prior_lines,
@@ -275,6 +275,37 @@ mod tests {
         assert_eq!(
             extracted["handoff"]["covered_turn_ids"],
             json!(["m1", "msg-1"])
+        );
+    }
+
+    #[test]
+    fn full_handoff_keeps_the_latest_retry_boundary_and_failure_in_order() {
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            messages.push(json!({"role": "user", "content": "文".repeat(HANDOFF_MAX_TURN_CHARS)}));
+            messages
+                .push(json!({"role": "assistant", "content": "a".repeat(HANDOFF_MAX_TURN_CHARS)}));
+        }
+        messages.extend([
+            json!({"role": "user", "_msgId": "retry", "content": "Skip committed batches."}),
+            json!({"role": "assistant", "content": "Batch 17 committed. Batch 18 failed before writing."}),
+            json!({"role": "user", "content": "Continue."}),
+        ]);
+
+        let extracted = extract_turn_prompt_and_handoff(&messages);
+        assert_eq!(extracted["prompt"], "Continue.");
+        let handoff = &extracted["handoff"];
+        assert_eq!(
+            handoff["covered_turn_ids"],
+            json!(["msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "retry", "msg-7"])
+        );
+        let lines = handoff["completed"].as_array().unwrap();
+        assert_eq!(
+            &lines[5..],
+            &[
+                "User: Skip committed batches.",
+                "Assistant: Batch 17 committed. Batch 18 failed before writing.",
+            ]
         );
     }
 

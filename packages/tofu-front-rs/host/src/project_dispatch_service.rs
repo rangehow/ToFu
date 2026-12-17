@@ -59,7 +59,8 @@ use tofu_project::topology_tracker::{
 };
 
 use crate::routes::{
-    local_now, now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError,
+    local_now, now_millis, query_param, sha256_hex, sorted_json_sha256_hex, NativeRoutes,
+    RouteStorageError,
 };
 
 /// Maximum consecutive stalled (no-progress) cross-process head-CAS conflicts
@@ -2916,6 +2917,41 @@ pub(crate) fn task_command_cwd(routes: &NativeRoutes, task: &Value) -> std::path
     data
 }
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn scheduled_task_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    kind: &str,
+    scope: &str,
+    now_iso: &str,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert("operation".to_owned(), Value::String(operation.to_owned()));
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!("{kind}:{scope}:{now_iso}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("{kind}:{owner_user_id}:{digest}")
+    };
+    (payload_out, cmd_id)
+}
+
 async fn run_proactive_digest_task(
     routes: &NativeRoutes,
     user_id: i64,
@@ -3044,12 +3080,17 @@ async fn run_proactive_digest_task(
             "body": body,
         }),
     );
+    let user_scope = user_id.to_string();
+    let (put_payload, cmd_id) = scheduled_task_command_id(
+        "record.put",
+        user_id,
+        "proactive.digest",
+        &user_scope,
+        now_iso,
+        put_payload,
+    );
     let _ = routes
-        .command(
-            "record.put",
-            put_payload,
-            Some(format!("proactive.digest:{user_id}:{now_iso}")),
-        )
+        .command("record.put", put_payload, Some(cmd_id))
         .await;
     let summary = if empty {
         format!(
@@ -3117,13 +3158,15 @@ async fn run_proactive_quiet_release_task(
                 put.insert("expected_version".to_owned(), Value::from(version));
             }
             put.insert("value".to_owned(), val);
-            let _ = routes
-                .command(
-                    "record.put",
-                    put,
-                    Some(format!("proactive.quiet-release.mark:{key}:{now_iso}")),
-                )
-                .await;
+            let (put, cmd_id) = scheduled_task_command_id(
+                "record.put",
+                user_id,
+                "proactive.quiet-release.mark",
+                &key,
+                now_iso,
+                put,
+            );
+            let _ = routes.command("record.put", put, Some(cmd_id)).await;
         }
         let mut receipt = Map::new();
         receipt.insert(
@@ -3146,13 +3189,16 @@ async fn run_proactive_quiet_release_task(
                 "outboxKey": released.get("outbox_key").cloned().unwrap_or(Value::Null),
             }),
         );
-        let _ = routes
-            .command(
-                "record.put",
-                receipt,
-                Some(format!("proactive.quiet-release:{user_id}:{now_iso}")),
-            )
-            .await;
+        let user_scope = user_id.to_string();
+        let (receipt, cmd_id) = scheduled_task_command_id(
+            "record.put",
+            user_id,
+            "proactive.quiet-release",
+            &user_scope,
+            now_iso,
+            receipt,
+        );
+        let _ = routes.command("record.put", receipt, Some(cmd_id)).await;
     }
     (true, format!("Quiet-hours release: {summary}"))
 }
@@ -3223,13 +3269,16 @@ async fn run_provider_probe_daily_task(
     put.insert("key".to_owned(), Value::String(format!("{user_id}:latest")));
     put.insert("user_id".to_owned(), Value::from(user_id));
     put.insert("value".to_owned(), probe_receipt);
-    let _ = routes
-        .command(
-            "record.put",
-            put,
-            Some(format!("provider.probe.daily:{user_id}:{now_iso}")),
-        )
-        .await;
+    let user_scope = user_id.to_string();
+    let (put, cmd_id) = scheduled_task_command_id(
+        "record.put",
+        user_id,
+        "provider.probe.daily",
+        &user_scope,
+        now_iso,
+        put,
+    );
+    let _ = routes.command("record.put", put, Some(cmd_id)).await;
     (
         true,
         format!(
@@ -3330,13 +3379,16 @@ async fn run_daily_optimizer_task(
             "legacyAdopted": adopted_legacy,
         }),
     );
-    let _ = routes
-        .command(
-            "record.put",
-            put,
-            Some(format!("daily.optimizer:{user_id}:{now_iso}")),
-        )
-        .await;
+    let user_scope = user_id.to_string();
+    let (put, cmd_id) = scheduled_task_command_id(
+        "record.put",
+        user_id,
+        "daily.optimizer",
+        &user_scope,
+        now_iso,
+        put,
+    );
+    let _ = routes.command("record.put", put, Some(cmd_id)).await;
     (
         true,
         format!(
@@ -4011,14 +4063,16 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                         disable.insert("enabled".into(), json!(false));
                         disable.insert("updated_at".into(), json!(now_iso));
                         disable.insert("last_execution_status".into(), json!("error"));
+                        let (disable, disable_cmd_id) = scheduled_task_command_id(
+                            "scheduler.task.update",
+                            user_id,
+                            "scheduler.disable-invalid-once",
+                            task_id,
+                            now_iso,
+                            disable,
+                        );
                         let _ = routes
-                            .command(
-                                "scheduler.task.update",
-                                disable,
-                                Some(format!(
-                                    "scheduler.disable-invalid-once:{task_id}:{now_iso}"
-                                )),
-                            )
+                            .command("scheduler.task.update", disable, Some(disable_cmd_id))
                             .await;
                         let mut rec = Map::new();
                         rec.insert("task_id".into(), json!(task_id));
@@ -4032,12 +4086,16 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                 action.get("schedule").and_then(Value::as_str).unwrap_or("")
                             )),
                         );
+                        let (rec, rec_cmd_id) = scheduled_task_command_id(
+                            "scheduler.task.record_result",
+                            user_id,
+                            "scheduler.result",
+                            task_id,
+                            now_iso,
+                            rec,
+                        );
                         let _ = routes
-                            .command(
-                                "scheduler.task.record_result",
-                                rec,
-                                Some(format!("scheduler.result:{task_id}:{now_iso}")),
-                            )
+                            .command("scheduler.task.record_result", rec, Some(rec_cmd_id))
                             .await;
                     }
                 }
@@ -4686,11 +4744,19 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
         record_payload.insert("now".to_owned(), Value::String(now_iso.to_owned()));
         record_payload.insert("success".to_owned(), Value::Bool(success));
         record_payload.insert("result".to_owned(), Value::String(result_msg));
+        let (record_payload, record_cmd_id) = scheduled_task_command_id(
+            "scheduler.task.record_result",
+            user_id,
+            "scheduler.result",
+            task_id,
+            now_iso,
+            record_payload,
+        );
         let _ = routes
             .command(
                 "scheduler.task.record_result",
                 record_payload,
-                Some(format!("scheduler.result:{task_id}:{now_iso}")),
+                Some(record_cmd_id),
             )
             .await;
 
@@ -4720,12 +4786,16 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
         if should_retire {
             update_payload.insert("enabled".to_owned(), Value::Bool(false));
         }
+        let (update_payload, update_cmd_id) = scheduled_task_command_id(
+            "scheduler.task.update",
+            user_id,
+            "scheduler.exec-meta",
+            task_id,
+            now_iso,
+            update_payload,
+        );
         let _ = routes
-            .command(
-                "scheduler.task.update",
-                update_payload,
-                Some(format!("scheduler.exec-meta:{task_id}:{now_iso}")),
-            )
+            .command("scheduler.task.update", update_payload, Some(update_cmd_id))
             .await;
     }
     Ok(executed)
@@ -7297,5 +7367,137 @@ mod tests {
         assert!(outcomes[0].1.is_ok());
         assert_eq!(outcomes[1].0, 9);
         assert!(outcomes[1].1.is_ok());
+    }
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn scheduled_task_command_id_is_content_addressed_and_bounded() {
+        let now_iso = "2026-12-17T10:05:00";
+        let mut p1 = Map::new();
+        p1.insert("namespace".into(), json!("router.proactive.held.v1"));
+        p1.insert("key".into(), json!("7:held-1"));
+        p1.insert("user_id".into(), json!(7));
+        p1.insert(
+            "value".into(),
+            json!({
+                "released": true,
+                "releasedAt": now_iso,
+                "meta": {"b": 2, "a": [{"d": 4, "c": 3}]},
+            }),
+        );
+
+        let mut p2 = Map::new();
+        p2.insert(
+            "value".into(),
+            json!({
+                "meta": {"a": [{"c": 3, "d": 4}], "b": 2},
+                "releasedAt": now_iso,
+                "released": true,
+            }),
+        );
+        p2.insert("user_id".into(), json!(7));
+        p2.insert("key".into(), json!("7:held-1"));
+        p2.insert("namespace".into(), json!("router.proactive.held.v1"));
+
+        for (op, kind, scope) in [
+            ("record.put", "proactive.digest", "7"),
+            ("record.put", "proactive.quiet-release.mark", "7:held-1"),
+            ("record.put", "proactive.quiet-release", "7"),
+            ("record.put", "provider.probe.daily", "7"),
+            ("record.put", "daily.optimizer", "7"),
+            (
+                "scheduler.task.update",
+                "scheduler.disable-invalid-once",
+                "task-1",
+            ),
+            ("scheduler.task.record_result", "scheduler.result", "task-1"),
+            ("scheduler.task.update", "scheduler.exec-meta", "task-1"),
+        ] {
+            let (ret1, id1) = scheduled_task_command_id(op, 7, kind, scope, now_iso, p1.clone());
+            let (_, id2) = scheduled_task_command_id(op, 7, kind, scope, now_iso, p2.clone());
+            assert_eq!(ret1, p1);
+            assert_eq!(
+                id1, id2,
+                "{kind}: key insertion order must not change cmd_id"
+            );
+            let expected_prefix = format!("{kind}:{scope}:{now_iso}:");
+            let suffix = id1
+                .strip_prefix(&expected_prefix)
+                .unwrap_or_else(|| panic!("{kind}: expected prefix {expected_prefix}, got {id1}"));
+            assert!(
+                is_lower_hex_of_len(suffix, 16),
+                "{kind}: expected 16-hex suffix, got {suffix}"
+            );
+
+            let mut p_changed = p1.clone();
+            p_changed.insert(
+                "value".into(),
+                json!({"released": true, "releasedAt": now_iso, "summary": "updated"}),
+            );
+            let (_, id_changed) = scheduled_task_command_id(op, 7, kind, scope, now_iso, p_changed);
+            assert_ne!(
+                id1, id_changed,
+                "{kind}: same-second distinct payload must differ"
+            );
+
+            let mut p_meta = p1.clone();
+            p_meta.insert("expected_version".into(), json!(2));
+            let (_, id_meta) = scheduled_task_command_id(op, 7, kind, scope, now_iso, p_meta);
+            assert_ne!(
+                id1, id_meta,
+                "{kind}: differing expected_version must differ"
+            );
+
+            let (_, id_owner) = scheduled_task_command_id(op, 8, kind, scope, now_iso, p1.clone());
+            assert_ne!(id1, id_owner, "{kind}: differing owner_user_id must differ");
+
+            let (_, id_other_op) =
+                scheduled_task_command_id("other.op", 7, kind, scope, now_iso, p1.clone());
+            assert_ne!(id1, id_other_op, "{kind}: differing operation must differ");
+
+            let (_, id_other_ts) =
+                scheduled_task_command_id(op, 7, kind, scope, "2026-12-17T10:05:01", p1.clone());
+            assert_ne!(id1, id_other_ts, "{kind}: differing timestamp must differ");
+
+            for bad_scope in [
+                "k".repeat(250),
+                "记".repeat(100),
+                "bad\0key".to_owned(),
+                "bad\nkey".to_owned(),
+            ] {
+                let (_, fb1) =
+                    scheduled_task_command_id(op, 7, kind, &bad_scope, now_iso, p1.clone());
+                let (_, fb2) =
+                    scheduled_task_command_id(op, 7, kind, &bad_scope, now_iso, p1.clone());
+                let mut p_diff = p1.clone();
+                p_diff.insert("tenant_id".into(), json!(3));
+                let (_, fb_diff) =
+                    scheduled_task_command_id(op, 7, kind, &bad_scope, now_iso, p_diff);
+                let (_, fb_owner) =
+                    scheduled_task_command_id(op, 8, kind, &bad_scope, now_iso, p1.clone());
+                assert_eq!(fb1, fb2);
+                assert_ne!(fb1, fb_diff);
+                assert_ne!(fb1, fb_owner);
+                assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+                assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+                assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+                let fb_suffix = fb1
+                    .strip_prefix(&format!("{kind}:7:"))
+                    .unwrap_or_else(|| panic!("{kind}: bad fallback {fb1}"));
+                assert!(is_lower_hex_of_len(fb_suffix, 64));
+            }
+
+            let (_, fb_ts) =
+                scheduled_task_command_id(op, i64::MIN, kind, scope, &"t".repeat(250), p1.clone());
+            assert!(fb_ts.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb_ts.bytes().any(|b| b.is_ascii_control()));
+            let (_, fb_ts_nul) =
+                scheduled_task_command_id(op, 7, kind, scope, "2026-12-17\0T10:05:00", p1.clone());
+            assert!(fb_ts_nul.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb_ts_nul.bytes().any(|b| b.is_ascii_control()));
+        }
     }
 }

@@ -30,8 +30,92 @@ use tofu_project::write_lease_arbiter::WriteIsolationMode;
 use tofu_storage_client::StorageV2Client;
 
 const WORKER_CHECKPOINT_NAMESPACE: &str = "dag.worker_checkpoint.v1";
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
 
 use tofu_bytes_util::sha256_hex;
+
+fn content_addressed_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    candidate_prefix: &str,
+    fallback_prefix: &str,
+    payload: Value,
+) -> (Value, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert("operation".to_owned(), Value::String(operation.to_owned()));
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), payload);
+    let mut envelope = Value::Object(envelope);
+    envelope.sort_all_objects();
+    let digest = sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let payload_out = match envelope {
+        Value::Object(mut map) => map.remove("payload").unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let candidate = format!("{candidate_prefix}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("{fallback_prefix}:{digest}")
+    };
+    (payload_out, cmd_id)
+}
+
+fn dag_abort_cancel_command_id(
+    owner: i64,
+    task_id: &str,
+    now_ms: i64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("dag-abort-cancel:{owner}:{task_id}:{now_ms}");
+    let fallback_prefix = format!("dag-abort-cancel:{owner}:{now_ms}");
+    content_addressed_command_id(
+        "worker_job.request_cancel",
+        owner,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
+}
+
+fn worker_checkpoint_put_command_id(
+    owner: i64,
+    conversation: &str,
+    turn_id: &str,
+    existing_ver: u64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("dag-ckpt:{conversation}:{turn_id}:{existing_ver}");
+    let fallback_prefix = format!("dag-ckpt:{owner}:{existing_ver}");
+    content_addressed_command_id(
+        "record.put",
+        owner,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
+}
+
+fn worker_checkpoint_projection_command_id(
+    owner: i64,
+    turn_id: &str,
+    rev: u64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("dag-ckpt-proj:{turn_id}:{rev}");
+    let fallback_prefix = format!("dag-ckpt-proj:{owner}:{rev}");
+    content_addressed_command_id(
+        "turn.projection.update",
+        owner,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
+}
 
 fn wake_steer_command_id(key: &str) -> String {
     format!("wake-steer:{}", &sha256_hex(key.as_bytes())[..24])
@@ -756,16 +840,16 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let cid = format!("dag-abort-cancel:{owner}:{task_id}:{now}");
+                let payload = json!({
+                    "task_id": task_id,
+                    "user_id": owner,
+                    "now_ms": now,
+                    "reason": reason,
+                });
+                let (payload, cid) = dag_abort_cancel_command_id(owner, task_id, now, payload);
                 let _ = self.client.command(
                     "worker_job.request_cancel",
-                    json!({
-                        "task_id": task_id,
-                        "user_id": owner,
-                        "now_ms": now,
-                        "reason": reason,
-                    })
-                    .as_object(),
+                    payload.as_object(),
                     Some(&cid),
                     None,
                 );
@@ -853,17 +937,24 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 "recordedAtMs": now_unix_ms(),
             }),
         };
+        let put_payload = json!({
+            "namespace": WORKER_CHECKPOINT_NAMESPACE,
+            "user_id": owner,
+            "key": key,
+            "value": value,
+            "expected_version": existing_ver,
+        });
+        let (put_payload, put_cmd_id) = worker_checkpoint_put_command_id(
+            owner,
+            conversation,
+            turn_id,
+            existing_ver,
+            put_payload,
+        );
         let _ = self.client.command(
             "record.put",
-            json!({
-                "namespace": WORKER_CHECKPOINT_NAMESPACE,
-                "user_id": owner,
-                "key": key,
-                "value": value,
-                "expected_version": existing_ver,
-            })
-            .as_object(),
-            Some(&format!("dag-ckpt:{conversation}:{turn_id}:{existing_ver}")),
+            put_payload.as_object(),
+            Some(&put_cmd_id),
             None,
         );
         if let Some(sha) = checkpoint_sha {
@@ -883,18 +974,20 @@ impl WorkerConversationPort for StorageWorkerConversations {
                     turn.get("projection").and_then(Value::as_object).cloned(),
                 ) {
                     proj.insert("checkpointSha".into(), json!(sha));
+                    let proj_payload = json!({
+                        "conversation_id": conversation,
+                        "user_id": owner,
+                        "turn_id": turn_id,
+                        "expected_projection_revision": rev,
+                        "projection": Value::Object(proj),
+                        "preserve_activity": true,
+                    });
+                    let (proj_payload, proj_cmd_id) =
+                        worker_checkpoint_projection_command_id(owner, turn_id, rev, proj_payload);
                     let _ = self.client.command(
                         "turn.projection.update",
-                        json!({
-                            "conversation_id": conversation,
-                            "user_id": owner,
-                            "turn_id": turn_id,
-                            "expected_projection_revision": rev,
-                            "projection": Value::Object(proj),
-                            "preserve_activity": true,
-                        })
-                        .as_object(),
-                        Some(&format!("dag-ckpt-proj:{turn_id}:{rev}")),
+                        proj_payload.as_object(),
+                        Some(&proj_cmd_id),
                         None,
                     );
                 }
@@ -2398,5 +2491,172 @@ mod tests {
             assert!(payload.get("include_messages").is_none(), "{payload}");
             assert_eq!(payload["derive_messages"], false, "{payload}");
         }
+    }
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn worker_checkpoint_and_abort_command_ids_are_content_addressed_and_bounded() {
+        assert_eq!(
+            MAX_RECEIPT_COMMAND_ID_BYTES,
+            tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES
+        );
+
+        let ckpt1 = json!({
+            "namespace": WORKER_CHECKPOINT_NAMESPACE,
+            "user_id": 7,
+            "key": "u7:conv-1",
+            "expected_version": 2,
+            "value": {
+                "conversationId": "conv-1",
+                "turnId": "turn-1",
+                "checkpointSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "recordedAtMs": 1_765_967_755_100i64,
+            },
+        });
+        let ckpt2 = json!({
+            "value": {
+                "recordedAtMs": 1_765_967_755_100i64,
+                "checkpointSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "turnId": "turn-1",
+                "conversationId": "conv-1",
+            },
+            "expected_version": 2,
+            "key": "u7:conv-1",
+            "user_id": 7,
+            "namespace": WORKER_CHECKPOINT_NAMESPACE,
+        });
+        let (ret1, id1) = worker_checkpoint_put_command_id(7, "conv-1", "turn-1", 2, ckpt1.clone());
+        let (_, id2) = worker_checkpoint_put_command_id(7, "conv-1", "turn-1", 2, ckpt2);
+        assert_eq!(ret1, ckpt1);
+        assert_eq!(id1, id2, "key insertion order must not change ckpt cmd_id");
+        let suffix = id1
+            .strip_prefix("dag-ckpt:conv-1:turn-1:2:")
+            .expect("short ckpt cmd_id preserves prefix and appends digest");
+        assert!(is_lower_hex_of_len(suffix, 16));
+
+        let mut ckpt_err = ckpt1.clone();
+        ckpt_err["value"] = json!({
+            "conversationId": "conv-1",
+            "turnId": "turn-1",
+            "checkpointError": "scoped checkpoint failed",
+            "recordedAtMs": 1_765_967_755_100i64,
+        });
+        let (_, id_err) = worker_checkpoint_put_command_id(7, "conv-1", "turn-1", 2, ckpt_err);
+        assert_ne!(id1, id_err, "same-version error payload must differ");
+
+        let mut ckpt_ts = ckpt1.clone();
+        ckpt_ts["value"]["recordedAtMs"] = json!(1_765_967_755_101i64);
+        let (_, id_ts) = worker_checkpoint_put_command_id(7, "conv-1", "turn-1", 2, ckpt_ts);
+        assert_ne!(id1, id_ts, "same-version retry recordedAtMs must differ");
+
+        let (_, id_owner) =
+            worker_checkpoint_put_command_id(8, "conv-1", "turn-1", 2, ckpt1.clone());
+        assert_ne!(id1, id_owner);
+
+        for (conv, turn) in [
+            ("c".repeat(250), "turn-1".to_owned()),
+            ("conv-1".to_owned(), "t".repeat(250)),
+            ("会".repeat(100), "turn-1".to_owned()),
+            ("conv\0bad".to_owned(), "turn-1".to_owned()),
+            ("conv-1".to_owned(), "turn\tbad".to_owned()),
+        ] {
+            let (_, fb1) = worker_checkpoint_put_command_id(7, &conv, &turn, 2, ckpt1.clone());
+            let (_, fb2) = worker_checkpoint_put_command_id(7, &conv, &turn, 2, ckpt1.clone());
+            let mut diff = ckpt1.clone();
+            diff["value"]["recordedAtMs"] = json!(999);
+            let (_, fb_diff) = worker_checkpoint_put_command_id(7, &conv, &turn, 2, diff);
+            assert_eq!(fb1, fb2);
+            assert_ne!(fb1, fb_diff);
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let fb_suffix = fb1
+                .strip_prefix("dag-ckpt:7:2:")
+                .unwrap_or_else(|| panic!("unexpected ckpt fallback {fb1}"));
+            assert!(is_lower_hex_of_len(fb_suffix, 64));
+        }
+        let (_, ckpt_extreme) =
+            worker_checkpoint_put_command_id(i64::MIN, &"c".repeat(250), "turn-1", u64::MAX, ckpt1);
+        assert!(ckpt_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+
+        let proj1 = json!({
+            "conversation_id": "conv-1",
+            "user_id": 7,
+            "turn_id": "turn-1",
+            "expected_projection_revision": 4,
+            "projection": {"b": 2, "a": 1, "checkpointSha": "aaa"},
+            "preserve_activity": true,
+        });
+        let proj2 = json!({
+            "preserve_activity": true,
+            "projection": {"checkpointSha": "aaa", "a": 1, "b": 2},
+            "expected_projection_revision": 4,
+            "turn_id": "turn-1",
+            "user_id": 7,
+            "conversation_id": "conv-1",
+        });
+        let (_, pid1) = worker_checkpoint_projection_command_id(7, "turn-1", 4, proj1.clone());
+        let (_, pid2) = worker_checkpoint_projection_command_id(7, "turn-1", 4, proj2);
+        assert_eq!(pid1, pid2);
+        let psuf = pid1
+            .strip_prefix("dag-ckpt-proj:turn-1:4:")
+            .expect("short proj cmd_id preserves prefix");
+        assert!(is_lower_hex_of_len(psuf, 16));
+        let mut proj_diff = proj1.clone();
+        proj_diff["projection"]["checkpointSha"] = json!("bbb");
+        let (_, pid_diff) = worker_checkpoint_projection_command_id(7, "turn-1", 4, proj_diff);
+        assert_ne!(pid1, pid_diff);
+        let (_, pfb) = worker_checkpoint_projection_command_id(
+            i64::MIN,
+            &"t".repeat(250),
+            u64::MAX,
+            proj1.clone(),
+        );
+        assert!(pfb.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        let pfb_suf = pfb
+            .strip_prefix(&format!("dag-ckpt-proj:{}:{}:", i64::MIN, u64::MAX))
+            .unwrap_or_else(|| panic!("unexpected proj fallback {pfb}"));
+        assert!(is_lower_hex_of_len(pfb_suf, 64));
+        let (_, pfb_nul) = worker_checkpoint_projection_command_id(7, "turn\0bad", 4, proj1);
+        assert!(pfb_nul.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!pfb_nul.bytes().any(|b| b.is_ascii_control()));
+
+        let now = 1_765_967_755_200i64;
+        let cancel1 = json!({
+            "task_id": "task-1",
+            "user_id": 7,
+            "now_ms": now,
+            "reason": "directive_revoked",
+        });
+        let cancel2 = json!({
+            "reason": "directive_revoked",
+            "now_ms": now,
+            "user_id": 7,
+            "task_id": "task-1",
+        });
+        let (_, cid1) = dag_abort_cancel_command_id(7, "task-1", now, cancel1.clone());
+        let (_, cid2) = dag_abort_cancel_command_id(7, "task-1", now, cancel2);
+        assert_eq!(cid1, cid2);
+        let csuf = cid1
+            .strip_prefix("dag-abort-cancel:7:task-1:1765967755200:")
+            .expect("short abort-cancel cmd_id preserves prefix");
+        assert!(is_lower_hex_of_len(csuf, 16));
+        let mut cancel_diff = cancel1.clone();
+        cancel_diff["reason"] = json!("worker_stalled");
+        let (_, cid_diff) = dag_abort_cancel_command_id(7, "task-1", now, cancel_diff);
+        assert_ne!(cid1, cid_diff);
+        let (_, cfb) =
+            dag_abort_cancel_command_id(i64::MIN, &"t".repeat(250), i64::MIN, cancel1.clone());
+        assert!(cfb.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        let cfb_suf = cfb
+            .strip_prefix(&format!("dag-abort-cancel:{}:{}:", i64::MIN, i64::MIN))
+            .unwrap_or_else(|| panic!("unexpected abort-cancel fallback {cfb}"));
+        assert!(is_lower_hex_of_len(cfb_suf, 64));
+        let (_, cfb_nul) = dag_abort_cancel_command_id(7, "task\0bad", now, cancel1);
+        assert!(cfb_nul.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!cfb_nul.bytes().any(|b| b.is_ascii_control()));
     }
 }

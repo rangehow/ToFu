@@ -2,6 +2,75 @@
 
 use super::*;
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn content_addressed_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    candidate_prefix: &str,
+    fallback_prefix: &str,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert("operation".to_owned(), Value::String(operation.to_owned()));
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!("{candidate_prefix}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("{fallback_prefix}:{digest}")
+    };
+    (payload_out, cmd_id)
+}
+
+fn conv_delete_cancel_command_id(
+    owner_id: i64,
+    task_id: &str,
+    now_ms: i64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let candidate_prefix = format!("conv-delete-cancel:{owner_id}:{task_id}:{now_ms}");
+    let fallback_prefix = format!("conv-delete-cancel:{owner_id}:{now_ms}");
+    content_addressed_command_id(
+        "worker_job.request_cancel",
+        owner_id,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
+}
+
+fn deleted_signal_resolve_command_id(
+    owner_id: i64,
+    namespace: &str,
+    key: &str,
+    now_s: f64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let candidate_prefix = format!("del-sig-resolve:{namespace}:{key}:{now_s}");
+    let fallback_prefix = format!("del-sig-resolve:{owner_id}");
+    content_addressed_command_id(
+        "record.put",
+        owner_id,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
+}
+
 // ── Conversation metadata, settings, delete, restore, clone mutations ─
 
 pub(super) async fn handle_rename_conversation(
@@ -209,7 +278,8 @@ async fn abort_active_conversation_jobs(routes: &NativeRoutes, owner_id: i64, co
                     Value::String("conversation_deleted".to_owned()),
                 ),
             ]);
-            let cmd_id = format!("conv-delete-cancel:{owner_id}:{task_id}:{now_ms}");
+            let (cancel_payload, cmd_id) =
+                conv_delete_cancel_command_id(owner_id, task_id, now_ms, cancel_payload);
             let _ = routes
                 .command("worker_job.request_cancel", cancel_payload, Some(cmd_id))
                 .await;
@@ -495,13 +565,9 @@ async fn resolve_deleted_conversation_watchdog_signals(
                 if let Some(ver) = row.get("version").and_then(Value::as_i64) {
                     put.insert("expected_version".to_owned(), Value::from(ver));
                 }
-                let _ = routes
-                    .command(
-                        "record.put",
-                        put,
-                        Some(format!("del-sig-resolve:{namespace}:{key}:{now_s}")),
-                    )
-                    .await;
+                let (put, cmd_id) =
+                    deleted_signal_resolve_command_id(owner_id, namespace, key, now_s, put);
+                let _ = routes.command("record.put", put, Some(cmd_id)).await;
             }
             let has_more = raw
                 .get("has_more")
@@ -652,4 +718,188 @@ pub(super) async fn handle_clone_conversation(
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn conv_delete_cancel_command_id_is_content_addressed_and_bounded() {
+        let ts = 1_765_967_755_118i64;
+        let p1 = Map::from_iter([
+            ("task_id".into(), json!("task-1")),
+            ("user_id".into(), json!(7)),
+            ("now_ms".into(), json!(ts)),
+            ("reason".into(), json!("conversation_deleted")),
+        ]);
+        let p2 = Map::from_iter([
+            ("reason".into(), json!("conversation_deleted")),
+            ("now_ms".into(), json!(ts)),
+            ("user_id".into(), json!(7)),
+            ("task_id".into(), json!("task-1")),
+        ]);
+
+        let (ret1, id1) = conv_delete_cancel_command_id(7, "task-1", ts, p1.clone());
+        let (_, id2) = conv_delete_cancel_command_id(7, "task-1", ts, p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix("conv-delete-cancel:7:task-1:1765967755118:")
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(is_lower_hex_of_len(suffix, 16));
+
+        let mut p_changed = p1.clone();
+        p_changed.insert("reason".into(), json!("owner_forced_delete"));
+        let (_, id_changed) = conv_delete_cancel_command_id(7, "task-1", ts, p_changed);
+        assert_ne!(id1, id_changed, "same-ms distinct payload must differ");
+
+        let (_, id_owner) = conv_delete_cancel_command_id(8, "task-1", ts, p1.clone());
+        assert_ne!(id1, id_owner);
+
+        let (_, id_ts) = conv_delete_cancel_command_id(7, "task-1", ts + 1, p1.clone());
+        assert_ne!(id1, id_ts);
+
+        for bad_task in [
+            "t".repeat(250),
+            "任".repeat(100),
+            "task\0bad".to_owned(),
+            "task\nbad".to_owned(),
+        ] {
+            let (_, fb1) = conv_delete_cancel_command_id(7, &bad_task, ts, p1.clone());
+            let (_, fb2) = conv_delete_cancel_command_id(7, &bad_task, ts, p1.clone());
+            let mut p_diff = p1.clone();
+            p_diff.insert("reason".into(), json!("other"));
+            let (_, fb_diff) = conv_delete_cancel_command_id(7, &bad_task, ts, p_diff);
+            assert_eq!(fb1, fb2);
+            assert_ne!(fb1, fb_diff);
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let fb_suffix = fb1
+                .strip_prefix("conv-delete-cancel:7:1765967755118:")
+                .unwrap_or_else(|| panic!("unexpected fallback {fb1}"));
+            assert!(is_lower_hex_of_len(fb_suffix, 64));
+        }
+
+        let (_, fb_extreme) =
+            conv_delete_cancel_command_id(i64::MIN, &"t".repeat(250), i64::MIN, p1);
+        assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+    }
+
+    #[test]
+    fn deleted_signal_resolve_command_id_is_content_addressed_and_bounded() {
+        let now_s = 1_765_967_755.25f64;
+        let p1 = Map::from_iter([
+            ("namespace".into(), json!("watchdog.signals.v1")),
+            ("user_id".into(), json!(7)),
+            ("key".into(), json!("sig:abc")),
+            (
+                "value".into(),
+                json!({
+                    "status": "resolved",
+                    "resolution": "conversation_deleted",
+                    "resolved_at": now_s,
+                    "detail": {"b": 2, "a": 1},
+                }),
+            ),
+            ("expected_version".into(), json!(3)),
+        ]);
+        let p2 = Map::from_iter([
+            ("expected_version".into(), json!(3)),
+            (
+                "value".into(),
+                json!({
+                    "detail": {"a": 1, "b": 2},
+                    "resolved_at": now_s,
+                    "resolution": "conversation_deleted",
+                    "status": "resolved",
+                }),
+            ),
+            ("key".into(), json!("sig:abc")),
+            ("user_id".into(), json!(7)),
+            ("namespace".into(), json!("watchdog.signals.v1")),
+        ]);
+
+        let (ret1, id1) = deleted_signal_resolve_command_id(
+            7,
+            "watchdog.signals.v1",
+            "sig:abc",
+            now_s,
+            p1.clone(),
+        );
+        let (_, id2) =
+            deleted_signal_resolve_command_id(7, "watchdog.signals.v1", "sig:abc", now_s, p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix(&format!(
+                "del-sig-resolve:watchdog.signals.v1:sig:abc:{now_s}:"
+            ))
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(is_lower_hex_of_len(suffix, 16));
+
+        let mut p_changed = p1.clone();
+        p_changed.insert(
+            "value".into(),
+            json!({"status": "resolved", "resolution": "other", "resolved_at": now_s}),
+        );
+        let (_, id_changed) = deleted_signal_resolve_command_id(
+            7,
+            "watchdog.signals.v1",
+            "sig:abc",
+            now_s,
+            p_changed,
+        );
+        assert_ne!(id1, id_changed, "same-second distinct payload must differ");
+
+        let mut p_ver = p1.clone();
+        p_ver.insert("expected_version".into(), json!(4));
+        let (_, id_ver) =
+            deleted_signal_resolve_command_id(7, "watchdog.signals.v1", "sig:abc", now_s, p_ver);
+        assert_ne!(id1, id_ver);
+
+        for (ns, key, ts) in [
+            ("watchdog.signals.v1".to_owned(), "k".repeat(250), now_s),
+            ("n".repeat(250), "sig:abc".to_owned(), now_s),
+            ("watchdog.signals.v1".to_owned(), "警".repeat(100), now_s),
+            (
+                "watchdog.signals.v1".to_owned(),
+                "sig\0bad".to_owned(),
+                now_s,
+            ),
+            ("watchdog\nsignals".to_owned(), "sig:abc".to_owned(), now_s),
+            (
+                "watchdog.signals.v1".to_owned(),
+                "sig:abc".to_owned(),
+                f64::MAX,
+            ),
+        ] {
+            let (_, fb1) = deleted_signal_resolve_command_id(7, &ns, &key, ts, p1.clone());
+            let (_, fb2) = deleted_signal_resolve_command_id(7, &ns, &key, ts, p1.clone());
+            let (_, fb_owner) = deleted_signal_resolve_command_id(8, &ns, &key, ts, p1.clone());
+            assert_eq!(fb1, fb2);
+            assert_ne!(fb1, fb_owner);
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let fb_suffix = fb1
+                .strip_prefix("del-sig-resolve:7:")
+                .unwrap_or_else(|| panic!("unexpected fallback {fb1}"));
+            assert!(is_lower_hex_of_len(fb_suffix, 64));
+        }
+
+        let (_, fb_extreme) = deleted_signal_resolve_command_id(
+            i64::MIN,
+            "watchdog.signals.v1",
+            &"k".repeat(250),
+            now_s,
+            p1,
+        );
+        assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+    }
 }

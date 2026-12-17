@@ -16,6 +16,9 @@
 use crate::callback::BindingCalls;
 use crate::pyjson::{self, py_repr};
 use crate::pyos;
+use crate::relay::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded, write_file_atomic,
+};
 use crate::stdio_env::{self, Env, EnvContext};
 use crate::transport::NoVault;
 use regex::Regex;
@@ -24,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -378,8 +382,7 @@ fn json_dump(value: &Value) -> String {
 }
 
 fn write_text(path: &str, body: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dirname(path))?;
-    std::fs::write(path, body)
+    write_file_atomic(Path::new(path), body.as_bytes(), None)
 }
 
 /// `str(list_of_str)`.
@@ -439,8 +442,9 @@ pub fn bundle_launchers(directories: &[String]) -> (Vec<(String, SourceLauncher)
         for path in files {
             let mut parsed: Vec<(String, SourceLauncher)> = Vec::new();
             let outcome = (|| -> Result<(), String> {
-                let body = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let body = String::from_utf8(body).map_err(|e| e.to_string())?;
+                let body =
+                    read_regular_nofollow_to_string_bounded(Path::new(&path), MAX_FRAME_BODY_BYTES)
+                        .map_err(|e| e.to_string())?;
                 let document: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
                 let document = document.as_object().ok_or("not an object")?;
                 if document.get("contract").and_then(Value::as_str) != Some(MCP_LAUNCHERS_CONTRACT)
@@ -549,10 +553,9 @@ pub fn exact_pin_exemptions(sources: &[String]) -> Vec<String> {
     let mut names = BTreeSet::new();
     for source in sources {
         let path = pyos::join(source, "pyproject.toml");
-        let Ok(body) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(body) = String::from_utf8(body) else {
+        let Ok(body) =
+            read_regular_nofollow_to_string_bounded(Path::new(&path), MAX_FRAME_BODY_BYTES)
+        else {
             continue;
         };
         let Ok(document) = body.parse::<toml::Table>() else {
@@ -941,7 +944,10 @@ pub async fn unreachable_reason(ctx: &LauncherContext) -> String {
     if hours <= 0.0 {
         return String::new();
     }
-    let Ok(body) = std::fs::read_to_string(unreachable_marker_path(ctx)) else {
+    let Ok(body) = read_regular_nofollow_to_string_bounded(
+        Path::new(&unreachable_marker_path(ctx)),
+        MAX_FRAME_BODY_BYTES,
+    ) else {
         return String::new();
     };
     let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&body) else {
@@ -995,7 +1001,10 @@ pub fn launch_fingerprint(ctx: &LauncherContext, command: &str) -> Result<String
     digest.update(json_dump(&json!(argv)).as_bytes());
     for (at, arg) in argv.iter().enumerate() {
         if arg == "--with-editable" && at + 1 < argv.len() {
-            match std::fs::read(pyos::join(&argv[at + 1], "pyproject.toml")) {
+            match read_regular_nofollow_bounded(
+                Path::new(&pyos::join(&argv[at + 1], "pyproject.toml")),
+                MAX_FRAME_BODY_BYTES,
+            ) {
                 Ok(bytes) => digest.update(&bytes),
                 Err(_) => digest.update(b"\0missing"),
             }
@@ -1009,10 +1018,13 @@ pub fn vendored_needs_cold_budget(ctx: &LauncherContext, command: &str) -> Resul
     if find_vendored_source(ctx, command).is_none() {
         return Ok(false);
     }
-    let recorded = std::fs::read_to_string(warm_marker_path(ctx, command))
-        .ok()
-        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-        .and_then(|data| data.as_object().map(|d| d.get("launch").cloned()));
+    let recorded = read_regular_nofollow_to_string_bounded(
+        Path::new(&warm_marker_path(ctx, command)),
+        MAX_FRAME_BODY_BYTES,
+    )
+    .ok()
+    .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+    .and_then(|data| data.as_object().map(|d| d.get("launch").cloned()));
     let Some(recorded) = recorded else {
         return Ok(true);
     };
@@ -1065,13 +1077,15 @@ pub fn reconcile_npx_cache(npm_cache: &str, cutoff: &str) -> usize {
             continue;
         }
         let marker = pyos::join(&slot, NPX_CUTOFF_MARKER);
-        let stamped = std::fs::read_to_string(&marker).unwrap_or_default();
+        let stamped =
+            read_regular_nofollow_to_string_bounded(Path::new(&marker), MAX_FRAME_BODY_BYTES)
+                .unwrap_or_default();
         if pyjson::py_strip(&stamped) == cutoff {
             continue;
         }
         let evict = std::fs::remove_dir_all(&slot)
             .and_then(|_| std::fs::create_dir_all(&slot))
-            .and_then(|_| std::fs::write(&marker, cutoff));
+            .and_then(|_| write_text(&marker, cutoff));
         if evict.is_ok() {
             evicted += 1;
         }
@@ -1169,12 +1183,30 @@ pub async fn npm_cache_lock(ctx: &LauncherContext) -> std::io::Result<Option<Npm
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     #[cfg(unix)]
     let lock_path = pyos::join(&cache, ".tofu-launch.lock");
     #[cfg(not(unix))]
     let lock_path = Path::new(&cache).join(".tofu-launch.lock");
+    #[cfg(not(unix))]
+    if matches!(
+        std::fs::symlink_metadata(&lock_path),
+        Ok(meta) if meta.file_type().is_symlink()
+    ) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to follow symlink at npm cache lock path",
+        ));
+    }
     let file = options.open(lock_path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "npm cache lock path is not a regular file",
+        ));
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         #[cfg(unix)]
@@ -1719,5 +1751,168 @@ mod tests {
         ));
         assert!(!is_index_unreachable("error: distribution mcp not found"));
         assert!(!is_index_unreachable(""));
+    }
+
+    #[cfg(unix)]
+    struct EmptyBinding;
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl BindingCalls for EmptyBinding {
+        async fn ask(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> Result<Value, crate::errors::CallError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_ctx(repo_root: &Path, cache_dir: &Path) -> LauncherContext {
+        let mut process_env = Env::new();
+        process_env.insert(
+            "TOFU_MCP_CACHE_DIR".into(),
+            cache_dir.to_string_lossy().into_owned(),
+        );
+        process_env.insert(
+            "npm_config_cache".into(),
+            cache_dir.join("npm").to_string_lossy().into_owned(),
+        );
+        LauncherContext {
+            process_env,
+            runtime_base: repo_root.to_string_lossy().into_owned(),
+            repo_root: repo_root.to_string_lossy().into_owned(),
+            source_root: repo_root.to_string_lossy().into_owned(),
+            interpreter: String::new(),
+            base_prefix: String::new(),
+            python_minor: String::new(),
+            launchers: vec![(
+                "demo".into(),
+                SourceLauncher {
+                    sources: vec!["src".into()],
+                    extra_sources: Vec::new(),
+                },
+            )],
+            extra_sources: BTreeMap::new(),
+            binding: Arc::new(EmptyBinding),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vendor_reads_writes_and_lock_reject_symlinks_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // 1. write_text refuses symlink target and writes regular files atomically without leftovers.
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "original").unwrap();
+        let write_link = dir.path().join("out.txt");
+        symlink(&victim, &write_link).unwrap();
+        assert!(write_text(write_link.to_str().unwrap(), "pwned").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        let regular_out = dir.path().join("nested").join("regular.txt");
+        write_text(regular_out.to_str().unwrap(), "v1").unwrap();
+        write_text(regular_out.to_str().unwrap(), "v2").unwrap();
+        assert_eq!(std::fs::read_to_string(&regular_out).unwrap(), "v2");
+        assert_eq!(
+            std::fs::read_dir(regular_out.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // 2. bundle_launchers skips symlinked and oversized manifests.
+        let bundles = dir.path().join("bundles");
+        std::fs::create_dir(&bundles).unwrap();
+        let real_manifest = outside.path().join("m.json");
+        std::fs::write(
+            &real_manifest,
+            json!({"contract": MCP_LAUNCHERS_CONTRACT, "launchers": {"x": {"sources": ["s"]}}})
+                .to_string(),
+        )
+        .unwrap();
+        symlink(&real_manifest, bundles.join("link.json")).unwrap();
+        let big_manifest = std::fs::File::create(bundles.join("big.json")).unwrap();
+        big_manifest
+            .set_len(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        let (rows, skipped) = bundle_launchers(&[bundles.to_string_lossy().into_owned()]);
+        assert!(rows.is_empty(), "rows should be empty: {rows:?}");
+        assert_eq!(skipped.len(), 2, "skipped: {skipped:?}");
+
+        // 3. exact_pin_exemptions and launch_fingerprint reject symlinked pyproject.toml.
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let real_pyproject = outside.path().join("pyproject.toml");
+        std::fs::write(
+            &real_pyproject,
+            "[project]\nname = \"demo\"\ndependencies = [\"pkg==1.0.0\"]\n",
+        )
+        .unwrap();
+        symlink(&real_pyproject, src.join("pyproject.toml")).unwrap();
+        assert!(exact_pin_exemptions(&[src.to_string_lossy().into_owned()]).is_empty());
+
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let ctx = test_ctx(dir.path(), &cache);
+        let fp = launch_fingerprint(&ctx, "demo").unwrap();
+        let argv = vendored_launch_argv(&ctx, "demo").unwrap().unwrap();
+        let mut expected = sha2::Sha256::new();
+        use sha2::Digest;
+        expected.update(json_dump(&json!(argv)).as_bytes());
+        expected.update(b"\0missing");
+        assert_eq!(fp, hex::encode(expected.finalize()));
+
+        // 4. unreachable_reason ignores symlinked marker.
+        let real_unreachable = outside.path().join("unreachable.json");
+        std::fs::write(
+            &real_unreachable,
+            json!({"ts": now(), "reason": "down", "egress": "direct"}).to_string(),
+        )
+        .unwrap();
+        symlink(&real_unreachable, unreachable_marker_path(&ctx)).unwrap();
+        assert_eq!(unreachable_reason(&ctx).await, "");
+
+        // 5. vendored_needs_cold_budget ignores symlinked warm marker.
+        let real_warm = outside.path().join("warm.json");
+        std::fs::write(&real_warm, json!({"launch": fp}).to_string()).unwrap();
+        symlink(&real_warm, warm_marker_path(&ctx, "demo")).unwrap();
+        assert!(vendored_needs_cold_budget(&ctx, "demo").unwrap());
+
+        // 6. reconcile_npx_cache ignores symlinked cutoff marker and evicts slot.
+        let npm = cache.join("npm");
+        let slot = npm.join("_npx").join("slot1");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("package-lock.json"), "{}").unwrap();
+        let real_cutoff = outside.path().join("cutoff");
+        std::fs::write(&real_cutoff, "2026-01-01").unwrap();
+        symlink(&real_cutoff, slot.join(NPX_CUTOFF_MARKER)).unwrap();
+        assert_eq!(reconcile_npx_cache(npm.to_str().unwrap(), "2026-01-01"), 1);
+
+        // 7. npm_cache_lock rejects symlinked lock file (existing and dangling) and acquires regular lock.
+        let lock_target = outside.path().join("lock-target");
+        std::fs::write(&lock_target, "").unwrap();
+        let lock_path = npm.join(".tofu-launch.lock");
+        symlink(&lock_target, &lock_path).unwrap();
+        assert!(
+            npm_cache_lock(&ctx).await.is_err(),
+            "symlinked npm cache lock must be rejected"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+        let dangling_target = outside.path().join("dangling-target");
+        symlink(&dangling_target, &lock_path).unwrap();
+        assert!(
+            npm_cache_lock(&ctx).await.is_err(),
+            "dangling symlinked npm cache lock must be rejected"
+        );
+        assert!(!dangling_target.exists());
+        std::fs::remove_file(&lock_path).unwrap();
+        let held = npm_cache_lock(&ctx).await.unwrap();
+        assert!(held.is_some());
+        drop(held);
     }
 }

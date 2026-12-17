@@ -19,9 +19,10 @@ use crate::{coerce, names, queue_policy, result, transport};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 #[cfg(feature = "native-network")]
 use tofu_core_utils::mcp_settings::{McpSettingsError, McpSettingsFile};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -1334,9 +1335,36 @@ where
     .await
 }
 
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read = reader.take(limit).read_until(b'\n', &mut buf).await?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("host input line exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
 async fn serve_io<R, W>(
     owner: Option<u64>,
-    reader: R,
+    mut reader: R,
     mut writer_out: W,
     wrap: impl FnOnce(Arc<CallbackChannel>) -> std::io::Result<HostCallbacks>,
 ) -> std::io::Result<()>
@@ -1374,9 +1402,17 @@ where
         relay: tokio::sync::Mutex::new(None),
         out: out.clone(),
     });
-    let mut lines = reader.lines();
     let mut tasks = Vec::new();
-    while let Some(line) = lines.next_line().await? {
+    let mut read_error = None;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_FRAME_BODY_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        };
         let message: Value = match serde_json::from_str(&line) {
             Ok(message) => message,
             Err(error) => {
@@ -1430,7 +1466,10 @@ where
     }
     let _ = out.send(Value::Null);
     let _ = writer.await;
-    Ok(())
+    match read_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1822,6 +1861,90 @@ mod tests {
         assert!(
             closed.load(Ordering::SeqCst),
             "shutdown close callback must run on EOF"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_bounded_line_handles_newlines_eof_exact_limit_and_oversized() {
+        let mut cursor = std::io::Cursor::new(b"alpha\nbeta\r\ngamm".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut cursor, 5).await.unwrap().as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 5).await.unwrap().as_deref(),
+            Some("beta")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 5).await.unwrap().as_deref(),
+            Some("gamm")
+        );
+        assert_eq!(read_bounded_line(&mut cursor, 5).await.unwrap(), None);
+
+        let mut too_long = std::io::Cursor::new(b"abcdef\nok\n".as_slice());
+        let err = read_bounded_line(&mut too_long, 5)
+            .await
+            .expect_err("line over limit must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(too_long.position(), 6);
+
+        let mut invalid_utf8 = std::io::Cursor::new(&b"\xff\xfe\n"[..]);
+        let err = read_bounded_line(&mut invalid_utf8, 8)
+            .await
+            .expect_err("invalid UTF-8 must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut endless = BufReader::new(tokio::io::repeat(b'z'));
+        let err = read_bounded_line(&mut endless, MAX_FRAME_BODY_BYTES)
+            .await
+            .expect_err("unbounded stream without newline must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_io_rejects_oversized_line_without_parsing_trailing_request() {
+        let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let trailing = b"\n{\"id\":99,\"method\":\"namespaced_names\",\"params\":{\"server\":\"srv\",\"tools\":[\"ping\"]}}\n";
+        let input = tokio::io::repeat(b'x')
+            .take((limit + 1024) as u64)
+            .chain(&trailing[..]);
+        let (server_write, mut client_read) = tokio::io::duplex(16 * 1024);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = closed.clone();
+        let binding = StubBinding::new();
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_io(Some(7), BufReader::new(input), server_write, move |_pipe| {
+                Ok(HostCallbacks {
+                    binding,
+                    close: Some(Box::new(move || {
+                        closed_bg.store(true, Ordering::SeqCst);
+                    })),
+                    #[cfg(feature = "native-network")]
+                    saved_settings: None,
+                    #[cfg(feature = "native-network")]
+                    github: None,
+                    #[cfg(feature = "native-network")]
+                    search: None,
+                })
+            }),
+        )
+        .await
+        .expect("serve_io finished within deadline");
+
+        let err = outcome.expect_err("oversized line must fail serve_io");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "shutdown close callback must run on oversized line"
+        );
+        let mut stdout = Vec::new();
+        client_read.read_to_end(&mut stdout).await.unwrap();
+        let stdout_text = String::from_utf8_lossy(&stdout);
+        assert!(
+            !stdout_text.contains("mcp__srv__ping"),
+            "trailing request after oversized line must not be executed: {stdout_text}"
         );
     }
 }

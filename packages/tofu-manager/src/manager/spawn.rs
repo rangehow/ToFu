@@ -484,6 +484,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cold_start_refuses_foreign_instance_locks_before_staging_launch_settings() {
+        let fx = ScratchManager::new("start-foreign-lock");
+        let target = fx.dir.join("selected/data");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let overrides = json!({"TOFU_DATA_DIR": target, "PORT": port.to_string()});
+        let before = fx.mgr.state_snapshot();
+
+        for directory in [fx.dir.join("data"), target] {
+            let lock = directory.join(".server.lock");
+            std::fs::write(&lock, "123@another-host.invalid\n").unwrap();
+            let result = fx.mgr.start(None, Some(&overrides), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert_eq!(
+                result.get("observed"),
+                Some(&json!("conflict")),
+                "{result:?}"
+            );
+            assert!(result.str_of("message").contains("another-host.invalid"));
+            assert_eq!(fx.mgr.state_snapshot(), before);
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_start_refuses_a_live_worker_in_the_new_data_directory() {
+        use std::process::{Command, Stdio};
+
+        let fx = ScratchManager::new("start-occupied-data");
+        let target = fx.dir.join("selected/data");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut worker = Command::new("sh")
+            .args(["-c", "read _", "tofu-server"])
+            .current_dir(&fx.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = worker.id();
+        std::fs::write(
+            target.join(".server.lock"),
+            format!("{pid}@{}\n", hostname()),
+        )
+        .unwrap();
+        let overrides = json!({"TOFU_DATA_DIR": target, "PORT": port.to_string()});
+        let before = fx.mgr.state_snapshot();
+        let result = fx.mgr.start(None, Some(&overrides), "manual-start", true);
+        let mut installer_env = Env::from([(
+            "TOFU_DATA_DIR".into(),
+            target.to_string_lossy().into_owned(),
+        )]);
+        let binding = crate::manager::bind_install_storage(&fx.dir, &mut installer_env).unwrap();
+        let installation =
+            fx.mgr
+                .start_installation(None, Some(&overrides), "source-install", &binding);
+        drop(worker.stdin.take());
+        worker.wait().unwrap();
+
+        for refusal in [result, installation] {
+            assert_eq!(refusal["ok"], false);
+            assert_eq!(
+                refusal.get("observed"),
+                Some(&json!("conflict")),
+                "{refusal:?}"
+            );
+            assert!(refusal.str_of("message").contains(&format!("pid {pid}")));
+        }
+        assert_eq!(fx.mgr.state_snapshot(), before);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn duplicate_start_preserves_the_admitted_configuration_before_the_instance_lock() {

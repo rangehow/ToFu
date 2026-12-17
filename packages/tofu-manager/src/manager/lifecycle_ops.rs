@@ -34,6 +34,13 @@ struct BoundInstallLaunch {
 const INSTALL_STORAGE_MISMATCH: &str =
     "storage selection differs from the source installation; use the same project storage settings for preparation and launch";
 
+fn start_lock_conflict(directory: &Path, detail: &str) -> Object {
+    obj(json!({
+        "ok": false, "observed": "conflict", "alreadyRunning": false, "launcherPid": null,
+        "message": format!("Cannot start from {} because {detail}", directory.display())
+    }))
+}
+
 /// The identity of a restart this manager is performing.
 ///
 /// It is published in the state record the engine reads (`lastRestart.restartId`),
@@ -149,8 +156,15 @@ impl LifecycleManager {
         if !environment_error.is_empty() {
             return obj(json!({"ok": false, "message": environment_error}));
         }
-        let status = self.lock_status(s);
+        let current_data_dir = self.worker_data_directory(s);
+        let status = crate::lockstatus::read_lock_status(&self.project, &current_data_dir);
         let worker_running = status.truthy("running");
+        if !worker_running {
+            let foreign_owner = Self::foreign_owner(s, &status);
+            if !foreign_owner.is_empty() {
+                return start_lock_conflict(&current_data_dir, &foreign_owner);
+            }
+        }
         let launcher_alive = !worker_running && Self::launcher_is_alive(s);
         let mut bound_install = None;
         if let Some(expected) = preparation.installation_binding {
@@ -225,10 +239,36 @@ impl LifecycleManager {
             );
         }
         let launch_data_dir = if launcher_alive {
-            // The recorded generation already owns the launch settings, even
-            // before it publishes its instance lock.
-            self.worker_data_directory(s)
+            current_data_dir
+        } else if let Some(launch) = &bound_install {
+            launch.data_directory.clone()
+        } else if let Some(prepared) = &prepared {
+            persistent_data_path(&self.project, &prepared.environment)
+        } else if explicit || server_env.is_some() {
+            crate::datapaths::storage_data_directory(&self.project, &forwarded)
         } else {
+            current_data_dir
+        };
+        let status = crate::lockstatus::read_lock_status(&self.project, &launch_data_dir);
+        let foreign_owner = Self::foreign_owner(s, &status);
+        if !foreign_owner.is_empty() {
+            return start_lock_conflict(&launch_data_dir, &foreign_owner);
+        }
+        if let Some(pid) = status.i64_of("pid").filter(|_| status.truthy("running")) {
+            if !launcher_alive || Some(pid) != Self::worker(s).i64_of("pid") {
+                return start_lock_conflict(
+                    &launch_data_dir,
+                    &format!("pid {pid} already holds the instance lock"),
+                );
+            }
+            if let Some(error) = self.identity_error(s, &status) {
+                return start_lock_conflict(&launch_data_dir, &error);
+            }
+        }
+
+        // A recorded launcher owns the admitted settings before it publishes
+        // its lock. Stage new settings only for a new launch.
+        if !launcher_alive {
             if let Some(args) = server_args.and_then(Value::as_array) {
                 let cleaned: Vec<String> = args.iter().map(value_text).collect();
                 if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
@@ -246,17 +286,7 @@ impl LifecycleManager {
             if server_args.is_some() || server_env.is_some() {
                 self.refresh_port(s);
             }
-            if let Some(launch) = &bound_install {
-                launch.data_directory.clone()
-            } else if let Some(prepared) = &prepared {
-                persistent_data_path(&self.project, &prepared.environment)
-            } else if explicit || server_env.is_some() {
-                crate::datapaths::storage_data_directory(&self.project, &Self::server_env(s))
-            } else {
-                self.worker_data_directory(s)
-            }
-        };
-        let status = crate::lockstatus::read_lock_status(&self.project, &launch_data_dir);
+        }
         let (conflict, foreign) = self.port_conflict(s, &status);
         if conflict {
             s.state.insert("desired".into(), json!("running"));

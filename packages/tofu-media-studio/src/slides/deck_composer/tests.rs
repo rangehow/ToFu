@@ -15,6 +15,79 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn missing_background_image_preserves_the_last_editable_export() {
+    use crate::slides::ooxml::{parse_zip_directory, read_zip_entry};
+    use std::fs;
+
+    let dir = temp_dir("background");
+    let png = dir.join("cover.png");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([22, 40, 60, 255]))
+        .save(&png)
+        .unwrap();
+    let out = dir.join("deck.pptx");
+    let sidecar = sidecar_path_for_pptx(&out);
+    let receipt = export_deck_with_sidecar(&json!({
+        "out_path": out, "root": dir,
+        "slides": [{"layout": "cover", "title": "Launch",
+                    "background": {"type": "image", "src": "cover.png"}}]
+    }))
+    .unwrap();
+    assert_eq!(receipt["pptx_qa"]["ok"], true);
+    let original = fs::read(&out).unwrap();
+    let source = fs::read(&sidecar).unwrap();
+    let history = inspect_deck_manifest(&out).unwrap()["history"].clone();
+    let image = parse_zip_directory(&original)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.starts_with("ppt/media/") && entry.name.ends_with(".png"))
+        .expect("embedded background");
+    let bytes = fs::read(&png).unwrap();
+    assert_eq!(
+        read_zip_entry(&original, &image, bytes.len() as u64).unwrap(),
+        bytes
+    );
+
+    fs::remove_file(png).unwrap();
+    let result = patch_deck_on_disk(&out, 1, &[], Some("New notes"));
+    let pptx_unchanged = fs::read(&out).unwrap() == original;
+    let source_unchanged = fs::read(&sidecar).unwrap() == source;
+    let after = inspect_deck_manifest(&out).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.error_type, "RuntimeError");
+    assert!(error.message.contains("page 1 background"), "{error:?}");
+    assert!(pptx_unchanged, "failed edit replaced the PPTX");
+    assert!(source_unchanged, "failed edit replaced the sidecar");
+    assert_eq!(after["history"], history);
+}
+
+#[test]
+fn remote_background_image_requires_a_resolved_asset_before_publication() {
+    let dir = temp_dir("resolved-background");
+    let out = dir.join("deck.pptx");
+    let src = "https://example.invalid/cover.png";
+    let mut payload = json!({
+        "out_path": out, "root": dir,
+        "slides": [
+            {"layout": "cover", "title": "Launch"},
+            {"layout": "closing", "title": "Questions",
+             "background": {"type": "image", "src": src}}
+        ]
+    });
+    let error = export_deck_with_sidecar(&payload).unwrap_err();
+    assert!(error.message.contains("page 2 background"), "{error:?}");
+    assert!(!out.exists());
+    assert!(!sidecar_path_for_pptx(&out).exists());
+
+    let png = dir.join("local.png");
+    image::RgbaImage::new(2, 2).save(&png).unwrap();
+    payload["resolved_assets"] = json!({(src): png});
+    let receipt = export_deck_with_sidecar(&payload).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(receipt["pptx_qa"]["ok"], true);
+}
+
+#[test]
 fn semantic_multi_layout_deck_exports_editable_pptx_sidecar_and_passes_qa() {
     let dir = temp_dir("multi");
     let out_pptx = dir.join("launch.pptx");

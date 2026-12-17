@@ -8,9 +8,10 @@
 import { t } from '../../i18n';
 import { zoomAt, type Insets } from '../office-game/engine/camera';
 import { mountStage } from '../office-game/engine/stage';
-import { createWorldArt } from './art';
+import { createWorldArt, type WorldArt } from './art';
 import type { Office, Person } from './model';
 import { createWorldScene, type OpenTarget, type WalkPlan } from './scene';
+import { withRetainedSceneLayerStore, type SceneLayerStore } from './scene-layers';
 import { watchTheme, worldTheme } from './skin';
 
 export interface OfficePorts {
@@ -18,6 +19,29 @@ export interface OfficePorts {
   onViewChange?(zoom: number): void;
   onMarqueeChange?(ids: string[], commit: boolean): void;
   shortcut?(key: string): boolean;
+  fontFamily?: string;
+}
+
+export interface OfficeMountLease {
+  readonly fontFamily?: string;
+  readonly art?: WorldArt;
+  readonly layers?: SceneLayerStore;
+  setArtOnLoad?(listener: (() => void) | null): void;
+  onDestroy?(): void;
+}
+
+let pendingMountLease: OfficeMountLease | null = null;
+
+/** Passes pre-read style inputs and/or a retained warm-asset lease to the next
+ *  synchronous `createOffice` call (used by the `#/world` workspace adapter). */
+export function withOfficeMountLease<T>(lease: OfficeMountLease, fn: () => T): T {
+  const previous = pendingMountLease;
+  pendingMountLease = lease;
+  try {
+    return fn();
+  } finally {
+    pendingMountLease = previous;
+  }
 }
 
 function stateLabel(person: Person, waiting: boolean): string {
@@ -28,19 +52,32 @@ function stateLabel(person: Person, waiting: boolean): string {
 }
 
 export function createOffice(ports: OfficePorts) {
+  const lease = pendingMountLease;
+  pendingMountLease = null;
   const viewport = document.createElement('div');
   viewport.className = 'w-office';
-  const fontFamily = getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim() || 'sans-serif';
+  const fontFamily = ports.fontFamily
+    || lease?.fontFamily
+    || getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim()
+    || 'sans-serif';
   const stage = mountStage(viewport, { label: t('world.stage'), fontFamily, gestures: 'camera', navigation: 'targets', opaque: true });
   viewport.setAttribute('role', 'region');
   stage.camera.fit = 'contain';
   stage.camera.fitTo = 'view';
   // data-art="ready": the theme's atlas and sprites have decoded and the furniture is drawn.
-  const art = createWorldArt(() => {
+  const retainedArt = Boolean(lease?.art);
+  let art!: WorldArt;
+  const onArtLoad = () => {
     if (art.theme()) viewport.dataset.art = 'ready';
     stage.wake();
-  });
-  const scene = createWorldScene({
+  };
+  if (lease?.art) {
+    art = lease.art;
+    lease.setArtOnLoad?.(onArtLoad);
+  } else {
+    art = createWorldArt(onArtLoad);
+  }
+  const makeScene = () => createWorldScene({
     open: target => ports.open(target),
     wake: () => stage.wake(),
     camera: stage.camera,
@@ -82,8 +119,18 @@ export function createOffice(ports: OfficePorts) {
       personHarnessDetail: (swarms, commands) => t('world.person.harness', { swarms, commands }),
     },
   });
+  const scene = lease?.layers ? withRetainedSceneLayerStore(lease.layers, makeScene) : makeScene();
   scene.setTheme(worldTheme());
   stage.setScene(scene.scene);
+  if (art.theme()) {
+    viewport.dataset.art = 'ready';
+    // Warm art is already decoded; settle furniture opacity to 1 before any layout exists
+    // so frame 1 blits the cached floorLayer instead of repainting floorBase + furnitureLayer.
+    if (!stage.still()) {
+      scene.scene.setStill?.(true);
+      scene.scene.setStill?.(false);
+    }
+  }
   const stopTheme = watchTheme(next => scene.setTheme(next));
   // Focus returns to whoever had it when a panel closes; a pointer opens a panel without focusing anyone.
   let lastFocused = '';
@@ -132,7 +179,9 @@ export function createOffice(ports: OfficePorts) {
       stopTheme();
       stage.dispose();
       scene.dispose();
-      art.dispose();
+      if (retainedArt) lease?.setArtOnLoad?.(null);
+      else art.dispose();
+      lease?.onDestroy?.();
       viewport.remove();
     },
   };

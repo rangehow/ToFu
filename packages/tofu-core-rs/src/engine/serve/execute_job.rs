@@ -2,6 +2,67 @@
 
 use super::*;
 
+const TURN_PRINCIPAL_TENANT_ID_KEY: &str = "_turnPrincipalTenantId";
+
+fn normalize_tenant_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Resolve the verified authenticated API tenant for an attempt across all OSes
+/// and execution modes (including `restricted_project`, `attended_checkpoint`,
+/// empty `conversation_id`, and delegated workers without `working_files`).
+///
+/// Only authoritative server-stamped fields are consulted:
+/// - `_workingFactsScope` (verified against `owner_user_id` and `conversation_id`
+///   via `tofu_contracts::working_facts_records::attempt_tenant`)
+/// - reserved `_turnPrincipalTenantId` (`contracts/conversation_execution_identity_v1.json`)
+///
+/// Never falls back to `storage_tenant` (`ctx.client.tenant_id()`) or unreserved
+/// `tenantId` / `tenant_id` keys. When `turn_submit.rs` admits a personal-mode
+/// TofuDB turn (`principal.tenant_id == None`, `tofu-db --owner-id 1 --tenant-id 1`),
+/// it stamps `_workingFactsScope.tenant = null` while `scoped_tenant` stamps the
+/// storage partition into `_turnPrincipalTenantId`; matching that exact storage
+/// partition preserves `None` in personal single-user mode while rejecting all
+/// other conflicts between `_workingFactsScope` and `_turnPrincipalTenantId`.
+fn resolve_attempt_tenant_id(
+    config: &Map<String, Value>,
+    owner_user_id: u64,
+    conversation_id: &str,
+    storage_tenant: Option<u64>,
+) -> Result<Option<String>, String> {
+    let scope_tenant = tofu_contracts::working_facts_records::attempt_tenant(
+        config,
+        owner_user_id,
+        conversation_id,
+    )
+    .map(normalize_tenant_id);
+    let principal_tenant = match config.get(TURN_PRINCIPAL_TENANT_ID_KEY) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => normalize_tenant_id(Some(raw.as_str())),
+        Some(_) => {
+            return Err("Attempt config contains a non-string _turnPrincipalTenantId.".to_owned());
+        }
+    };
+    match (scope_tenant, principal_tenant) {
+        (Some(Some(scope)), Some(principal)) if scope != principal => Err(
+            "Attempt tenant mismatch between _workingFactsScope and _turnPrincipalTenantId."
+                .to_owned(),
+        ),
+        (Some(Some(scope)), _) => Ok(Some(scope.to_owned())),
+        (Some(None), Some(principal))
+            if storage_tenant.is_some_and(|partition| partition.to_string() == principal) =>
+        {
+            Ok(None)
+        }
+        (Some(None), Some(_)) => Err(
+            "Attempt tenant mismatch between _workingFactsScope and _turnPrincipalTenantId."
+                .to_owned(),
+        ),
+        (Some(None), None) | (None, None) => Ok(None),
+        (None, Some(principal)) => Ok(Some(principal.to_owned())),
+    }
+}
+
 fn last_non_meta_user_non_system_index(messages: &[Message]) -> Option<usize> {
     let mut last_idx = None;
     let mut non_system_idx = 0usize;
@@ -1181,6 +1242,26 @@ fn execute_conversation_attempt(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let attempt_tenant_id = match resolve_attempt_tenant_id(
+        &attempt_config,
+        ctx.owner_user_id,
+        conversation_id,
+        ctx.client.tenant_id(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(detail) => {
+            settle_attempt_refusal(
+                ctx,
+                &identity,
+                &claim,
+                "error",
+                "attempt_tenant_mismatch",
+                &detail,
+                "attempt_tenant_mismatch",
+            );
+            return;
+        }
+    };
     let consultation = if staged_consultation {
         let Some(admission) = project_consultation::Admission::read(
             &ctx.client,
@@ -2679,6 +2760,7 @@ fn execute_conversation_attempt(
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_session_role(session_role)
     .with_data_root(ctx.data_root.clone())
+    .with_tenant_id(attempt_tenant_id)
     .with_disabled_tools(disabled_tools.clone())
     .with_workspace_roots(extra_workspace_roots, read_only_roots)
     .with_read_vision_enabled(read_vision_enabled);
@@ -8351,5 +8433,139 @@ pub(super) mod settlement_and_queue_tests {
         let (late_cancel, _late_guard) = ctx.linked_shutdown_cancel();
         assert!(late_cancel.is_cancelled());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod tenant_scope_tests {
+    use super::resolve_attempt_tenant_id;
+    use serde_json::{json, Map, Value};
+    use tofu_contracts::working_facts_records::{capture_attempt_scope, ATTEMPT_SCOPE};
+
+    fn map_of(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn resolves_verified_tenant_across_modes_and_rejects_mismatch() {
+        // Delegated worker / restricted_project / attended_checkpoint / non-Unix:
+        // `_workingFactsScope` absent, reserved `_turnPrincipalTenantId` present.
+        let principal_only = map_of(json!({
+            "_turnPrincipalTenantId": "  acme  ",
+            "tenantId": "spoofed",
+            "tenant_id": "spoofed",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&principal_only, 7, "conv-1", Some(1)),
+            Ok(Some("acme".to_owned()))
+        );
+
+        // Both present and matching (with trimming) — including empty conversation_id edge case
+        // and planMode/restricted_project where working_files would be None.
+        let matching = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(7, Some(" acme "), ""),
+            "_turnPrincipalTenantId": "acme",
+            "planMode": true,
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&matching, 7, "", Some(1)),
+            Ok(Some("acme".to_owned()))
+        );
+
+        // `_workingFactsScope` only (e.g. non-human inbound turn without `_turnPrincipalTenantId`).
+        let scope_only = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(7, Some("acme"), "conv-1"),
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&scope_only, 7, "conv-1", Some(1)),
+            Ok(Some("acme".to_owned()))
+        );
+
+        // Mismatch between `_workingFactsScope` and `_turnPrincipalTenantId` is rejected.
+        let mismatch = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(7, Some("acme"), "conv-1"),
+            "_turnPrincipalTenantId": "beta",
+        }));
+        assert!(
+            resolve_attempt_tenant_id(&mismatch, 7, "conv-1", Some(1)).is_err(),
+            "conflicting tenant sources must be rejected"
+        );
+
+        // Null `_workingFactsScope.tenant` vs non-partition `_turnPrincipalTenantId` is rejected.
+        let null_vs_tenant = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(7, None, "conv-1"),
+            "_turnPrincipalTenantId": "acme",
+        }));
+        assert!(
+            resolve_attempt_tenant_id(&null_vs_tenant, 7, "conv-1", Some(1)).is_err(),
+            "null working-facts tenant conflicting with _turnPrincipalTenantId must be rejected"
+        );
+        assert!(resolve_attempt_tenant_id(&null_vs_tenant, 7, "conv-1", None).is_err());
+
+        // Personal single-user TofuDB (`tofu-db --owner-id 1 --tenant-id 1`, `principal.tenant_id = None`):
+        // `turn_submit.rs` stamps `_workingFactsScope.tenant = null` and `_turnPrincipalTenantId = "1"`.
+        let personal_tofudb = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
+            "_turnPrincipalTenantId": "1",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&personal_tofudb, 1, "conv-1", Some(1)),
+            Ok(None)
+        );
+
+        // Personal single-user SQLite (`tenant: null`, `_turnPrincipalTenantId: ""`).
+        let personal_sqlite = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
+            "_turnPrincipalTenantId": "",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&personal_sqlite, 1, "conv-1", None),
+            Ok(None)
+        );
+
+        // Absent verified sources: ignores unreserved `tenantId`/`tenant_id` AND does NOT fall back
+        // to `storage_tenant` (`ctx.client.tenant_id()`).
+        let unreserved_only = map_of(json!({
+            "tenantId": "spoofed-camel",
+            "tenant_id": "spoofed-snake",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&unreserved_only, 1, "conv-1", Some(1)),
+            Ok(None)
+        );
+
+        // Non-string `_turnPrincipalTenantId` fails closed.
+        let malformed = map_of(json!({
+            "_turnPrincipalTenantId": 42,
+        }));
+        assert!(resolve_attempt_tenant_id(&malformed, 1, "conv-1", None).is_err());
+
+        // Wrong-owner / wrong-conversation `_workingFactsScope` is ignored.
+        let wrong_owner = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(99, Some("evil"), "conv-1"),
+            "_turnPrincipalTenantId": "acme",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&wrong_owner, 7, "conv-1", Some(1)),
+            Ok(Some("acme".to_owned()))
+        );
+
+        let wrong_owner_only = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(99, Some("evil"), "conv-1"),
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&wrong_owner_only, 7, "conv-1", Some(1)),
+            Ok(None)
+        );
+
+        // Restored config where `_turnPrincipalTenantId` was defaulted to "" keeps `_workingFactsScope`.
+        let restored_empty_principal = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(7, Some("acme"), "conv-1"),
+            "_turnPrincipalTenantId": "   ",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&restored_empty_principal, 7, "conv-1", Some(1)),
+            Ok(Some("acme".to_owned()))
+        );
     }
 }

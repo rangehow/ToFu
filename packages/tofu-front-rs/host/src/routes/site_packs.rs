@@ -1478,11 +1478,8 @@ pub async fn handle(
                     ));
                 }
                 if let Err(err) = tokio::fs::remove_file(&target).await {
-                    return Some(v4_bad_request(
-                        method,
-                        &format!("could not delete pack: {err}"),
-                        path,
-                        request_id,
+                    return Some(delete_pack_io_error_response(
+                        method, path, request_id, &pack_id, &target, &err,
                     ));
                 }
                 let Some(after_packs) = load_packs_async(routes).await else {
@@ -1511,6 +1508,29 @@ pub async fn handle(
     }
 
     None
+}
+
+fn delete_pack_io_error_response(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    pack_id: &str,
+    target: &Path,
+    err: &std::io::Error,
+) -> Response<BoxBody> {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return v4_not_found(
+            method,
+            &format!("no user-tier site pack: {pack_id}"),
+            path,
+            request_id,
+        );
+    }
+    eprintln!(
+        "[site_packs] delete failed pack_id={pack_id} path={} request_id={request_id} detail={err}",
+        target.display()
+    );
+    v4_internal_error(method, "Failed to delete site pack", path, request_id)
 }
 
 #[cfg(test)]
@@ -1715,5 +1735,111 @@ mod tests {
         assert!(!text.contains("Io("), "leaked Debug Io: {text}");
         assert!(!text.contains("os error"), "leaked os error: {text}");
         assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+    }
+
+    #[tokio::test]
+    async fn delete_site_pack_maps_missing_to_404_and_io_error_to_500_without_leaking_os_error() {
+        use http_body_util::BodyExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let admin = principal(&["admin"]);
+
+        let missing = handle(
+            &routes,
+            &Method::DELETE,
+            "/api/v4/site-packs/missing_pack",
+            &HeaderMap::new(),
+            b"",
+            Some(&admin),
+            "r-del-missing",
+        )
+        .await
+        .expect("matched DELETE site-packs");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Concurrent-removal NotFound on `remove_file` maps to 404, while other I/O errors
+        // map to 500 with a static message (never leaking raw OS text or filesystem paths).
+        let not_found_resp = delete_pack_io_error_response(
+            &Method::DELETE,
+            "/api/v4/site-packs/raced_pack",
+            "r-del-race",
+            "raced_pack",
+            Path::new("/secret/internal/raced_pack.json"),
+            &std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ),
+        );
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+
+        let perm_resp = delete_pack_io_error_response(
+            &Method::DELETE,
+            "/api/v4/site-packs/denied_pack",
+            "r-del-perm",
+            "denied_pack",
+            Path::new("/secret/internal/denied_pack.json"),
+            &std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            ),
+        );
+        assert_eq!(perm_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let perm_bytes = perm_resp.into_body().collect().await.unwrap().to_bytes();
+        let perm_text = String::from_utf8_lossy(&perm_bytes);
+        assert!(
+            !perm_text.contains("os error"),
+            "leaked os error: {perm_text}"
+        );
+        assert!(
+            !perm_text.contains("Permission denied"),
+            "leaked OS permission message: {perm_text}"
+        );
+        assert!(
+            !perm_text.contains("/secret/internal"),
+            "leaked path: {perm_text}"
+        );
+
+        #[cfg(unix)]
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let user_dir = routes.config_dir().join("site_packs");
+            std::fs::create_dir_all(&user_dir).unwrap();
+            let target = user_dir.join("locked_pack.json");
+            std::fs::write(&target, b"{}").unwrap();
+            std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let _restore = RestoreMode(user_dir.clone());
+
+            let resp = handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/locked_pack",
+                &HeaderMap::new(),
+                b"",
+                Some(&admin),
+                "r-del-io-fail",
+            )
+            .await
+            .expect("matched DELETE site-packs");
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let tmp_str = tmp.path().to_string_lossy();
+            assert!(!text.contains("os error"), "leaked os error: {text}");
+            assert!(
+                !text.contains("Permission denied"),
+                "leaked OS permission message: {text}"
+            );
+            assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+        }
     }
 }

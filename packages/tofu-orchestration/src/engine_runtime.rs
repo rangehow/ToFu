@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use regex::Regex;
@@ -1810,13 +1811,19 @@ pub fn blake2s_4_hex(input: &[u8]) -> String {
     out
 }
 
+fn human_gate_fragment_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[^A-Za-z0-9_.-]+").expect("valid static regex: human_gate_fragment_re")
+    })
+}
+
 pub fn human_gate_request_fragment(value: &str, fallback: &str) -> String {
     let raw = value.trim();
     if raw.is_empty() {
         return fallback.to_string();
     }
-    let re = Regex::new(r"[^A-Za-z0-9_.-]+").expect("valid regex");
-    let replaced = re.replace_all(raw, "-");
+    let replaced = human_gate_fragment_re().replace_all(raw, "-");
     let fragment = replaced.trim_matches(|c| matches!(c, '-' | '_' | '.'));
     if fragment == raw && fragment.chars().count() <= 64 {
         return fragment.to_string();
@@ -1999,6 +2006,29 @@ mod tests {
             human_gate_request_fragment("node/1:weird spaces!", "human"),
             "node-1-weird-spaces-015fb75a"
         );
+        let expected_symbols = format!("human-{}", blake2s_4_hex(b"///!!!"));
+        assert_eq!(
+            human_gate_request_fragment("///!!!", "human"),
+            expected_symbols
+        );
+        let expected_trimmed = format!("abc-{}", blake2s_4_hex(b".abc_"));
+        assert_eq!(
+            human_gate_request_fragment("  .abc_  ", "human"),
+            expected_trimmed
+        );
+        let long_raw = "a".repeat(65);
+        let expected_long = format!("{}-{}", "a".repeat(48), blake2s_4_hex(long_raw.as_bytes()));
+        assert_eq!(
+            human_gate_request_fragment(&long_raw, "human"),
+            expected_long
+        );
+        // Repeated invocations reuse the cached regex and return identical output.
+        for _ in 0..3 {
+            assert_eq!(
+                human_gate_request_fragment("node/1:weird spaces!", "human"),
+                "node-1-weird-spaces-015fb75a"
+            );
+        }
     }
 
     #[test]

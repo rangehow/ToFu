@@ -856,21 +856,25 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
     // Probe-sized hot-data residency before any read traffic: the legacy
     // fixed defaults (32/16 MiB) thrash on large hosts, and every miss on a
     // network volume is a round trip (2026-09-22 incident).
-    authority.configure_hot_data_caches(
-        config.resource_budget.block_cache_bytes,
-        config.resource_budget.entity_page_cache_bytes,
-    )?;
+    crate::engine_log::lifecycle_step("startup_timing", "configure_hot_data_caches", || {
+        authority.configure_hot_data_caches(
+            config.resource_budget.block_cache_bytes,
+            config.resource_budget.entity_page_cache_bytes,
+        )
+    })?;
     authority.configure_resident_projections_budget(
         config.resource_budget.resident_projections_max_bytes,
     );
     // Probe-derived write-path budgets (overlay triggers, materialization
     // step, segment index cache) before any commit traffic.
-    authority.configure_write_path_budgets(
-        config.resource_budget.overlay_budget_bytes,
-        config.resource_budget.overlay_wal_watermark_bytes,
-        config.resource_budget.checkpoint_materialize_batch_bytes,
-        config.resource_budget.payload_segment_cache_bytes,
-    )?;
+    crate::engine_log::lifecycle_step("startup_timing", "configure_write_path_budgets", || {
+        authority.configure_write_path_budgets(
+            config.resource_budget.overlay_budget_bytes,
+            config.resource_budget.overlay_wal_watermark_bytes,
+            config.resource_budget.checkpoint_materialize_batch_bytes,
+            config.resource_budget.payload_segment_cache_bytes,
+        )
+    })?;
     // Both tiers keep their acknowledgement contract while the physical WAL
     // write and the barrier move to the barrier driver's threads: every
     // connection's commits queue their frame under the authority mutex and
@@ -882,25 +886,32 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
     if config.wal_durability == crate::wal::WalDurability::Normal {
         authority.set_wal_durability(config.wal_durability)?;
     }
-    let (wal_barrier, wal_barrier_driver) = crate::wal::WalBarrierDriver::start_buffered(
-        authority.wal_vfs()?,
-        authority.wal_path()?,
-        config.wal_durability,
-        match config.wal_durability {
-            crate::wal::WalDurability::Strict => std::time::Duration::from_millis(1),
-            crate::wal::WalDurability::Normal => config.wal_flush_interval,
-        },
-        crate::wal::WalBarrierDriver::capacity_for_headroom(
-            config.resource_budget.snapshot.memory_headroom_bytes,
-        ),
-    )?;
-    authority.attach_wal_barrier(&wal_barrier)?;
+    let (wal_barrier, wal_barrier_driver) =
+        crate::engine_log::lifecycle_step("startup_timing", "wal_barrier_start", || {
+            crate::wal::WalBarrierDriver::start_buffered(
+                authority.wal_vfs()?,
+                authority.wal_path()?,
+                config.wal_durability,
+                match config.wal_durability {
+                    crate::wal::WalDurability::Strict => std::time::Duration::from_millis(1),
+                    crate::wal::WalDurability::Normal => config.wal_flush_interval,
+                },
+                crate::wal::WalBarrierDriver::capacity_for_headroom(
+                    config.resource_budget.snapshot.memory_headroom_bytes,
+                ),
+            )
+        })?;
+    crate::engine_log::lifecycle_step("startup_timing", "attach_wal_barrier", || {
+        authority.attach_wal_barrier(&wal_barrier)
+    })?;
     if let Some(tenant) = config.scope.tenant_id {
-        crate::conversation_header::trash_migration::require_no_pending(
-            &authority,
-            tenant,
-            config.scope.owner_id,
-        )?;
+        crate::engine_log::lifecycle_step("startup_timing", "trash_migration_check", || {
+            crate::conversation_header::trash_migration::require_no_pending(
+                &authority,
+                tenant,
+                config.scope.owner_id,
+            )
+        })?;
     }
     let authority_uuid = authority.authority_uuid();
     authority.configure_timer_live_capacity(config.resource_budget.timer_live_capacity)?;
@@ -908,9 +919,14 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
     let foreground_admissions = authority.foreground_admissions();
     let canonical_json_cache = Some(authority.canonical_json_cache_observer());
     let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
-    authority.configure_blob_codecs(config.resource_budget.snapshot)?;
+    crate::engine_log::lifecycle_step("startup_timing", "configure_blob_codecs", || {
+        authority.configure_blob_codecs(config.resource_budget.snapshot)
+    })?;
     let blob_codec_pool = Some(authority.blob_codec_pool_observer()?);
-    let published_queries = authority.enable_published_queries()?;
+    let published_queries =
+        crate::engine_log::lifecycle_step("startup_timing", "enable_published_queries", || {
+            authority.enable_published_queries()
+        })?;
     let database = Arc::new(Mutex::new(authority));
     let search_projection =
         crate::engine_log::lifecycle_step("startup_timing", "search_projection_prepare", || {

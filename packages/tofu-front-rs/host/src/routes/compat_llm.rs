@@ -305,7 +305,13 @@ async fn request_blocking_candidate<'a>(
         BlockingKind::Embedding => 60,
     };
     let mut last_err = None;
+    let mut exhausted_scopes: HashSet<String> = HashSet::new();
     for cand in candidates {
+        if last_err.is_some()
+            && routing::quota_scope_key(cand).is_some_and(|k| exhausted_scopes.contains(&k))
+        {
+            continue;
+        }
         let (url, headers, body) = build(cand);
         let response = match request_bytes(
             "POST",
@@ -337,6 +343,11 @@ async fn request_blocking_candidate<'a>(
             let failure =
                 routing::classify_http_failure_kind(status, &String::from_utf8_lossy(body));
             routing::record_candidate_failure(routes, cand, Some(i64::from(status)), failure);
+            if failure == "insufficient_quota" {
+                if let Some(scope) = routing::quota_scope_key(cand) {
+                    exhausted_scopes.insert(scope);
+                }
+            }
             last_err = Some(error);
             continue;
         }
@@ -2527,9 +2538,260 @@ mod tests {
             .route_health
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        assert!(health.target_unavailable(
+        assert!(health.target_unavailable_for_owner(
+            "",
+            1,
             &tofu_model_routing::health::HealthTarget::new("credential", "cred_a", ""),
             now_s,
         ));
+    }
+
+    #[tokio::test]
+    async fn compat_llm_quota_failure_persists_durable_ledger_and_non_streaming_skips_exhausted_scopes(
+    ) {
+        use tofu_resource_fabric::supply::{
+            SupplyHealthLedger, SupplyHealthStatus, SUPPLY_HEALTH_NAMESPACE,
+        };
+        use tokio::sync::Notify;
+
+        struct VersionedNotifyStore {
+            doc: Value,
+            records: Mutex<HashMap<(String, String), (u64, Value)>>,
+            put_notify: Arc<Notify>,
+        }
+
+        impl ApiStoragePort for VersionedNotifyStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "model_routing.get" => Ok(json!({ "document": self.doc, "revision": 1 })),
+                    "record.get" => {
+                        let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                        let key = payload["key"].as_str().unwrap_or("").to_owned();
+                        if let Some((ver, val)) =
+                            self.records.lock().unwrap().get(&(ns.clone(), key.clone()))
+                        {
+                            return Ok(json!({
+                                "namespace": ns,
+                                "key": key,
+                                "value": val,
+                                "version": ver,
+                            }));
+                        }
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.put" {
+                    assert!(command_id.is_some(), "record.put must carry command_id");
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    let expected = payload["expected_version"].as_u64().unwrap_or(0);
+                    let mut guard = self.records.lock().unwrap();
+                    let current = guard.get(&(ns.clone(), key.clone())).map_or(0, |(v, _)| *v);
+                    if expected != current {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version mismatch",
+                            true,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next_ver = current + 1;
+                    guard.insert((ns.clone(), key), (next_ver, payload["value"].clone()));
+                    drop(guard);
+                    if ns == SUPPLY_HEALTH_NAMESPACE {
+                        self.put_notify.notify_waiters();
+                    }
+                    return Ok(json!({ "ok": true, "version": next_ver }));
+                }
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&primary_hits);
+        let primary_url = spawn_mock_llm(move |_req| {
+            ph.fetch_add(1, Ordering::SeqCst);
+            (
+                429,
+                "application/json",
+                br#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#.to_vec(),
+            )
+        })
+        .await;
+        let sibling_hits = Arc::new(AtomicUsize::new(0));
+        let sh = Arc::clone(&sibling_hits);
+        let sibling_url = spawn_mock_llm(move |_req| {
+            sh.fetch_add(1, Ordering::SeqCst);
+            let body = json!({
+                "id": "chatcmpl-sibling",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-sibling",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "sibling"}, "finish_reason": "stop"}],
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+        let backup_hits = Arc::new(AtomicUsize::new(0));
+        let bh = Arc::clone(&backup_hits);
+        let backup_url = spawn_mock_llm(move |_req| {
+            bh.fetch_add(1, Ordering::SeqCst);
+            let body = json!({
+                "id": "chatcmpl-backup",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-test",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "backup"}, "finish_reason": "stop"}],
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let put_notify = Arc::new(Notify::new());
+        let store = Arc::new(VersionedNotifyStore {
+            doc: dual_route_doc(&primary_url, &backup_url),
+            records: Mutex::new(HashMap::new()),
+            put_notify: Arc::clone(&put_notify),
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.path());
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        let owner1 = chat_ctx(1);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", "application/json".parse().unwrap());
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-test",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let notified = put_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let resp1 = handle(
+            &routes,
+            &Method::POST,
+            "/v1/chat/completions",
+            &hdrs,
+            &body,
+            Some(&owner1),
+            "req-durable-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+        let wait_res = tokio::time::timeout(std::time::Duration::from_millis(500), notified).await;
+        assert!(
+            wait_res.is_ok(),
+            "insufficient_quota must persist a durable SupplyHealthLedger entry off-path"
+        );
+
+        let supply_key = (
+            SUPPLY_HEALTH_NAMESPACE.to_owned(),
+            SupplyHealthLedger::storage_key(1),
+        );
+        let persisted_val = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&supply_key)
+            .cloned()
+            .expect("ledger row written")
+            .1;
+        let ledger: SupplyHealthLedger = serde_json::from_value(persisted_val).unwrap();
+        let entry = ledger
+            .entries
+            .get(&SupplyHealthLedger::credential_supply_id(
+                "prov_a", "cred_a", "",
+            ))
+            .expect("cred_a entry in durable ledger");
+        assert_eq!(entry.status, SupplyHealthStatus::Exhausted);
+
+        // Fresh NativeRoutes (empty in-memory OwnerRouteHealth) skips cred_a immediately.
+        let fresh_routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.path());
+        let resp2 = handle(
+            &fresh_routes,
+            &Method::POST,
+            "/v1/chat/completions",
+            &hdrs,
+            &body,
+            Some(&owner1),
+            "req-durable-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "fresh NativeRoutes must skip durably exhausted cred_a"
+        );
+
+        // Non-streaming blocking loop skips a sibling candidate sharing the same exhausted scope.
+        let make_cand =
+            |provider: &str, dep: &str, cred: &str, url: &str| routing::CompatCandidate {
+                target: crate::routes::http_client::ResolvedProviderTarget {
+                    model_id: dep.to_owned(),
+                    wire_model: dep.to_owned(),
+                    provider_id: provider.to_owned(),
+                    base_url: url.to_owned(),
+                    protocol: "openai".to_owned(),
+                    api_key: String::new(),
+                    extra_headers: Vec::new(),
+                    paid_chat: None,
+                },
+                owner_id: 2,
+                tenant_id: String::new(),
+                provider_id: provider.to_owned(),
+                deployment_id: dep.to_owned(),
+                connection_id: format!("conn-{dep}"),
+                credential_id: cred.to_owned(),
+                subscription_account_id: String::new(),
+            };
+        let candidates = vec![
+            make_cand("prov_a", "dep_a1", "cred_shared", &primary_url),
+            make_cand("prov_a", "dep_a2", "cred_shared", &sibling_url),
+            make_cand("prov_b", "dep_b", "cred_b", &backup_url),
+        ];
+        let (chosen, _) = request_blocking_candidate(
+            &fresh_routes,
+            &candidates,
+            BlockingKind::Completion,
+            |cand| {
+                (
+                    format!("{}/chat/completions", cand.target.base_url),
+                    vec![("content-type".to_owned(), "application/json".to_owned())],
+                    b"{}".to_vec(),
+                )
+            },
+        )
+        .await
+        .expect("blocking loop should fail over to cred_b");
+        assert_eq!(chosen.credential_id, "cred_b");
+        assert_eq!(
+            sibling_hits.load(Ordering::SeqCst),
+            0,
+            "non-streaming loop must skip sibling candidate on already-exhausted quota scope"
+        );
     }
 }

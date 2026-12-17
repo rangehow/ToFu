@@ -141,7 +141,7 @@ fi
 for entry in static/*; do
   base="$(basename "$entry")"
   case "$base" in
-    vite|.vite-build-*|styles-*.css) continue ;;
+    vite|.vite-build-*|.vite-restore-*|.vite-old-*|styles-*.css) continue ;;
     *) cp -a "$entry" "$STAGE/static/" ;;
   esac
 done

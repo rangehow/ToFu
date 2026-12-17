@@ -1614,17 +1614,6 @@ impl OwnerRouteHealth {
     }
 
     #[cfg(test)]
-    pub(crate) fn target_unavailable(
-        &self,
-        target: &tofu_model_routing::health::HealthTarget,
-        now: f64,
-    ) -> bool {
-        self.tables
-            .iter()
-            .any(|(_, table)| table.target_unavailable(target, now))
-    }
-
-    #[cfg(test)]
     pub(crate) fn target_unavailable_for_owner(
         &self,
         tenant_id: &str,
@@ -1695,7 +1684,81 @@ pub(in crate::routes) async fn load_owner_supply_health_from_store(
     decode_supply_health_row(store.query("record.get", payload).await)
 }
 
-fn parse_credential_supply_id(supply_id: &str) -> Option<(&str, &str, &str)> {
+/// Persist an upstream-declared quota exhaustion into the owner's durable
+/// [`SupplyHealthLedger`] using bounded head-CAS (`record.put` with
+/// `expected_version`), mirroring `tofu-core-rs`'s `resource_brief` helper.
+///
+/// Reuses [`crate::project_dispatch_service::MAX_HEAD_CAS_RETRIES`] and exits
+/// without writing when `owner_user_id <= 0`, `supply_id` is empty, or the
+/// existing ledger cannot be read.
+pub(super) async fn persist_owner_supply_quota_exhausted(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_user_id: i64,
+    supply_id: &str,
+    detail: &str,
+    exact_reset_at_ms: Option<i64>,
+    now_ms: i64,
+) {
+    let supply_id = supply_id.trim();
+    if supply_id.is_empty() {
+        return;
+    }
+    let Some(owner_u64) = u64::try_from(owner_user_id).ok().filter(|&id| id > 0) else {
+        return;
+    };
+    let Some(get_payload) = supply_health_query_payload(owner_user_id) else {
+        return;
+    };
+    let key = tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(owner_u64);
+    for _ in 0..crate::project_dispatch_service::MAX_HEAD_CAS_RETRIES {
+        let Ok(row) =
+            storage_port::port_query_async(store, "record.get", get_payload.clone()).await
+        else {
+            return;
+        };
+        let (mut ledger, expected_version) = if row.is_null() {
+            (
+                tofu_resource_fabric::supply::SupplyHealthLedger::default(),
+                0_u64,
+            )
+        } else {
+            let version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
+            let ledger =
+                serde_json::from_value::<tofu_resource_fabric::supply::SupplyHealthLedger>(
+                    row["value"].clone(),
+                )
+                .unwrap_or_default();
+            (ledger, version)
+        };
+        ledger.record_quota_exhausted_until(supply_id, detail, exact_reset_at_ms, now_ms);
+        let Ok(val) = serde_json::to_value(&ledger) else {
+            return;
+        };
+        let digest_hex = sha256_hex(&serde_json::to_vec(&val).unwrap_or_default());
+        let digest_prefix = &digest_hex[..12.min(digest_hex.len())];
+        let nonce = random_hex(6).unwrap_or_else(|_| "0".to_owned());
+        let cmd_id = format!(
+            "supply-health-quota:{owner_u64}:{supply_id}:{now_ms}:v{expected_version}:{digest_prefix}:{nonce}"
+        );
+        let mut put_payload = Map::with_capacity(5);
+        put_payload.insert(
+            "namespace".to_owned(),
+            Value::String(tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned()),
+        );
+        put_payload.insert("key".to_owned(), Value::String(key.clone()));
+        put_payload.insert("value".to_owned(), val);
+        put_payload.insert("user_id".to_owned(), Value::from(owner_user_id));
+        put_payload.insert("expected_version".to_owned(), Value::from(expected_version));
+        match storage_port::port_command_async(store, "record.put", put_payload, Some(cmd_id)).await
+        {
+            Ok(_) => return,
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+pub(super) fn parse_credential_supply_id(supply_id: &str) -> Option<(&str, &str, &str)> {
     let rest = supply_id.strip_prefix("cred:")?;
     let cli_prefix = tofu_resource_fabric::supply::LOCAL_CLI_PROVIDER_PREFIX;
     let (provider, tail) = if let Some(after_cli) = rest.strip_prefix(cli_prefix) {
@@ -2153,5 +2216,158 @@ mod storage_health_tests {
             &target_transient,
             now_s,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tofu_resource_fabric::supply::{
+        SupplyHealthLedger, SupplyHealthStatus, SUPPLY_HEALTH_NAMESPACE,
+    };
+
+    #[test]
+    fn parse_credential_supply_id_preserves_local_cli_vendor_and_account() {
+        assert_eq!(
+            parse_credential_supply_id("cred:local_cli:antigravity:c1:"),
+            Some(("local_cli:antigravity", "c1", ""))
+        );
+        assert_eq!(
+            parse_credential_supply_id("cred:openai:c2:"),
+            Some(("openai", "c2", ""))
+        );
+        assert_eq!(
+            parse_credential_supply_id("cred:oauth_codex:shared:acct-1"),
+            Some(("oauth_codex", "shared", "acct-1"))
+        );
+        assert_eq!(parse_credential_supply_id("opencode:gpt-free"), None);
+        assert_eq!(
+            parse_credential_supply_id("cred:local_cli:antigravity"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_owner_supply_quota_exhausted_retries_cas_and_preserves_siblings() {
+        struct ConflictOnceStore {
+            record: Mutex<Option<(u64, Value)>>,
+            fail_first_put: AtomicBool,
+            fail_reads: AtomicBool,
+            put_attempts: AtomicUsize,
+            now_ms: i64,
+        }
+
+        impl ApiStoragePort for ConflictOnceStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if self.fail_reads.load(Ordering::SeqCst) {
+                    return Err(RouteStorageError::new(
+                        "database_unavailable",
+                        "boom",
+                        true,
+                        None,
+                        None,
+                    ));
+                }
+                assert_eq!(operation, "record.get");
+                assert_eq!(payload["namespace"], SUPPLY_HEALTH_NAMESPACE);
+                assert_eq!(payload["user_id"], 7);
+                if let Some((ver, val)) = self.record.lock().unwrap().clone() {
+                    Ok(json!({
+                        "namespace": SUPPLY_HEALTH_NAMESPACE,
+                        "key": payload["key"],
+                        "value": val,
+                        "version": ver,
+                    }))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(operation, "record.put");
+                assert!(command_id.is_some());
+                self.put_attempts.fetch_add(1, Ordering::SeqCst);
+                let mut guard = self.record.lock().unwrap();
+                if self.fail_first_put.swap(false, Ordering::SeqCst) {
+                    let mut concurrent = SupplyHealthLedger::default();
+                    concurrent.record_quota_exhausted_until(
+                        SupplyHealthLedger::credential_supply_id("other", "cred_other", ""),
+                        "concurrent",
+                        Some(self.now_ms + 120_000),
+                        self.now_ms,
+                    );
+                    *guard = Some((1, serde_json::to_value(&concurrent).unwrap()));
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "stale version",
+                        true,
+                        None,
+                        None,
+                    ));
+                }
+                let current = guard.as_ref().map_or(0, |(v, _)| *v);
+                assert_eq!(payload["expected_version"].as_u64(), Some(current));
+                *guard = Some((current + 1, payload["value"].clone()));
+                Ok(json!({ "ok": true, "version": current + 1 }))
+            }
+        }
+
+        let now_ms = 1_800_000_000_000_i64;
+        let raw_store = Arc::new(ConflictOnceStore {
+            record: Mutex::new(None),
+            fail_first_put: AtomicBool::new(true),
+            fail_reads: AtomicBool::new(false),
+            put_attempts: AtomicUsize::new(0),
+            now_ms,
+        });
+        let store: Arc<dyn ApiStoragePort> = raw_store.clone();
+
+        // Guard rails: invalid owner / empty supply_id do not issue writes.
+        persist_owner_supply_quota_exhausted(&store, 0, "cred:a:b:", "x", None, now_ms).await;
+        persist_owner_supply_quota_exhausted(&store, -1, "cred:a:b:", "x", None, now_ms).await;
+        persist_owner_supply_quota_exhausted(&store, 7, "   ", "x", None, now_ms).await;
+        assert_eq!(raw_store.put_attempts.load(Ordering::SeqCst), 0);
+
+        // First put conflicts with a concurrent writer; retry merges both entries.
+        let target_id = SupplyHealthLedger::credential_supply_id("prov_a", "cred_a", "");
+        persist_owner_supply_quota_exhausted(
+            &store,
+            7,
+            &target_id,
+            "insufficient_quota",
+            None,
+            now_ms,
+        )
+        .await;
+        assert_eq!(raw_store.put_attempts.load(Ordering::SeqCst), 2);
+        let (ver, val) = raw_store.record.lock().unwrap().clone().unwrap();
+        assert_eq!(ver, 2);
+        let ledger: SupplyHealthLedger = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            ledger.entries[&target_id].status,
+            SupplyHealthStatus::Exhausted
+        );
+        assert!(ledger
+            .entries
+            .contains_key(&SupplyHealthLedger::credential_supply_id(
+                "other",
+                "cred_other",
+                ""
+            )));
+
+        // Unreadable existing row must abort without overwriting.
+        raw_store.fail_reads.store(true, Ordering::SeqCst);
+        persist_owner_supply_quota_exhausted(&store, 7, "cred:c:d:", "x", None, now_ms).await;
+        assert_eq!(raw_store.put_attempts.load(Ordering::SeqCst), 2);
     }
 }

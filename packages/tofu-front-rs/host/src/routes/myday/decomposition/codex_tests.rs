@@ -1,7 +1,7 @@
 use super::*;
 use crate::routes::execution::{CodexTextFuture, TaskExecutionFailure, TaskExecutionPort};
 use crate::routes::{ApiStoragePort, RouteStorageError};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tofu_oauth::jwt::account_fingerprint;
 
@@ -81,6 +81,7 @@ struct Store {
     route_secret: String,
     revision: AtomicI64,
     replace_on_commit: std::sync::atomic::AtomicBool,
+    supply_health_reads: AtomicUsize,
 }
 
 impl ApiStoragePort for Store {
@@ -89,6 +90,13 @@ impl ApiStoragePort for Store {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        if operation == "record.get"
+            && payload["namespace"] == tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE
+        {
+            assert_eq!(payload["user_id"], 7);
+            self.supply_health_reads.fetch_add(1, Ordering::SeqCst);
+            return Ok(Value::Null);
+        }
         assert_eq!(payload["owner_user_id"], 7);
         assert_eq!(payload["tenant_id"], "team");
         Ok(match operation {
@@ -471,13 +479,23 @@ async fn codex_uses_exact_generation_and_requires_completed_output() {
         route_secret,
         revision: AtomicI64::new(4),
         replace_on_commit: std::sync::atomic::AtomicBool::new(false),
+        supply_health_reads: AtomicUsize::new(0),
     });
     let store = RouteStore(fixture.clone());
-    let route =
-        match super::super::authorized_text_target(&store, config.path(), 7, "team", true).await {
-            Ok(super::super::TextTarget::Codex(route)) => route,
-            _ => panic!("My Day did not select the configured Codex route"),
-        };
+    let route_health = crate::routes::SharedOwnerRouteHealth::default();
+    let route = match super::super::authorized_text_target_with_health(
+        &store,
+        config.path(),
+        7,
+        "team",
+        true,
+        &route_health,
+    )
+    .await
+    {
+        Ok(super::super::TextTarget::Codex(route)) => route,
+        _ => panic!("My Day did not select the configured Codex route"),
+    };
     let messages = [json!({"role":"user","content":"Make a checklist"})];
     let completed = json!({
         "type":"response.completed",
@@ -566,11 +584,19 @@ async fn codex_uses_exact_generation_and_requires_completed_output() {
     });
     write_private_file(&local_token, &token);
     assert!(read_legacy_codex_login(config.path(), 7, "team", None, now_seconds(), None).is_some());
-    let legacy =
-        match super::super::authorized_text_target(&store, config.path(), 7, "team", true).await {
-            Ok(super::super::TextTarget::Codex(route)) => route,
-            _ => panic!("My Day did not select the owner-bound local login"),
-        };
+    let legacy = match super::super::authorized_text_target_with_health(
+        &store,
+        config.path(),
+        7,
+        "team",
+        true,
+        &route_health,
+    )
+    .await
+    {
+        Ok(super::super::TextTarget::Codex(route)) => route,
+        _ => panic!("My Day did not select the owner-bound local login"),
+    };
     assert_eq!(
         legacy
             .clone()
@@ -612,7 +638,16 @@ async fn codex_uses_exact_generation_and_requires_completed_output() {
     expired["expire"] = json!(now - 1.0);
     expired["refresh_token"] = json!("old + token%");
     let select = || async {
-        match super::super::authorized_text_target(&store, config.path(), 7, "team", true).await {
+        match super::super::authorized_text_target_with_health(
+            &store,
+            config.path(),
+            7,
+            "team",
+            true,
+            &route_health,
+        )
+        .await
+        {
             Ok(super::super::TextTarget::Codex(route)) => route,
             _ => panic!("an expired, owner-bound login should be eligible for refresh"),
         }
@@ -629,6 +664,7 @@ async fn codex_uses_exact_generation_and_requires_completed_output() {
     write_private_file(&local_token, &expired);
     let first = select().await;
     let second = select().await;
+    assert!(fixture.supply_health_reads.load(Ordering::SeqCst) >= 4);
     let refreshed = make_refresh(None, false);
     let (first, second) = tokio::join!(
         first.complete(&store, config.path(), Some(&refreshed), &messages, None),

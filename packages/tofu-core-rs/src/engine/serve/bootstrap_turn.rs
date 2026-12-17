@@ -1647,10 +1647,11 @@ fn record_credential_supply_unavailable(
     now_s: f64,
     detail: &str,
 ) {
-    let parts: Vec<&str> = supply_id.splitn(4, ':').collect();
-    let provider = parts.get(1).copied().unwrap_or("");
-    let cred_id = parts.get(2).copied().unwrap_or("");
-    let acct_id = parts.get(3).copied().unwrap_or("");
+    let Some((provider, cred_id, acct_id)) =
+        tofu_resource_fabric::supply::SupplyHealthLedger::parse_credential_supply_id(supply_id)
+    else {
+        return;
+    };
     let is_multi_account_oauth = provider.starts_with("oauth_") && !acct_id.is_empty();
     let reason = if detail.is_empty() {
         "insufficient_quota"
@@ -2320,6 +2321,97 @@ mod attended_usage_tests {
                 "bailian_token_plan:cred-tp",
                 "bailian_token_plan"
             ),
+            now_s,
+        ));
+    }
+
+    #[test]
+    fn record_credential_supply_unavailable_parses_local_cli_standard_and_malformed_ids() {
+        use tofu_model_routing::health::{HealthTable, HealthTarget};
+
+        let now_s = 1_800_000_000.0;
+        let until_ms = 1_800_003_600_000u64;
+
+        let mut health = HealthTable::new(1024, 3600.0);
+        record_credential_supply_unavailable(
+            &mut health,
+            "cred:local_cli:antigravity:c1:a1",
+            until_ms,
+            now_s,
+            "quota_exhausted",
+        );
+        assert!(health.target_unavailable(&HealthTarget::new("credential", "c1", ""), now_s));
+        assert!(health.target_unavailable(
+            &HealthTarget::new("subscription_account", "a1", "local_cli:antigravity"),
+            now_s,
+        ));
+        assert!(
+            !health.target_unavailable(&HealthTarget::new("credential", "antigravity", ""), now_s)
+        );
+        assert!(!health.target_unavailable(
+            &HealthTarget::new("subscription_account", "c1:a1", "local_cli"),
+            now_s,
+        ));
+
+        let mut health_oc = HealthTable::new(1024, 3600.0);
+        record_credential_supply_unavailable(
+            &mut health_oc,
+            "cred:local_cli:opencode:c1:",
+            until_ms,
+            now_s,
+            "",
+        );
+        assert!(health_oc.target_unavailable(&HealthTarget::new("credential", "c1", ""), now_s));
+        assert!(
+            !health_oc.target_unavailable(&HealthTarget::new("credential", "opencode", ""), now_s)
+        );
+        assert!(!health_oc.target_unavailable(
+            &HealthTarget::new("subscription_account", "c1:", "local_cli"),
+            now_s,
+        ));
+
+        let mut health_std = HealthTable::new(1024, 3600.0);
+        record_credential_supply_unavailable(
+            &mut health_std,
+            "cred:openai:c2:a2",
+            until_ms,
+            now_s,
+            "insufficient_quota",
+        );
+        assert!(health_std.target_unavailable(&HealthTarget::new("credential", "c2", ""), now_s));
+        assert!(health_std.target_unavailable(
+            &HealthTarget::new("subscription_account", "a2", "openai"),
+            now_s,
+        ));
+
+        let mut health_bad = HealthTable::new(1024, 3600.0);
+        for malformed in [
+            "",
+            "cred:",
+            "cred:openai",
+            "cred::cm:am",
+            "cred:local_cli:",
+            "cred:local_cli:antigravity",
+            "cred:local_cli::cm:am",
+            "other:openai:cm:am",
+        ] {
+            record_credential_supply_unavailable(
+                &mut health_bad,
+                malformed,
+                until_ms,
+                now_s,
+                "insufficient_quota",
+            );
+        }
+        assert!(!health_bad.target_unavailable(&HealthTarget::new("credential", "cm", ""), now_s));
+        assert!(!health_bad
+            .target_unavailable(&HealthTarget::new("credential", "antigravity", ""), now_s,));
+        assert!(!health_bad.target_unavailable(
+            &HealthTarget::new("subscription_account", "am", "openai"),
+            now_s,
+        ));
+        assert!(!health_bad.target_unavailable(
+            &HealthTarget::new("subscription_account", "am", "local_cli:"),
             now_s,
         ));
     }

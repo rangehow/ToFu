@@ -888,7 +888,16 @@ impl HandoffState {
 struct WakeState {
     exited: Option<std::io::Result<std::process::ExitStatus>>,
     pipes_closed: u8,
+    pipes_closed_mask: u8,
     seq: u64,
+}
+
+fn pipe_stream_bit(stream_label: &str) -> u8 {
+    match stream_label {
+        "stdout" => 1 << 0,
+        "stderr" => 1 << 1,
+        _ => 0,
+    }
 }
 
 /// Zero-unsafe event-driven wakeup hub shared by child exit waiter, pipe EOF
@@ -907,11 +916,21 @@ impl ForegroundWake {
         self.cv.notify_all();
     }
 
-    fn notify_pipe_closed(&self) {
+    fn notify_pipe_closed(&self, stream_label: &str) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.pipes_closed = guard.pipes_closed.saturating_add(1);
+        guard.pipes_closed_mask |= pipe_stream_bit(stream_label);
         guard.seq = guard.seq.wrapping_add(1);
         self.cv.notify_all();
+    }
+
+    fn is_pipe_closed(&self, stream_label: &str) -> bool {
+        let bit = pipe_stream_bit(stream_label);
+        if bit == 0 {
+            return false;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.pipes_closed_mask & bit) != 0
     }
 
     fn record_exit(&self, result: std::io::Result<std::process::ExitStatus>) {
@@ -949,6 +968,78 @@ impl ForegroundWake {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.exited.take()
     }
+
+    #[cfg(unix)]
+    fn wait_for_exit_for(
+        &self,
+        max_wait: Duration,
+    ) -> Option<std::io::Result<std::process::ExitStatus>> {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let (seen_seq, _) = self.snapshot_seq();
+            if let Some(res) = self.take_exit() {
+                return Some(res);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            self.wait_change(seen_seq, Some(remaining));
+        }
+    }
+
+    fn wait_for_pipes_closed(&self, expected: u8, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let (seen_seq, pipes_closed) = self.snapshot_seq();
+            if pipes_closed >= expected {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            self.wait_change(seen_seq, Some(remaining));
+        }
+    }
+}
+
+/// Join stdout/stderr pipe drainers. On normal exit, waits unconditionally to
+/// EOF so output is never truncated. After cancellation (once `reap_now()` has
+/// run), bounds the wait on `wake` by `REAP_GRACE_MS` and detaches any reader
+/// still blocked because a detached descendant (e.g. `setsid()`) kept the pipe
+/// open.
+fn collect_pipe_outputs(
+    stdout_handle: Option<JoinHandle<String>>,
+    stderr_handle: Option<JoinHandle<String>>,
+    wake: &ForegroundWake,
+    pipes_expected: u8,
+    bounded_after_cancel: bool,
+    pid: u32,
+) -> (String, String) {
+    let all_closed = if bounded_after_cancel && pipes_expected > 0 {
+        wake.wait_for_pipes_closed(pipes_expected, Duration::from_millis(REAP_GRACE_MS))
+    } else {
+        true
+    };
+    let join_or_detach = |handle: Option<JoinHandle<String>>, stream: &str| {
+        let Some(handle) = handle else {
+            return String::new();
+        };
+        if all_closed || wake.is_pipe_closed(stream) || handle.is_finished() {
+            handle.join().unwrap_or_default()
+        } else {
+            eprintln!(
+                "tofu-core-rs command: detached {stream} drainer for cancelled pid={pid} after {REAP_GRACE_MS}ms (a detached descendant kept the pipe open)"
+            );
+            drop(handle);
+            String::new()
+        }
+    };
+    (
+        join_or_detach(stdout_handle, "stdout"),
+        join_or_detach(stderr_handle, "stderr"),
+    )
 }
 
 #[derive(Default)]
@@ -1363,7 +1454,7 @@ fn spawn_pipe_drainer_with_spill<R: Read + Send + 'static>(
             let _ = writer.flush();
         }
         if let Some(wake) = on_eof {
-            wake.notify_pipe_closed();
+            wake.notify_pipe_closed(stream_label);
         }
 
         // Advance past any split leading UTF-8 continuation bytes after tail trim.
@@ -2535,9 +2626,11 @@ fn execute_prepared_command_with_background(
         });
         let mut wait_failed: Option<std::io::Error> = None;
         let mut resolved_status: Option<std::process::ExitStatus> = None;
+        let mut waiter_exited = false;
         loop {
             let (seen_seq, _) = wake.snapshot_seq();
             if let Some(res) = wake.take_exit() {
+                waiter_exited = true;
                 match res {
                     Ok(status) => {
                         if cancel.is_cancelled() {
@@ -2575,28 +2668,23 @@ fn execute_prepared_command_with_background(
                 #[cfg(unix)]
                 {
                     signal_process_group(pgid, libc::SIGTERM);
-                    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
-                    loop {
-                        let (grace_seq, _) = wake.snapshot_seq();
-                        if let Some(res) = wake.take_exit() {
-                            signal_process_group(pgid, libc::SIGKILL);
+                    if let Some(res) = wake.wait_for_exit_for(Duration::from_millis(REAP_GRACE_MS))
+                    {
+                        signal_process_group(pgid, libc::SIGKILL);
+                        resolved_status = res.ok();
+                        waiter_exited = true;
+                    } else {
+                        signal_process_group(pgid, libc::SIGKILL);
+                        if let Some(res) =
+                            wake.wait_for_exit_for(Duration::from_millis(REAP_GRACE_MS))
+                        {
                             resolved_status = res.ok();
-                            break;
+                            waiter_exited = true;
+                        } else {
+                            eprintln!(
+                                "tofu-core-rs command: child pid={pid} pgid={pgid} did not exit within {REAP_GRACE_MS}ms after SIGKILL; detaching waiter"
+                            );
                         }
-                        let rem = grace_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            signal_process_group(pgid, libc::SIGKILL);
-                            loop {
-                                let (kill_seq, _) = wake.snapshot_seq();
-                                if let Some(res) = wake.take_exit() {
-                                    resolved_status = res.ok();
-                                    break;
-                                }
-                                wake.wait_change(kill_seq, None);
-                            }
-                            break;
-                        }
-                        wake.wait_change(grace_seq, Some(rem));
                     }
                 }
                 #[cfg(not(unix))]
@@ -2605,6 +2693,7 @@ fn execute_prepared_command_with_background(
                         let (kill_seq, _) = wake.snapshot_seq();
                         if let Some(res) = wake.take_exit() {
                             resolved_status = res.ok();
+                            waiter_exited = true;
                             break;
                         }
                         wake.wait_change(kill_seq, None);
@@ -2615,18 +2704,24 @@ fn execute_prepared_command_with_background(
             let max_wait = deadline.map(|limit| limit.saturating_duration_since(now));
             wake.wait_change(seen_seq, max_wait);
         }
-        let _ = waiter.join();
+        if waiter_exited || waiter.is_finished() {
+            let _ = waiter.join();
+        } else {
+            drop(waiter);
+        }
         if let Some(err) = wait_failed {
             #[cfg(target_os = "linux")]
             drop(input.take());
             let _ = pg_reaper.reap_now();
             drop(services.take());
-            let stdout = stdout_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let stderr = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+            let (stdout, stderr) = collect_pipe_outputs(
+                stdout_handle,
+                stderr_handle,
+                &wake,
+                pipes_expected,
+                cancelled || cancel.is_cancelled(),
+                pid,
+            );
             return CommandOutcome {
                 exit_code: None,
                 signal: None,
@@ -2691,12 +2786,14 @@ fn execute_prepared_command_with_background(
                     }
                     let _ = pg_reaper.reap_now();
                     drop(services.take());
-                    let stdout = stdout_handle
-                        .and_then(|h| h.join().ok())
-                        .unwrap_or_default();
-                    let stderr = stderr_handle
-                        .and_then(|h| h.join().ok())
-                        .unwrap_or_default();
+                    let (stdout, stderr) = collect_pipe_outputs(
+                        stdout_handle,
+                        stderr_handle,
+                        &wake,
+                        pipes_expected,
+                        cancelled || cancel.is_cancelled(),
+                        pid,
+                    );
                     return CommandOutcome {
                         exit_code: None,
                         signal: None,
@@ -2938,12 +3035,14 @@ fn execute_prepared_command_with_background(
     let _ = pg_reaper.reap_now();
 
     drop(services.take());
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (stdout, stderr) = collect_pipe_outputs(
+        stdout_handle,
+        stderr_handle,
+        &wake,
+        pipes_expected,
+        cancelled || cancel.is_cancelled(),
+        pid,
+    );
 
     let exit_code = final_status.and_then(|s| s.code());
     #[cfg(unix)]
@@ -3878,6 +3977,184 @@ mod tests {
         assert!(opaque_pkg.kind.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_command_with_setsid_grandchild_holding_stdout_returns_bounded() {
+        use crate::engine::resident::ActiveTurnRegistration;
+
+        struct CleanupDir {
+            dir: PathBuf,
+            pid_file: PathBuf,
+        }
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                if let Ok(raw) = std::fs::read_to_string(&self.pid_file) {
+                    if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                        if pid > 1 {
+                            // SAFETY: kill the test-owned `setsid` grandchild so no orphan survives.
+                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let make_dir = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-setsid-pipe-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("gc.pid");
+            CleanupDir { dir, pid_file }
+        };
+
+        let cmd = "printf 'before-cancel-out\\n'; printf 'before-cancel-err\\n' >&2; \
+                   setsid sh -c 'echo $$ > gc.pid.tmp && mv gc.pid.tmp gc.pid && touch ready && exec sleep 5' 2>/dev/null & \
+                   sleep 10";
+        let bound = Duration::from_millis(REAP_GRACE_MS * 10);
+
+        // 1. Case A (`registry: None`): cancelled command detaches blocked stdout drainer within REAP_GRACE_MS
+        //    while still collecting stderr (closed when child exited).
+        {
+            let cleanup = make_dir("case-a");
+            let ready = cleanup.dir.join("ready");
+            let cancel = CancelToken::new();
+            let spec = CommandSpec {
+                command: cmd.to_owned(),
+                cwd: cleanup.dir.clone(),
+                timeout: Some(Duration::from_secs(10)),
+                extra_env: BTreeMap::new(),
+                owner_user_id: 7,
+                task_id: "task-setsid-a".into(),
+                tool_call_id: "call-setsid-a".into(),
+                registry: None,
+            };
+            let cancel_clone = cancel.clone();
+            let handle = thread::spawn(move || execute_command(&spec, &cancel_clone));
+            let wait_ready = Instant::now() + Duration::from_secs(5);
+            while !ready.is_file() {
+                assert!(
+                    Instant::now() < wait_ready,
+                    "setsid grandchild did not become ready"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let cancel_started = Instant::now();
+            assert!(cancel.cancel("planned_restart"));
+            let outcome = handle.join().unwrap();
+            let elapsed = cancel_started.elapsed();
+            assert!(
+                elapsed < bound,
+                "Case A cancelled command hung waiting on setsid grandchild stdout for {elapsed:?} (bound {bound:?})"
+            );
+            assert!(outcome.cancelled, "{outcome:?}");
+            assert_eq!(outcome.error_kind.as_deref(), Some("cancelled"));
+            assert!(
+                outcome.stderr.contains("before-cancel-err"),
+                "closed stderr stream should still be drained: {:?}",
+                outcome.stderr
+            );
+        }
+
+        // 2. Case B (`tool_run_command` with `registry: Some(...)`): also returns promptly on cancel.
+        {
+            let cleanup = make_dir("case-b");
+            let ready = cleanup.dir.join("ready");
+            let registry = ActiveTurnRegistry::new();
+            let cancel = CancelToken::new();
+            let _turn = registry
+                .register(ActiveTurnRegistration {
+                    owner_user_id: 7,
+                    task_id: "task-setsid-b".into(),
+                    conversation_id: "conv-setsid-b".into(),
+                    turn_id: "turn-setsid-b".into(),
+                    attempt_id: "attempt-setsid-b".into(),
+                    status: "running".into(),
+                    cancel: cancel.clone(),
+                    pid: None,
+                })
+                .unwrap();
+            let dir_clone = cleanup.dir.clone();
+            let registry_clone = Arc::clone(&registry);
+            let cancel_clone = cancel.clone();
+            let handle = thread::spawn(move || {
+                tool_run_command(
+                    &dir_clone,
+                    7,
+                    "task-setsid-b",
+                    "call-setsid-b",
+                    Some(registry_clone),
+                    Some(Duration::from_secs(10)),
+                    None,
+                    None,
+                    Duration::from_secs(1),
+                    &json!({ "command": cmd }),
+                    &cancel_clone,
+                )
+            });
+            let wait_ready = Instant::now() + Duration::from_secs(5);
+            while !ready.is_file() || !registry.task_has_live_commands("task-setsid-b") {
+                assert!(
+                    Instant::now() < wait_ready,
+                    "Case B setsid grandchild did not become ready"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            let cancel_started = Instant::now();
+            assert!(cancel.cancel("planned_restart"));
+            let run = handle.join().unwrap();
+            let elapsed = cancel_started.elapsed();
+            assert!(
+                elapsed < bound,
+                "Case B cancelled command hung waiting on setsid grandchild stdout for {elapsed:?} (bound {bound:?})"
+            );
+            assert!(
+                matches!(run, ToolRun::Cancelled { entered: true }),
+                "expected Cancelled {{ entered: true }}, got {run:?}"
+            );
+        }
+
+        // 3. Normal non-cancelled exit still drains full stdout and stderr to EOF without truncation.
+        {
+            let cleanup = make_dir("normal");
+            let spec = CommandSpec {
+                command: "printf 'line-1\\nline-2\\n'; printf 'err-1\\nerr-2\\n' >&2".to_owned(),
+                cwd: cleanup.dir.clone(),
+                timeout: Some(Duration::from_secs(5)),
+                extra_env: BTreeMap::new(),
+                owner_user_id: 7,
+                task_id: "task-normal".into(),
+                tool_call_id: "call-normal".into(),
+                registry: None,
+            };
+            let outcome = execute_command(&spec, &CancelToken::new());
+            assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+            assert!(!outcome.cancelled);
+            assert_eq!(outcome.stdout, "line-1\nline-2\n");
+            assert_eq!(outcome.stderr, "err-1\nerr-2\n");
+        }
+
+        // 4. Case A post-SIGKILL wait helper returns None promptly when no exit arrives.
+        {
+            let wake = ForegroundWake::default();
+            let started = Instant::now();
+            assert!(wake
+                .wait_for_exit_for(Duration::from_millis(REAP_GRACE_MS))
+                .is_none());
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(REAP_GRACE_MS / 2) && elapsed < bound,
+                "wait_for_exit_for elapsed {elapsed:?} outside expected bound"
+            );
+        }
     }
 }
 

@@ -12,7 +12,8 @@
 //! Single-authority responsibilities:
 //! - Compiles unlocked capabilities across all four modalities (`image`,
 //!   `video`, `music`, `speech`) from one owner's `tofu.model-routing/v2`
-//!   document, OAuth tokens, live quota snapshots, and shared `HealthTable`.
+//!   document, OAuth tokens, live quota snapshots, and shared owner/tenant-scoped
+//!   `OwnerRouteHealth` (hydrated from durable `SupplyHealthLedger`).
 //! - Persists every generation job through the crash-consistent state machine
 //!   (`queued -> submitting -> rendering -> downloading -> ready|failed|cancelled`)
 //!   in `tofu_media_studio::generation::GenerationStore`.
@@ -56,7 +57,7 @@ use tofu_media_studio::motion::cinema::{
     score::{stitch_narration_segments, NarrationSegmentInput},
 };
 use tofu_model_routing::candidate::{QuotaSnapshot, QuotaWindow};
-use tofu_model_routing::health::{target_for_failure, HealthTable, HealthTarget};
+use tofu_model_routing::health::{target_for_failure, HealthTable};
 use tofu_model_routing::media_capabilities::{
     compile_media_routes, select_media_routes, CompiledMediaRoute, MediaDiscoveryContext,
 };
@@ -79,7 +80,7 @@ use crate::routes::{
     percent_decode_segment, query_param, random_hex, require_owner_id, tenant_id_str,
     v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_json_response,
     v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    RouteStorageError, SharedOwnerRouteHealth,
 };
 use crate::BoxBody;
 
@@ -99,21 +100,10 @@ struct ActiveJobControl {
 
 /// Instance-scoped runtime coordinator attached to [`NativeRoutes`] (zero
 /// process globals so multi-tenant and test instances stay fully isolated).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct MediaGenerationRuntime {
     active_cancels: Arc<Mutex<HashMap<String, ActiveJobControl>>>,
-    health: Arc<Mutex<HealthTable>>,
     recovered: Arc<OnceCell<()>>,
-}
-
-impl Default for MediaGenerationRuntime {
-    fn default() -> Self {
-        Self {
-            active_cancels: Arc::new(Mutex::new(HashMap::new())),
-            health: Arc::new(Mutex::new(HealthTable::new(1024, 3600.0))),
-            recovered: Arc::new(OnceCell::new()),
-        }
-    }
 }
 
 impl MediaGenerationRuntime {
@@ -206,53 +196,6 @@ impl MediaGenerationRuntime {
                 true
             }
             _ => false,
-        }
-    }
-
-    fn health_snapshot(&self) -> HealthTable {
-        self.health
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn record_route_failure(
-        &self,
-        route: &CompiledMediaRoute,
-        status_code: Option<i64>,
-        kind: &str,
-        reason: &str,
-    ) {
-        let target = target_for_failure(
-            &route.capability.provider_id,
-            &route.capability.deployment_id,
-            &route.connection_id,
-            &route.credential_id,
-            route.account_id.as_deref().unwrap_or(""),
-            status_code,
-            kind,
-        );
-        let mut guard = self.health.lock().unwrap_or_else(|e| e.into_inner());
-        guard.record_failure(target, reason, None, now_seconds());
-    }
-
-    fn record_route_success(&self, route: &CompiledMediaRoute) {
-        let mut guard = self.health.lock().unwrap_or_else(|e| e.into_inner());
-        for target in [
-            HealthTarget::new("deployment", &route.capability.deployment_id, ""),
-            HealthTarget::new("connection", &route.connection_id, ""),
-            HealthTarget::new("credential", &route.credential_id, ""),
-        ] {
-            if !target.entity_id.is_empty() {
-                guard.clear_target(&target);
-            }
-        }
-        if let Some(acct) = route.account_id.as_deref().filter(|s| !s.is_empty()) {
-            guard.clear_target(&HealthTarget::new(
-                "subscription_account",
-                acct,
-                &route.capability.provider_id,
-            ));
         }
     }
 
@@ -371,11 +314,13 @@ impl MediaGenerationRuntime {
                         continue;
                     };
                     let runtime = self.clone();
+                    let route_health = Arc::clone(&routes.route_health);
                     let store_for_task = store.clone();
                     let hub_for_task = push_hub.clone();
                     crate::spawn_task(async move {
                         resume_generation_job(
                             runtime,
+                            route_health,
                             hub_for_task,
                             store_for_task,
                             route,
@@ -524,8 +469,60 @@ fn collect_quota_snapshots(
     out
 }
 
+fn record_media_route_failure(
+    route_health: &SharedOwnerRouteHealth,
+    tenant_id: &str,
+    owner_user_id: i64,
+    route: &CompiledMediaRoute,
+    status_code: Option<i64>,
+    kind: &str,
+    reason: &str,
+) {
+    let target = target_for_failure(
+        &route.capability.provider_id,
+        &route.capability.deployment_id,
+        &route.connection_id,
+        &route.credential_id,
+        route.account_id.as_deref().unwrap_or(""),
+        status_code,
+        kind,
+    );
+    route_health
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_failure(
+            tenant_id,
+            owner_user_id,
+            target,
+            reason,
+            None,
+            now_seconds(),
+        );
+}
+
+fn record_media_route_success(
+    route_health: &SharedOwnerRouteHealth,
+    tenant_id: &str,
+    owner_user_id: i64,
+    route: &CompiledMediaRoute,
+) {
+    route_health
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_success(
+            tenant_id,
+            owner_user_id,
+            &route.capability.provider_id,
+            &route.capability.deployment_id,
+            &route.connection_id,
+            &route.credential_id,
+            route.account_id.as_deref().unwrap_or(""),
+        );
+}
+
 /// Compile the owner's full unified 4-modality catalog & ordered routes from
-/// `model_routing.get`, live OAuth quotas, and the shared `HealthTable`.
+/// `model_routing.get`, live OAuth quotas, and the shared owner/tenant-scoped
+/// `OwnerRouteHealth` hydrated from durable `SupplyHealthLedger`.
 pub(crate) async fn compile_owner_capabilities(
     routes: &NativeRoutes,
     owner_user_id: i64,
@@ -538,6 +535,23 @@ pub(crate) async fn compile_owner_capabilities(
     ),
     RouteStorageError,
 > {
+    let (catalog, compiled, doc, _health) =
+        compile_owner_capabilities_with_health(routes, owner_user_id, tenant_id).await?;
+    Ok((catalog, compiled, doc))
+}
+
+type CompiledCapabilitiesWithHealth = (
+    MediaCapabilitiesCatalog,
+    Vec<CompiledMediaRoute>,
+    Map<String, Value>,
+    HealthTable,
+);
+
+async fn compile_owner_capabilities_with_health(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+) -> Result<CompiledCapabilitiesWithHealth, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
@@ -549,7 +563,9 @@ pub(crate) async fn compile_owner_capabilities(
         .cloned()
         .unwrap_or_default();
 
-    let health_snap = routes.media_generation_runtime().health_snapshot();
+    let health_snap = routes
+        .route_health_for_owner(owner_user_id, tenant_id)
+        .await;
     let quotas = collect_quota_snapshots(routes, owner_user_id, &doc);
     let ctx = MediaDiscoveryContext {
         now: now_seconds(),
@@ -558,7 +574,7 @@ pub(crate) async fn compile_owner_capabilities(
         extra_media_facts: None,
     };
     let (catalog, compiled) = compile_media_routes(&doc, &ctx);
-    Ok((catalog, compiled, doc))
+    Ok((catalog, compiled, doc, health_snap))
 }
 
 fn extract_token_from_secret_plaintext(plaintext: &str) -> (String, bool, Option<String>) {
@@ -1821,6 +1837,7 @@ fn estimate_settled_cost(job: &MediaGenerationJob, provider_cost: Option<f64>) -
 #[allow(clippy::too_many_arguments)]
 async fn settle_job_terminal(
     runtime: &MediaGenerationRuntime,
+    route_health: &SharedOwnerRouteHealth,
     push_hub: Option<&Arc<PushHub>>,
     store: &GenerationStore,
     owner_user_id: i64,
@@ -1839,7 +1856,7 @@ async fn settle_job_terminal(
     let mut failure = last_error;
 
     if let Some((route, raw_assets, provider_task_id, cost_usd)) = succeeded {
-        runtime.record_route_success(route);
+        record_media_route_success(route_health, &job.tenant_id, owner_user_id, route);
         if let Some(tid) = provider_task_id {
             job.provider_task_id = Some(tid);
         }
@@ -1983,6 +2000,7 @@ async fn settle_job_terminal(
 #[allow(clippy::too_many_arguments)]
 async fn resume_generation_job(
     runtime: MediaGenerationRuntime,
+    route_health: SharedOwnerRouteHealth,
     push_hub: Option<Arc<PushHub>>,
     store: GenerationStore,
     route: CompiledMediaRoute,
@@ -2012,6 +2030,7 @@ async fn resume_generation_job(
         PollLoopOutcome::Ready { assets, cost_usd } => {
             settle_job_terminal(
                 &runtime,
+                &route_health,
                 push_hub.as_ref(),
                 &store,
                 owner_user_id,
@@ -2026,6 +2045,7 @@ async fn resume_generation_job(
         PollLoopOutcome::Failed { code, message } => {
             settle_job_terminal(
                 &runtime,
+                &route_health,
                 push_hub.as_ref(),
                 &store,
                 owner_user_id,
@@ -2040,6 +2060,7 @@ async fn resume_generation_job(
         PollLoopOutcome::Cancelled => {
             settle_job_terminal(
                 &runtime,
+                &route_health,
                 push_hub.as_ref(),
                 &store,
                 owner_user_id,
@@ -2058,6 +2079,7 @@ async fn resume_generation_job(
 #[allow(clippy::too_many_arguments)]
 async fn execute_generation_job(
     runtime: MediaGenerationRuntime,
+    route_health: SharedOwnerRouteHealth,
     push_hub: Option<Arc<PushHub>>,
     store: GenerationStore,
     owner_user_id: i64,
@@ -2147,7 +2169,15 @@ async fn execute_generation_job(
                 kind,
                 reason,
             } => {
-                runtime.record_route_failure(candidate, status_code, kind, &reason);
+                record_media_route_failure(
+                    &route_health,
+                    &job.tenant_id,
+                    owner_user_id,
+                    candidate,
+                    status_code,
+                    kind,
+                    &reason,
+                );
                 last_error = Some((kind.to_owned(), reason));
                 continue;
             }
@@ -2162,6 +2192,7 @@ async fn execute_generation_job(
             } => {
                 settle_job_terminal(
                     &runtime,
+                    &route_health,
                     push_hub.as_ref(),
                     &store,
                     owner_user_id,
@@ -2182,6 +2213,7 @@ async fn execute_generation_job(
         let cancelled = *cancel_rx.borrow() || job.status == MediaGenerationStatus::Cancelled;
         settle_job_terminal(
             &runtime,
+            &route_health,
             push_hub.as_ref(),
             &store,
             owner_user_id,
@@ -2230,17 +2262,17 @@ pub(crate) async fn start_media_generation(
         .ensure_recovered(routes, &store)
         .await;
 
-    let (_catalog, _compiled, doc) = compile_owner_capabilities(routes, owner_user_id, tenant_id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                e.message,
-            )
-        })?;
+    let (_catalog, _compiled, doc, health_snap) =
+        compile_owner_capabilities_with_health(routes, owner_user_id, tenant_id)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "storage_unavailable",
+                    e.message,
+                )
+            })?;
 
-    let health_snap = routes.media_generation_runtime().health_snapshot();
     let quotas = collect_quota_snapshots(routes, owner_user_id, &doc);
     let discovery_ctx = MediaDiscoveryContext {
         now: now_seconds(),
@@ -2339,12 +2371,14 @@ pub(crate) async fn start_media_generation(
         (None, None)
     };
     let runtime = routes.media_generation_runtime().clone();
+    let route_health = Arc::clone(&routes.route_health);
     let cancel_rx = runtime.register_cancel(&generation_id);
     let push_hub = routes.push_hub().cloned();
     let job_for_task = job.clone();
     crate::spawn_task(async move {
         execute_generation_job(
             runtime,
+            route_health,
             push_hub,
             store,
             owner_user_id,
@@ -2681,8 +2715,8 @@ pub(crate) async fn try_execute_legacy_image_generate(
         ));
     }
 
-    let Ok((_catalog, _compiled, doc)) =
-        compile_owner_capabilities(routes, owner_user_id, tenant_id).await
+    let Ok((_catalog, _compiled, doc, health_snap)) =
+        compile_owner_capabilities_with_health(routes, owner_user_id, tenant_id).await
     else {
         return None;
     };
@@ -2702,7 +2736,6 @@ pub(crate) async fn try_execute_legacy_image_generate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let health_snap = routes.media_generation_runtime().health_snapshot();
     let quotas = collect_quota_snapshots(routes, owner_user_id, &doc);
     let discovery_ctx = MediaDiscoveryContext {
         now: now_seconds(),
@@ -5291,5 +5324,263 @@ mod tests {
         )
         .await;
         assert_eq!(claude_ctx.api_key, "claude-tool-bearer");
+    }
+
+    #[tokio::test]
+    async fn media_generations_isolates_owner_tenant_cooldowns_and_hydrates_supply_ledger() {
+        use tofu_contracts::generated_media_generation::MediaQuotaStatus;
+        use tofu_model_routing::health::HealthTarget;
+        use tofu_resource_fabric::supply::{SupplyHealthLedger, SUPPLY_HEALTH_NAMESPACE};
+
+        struct LedgerRoutingStore {
+            doc: Value,
+            records: Mutex<HashMap<(String, String), Value>>,
+        }
+
+        impl ApiStoragePort for LedgerRoutingStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "model_routing.get" => Ok(json!({ "document": self.doc })),
+                    "record.get" => {
+                        let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                        let key = payload["key"].as_str().unwrap_or("").to_owned();
+                        if let Some(val) =
+                            self.records.lock().unwrap().get(&(ns.clone(), key.clone()))
+                        {
+                            return Ok(
+                                json!({ "namespace": ns, "key": key, "value": val, "version": 1 }),
+                            );
+                        }
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+        }
+
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ];
+        let b64 = STANDARD.encode(&png_bytes);
+        let ok_body = serde_json::to_vec(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "inlineData": { "mimeType": "image/png", "data": b64 } }]
+                }
+            }]
+        }))
+        .unwrap();
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&primary_hits);
+        let primary_ok = ok_body.clone();
+        let primary_url = spawn_mock_http_server(move |_m, _p| {
+            let n = ph.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    429,
+                    "application/json",
+                    br#"{"error":{"message":"quota exhausted"}}"#.to_vec(),
+                )
+            } else {
+                (200, "application/json", primary_ok.clone())
+            }
+        })
+        .await;
+        let ov_hits = Arc::new(AtomicUsize::new(0));
+        let oh = Arc::clone(&ov_hits);
+        let ov_url = spawn_mock_http_server(move |_m, _p| {
+            oh.fetch_add(1, Ordering::SeqCst);
+            (200, "application/json", ok_body.clone())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(LedgerRoutingStore {
+            doc: sample_v2_doc(&ov_url, Some(&primary_url)),
+            records: Mutex::new(HashMap::new()),
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.path());
+
+        let mut owner1_t1 = owner_ctx(1);
+        owner1_t1.tenant_id = Some("t1".to_owned());
+        let create_body = serde_json::to_vec(&json!({
+            "modality": "image",
+            "prompt": "Warm sunlight over cedar table",
+            "model_id": "gemini-3.1-flash-image-preview",
+            "wait": true
+        }))
+        .unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+
+        // Owner 1 in tenant t1 hits 429 on primary and overflows to companion credit.
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/media/generations",
+            None,
+            &hdrs,
+            &create_body,
+            Some(&owner1_t1),
+            "req-media-iso-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let created = read_body_json(resp).await;
+        assert_eq!(created["data"]["status"], "ready");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ov_hits.load(Ordering::SeqCst), 1);
+
+        let primary_status = |compiled: &[CompiledMediaRoute]| {
+            compiled
+                .iter()
+                .find(|r| {
+                    r.capability.model_id == "gemini-3.1-flash-image-preview"
+                        && r.capability.provider_id == "sub_credit_google_gemini"
+                })
+                .expect("primary route present")
+                .capability
+                .subscription_source
+                .quota_status
+        };
+
+        let (_, c_1_t1, _) = compile_owner_capabilities(&routes, 1, "t1").await.unwrap();
+        let (_, c_2_t1, _) = compile_owner_capabilities(&routes, 2, "t1").await.unwrap();
+        let (_, c_1_t2, _) = compile_owner_capabilities(&routes, 1, "t2").await.unwrap();
+        assert_eq!(primary_status(&c_1_t1), MediaQuotaStatus::Cooldown);
+        assert_eq!(
+            primary_status(&c_2_t1),
+            MediaQuotaStatus::Ok,
+            "owner 1 cooldown must not leak to owner 2"
+        );
+        assert_eq!(
+            primary_status(&c_1_t2),
+            MediaQuotaStatus::Ok,
+            "tenant t1 cooldown must not leak to tenant t2"
+        );
+        let target = HealthTarget::new("credential", "cred_gemini_credit", "");
+        let now_s = now_seconds();
+        {
+            let shared = routes.route_health.lock().unwrap();
+            assert!(shared.target_unavailable_for_owner("t1", 1, &target, now_s));
+            assert!(!shared.target_unavailable_for_owner("t1", 2, &target, now_s));
+            assert!(!shared.target_unavailable_for_owner("t2", 1, &target, now_s));
+        }
+
+        // Success on owner 2 in tenant t1 clears owner 2's cooldown without touching owner 1.
+        routes.record_route_failure("t1", 2, target.clone(), "subscription_account", None, now_s);
+        assert_eq!(
+            primary_status(
+                &compile_owner_capabilities(&routes, 2, "t1")
+                    .await
+                    .unwrap()
+                    .1
+            ),
+            MediaQuotaStatus::Cooldown
+        );
+        let primary_route = c_2_t1
+            .iter()
+            .find(|r| {
+                r.capability.model_id == "gemini-3.1-flash-image-preview"
+                    && r.capability.provider_id == "sub_credit_google_gemini"
+            })
+            .unwrap();
+        record_media_route_success(&routes.route_health, "t1", 2, primary_route);
+        assert_eq!(
+            primary_status(
+                &compile_owner_capabilities(&routes, 2, "t1")
+                    .await
+                    .unwrap()
+                    .1
+            ),
+            MediaQuotaStatus::Ok
+        );
+        assert_eq!(
+            primary_status(
+                &compile_owner_capabilities(&routes, 1, "t1")
+                    .await
+                    .unwrap()
+                    .1
+            ),
+            MediaQuotaStatus::Cooldown
+        );
+
+        // Durable SupplyHealthLedger exhaustion is hydrated on a fresh NativeRoutes for owner 3 only.
+        let now_ms = now_millis();
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id(
+                "sub_credit_google_gemini",
+                "cred_gemini_credit",
+                "",
+            ),
+            "quota exhausted",
+            Some(now_ms + 3 * 86_400_000),
+            now_ms,
+        );
+        store.records.lock().unwrap().insert(
+            (
+                SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                SupplyHealthLedger::storage_key(3),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        let fresh_routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.path());
+        let (_, c_3_t1, _) = compile_owner_capabilities(&fresh_routes, 3, "t1")
+            .await
+            .unwrap();
+        let (_, c_4_t1, _) = compile_owner_capabilities(&fresh_routes, 4, "t1")
+            .await
+            .unwrap();
+        assert_eq!(
+            primary_status(&c_3_t1),
+            MediaQuotaStatus::Cooldown,
+            "fresh NativeRoutes must hydrate exhausted SupplyHealthLedger entry for owner 3"
+        );
+        assert_eq!(primary_status(&c_4_t1), MediaQuotaStatus::Ok);
+
+        // Selecting a generation for owner 3 routes directly to companion credit without hitting primary.
+        let mut owner3_t1 = owner_ctx(3);
+        owner3_t1.tenant_id = Some("t1".to_owned());
+        let before_primary = primary_hits.load(Ordering::SeqCst);
+        let resp3 = handle(
+            &fresh_routes,
+            &Method::POST,
+            "/api/v4/media/generations",
+            None,
+            &hdrs,
+            &create_body,
+            Some(&owner3_t1),
+            "req-media-ledger-3",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let created3 = read_body_json(resp3).await;
+        assert_eq!(created3["data"]["status"], "ready");
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            before_primary,
+            "exhausted primary in SupplyHealthLedger must not be attempted before healthy overflow"
+        );
     }
 }

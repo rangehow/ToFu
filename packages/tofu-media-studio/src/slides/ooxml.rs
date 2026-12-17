@@ -20,6 +20,8 @@ pub const NS_CT: &str = "http://schemas.openxmlformats.org/package/2006/content-
 pub const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 pub const MAX_PARTS: usize = 10_000;
+/// DrawingML stores 100% as 100,000 thousandths of a percent.
+pub(super) const OOXML_FULL_SCALE: i64 = 100_000;
 
 pub fn clark(ns: &str, local: &str) -> String {
     format!("{{{ns}}}{local}")

@@ -111,6 +111,11 @@ within the same paragraph. HTML previews reserve one computed line height
 per blank paragraph. Layout QA includes leading and trailing blanks when
 fitting text boxes and keeps blank space out of the text collision check.
 
+PPTX import and single-page previews preserve each slide’s explicit solid
+sRGB background (`p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr`), including
+an optional `a:alpha`. This keeps light text readable on dark slides.
+Missing, invalid or unsupported background fills still default to white.
+
 ## Evidence
 
 designs/slide-motion/ (retired to git history) holds the LibreOffice-rendered pages of the

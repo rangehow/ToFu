@@ -463,17 +463,22 @@ pub fn compose_with_resident(
         }));
         let media_routes = Arc::downgrade(&routes);
         let media_runtime = runtime.clone();
+        let media_storage_tenant = storage
+            .client
+            .as_ref()
+            .and_then(|client| client.tenant_id());
         model_factory.install_media_provider(Arc::new(move |task| {
-            let tenant = task
-                .context
-                .pointer("/_conversationExecutionIdentity/principal/tenant_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_owned();
+            let tenant = resolve_media_provider_tenant_id(
+                &task.context,
+                task.identity.owner_user_id,
+                &task.identity.conversation_id,
+                media_storage_tenant,
+            );
             let conversation_id = task.identity.conversation_id.clone();
             let routes = media_routes.clone();
             let runtime = media_runtime.clone();
             Some(Arc::new(move |tool_name, owner_id, args| {
+                let tenant = tenant.clone()?;
                 let routes = routes
                     .upgrade()
                     .ok_or("Media provider routes unavailable")?;
@@ -1305,6 +1310,81 @@ impl BootReport {
     }
 }
 
+fn normalize_tenant_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Resolve the logical API tenant passed to `execute_tool_media_generation`.
+///
+/// Matches the repository's `tenant_id_str` / `model_routing` contract:
+/// personal single-user mode uses `""` (never `"default"`), trims whitespace
+/// on explicit tenant identifiers, preserves `""` on personal TofuDB turns
+/// where `_workingFactsScope.tenant` is `null` while the execution identity
+/// carries the bound storage partition (`execute_job::resolve_attempt_tenant_id`),
+/// and fails closed on conflicting or non-string tenant fields.
+fn resolve_media_provider_tenant_id(
+    context: &Value,
+    owner_user_id: u64,
+    conversation_id: &str,
+    storage_tenant: Option<u64>,
+) -> Result<String, String> {
+    let has_envelope = context
+        .pointer("/_conversationExecutionIdentity/principal")
+        .is_some();
+    let envelope_tenant =
+        match context.pointer("/_conversationExecutionIdentity/principal/tenant_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => normalize_tenant_id(Some(raw.as_str())),
+            Some(_) => {
+                return Err(
+                    "Attempt config contains a non-string execution identity tenant_id.".to_owned(),
+                );
+            }
+        };
+    let turn_tenant = match context.get("_turnPrincipalTenantId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => normalize_tenant_id(Some(raw.as_str())),
+        Some(_) => {
+            return Err("Attempt config contains a non-string _turnPrincipalTenantId.".to_owned());
+        }
+    };
+    let principal_tenant = if has_envelope {
+        if let Some(turn) = turn_tenant {
+            if envelope_tenant != Some(turn) {
+                return Err(
+                    "Attempt tenant mismatch between execution identity and _turnPrincipalTenantId."
+                        .to_owned(),
+                );
+            }
+        }
+        envelope_tenant
+    } else {
+        turn_tenant
+    };
+    let scope_tenant = context.as_object().and_then(|obj| {
+        tofu_contracts::working_facts_records::attempt_tenant(obj, owner_user_id, conversation_id)
+            .map(normalize_tenant_id)
+    });
+    match (scope_tenant, principal_tenant) {
+        (Some(Some(scope)), Some(principal)) if scope != principal => Err(
+            "Attempt tenant mismatch between _workingFactsScope and execution identity.".to_owned(),
+        ),
+        (Some(Some(scope)), _) => Ok(scope.to_owned()),
+        // TODO(enterprise): remove this storage-partition carve-out once every
+        // TofuDB deployment carries an explicit authenticated API tenant.
+        (Some(None), Some(principal))
+            if storage_tenant.is_some_and(|partition| partition.to_string() == principal) =>
+        {
+            Ok(String::new())
+        }
+        (Some(None), Some(_)) => Err(
+            "Attempt tenant mismatch between _workingFactsScope and execution identity.".to_owned(),
+        ),
+        (Some(None), None) | (None, None) => Ok(String::new()),
+        (None, Some(principal)) => Ok(principal.to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1519,6 +1599,114 @@ mod tests {
         assert_eq!(
             enumerate_active_owners(&single_routes, Some(7), false).await,
             vec![7]
+        );
+    }
+
+    #[test]
+    fn media_provider_tenant_aligns_with_personal_and_enterprise_contracts() {
+        use tofu_contracts::working_facts_records::{capture_attempt_scope, ATTEMPT_SCOPE};
+
+        // Omitted, null, empty, and whitespace-only tenants normalize to "" (never "default").
+        for ctx in [
+            json!({}),
+            json!({"_conversationExecutionIdentity": {"principal": {"tenant_id": null}}}),
+            json!({"_conversationExecutionIdentity": {"principal": {"tenant_id": ""}}}),
+            json!({"_conversationExecutionIdentity": {"principal": {"tenant_id": "   "}}}),
+        ] {
+            assert_eq!(
+                resolve_media_provider_tenant_id(&ctx, 1, "conv-1", None),
+                Ok(String::new()),
+                "ctx={ctx}"
+            );
+        }
+
+        // Personal TofuDB (`principal.tenant_id = "1"` from storage partition, `_workingFactsScope.tenant = null`).
+        let personal_tofudb = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": "1"}},
+            "_turnPrincipalTenantId": "1",
+            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
+        });
+        assert_eq!(
+            resolve_media_provider_tenant_id(&personal_tofudb, 1, "conv-1", Some(1)),
+            Ok(String::new())
+        );
+
+        // Explicit multi-user tenant matching storage partition stays "1".
+        let enterprise_partition = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": "1"}},
+            "_turnPrincipalTenantId": "1",
+            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("1"), "conv-1"),
+        });
+        assert_eq!(
+            resolve_media_provider_tenant_id(&enterprise_partition, 1, "conv-1", Some(1)),
+            Ok("1".to_owned())
+        );
+
+        // Explicit named tenant trims surrounding whitespace.
+        let named = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": "  acme  "}},
+            "_turnPrincipalTenantId": "acme",
+            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("acme"), "conv-1"),
+        });
+        assert_eq!(
+            resolve_media_provider_tenant_id(&named, 1, "conv-1", Some(1)),
+            Ok("acme".to_owned())
+        );
+
+        // Conflicting scope vs principal tenant fails closed.
+        let mismatch = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": "acme"}},
+            "_turnPrincipalTenantId": "acme",
+            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("beta"), "conv-1"),
+        });
+        assert!(resolve_media_provider_tenant_id(&mismatch, 1, "conv-1", Some(1)).is_err());
+
+        let null_vs_non_partition = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": "2"}},
+            "_turnPrincipalTenantId": "2",
+            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
+        });
+        assert!(
+            resolve_media_provider_tenant_id(&null_vs_non_partition, 1, "conv-1", Some(1)).is_err()
+        );
+
+        // Conflicting envelope vs `_turnPrincipalTenantId` and non-string values fail closed.
+        let envelope_vs_turn = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": "acme"}},
+            "_turnPrincipalTenantId": "beta",
+        });
+        assert!(resolve_media_provider_tenant_id(&envelope_vs_turn, 1, "conv-1", None).is_err());
+
+        let null_envelope_vs_turn = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": null}},
+            "_turnPrincipalTenantId": "beta",
+        });
+        assert!(
+            resolve_media_provider_tenant_id(&null_envelope_vs_turn, 1, "conv-1", None).is_err()
+        );
+
+        let non_string = json!({
+            "_conversationExecutionIdentity": {"principal": {"tenant_id": 42}},
+        });
+        assert!(resolve_media_provider_tenant_id(&non_string, 1, "conv-1", None).is_err());
+
+        // Legacy/non-envelope context honors `_turnPrincipalTenantId` and ignores unreserved keys.
+        let legacy = json!({
+            "_turnPrincipalTenantId": " acme ",
+            "tenantId": "spoofed",
+        });
+        assert_eq!(
+            resolve_media_provider_tenant_id(&legacy, 1, "conv-1", None),
+            Ok("acme".to_owned())
+        );
+
+        let unreserved_only = json!({
+            "tenantId": "spoofed",
+            "tenant_id": "spoofed",
+        });
+        assert_eq!(
+            resolve_media_provider_tenant_id(&unreserved_only, 1, "conv-1", Some(1)),
+            Ok(String::new())
         );
     }
 }

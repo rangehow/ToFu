@@ -18,12 +18,13 @@ fn normalize_tenant_id(raw: Option<&str>) -> Option<&str> {
 /// - reserved `_turnPrincipalTenantId` (`contracts/conversation_execution_identity_v1.json`)
 ///
 /// Never falls back to `storage_tenant` (`ctx.client.tenant_id()`) or unreserved
-/// `tenantId` / `tenant_id` keys. When `turn_submit.rs` admits a personal-mode
-/// TofuDB turn (`principal.tenant_id == None`, `tofu-db --owner-id 1 --tenant-id 1`),
-/// it stamps `_workingFactsScope.tenant = null` while `scoped_tenant` stamps the
-/// storage partition into `_turnPrincipalTenantId`; matching that exact storage
-/// partition preserves `None` in personal single-user mode while rejecting all
-/// other conflicts between `_workingFactsScope` and `_turnPrincipalTenantId`.
+/// `tenantId` / `tenant_id` keys. When `turn_submit.rs` or `inbound_delivery.rs`
+/// admits a personal-mode TofuDB turn (`principal.tenant_id == None`, or
+/// `AuthMode::Open | AuthMode::Private` on `tofu-db --owner-id 1 --tenant-id 1`),
+/// it stamps `_workingFactsScope.tenant = null` while `_turnPrincipalTenantId`
+/// carries the bound storage partition; matching that exact storage partition
+/// preserves `None` in personal single-user mode while rejecting all other
+/// conflicts between `_workingFactsScope` and `_turnPrincipalTenantId`.
 fn resolve_attempt_tenant_id(
     config: &Map<String, Value>,
     owner_user_id: u64,
@@ -49,6 +50,8 @@ fn resolve_attempt_tenant_id(
                 .to_owned(),
         ),
         (Some(Some(scope)), _) => Ok(Some(scope.to_owned())),
+        // TODO(enterprise): remove this storage-partition carve-out once every
+        // TofuDB deployment carries an explicit authenticated API tenant.
         (Some(None), Some(principal))
             if storage_tenant.is_some_and(|partition| partition.to_string() == principal) =>
         {
@@ -2721,12 +2724,10 @@ fn execute_conversation_attempt(
     } else {
         ctx.data_root.clone()
     };
-    let media_tenant_id = attempt_config
-        .get("tenantId")
-        .or_else(|| attempt_config.get("tenant_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    // Reuse the verified logical attempt tenant (`""` in personal mode,
+    // matching `composition.rs` and `media_generations.rs`) instead of reading
+    // unreserved `tenantId` / `tenant_id` keys from `attempt_config`.
+    let media_tenant_id = attempt_tenant_id.clone().unwrap_or_default();
     let media_provider = super::super::tools::media_provider_exec::build_storage_media_provider(
         Arc::clone(&ctx.client),
         media_config_dir,
@@ -8568,5 +8569,44 @@ mod tenant_scope_tests {
             resolve_attempt_tenant_id(&restored_empty_principal, 7, "conv-1", Some(1)),
             Ok(Some("acme".to_owned()))
         );
+
+        // Blank/whitespace `_workingFactsScope.tenant` matches `null` in personal TofuDB mode.
+        for blank in ["", "   "] {
+            let blank_scope = map_of(json!({
+                ATTEMPT_SCOPE: capture_attempt_scope(1, Some(blank), "conv-1"),
+                "_turnPrincipalTenantId": " 1 ",
+            }));
+            assert_eq!(
+                resolve_attempt_tenant_id(&blank_scope, 1, "conv-1", Some(1)),
+                Ok(None),
+                "blank scope tenant {blank:?} must normalize to personal None"
+            );
+        }
+
+        // Personal TofuDB non-human inbound turn (`_workingFactsScope.tenant = null`, no principal tenant).
+        let personal_nonhuman = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&personal_nonhuman, 1, "conv-1", Some(1)),
+            Ok(None)
+        );
+
+        // Explicit multi-user tenant `"1"` matching storage partition `Some(1)` stays isolated as `Some("1")`.
+        let explicit_partition_tenant = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("1"), "conv-1"),
+            "_turnPrincipalTenantId": "1",
+        }));
+        assert_eq!(
+            resolve_attempt_tenant_id(&explicit_partition_tenant, 1, "conv-1", Some(1)),
+            Ok(Some("1".to_owned()))
+        );
+
+        // Null `_workingFactsScope.tenant` vs a different numeric partition is still rejected.
+        let wrong_partition = map_of(json!({
+            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
+            "_turnPrincipalTenantId": "2",
+        }));
+        assert!(resolve_attempt_tenant_id(&wrong_partition, 1, "conv-1", Some(1)).is_err());
     }
 }

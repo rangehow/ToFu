@@ -5,9 +5,12 @@ import { createButton } from '../../../ui';
 import type { ClassicConversationRendererPorts } from './ports';
 import { textFor } from './localized-copy';
 
-const headingSelector = ':scope > h1, :scope > h2, :scope > h3';
-export function updateAnswerNavigation(toolbar: HTMLElement, body: HTMLElement,
-  ports: ClassicConversationRendererPorts): void {
+export function updateAnswerNavigation(
+  toolbar: HTMLElement,
+  body: HTMLElement,
+  ports: ClassicConversationRendererPorts,
+  layout: 'plain' | 'rich' = 'plain',
+): void {
   let title = toolbar.querySelector<HTMLElement>(':scope > .conversation-answer-title');
   if (!title) {
     title = toolbar.ownerDocument.createElement('span');
@@ -15,6 +18,10 @@ export function updateAnswerNavigation(toolbar: HTMLElement, body: HTMLElement,
     toolbar.prepend(title);
   }
   title.textContent = textFor(ports, 'conversation.answer', 'Answer');
+  // Rich Markdown wraps each prose run in a sibling div beside the cards.
+  // Only direct prose headings belong here, including when resolving a click.
+  const prose = layout === 'rich' ? ':scope > div:not(.rich-response, .rich-pending)' : ':scope';
+  const headingSelector = `${prose} > :is(h1, h2, h3)`;
   const headings = Array.from(body.querySelectorAll<HTMLElement>(headingSelector)).slice(0, 32);
   let outline = toolbar.querySelector<HTMLDetailsElement>(':scope > .conversation-answer-outline');
   if (headings.length < 3) { outline?.remove(); return; }

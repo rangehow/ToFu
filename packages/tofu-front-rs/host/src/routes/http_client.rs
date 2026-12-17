@@ -225,6 +225,54 @@ fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
         .and_then(|spec| spec.proxy_url().map(|u| u.as_str().to_owned()))
 }
 
+/// Evict-only retention bound for pooled shared `reqwest::Client` instances
+/// (retains the existing 32-entry bound aligned with `channels/egress.rs`).
+pub(crate) const SHARED_HTTP_CLIENT_POOL_CAPACITY: usize = 32;
+
+type ClientPoolKey = (bool, bool, Option<String>);
+
+struct LruClientPool<V> {
+    entries: HashMap<ClientPoolKey, V>,
+    order: std::collections::VecDeque<ClientPoolKey>,
+    capacity: usize,
+}
+
+impl<V: Clone> LruClientPool<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&mut self, key: &ClientPoolKey) -> Option<V> {
+        let hit = self.entries.get(key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(hit)
+    }
+
+    fn insert_or_get(&mut self, key: ClientPoolKey, value: V) -> V {
+        if let Some(existing) = self.get(&key) {
+            return existing;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.entries.insert(key.clone(), value.clone());
+        self.order.push_back(key);
+        value
+    }
+}
+
 pub(crate) fn shared_reqwest_client_for_url(
     parsed: &url::Url,
     follow_redirects: bool,
@@ -235,27 +283,21 @@ pub(crate) fn shared_reqwest_client_for_url(
     } else {
         resolve_managed_proxy_for_url(parsed)
     };
-    static CLIENT_POOL: OnceLock<
-        std::sync::Mutex<HashMap<(bool, bool, Option<String>), reqwest::Client>>,
-    > = OnceLock::new();
-    let pool = CLIENT_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    static CLIENT_POOL: OnceLock<std::sync::Mutex<LruClientPool<reqwest::Client>>> =
+        OnceLock::new();
+    let pool = CLIENT_POOL.get_or_init(|| {
+        std::sync::Mutex::new(LruClientPool::new(SHARED_HTTP_CLIENT_POOL_CAPACITY))
+    });
     let key = (follow_redirects, direct_loopback, proxy.clone());
-    if let Some(existing) = pool
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-    {
+    if let Some(existing) = pool.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(existing);
     }
     let built = build_reqwest_client(follow_redirects, direct_loopback, proxy.as_deref())
         .map_err(OutboundError::network)?;
-    let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 32 {
-        map.clear();
-    }
-    map.insert(key, built.clone());
-    Ok(built)
+    Ok(pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_or_get(key, built))
 }
 
 fn is_loopback_url(parsed: &url::Url) -> bool {
@@ -308,8 +350,14 @@ fn build_reqwest_request(
     Ok(builder)
 }
 
+fn ipv4_from_segments(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    let [a, b] = hi.to_be_bytes();
+    let [c, d] = lo.to_be_bytes();
+    std::net::Ipv4Addr::new(a, b, c, d)
+}
+
 /// Check whether an IP address is publicly routable (not loopback, private,
-/// link-local, multicast, or unspecified).
+/// link-local, multicast, unspecified, special-use, or wrapping a non-public IPv4).
 pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -322,6 +370,7 @@ pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
                 && !v4.is_unspecified()
                 && !v4.is_documentation()
                 && !(o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+                && !(o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
                 && o[0] != 0
                 && o[0] < 240
         }
@@ -340,19 +389,32 @@ pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
                 && seg[5] == 0
                 && (seg[6] != 0 || seg[7] > 1)
             {
-                let v4 = std::net::Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    (seg[6] & 0xff) as u8,
-                    (seg[7] >> 8) as u8,
-                    (seg[7] & 0xff) as u8,
-                );
-                return ip_is_public(IpAddr::V4(v4));
+                return ip_is_public(IpAddr::V4(ipv4_from_segments(seg[6], seg[7])));
+            }
+            // 6to4 2002::/16 (RFC 3056): validate embedded IPv4 in segments 1..=2.
+            if seg[0] == 0x2002 {
+                return ip_is_public(IpAddr::V4(ipv4_from_segments(seg[1], seg[2])));
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): validate embedded IPv4.
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                return ip_is_public(IpAddr::V4(ipv4_from_segments(seg[6], seg[7])));
             }
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
                 && (seg[0] & 0xfe00) != 0xfc00 // ULA fc00::/7
                 && (seg[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
+                && (seg[0] & 0xffc0) != 0xfec0 // deprecated site-local fec0::/10
+                && !(seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // discard 100::/64
+                && !(seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // NAT64 local 64:ff9b:1::/48
+                && !(seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo 2001::/32
+                && !(seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000) // benchmarking 2001:2::/48
                 && !(seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
         }
     }
@@ -526,6 +588,18 @@ pub(crate) async fn request_bytes_public_validated_redirects(
     .await
 }
 
+fn is_sensitive_auth_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("chatgpt-account-id")
+        || name.eq_ignore_ascii_case("api-key")
+        || name.eq_ignore_ascii_case("zotero-api-key")
+        || name.eq_ignore_ascii_case("provider-api-key")
+}
+
 /// Follow redirects with strict per-hop SSRF validation on every `Location`
 /// target. Split out so tests can exercise real loopback redirect servers
 /// while still asserting every redirect hop is strictly fail-closed.
@@ -587,14 +661,7 @@ pub(crate) async fn request_bytes_validated_redirects_after_initial(
             && base.host_str() == next.host_str()
             && base.port_or_known_default() == next.port_or_known_default();
         if !same_origin {
-            current_headers.retain(|(k, _)| {
-                !k.eq_ignore_ascii_case("authorization")
-                    && !k.eq_ignore_ascii_case("cookie")
-                    && !k.eq_ignore_ascii_case("proxy-authorization")
-                    && !k.eq_ignore_ascii_case("x-goog-api-key")
-                    && !k.eq_ignore_ascii_case("x-api-key")
-                    && !k.eq_ignore_ascii_case("chatgpt-account-id")
-            });
+            current_headers.retain(|(k, _)| !is_sensitive_auth_header(k));
         }
         if resp.status == 303
             || (matches!(resp.status, 301 | 302) && current_method.eq_ignore_ascii_case("POST"))
@@ -1091,6 +1158,9 @@ mod native_http_client_tests {
             ("X-Goog-Api-Key".into(), "goog-secret".into()),
             ("x-api-key".into(), "ant-secret".into()),
             ("ChatGPT-Account-Id".into(), "acct-secret".into()),
+            ("Api-Key".into(), "azure-secret".into()),
+            ("Zotero-API-Key".into(), "zotero-secret".into()),
+            ("Provider-Api-Key".into(), "prov-secret".into()),
             ("X-Safe-Trace".into(), "keep-me".into()),
         ];
 
@@ -1116,6 +1186,9 @@ mod native_http_client_tests {
             "x-goog-api-key",
             "x-api-key",
             "chatgpt-account-id",
+            "api-key",
+            "zotero-api-key",
+            "provider-api-key",
         ] {
             assert!(
                 !cross_got.contains_key(forbidden),
@@ -1154,6 +1227,107 @@ mod native_http_client_tests {
             same_got.get("chatgpt-account-id").map(String::as_str),
             Some("acct-secret")
         );
+        assert_eq!(
+            same_got.get("api-key").map(String::as_str),
+            Some("azure-secret")
+        );
+        assert_eq!(
+            same_got.get("zotero-api-key").map(String::as_str),
+            Some("zotero-secret")
+        );
+        assert_eq!(
+            same_got.get("provider-api-key").map(String::as_str),
+            Some("prov-secret")
+        );
+    }
+
+    #[test]
+    fn ip_is_public_rejects_special_use_and_transition_ranges() {
+        for blocked in [
+            "198.18.0.1",
+            "198.19.255.254",
+            "2001::82d3:f96",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:c612:0001::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff::1.1.1.1",
+            "fec0::1",
+            "feff::1",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!ip_is_public(ip), "expected {blocked} to be rejected");
+        }
+        for allowed in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "198.17.255.255",
+            "198.20.0.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2001:2:1::1",
+            "2002:0101:0101::1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:2::1",
+            "100:0:0:1::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(ip_is_public(ip), "expected {allowed} to remain public");
+        }
+    }
+
+    #[test]
+    fn is_sensitive_auth_header_matches_all_credential_headers_case_insensitively() {
+        for name in [
+            "Authorization",
+            "cookie",
+            "PROXY-AUTHORIZATION",
+            "X-Goog-Api-Key",
+            "x-api-key",
+            "ChatGPT-Account-Id",
+            "Api-Key",
+            "Zotero-API-Key",
+            "provider-api-key",
+        ] {
+            assert!(is_sensitive_auth_header(name), "expected {name} sensitive");
+        }
+        assert!(!is_sensitive_auth_header("Accept"));
+        assert!(!is_sensitive_auth_header("X-Safe-Trace"));
+    }
+
+    #[test]
+    fn shared_client_pool_evicts_single_lru_entry_instead_of_clearing() {
+        let mut pool = LruClientPool::new(SHARED_HTTP_CLIENT_POOL_CAPACITY);
+        let key = |i: usize| (false, false, Some(format!("http://proxy-{i}.local:8080")));
+        for i in 0..SHARED_HTTP_CLIENT_POOL_CAPACITY {
+            assert_eq!(pool.insert_or_get(key(i), i), i);
+        }
+        // Touch entry 0 so entry 1 becomes least-recently-used.
+        assert_eq!(pool.get(&key(0)), Some(0));
+        // Duplicate insert preserves existing entry without evicting.
+        assert_eq!(pool.insert_or_get(key(2), 999), 2);
+        assert_eq!(pool.entries.len(), SHARED_HTTP_CLIENT_POOL_CAPACITY);
+
+        // Inserting one entry past capacity evicts only entry 1; all other 31 survive.
+        let extra = SHARED_HTTP_CLIENT_POOL_CAPACITY;
+        assert_eq!(pool.insert_or_get(key(extra), extra), extra);
+        assert_eq!(pool.entries.len(), SHARED_HTTP_CLIENT_POOL_CAPACITY);
+        assert_eq!(pool.order.len(), SHARED_HTTP_CLIENT_POOL_CAPACITY);
+        assert_eq!(pool.get(&key(1)), None);
+        assert_eq!(pool.get(&key(0)), Some(0));
+        assert_eq!(pool.get(&key(extra)), Some(extra));
+        for i in 2..SHARED_HTTP_CLIENT_POOL_CAPACITY {
+            assert!(pool.entries.contains_key(&key(i)), "entry {i} was wiped");
+        }
     }
 
     #[tokio::test]

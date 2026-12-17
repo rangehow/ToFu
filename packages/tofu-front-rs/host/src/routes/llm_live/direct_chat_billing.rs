@@ -30,7 +30,7 @@ impl PreparedAdmission {
     }
 }
 
-pub(super) fn prepare(
+pub(super) async fn prepare(
     routes: &NativeRoutes,
     auth: &AuthContext,
     owner: i64,
@@ -54,7 +54,7 @@ pub(super) fn prepare(
         wallet,
         request_id: direct_chat_request_id(owner, &sha256_hex(scope.as_bytes()))
             .ok_or_else(unavailable)?,
-        price: price_witness(routes, tenant, target, offer, output_tokens),
+        price: price_witness(routes, tenant, target, offer, output_tokens).await,
     };
     Ok(PreparedAdmission { execution, request })
 }
@@ -81,7 +81,7 @@ pub(super) fn scoped_headless_birth(
     Ok((format!("{TASK_PREFIX}{}", &digest[..24]), nonce))
 }
 
-pub(super) fn paid_headless_route(
+pub(super) async fn paid_headless_route(
     routes: &NativeRoutes,
     auth: &AuthContext,
     owner: i64,
@@ -101,7 +101,7 @@ pub(super) fn paid_headless_route(
         wallet: auth.account_user_id.clone(),
         storage_tenant,
         protocol,
-        price: price_witness(routes, "", target, offer, output_tokens),
+        price: price_witness(routes, "", target, offer, output_tokens).await,
     })
 }
 
@@ -127,7 +127,7 @@ fn request_identity<'a>(
     Ok(["client", key])
 }
 
-fn price_witness(
+async fn price_witness(
     routes: &NativeRoutes,
     tenant: &str,
     target: &ResolvedProviderTarget,
@@ -142,7 +142,7 @@ fn price_witness(
         provider: target.provider_id.clone(),
         tenant_label: tenant.to_owned(),
         output_tokens,
-        margin: billing::read_default_margin(&routes.data_dir()),
+        margin: billing::read_default_margin_async(routes.data_dir()).await,
     }
 }
 

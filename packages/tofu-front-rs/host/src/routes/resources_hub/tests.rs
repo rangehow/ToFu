@@ -110,6 +110,30 @@ fn sanitize_proxy_url_strips_credentials() {
         sanitize_proxy_url("http://alice:secret@proxy.internal:8080/"),
         "http://proxy.internal:8080/"
     );
+    assert_eq!(sanitize_proxy_url(""), "");
+    assert_eq!(sanitize_proxy_url("   "), "");
+    assert_eq!(
+        sanitize_proxy_url("socks5h://alice:secret@proxy.internal:1080"),
+        "socks5h://proxy.internal:1080"
+    );
+}
+
+#[test]
+fn sanitize_proxy_url_fails_closed_on_malformed_urls_with_credentials() {
+    for bad in [
+        "http://user:PASS@[::1:8080",
+        "http://user:PASS@proxy.internal:99999/path",
+        "user:PASS@proxy.internal:8080",
+        "data:text/plain,user:PASS",
+        "socks5://user:PASS@",
+    ] {
+        let out = sanitize_proxy_url(bad);
+        assert_eq!(out, "[redacted-url]", "input={bad}");
+        assert!(
+            !out.contains("user") && !out.contains("PASS"),
+            "input={bad}"
+        );
+    }
 }
 
 fn make_item(

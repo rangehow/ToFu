@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use crate::vfs::{sync_directory_barrier, Vfs};
 use crate::wal::active_log_path;
 
+/// The slot stays occupied if preparation or publication fails. Dropping
+/// this token never acknowledges a deletion.
+pub(crate) struct UnlinkedWal(u64);
+
 #[derive(Default)]
 struct RetirementState {
     generation: Option<u64>,
@@ -86,22 +90,64 @@ impl WalRetirement {
         self.reclaim_locked(&mut state)
     }
 
+    /// The unsealed writer must still report unlink errors before moving its
+    /// committed prefix. Its successor will sync this directory before CONTROL.
+    pub(crate) fn unlink_before_successor(&self) -> io::Result<Option<UnlinkedWal>> {
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        if state.worker_registered {
+            self.reclaim_locked(&mut state)?;
+            return Ok(None);
+        }
+        let Some(generation) = state.generation else {
+            return Ok(None);
+        };
+        let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_REMOVE);
+        self.unlink(generation)?;
+        Ok(Some(UnlinkedWal(generation)))
+    }
+
+    /// Only called after both immutable publication and the empty successor's
+    /// file and directory barriers succeeded, including on orphan reuse.
+    pub(crate) fn confirm_unlink(
+        &self,
+        UnlinkedWal(retired): UnlinkedWal,
+        successor: &crate::wal::ActiveLog,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        let generation = retired
+            .checked_add(2)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow"))?;
+        if successor.path() != active_log_path(&self.data_dir, generation)?
+            || state.generation.is_some_and(|pending| pending != retired)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL retirement does not match the published successor",
+            ));
+        }
+        state.generation = None;
+        Ok(())
+    }
+
     fn reclaim_locked(&self, state: &mut RetirementState) -> io::Result<bool> {
         let Some(generation) = state.generation else {
             return Ok(false);
         };
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_REMOVE);
-        let path = active_log_path(&self.data_dir, generation)?;
-        match self.vfs.remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        self.unlink(generation)?;
         // A prior attempt may have unlinked but failed its directory barrier.
         // Even NotFound must finish that barrier before releasing the slot.
         sync_directory_barrier(self.vfs.as_ref(), &self.data_dir)?;
         state.generation = None;
         Ok(true)
+    }
+
+    fn unlink(&self, generation: u64) -> io::Result<()> {
+        let path = active_log_path(&self.data_dir, generation)?;
+        match self.vfs.remove_file(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 }
 

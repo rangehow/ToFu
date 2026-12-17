@@ -85,6 +85,44 @@ fn json_and_js_share_history_but_reuse_is_explicit_and_revocable() {
 }
 
 #[test]
+fn rediscovery_keeps_the_full_contract_and_never_replays_a_live_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ProductionToolPort::new(dir.path().into(), 3, "rediscovery", None, None);
+    let path = dir.path().join("sample.txt");
+    // Use an eligible text snapshot, as in the cross-program reuse test.
+    std::fs::write(&path, "first version\n".repeat(500)).unwrap();
+    let first = program(
+        &port,
+        "first",
+        r#"
+        const page = await catalog.search({describe:"read_file,list_dir"});
+        await tools.invoke("read_file",{path:"sample.txt"});
+        return page.items[0].signature;
+    "#,
+    );
+    assert!(first["result"].as_str().unwrap().starts_with("read_file("));
+    std::fs::write(&path, "second version").unwrap();
+    let next = program(
+        &port,
+        "second",
+        r#"
+        const previous = tools.result("read_file",{path:"sample.txt"});
+        const page = await catalog.search({describe:"read_file",include_schema:true});
+        const live = await tools.invoke("read_file",{path:"sample.txt"});
+        return [page.items[0].signature,page.items[0].arguments_schema.properties.path.type,
+                String(previous).includes("first version"),String(live).includes("second version")];
+    "#,
+    );
+    assert_eq!(
+        next["result"],
+        json!([first["result"], "string", true, true]),
+        "{next}"
+    );
+    assert_eq!(next["stats"]["tool_calls"], 1);
+    assert!(port.disclosed_tool_names().is_empty());
+}
+
+#[test]
 fn expected_actions_are_checked_against_host_receipts_only() {
     let dir = tempfile::tempdir().unwrap();
     let port = ProductionToolPort::new(dir.path().into(), 3, "one", None, None);

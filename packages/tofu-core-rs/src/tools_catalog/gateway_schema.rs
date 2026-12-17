@@ -276,16 +276,17 @@ pub fn tool_schema_fingerprint(tools: &[Value]) -> String {
     hex::encode(hasher.finalize())
 }
 
+pub(crate) fn catalog_entries(catalog: &[Value]) -> impl Iterator<Item = (String, &Value)> {
+    catalog.iter().filter_map(|tool| {
+        let name = tool_schema_name(tool);
+        (!name.is_empty()).then_some((name, tool))
+    })
+}
+
 pub fn catalog_index(catalog: &[Value]) -> Map<String, Value> {
     let mut out = Map::new();
-    for tool in catalog {
-        if !tool.is_object() {
-            continue;
-        }
-        let name = tool_schema_name(tool);
-        if !name.is_empty() && !out.contains_key(&name) {
-            out.insert(name, tool.clone());
-        }
+    for (name, tool) in catalog_entries(catalog) {
+        out.entry(name).or_insert_with(|| tool.clone());
     }
     out
 }

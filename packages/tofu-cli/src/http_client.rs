@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -18,6 +18,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub json: Value,
     pub raw_body: String,
+    pub peer_addr: SocketAddr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +214,9 @@ fn request_json_with_headers_and_limit(
 ) -> Result<HttpResponse, HttpError> {
     let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
     let mut stream = connect_host(host, port, duration)?;
+    let peer_addr = stream
+        .peer_addr()
+        .map_err(|err| HttpError::Io(err.to_string()))?;
     let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(duration))
@@ -356,6 +360,7 @@ fn request_json_with_headers_and_limit(
         status,
         json,
         raw_body,
+        peer_addr,
     })
 }
 

@@ -2,8 +2,8 @@
 //! replacing `healthcheck` and `tofu ctl doctor`.
 //!
 //! Probes the lifecycle supervisor (`/health`, `/status`), live server
-//! (`/healthz`, `/api/health`, `/api/ready`), storage authority (`tofu-sql-authority status`
-//! and TofuDB/SQLite data roots), `.server.lock` and `.storage-sidecar-lease.json`
+//! (`/healthz`, `/api/health`, `/api/ready`), storage authority files and live health,
+//! `.server.lock` and `.storage-sidecar-lease.json`
 //! via `tofu_manager::lockstatus`, TCP listener occupancy, cgroup memory & disk
 //! snapshots, SQLite backup freshness, cron recovery state, and the compiled Rust
 //! binary inventory.
@@ -970,49 +970,6 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
     let sql_auth_bin =
         sql_auth_spec.and_then(|spec| dispatch::resolve_binary(spec, Some(project)).ok());
 
-    let mut sql_authority_status: Option<Value> = None;
-    let mut sql_authority_error: Option<String> = None;
-    if let Some(resolved) = &sql_auth_bin {
-        let mut cmd = Command::new(&resolved.path);
-        cmd.args(["status", "--root"]).arg(project).arg("--json");
-        match bounded_exec::run_command_output(
-            cmd,
-            Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
-            None,
-            bounded_exec::STREAM_LIMIT,
-            bounded_exec::OUTPUT_LIMIT,
-        ) {
-            Ok(out) if out.timed_out => {
-                sql_authority_error = Some(format!(
-                    "sql-authority status timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
-                ));
-            }
-            Ok(out) if out.stdout_truncated => {
-                sql_authority_error = Some(format!(
-                    "sql-authority status output exceeded {} bytes",
-                    bounded_exec::STREAM_LIMIT
-                ));
-            }
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
-                    sql_authority_status = Some(parsed);
-                } else if !out.success() {
-                    sql_authority_error = Some(
-                        String::from_utf8_lossy(&out.stderr)
-                            .trim()
-                            .chars()
-                            .take(300)
-                            .collect(),
-                    );
-                }
-            }
-            Err(err) => {
-                sql_authority_error = Some(err.to_string());
-            }
-        }
-    }
-
     let detected_backend = if tofudb_present {
         "tofudb"
     } else if sqlite_present {
@@ -1029,8 +986,8 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
         "sqliteDbPath": sqlite_path.to_string_lossy(),
         "sqlitePresent": sqlite_present,
         "sqlAuthorityBinary": sql_auth_bin.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
-        "sqlAuthorityStatus": sql_authority_status,
-        "sqlAuthorityError": sql_authority_error,
+        "sqlAuthorityStatus": null,
+        "sqlAuthorityError": null,
     })
 }
 
@@ -1175,6 +1132,67 @@ pub fn client_ui_load_state(project: &Path, status: Option<&Value>) -> (Option<f
     (last, stale)
 }
 
+pub(crate) fn reported_worker_port(status: &Value) -> Option<u16> {
+    status
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+pub(crate) fn supervisor_project_status(
+    project: &Path,
+    host: &str,
+    port: u16,
+    probe: bool,
+    timeout: f64,
+) -> Result<http_client::HttpResponse, http_client::HttpError> {
+    let query = format!(
+        "/status?projectPath={}&probe={}",
+        percent_encode(&project.to_string_lossy()),
+        u8::from(probe),
+    );
+    http_client::get_json(host, port, &query, timeout)
+}
+
+/// Only a successful status for this checkout from a loopback peer may
+/// select paths to inspect on the local filesystem.
+pub(crate) fn local_project_status<'a>(
+    project: &Path,
+    response: &'a http_client::HttpResponse,
+) -> Option<&'a Value> {
+    (response.status == 200
+        && response.json.get("ok") == Some(&Value::Bool(true))
+        && tofu_contracts::net::is_loopback_or_mapped(response.peer_addr.ip())
+        && response.json.get("projectPath").and_then(Value::as_str)
+            == Some(project.to_string_lossy().as_ref()))
+    .then_some(&response.json)
+}
+
+pub(crate) fn diagnostic_data_dir(
+    project: &Path,
+    dotenv: &Env,
+    local_status: Option<&Value>,
+) -> PathBuf {
+    if let Some(directory) = local_status
+        .and_then(|status| status.get("workerDataDir"))
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    {
+        return directory.to_path_buf();
+    }
+    // Older managers publish their forwarded values in serverEnv.
+    let server_env = local_status
+        .and_then(|status| status.get("serverEnv"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+        .collect();
+    datapaths::worker_data_directory(project, dotenv, &server_env)
+}
+
 fn resolve_worker_port(
     override_port: Option<u16>,
     manager_status: Option<&Value>,
@@ -1184,12 +1202,8 @@ fn resolve_worker_port(
     if let Some(port) = override_port {
         return port;
     }
-    if let Some(port) = manager_status
-        .and_then(|status| status.get("port"))
-        .and_then(Value::as_u64)
-        .filter(|port| (1..=65535).contains(port))
-    {
-        return port as u16;
+    if let Some(port) = manager_status.and_then(reported_worker_port) {
+        return port;
     }
     if let Some(raw) = lookup_setting(ambient, dotenv, "PORT") {
         if let Some(port) = envpolicy::valid_port(&raw) {
@@ -1764,13 +1778,6 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let project_text = project.to_string_lossy().into_owned();
     let ambient = envpolicy::process_environment();
     let dotenv = resource_policy::read_project_dotenv(&project);
-    let empty_server_env = Env::new();
-
-    let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty_server_env);
-    let storage_data_dir = datapaths::storage_data_directory(&project, &empty_server_env);
-
-    let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
-    let storage_lease = lockstatus::read_storage_lease_status(&storage_data_dir);
     let port_config = configured_port_snapshot(&project, &ambient);
     let startup_env = crate::ctl::collect_forwarded_server_env(&project);
     let startup_err = validate_forwarded_server_options(&project, &[], &startup_env);
@@ -1794,19 +1801,23 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     .filter(|resp| resp.status == 200 && resp.json.get("ok") == Some(&Value::Bool(true)))
     .map(|resp| resp.json);
 
-    let status_query = format!(
-        "/status?projectPath={}&probe=1",
-        percent_encode(&project_text)
-    );
-    let manager_status = http_client::get_json(
+    let status_response = supervisor_project_status(
+        &project,
         &opts.supervisor_host,
         opts.supervisor_port,
-        &status_query,
+        true,
         timeout,
     )
     .ok()
-    .filter(|resp| resp.status == 200)
-    .map(|resp| resp.json);
+    .filter(|resp| resp.status == 200);
+    let local_status = status_response
+        .as_ref()
+        .and_then(|resp| local_project_status(&project, resp));
+    let worker_data_dir = diagnostic_data_dir(&project, &dotenv, local_status);
+    let storage_data_dir = &worker_data_dir;
+    let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
+    let storage_lease = lockstatus::read_storage_lease_status(storage_data_dir);
+    let manager_status = status_response.map(|resp| resp.json);
 
     let manager_online = manager_status.is_some();
     let expected_fp = fingerprint::supervisor_source_fingerprint(&project);
@@ -1885,8 +1896,18 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let (legacy_cron, manager_cron) = read_recovery_cron();
     let memory = cgroup_memory_snapshot(lock.i64_of("pid"));
     let disk = disk_snapshot(&project);
-    let storage_authority = storage_authority_probe(&project, &storage_data_dir);
+    let mut storage_authority = storage_authority_probe(&project, storage_data_dir);
     let storage_reported_for_backup = api_health.get("storage").and_then(Value::as_object);
+    // The maintenance CLI's `status` starts a backend to probe it. Read the
+    // serving instance's observation so diagnostics cannot open a second one.
+    if let Some(storage) = storage_reported_for_backup.filter(|storage| {
+        matches!(
+            storage.get("backend").and_then(Value::as_str),
+            Some("sqlite" | "postgres" | "postgresql")
+        )
+    }) {
+        storage_authority["sqlAuthorityStatus"] = json!(storage);
+    }
     let active_storage_backend = resolve_active_storage_backend(
         storage_reported_for_backup,
         &ambient,
@@ -1902,7 +1923,7 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let tofudb_backup = if active_storage_backend == "tofudb" {
         Some(tofudb_backup_status(
             &project,
-            &storage_data_dir,
+            storage_data_dir,
             &ambient,
             &dotenv,
         ))
@@ -2591,6 +2612,23 @@ pub fn run_doctor(opts: &DoctorOptions) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_paths_require_a_matching_local_project() {
+        let project = Path::new("checkout");
+        let mut response = http_client::HttpResponse {
+            status: 200,
+            json: json!({"ok": true, "projectPath": project}),
+            raw_body: String::new(),
+            peer_addr: "192.0.2.1:15001".parse().unwrap(),
+        };
+        assert!(local_project_status(project, &response).is_none());
+        response.peer_addr = "127.0.0.1:15001".parse().unwrap();
+        assert!(local_project_status(Path::new("other"), &response).is_none());
+        assert!(local_project_status(project, &response).is_some());
+        response.status = 403;
+        assert!(local_project_status(project, &response).is_none());
+    }
 
     #[test]
     fn cron_classification_recognizes_both_serverctl_and_tofu_ctl() {

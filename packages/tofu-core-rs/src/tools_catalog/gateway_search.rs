@@ -6,7 +6,7 @@
 //! Mirrors the search & call-normalization half of `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -622,11 +622,23 @@ fn simplify_optional_ts_type(ty: String) -> String {
     }
 }
 
-/// Compile a tool's parameter schema and description into a compact, lossless
-/// TypeScript-style signature:
-/// `tool_name(param1: string, param2?: number, opts?: { a: "x" | "y" }) — brief description`.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIGNATURE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Compile a tool's parameter schema and description into a TypeScript-style signature.
 pub fn format_ts_tool_signature(name: &str, params_schema: &Value, description: &str) -> String {
-    let inlined = crate::schema::inline_schema_defs(params_schema);
+    render_signature(
+        name,
+        &crate::schema::inline_schema_defs(params_schema),
+        description,
+    )
+}
+
+fn render_signature(name: &str, inlined: &Value, description: &str) -> String {
+    #[cfg(test)]
+    SIGNATURE_RENDERS.set(SIGNATURE_RENDERS.get() + 1);
     let mut params_rendered: Vec<String> = Vec::new();
     if let Some(map) = inlined.as_object() {
         let required: HashSet<&str> = map
@@ -804,7 +816,78 @@ fn projected_search_tool(name: &str, tool: &Value, catalog: &[Value]) -> Option<
         .next()
 }
 
+struct SignatureReceipt {
+    source: [u8; 32],
+    signature: String,
+}
+
+/// A task can reuse the rendered text, never the previous search or its authority.
+#[derive(Default)]
+pub(crate) struct SignatureReceipts(Mutex<HashMap<String, SignatureReceipt>>);
+
+impl SignatureReceipts {
+    pub(crate) fn search(&self, req: &SearchRequest<'_>) -> Value {
+        search_catalog(req, Some(self))
+    }
+}
+
+fn project_signature(
+    name: &str,
+    parameters: Option<&Value>,
+    description: &str,
+    full: bool,
+    receipts: Option<&SignatureReceipts>,
+) -> (String, Option<Value>) {
+    let fallback;
+    let parameters =
+        match parameters.filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty)) {
+            Some(schema) => schema,
+            None => {
+                fallback = json!({"type": "object", "properties": {}});
+                &fallback
+            }
+        };
+    // Object equality ignores property order. Signatures preserve it, so use
+    // the ordered JSON of the effective inputs *after* contract projection.
+    let key = receipts.map(|receipts| {
+        let input = serde_json::to_vec(&(description, parameters)).expect("JSON values");
+        let digest: [u8; 32] = Sha256::digest(input).into();
+        (receipts, digest)
+    });
+    if let Some((receipts, source)) = key {
+        let hit = receipts
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .filter(|r| r.source == source)
+            .map(|r| r.signature.clone());
+        if let Some(signature) = hit {
+            return (
+                signature,
+                full.then(|| crate::schema::inline_schema_defs(parameters)),
+            );
+        }
+    }
+    let schema = crate::schema::inline_schema_defs(parameters);
+    let signature = render_signature(name, &schema, description);
+    if let Some((receipts, source)) = key {
+        receipts.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            name.to_owned(),
+            SignatureReceipt {
+                source,
+                signature: signature.clone(),
+            },
+        );
+    }
+    (signature, full.then_some(schema))
+}
+
 pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
+    search_catalog(req, None)
+}
+
+fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&SignatureReceipts>) -> Value {
     let describe_text = req.describe.trim();
     let describe_mode = !describe_text.is_empty();
     let query_text = if describe_mode {
@@ -866,7 +949,19 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         }
     }
 
-    let indexed_catalog = catalog_index(req.catalog);
+    // Keep first-definition wins and the original tie order without copying
+    // every parameter schema on every discovery request.
+    let mut indexed_catalog = indexmap::IndexMap::with_capacity(req.catalog.len());
+    for (name, spec) in crate::tools_catalog::gateway_schema::catalog_entries(req.catalog) {
+        indexed_catalog.entry(name).or_insert(spec);
+    }
+    if let Some(receipts) = receipts {
+        receipts
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name, _| indexed_catalog.contains_key(name));
+    }
     let connected_mcp_servers: BTreeSet<String> = indexed_catalog
         .keys()
         .filter(|n| !is_gateway_tool_name(n))
@@ -1086,13 +1181,13 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                     .and_then(|f| f.get("description"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let raw_arguments_schema = fn_obj
-                    .and_then(|f| f.get("parameters"))
-                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-                let arguments_schema = crate::schema::inline_schema_defs(&raw_arguments_schema);
-                let signature = format_ts_tool_signature(&exact_name, &arguments_schema, desc);
+                let (signature, arguments_schema) = project_signature(
+                    &exact_name,
+                    fn_obj.and_then(|f| f.get("parameters")),
+                    desc,
+                    emit_full_schema,
+                    receipts,
+                );
 
                 let mut item = Map::new();
                 item.insert("name".into(), Value::String(exact_name.clone()));
@@ -1101,7 +1196,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                 if let Some(notes) = extract_docstring_arg_notes(desc) {
                     item.insert("notes".into(), Value::String(notes));
                 }
-                if emit_full_schema {
+                if let Some(arguments_schema) = arguments_schema {
                     insert_full_schema(&mut item, desc, arguments_schema);
                     item.insert("detail_level".into(), Value::String("full".into()));
                 }
@@ -1564,24 +1659,21 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         let raw_arguments_schema = contract
             .and_then(|c| c.get("arguments_schema"))
             .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
-            .or_else(|| {
-                fn_obj
-                    .and_then(|f| f.get("parameters"))
-                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
-            })
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-        // Always compile `$defs`/`definitions`/`$ref` inline so neither TS signatures
-        // nor full `arguments_schema` ever emit unresolved `$ref` / `$defs`.
-        let arguments_schema = crate::schema::inline_schema_defs(&raw_arguments_schema);
-        let signature = format_ts_tool_signature(&row.name, &arguments_schema, desc);
+            .or_else(|| fn_obj.and_then(|f| f.get("parameters")));
+        let (signature, arguments_schema) = project_signature(
+            &row.name,
+            raw_arguments_schema,
+            desc,
+            emit_full_schema,
+            receipts,
+        );
 
         let mut item = Map::new();
         item.insert("name".into(), Value::String(row.name.clone()));
         item.insert("namespace".into(), Value::String(row.ns.clone()));
         item.insert("signature".into(), Value::String(signature));
 
-        if emit_full_schema {
+        if let Some(arguments_schema) = arguments_schema {
             let score_rounded = ((-row.neg_score) * 1_000_000.0).round() / 1_000_000.0;
             item.insert("summary".into(), Value::String(summary.clone()));
             if let Some(notes) = extract_docstring_arg_notes(desc) {

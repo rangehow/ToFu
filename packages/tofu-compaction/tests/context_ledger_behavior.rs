@@ -2013,6 +2013,94 @@ fn context_compiler_query_bounds_and_four_layer_view_invariants() {
 // 5. fallback_seal.rs — deterministic episode & era synthesis
 // ===========================================================================
 
+fn failed_run(seq: SeqNo, output: &str) -> SpanRecord {
+    make_span(
+        seq,
+        seq,
+        SpanRole::ToolResult {
+            tool_call_id: format!("attempt-{seq}"),
+            tool_name: "run_command".into(),
+            is_error: true,
+        },
+        output,
+    )
+}
+
+#[test]
+fn fallback_seal_keeps_diagnostics_and_distinct_conclusions_after_retries() {
+    let log = |outcome: &str| {
+        format!(
+            "{}\nerror[E0425]: unknown metric\n{}\nraw-only-middle\n{}\n{outcome}\nFAILED\n[exit code: 1]",
+            "starting ".repeat(100),
+            "collecting observations\n".repeat(30),
+            "采样结束，等待结果\n".repeat(40),
+        )
+    };
+    let first = log("结果: group A");
+    let mut spans: Vec<_> = (1..=9).map(|seq| failed_run(seq, &first)).collect();
+    spans.push(failed_run(10, &log("结果: group B")));
+    assert!(spans[0].l1_stub_text.contains("--- DIAGNOSTICS ---"));
+    assert!(!spans[0].l1_stub_text.contains("raw-only-middle"));
+    let episode = synthesize_deterministic_episode(1, FrameId(0), (1, 10), &spans);
+    let threads = &episode.unresolved_threads;
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    for (thread, seq, conclusion) in [(&threads[0], 1, "group A"), (&threads[1], 10, "group B")] {
+        let excerpt = thread
+            .strip_prefix(&format!("[seq={seq} tool_err:run_command] "))
+            .unwrap();
+        assert!(excerpt.len() <= 220);
+        assert!(excerpt.contains("error[E0425]"), "{excerpt}");
+        assert!(excerpt.contains(conclusion), "{excerpt}");
+        assert!(!excerpt.contains("raw-only-middle"));
+        assert!(!excerpt.contains("ToolReceipt") && !excerpt.contains("recall_span"));
+    }
+}
+
+#[test]
+fn fallback_seal_keeps_utf8_error_tails_without_diagnostic_keywords() {
+    for prefix in ["", "a\nb\nc\n", &"progress\n".repeat(30)] {
+        let output = format!("{prefix}{}结论甲", "观测".repeat(300));
+        let span = failed_run(1, &output);
+        assert!(span.l1_stub_text.contains("结论甲"), "prefix={prefix:?}");
+        let episode = synthesize_deterministic_episode(1, FrameId(0), (1, 1), &[span]);
+        let thread = &episode.unresolved_threads[0];
+        assert!(thread.ends_with("结论甲"), "{thread}");
+        assert!(thread.len() <= "[seq=1 tool_err:run_command] ".len() + 220);
+    }
+}
+
+#[test]
+fn fallback_seal_retains_line_bounds_and_does_not_recover_omitted_text() {
+    let output = format!(
+        "{}hidden-head{}\n{}hidden-tail{}结论\n[exit code: 1]",
+        "a".repeat(300),
+        "b".repeat(400),
+        "c".repeat(400),
+        "d".repeat(300),
+    );
+    let span = failed_run(1, &output);
+    assert!(!span.l1_stub_text.contains("hidden-"));
+    let episode = synthesize_deterministic_episode(1, FrameId(0), (1, 1), &[span]);
+    let thread = &episode.unresolved_threads[0];
+    assert!(!thread.contains("hidden-"));
+    assert!(thread.ends_with("结论 [exit code: 1]"));
+}
+
+#[test]
+fn fallback_seal_distinguishes_short_l1_results_with_the_same_long_prefix() {
+    let prefix = "same prefix ".repeat(30);
+    let spans = [
+        failed_run(1, &format!("{prefix}model A")),
+        failed_run(2, &format!("{prefix}model a")),
+        failed_run(3, &format!("{prefix}model A")),
+    ];
+    assert!(spans[0].l1_stub_text.len() <= TOOL_RESULT_STUB_THRESHOLD_BYTES);
+    let episode = synthesize_deterministic_episode(1, FrameId(0), (1, 3), &spans);
+    assert_eq!(episode.unresolved_threads.len(), 2);
+    assert!(episode.unresolved_threads[0].ends_with("model A"));
+    assert!(episode.unresolved_threads[1].ends_with("model a"));
+}
+
 #[test]
 fn fallback_seal_extracts_anchors_files_errors_and_enforces_bounds() {
     // 1. Empty narrative fallback when no user/assistant/subframe text or calls exist.
@@ -3402,8 +3490,12 @@ fn ops_emergency_sync_fallbacks_blob_reclamation_slimming_and_recall_fallback() 
                         "role": "tool_result",
                         "tool_call_id": format!("tc_{g}"),
                         "tool_name": "run_command",
-                        "is_error": false,
-                        "content_text": format!("Tool output {g} {}", "t".repeat(1_500))
+                        "is_error": g == 1,
+                        "content_text": if g == 1 {
+                            format!("{}\nerror[E0425]: metric missing\n[exit code: 1]", "progress\n".repeat(180))
+                        } else {
+                            format!("Tool output {g} {}", "t".repeat(1_500))
+                        }
                     }
                 ]
             }),
@@ -3435,6 +3527,19 @@ fn ops_emergency_sync_fallbacks_blob_reclamation_slimming_and_recall_fallback() 
         "tight budget must trigger synchronous fallback episode synthesis"
     );
     assert!(emerg["latest_episode_id"].as_u64().expect("ep id") >= 1);
+
+    let archived = exec_op(
+        &mut store,
+        "turn.compaction.load_slice",
+        json!({"user_id": AUTH_OWNER, "conversation_id": conv, "kind": "archive_snapshot"}),
+    );
+    let thread = archived["episodes"][0]["unresolved_threads"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        thread.contains("error[E0425]") && thread.contains("[exit code: 1]"),
+        "{thread}"
+    );
 
     // 3. Test offline slim_conversation_ledger (dry_run=true vs dry_run=false)
     //    AND zero-bytes fallback in doc_logical_bytes.

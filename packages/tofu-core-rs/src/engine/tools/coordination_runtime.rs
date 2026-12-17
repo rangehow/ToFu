@@ -953,6 +953,8 @@ fn land_targets(doc: &Value) -> Result<LandTargets, String> {
 #[derive(Debug)]
 struct LandOutcome {
     landed: bool,
+    /// `true` when the branch tip is already an ancestor of `HEAD` (nothing to land).
+    already_merged: bool,
     landed_sha: Option<String>,
     branch_tip: String,
     base: String,
@@ -1052,6 +1054,7 @@ fn land_worker_branch(
                 {
                     return Ok(LandOutcome {
                         landed: false,
+                        already_merged: true,
                         landed_sha: None,
                         reason: Some(format!(
                             "branch {branch} has no commits beyond base; nothing to land"
@@ -1128,6 +1131,7 @@ fn interpret_landing_receipt(
                 });
             Ok(LandOutcome {
                 landed: false,
+                already_merged: true,
                 landed_sha: None,
                 reason: Some(reason),
                 note: format!(
@@ -1175,6 +1179,7 @@ fn interpret_landing_receipt(
             }
             Ok(LandOutcome {
                 landed: true,
+                already_merged: false,
                 landed_sha: Some(merged_head.clone()),
                 branch_tip: tip,
                 base,
@@ -1260,6 +1265,7 @@ fn land_worker_branch_detached(
     {
         return Ok(LandOutcome {
             landed: false,
+            already_merged: true,
             landed_sha: None,
             reason: Some(format!(
                 "branch {branch} has no commits beyond base; nothing to land"
@@ -1321,6 +1327,7 @@ fn land_worker_branch_detached(
     }
     Ok(LandOutcome {
         landed: true,
+        already_merged: false,
         landed_sha: Some(merged_head.clone()),
         branch_tip,
         base,
@@ -1390,13 +1397,24 @@ fn cleanup_managed_worker_worktree(
     if !workspace.exists() {
         return json!({"cleaned": false, "reason": "already_absent"});
     }
-    let dirty = worktree_dirty_paths(workspace);
-    if !force_rollback && !dirty.is_empty() {
-        return json!({
-            "cleaned": false,
-            "reason": "dirty_worktree_retained",
-            "dirty_count": dirty.len(),
-        });
+    if !force_rollback {
+        let Ok(raw_status) = git_output(
+            workspace,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ) else {
+            return json!({
+                "cleaned": false,
+                "reason": "status_probe_failed",
+            });
+        };
+        if !raw_status.is_empty() {
+            let dirty_count = worktree_dirty_paths(workspace).len();
+            return json!({
+                "cleaned": false,
+                "reason": "dirty_worktree_retained",
+                "dirty_count": dirty_count,
+            });
+        }
     }
     let repo_lock = worktree_repo_lock(project_path);
     let staged_dir = workspace.parent().and_then(|parent| {
@@ -1446,6 +1464,70 @@ fn cleanup_managed_worker_worktree(
         "cleaned": removed,
         "branch_deleted": branch_deleted,
     })
+}
+
+/// Fail-closed check: returns `Ok(true)` only when the worker worktree's `HEAD`
+/// (and `branch`, if it still resolves to a commit) are strictly ancestors of
+/// `project_path`'s `HEAD`. Any Git probe error or unmerged commit returns
+/// `Err` / `Ok(false)` so work is never discarded.
+fn worker_worktree_is_merged_into_head(
+    project_path: &Path,
+    workspace: &Path,
+    branch: Option<&str>,
+) -> Result<bool, &'static str> {
+    if !is_git_repo(project_path) || !is_git_repo(workspace) {
+        return Err("not_a_git_repo");
+    }
+    let wt_head = git_output(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .map_err(|_| "ancestry_probe_failed")?;
+    if !git_is_ancestor(project_path, &wt_head, "HEAD").map_err(|_| "ancestry_probe_failed")? {
+        return Ok(false);
+    }
+    if let Some(b) = branch.filter(|b| !b.trim().is_empty()) {
+        if let Ok(branch_tip) = git_output(
+            project_path,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{b}^{{commit}}"),
+            ],
+        ) {
+            if !git_is_ancestor(project_path, &branch_tip, "HEAD")
+                .map_err(|_| "ancestry_probe_failed")?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Clean up a settled managed worker worktree strictly when it is clean AND
+/// fully merged into `project_path`'s `HEAD` (zero unmerged commits).
+fn cleanup_settled_worker_worktree_if_merged(
+    project_path: &Path,
+    workspace: &Path,
+    branch: Option<&str>,
+    delete_merged_branch: bool,
+) -> Value {
+    if !is_managed_worker_worktree(project_path, workspace) {
+        return json!({"cleaned": false, "reason": "not_managed_worktree"});
+    }
+    if !workspace.exists() {
+        return json!({"cleaned": false, "reason": "already_absent"});
+    }
+    match worker_worktree_is_merged_into_head(project_path, workspace, branch) {
+        Ok(true) => cleanup_managed_worker_worktree(
+            project_path,
+            workspace,
+            branch,
+            delete_merged_branch,
+            false,
+        ),
+        Ok(false) => json!({"cleaned": false, "reason": "unmerged_commits_retained"}),
+        Err(reason) => json!({"cleaned": false, "reason": reason}),
+    }
 }
 
 fn worktree_repo_lock(project_path: &Path) -> Arc<Mutex<()>> {
@@ -3357,8 +3439,12 @@ pub fn settle_delegated_worker_attempt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let mut proj_for_cleanup = scope["projectPath"].as_str().unwrap_or("").to_owned();
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
+        if let Some(p) = doc["project_path"].as_str().filter(|s| !s.is_empty()) {
+            proj_for_cleanup = p.to_owned();
+        }
         cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
         if resolved_attempt_key.is_none() {
             resolved_attempt_key = doc
@@ -3426,6 +3512,18 @@ pub fn settle_delegated_worker_attempt(
             // this assignment record; skip emitting a duplicate parent wake.
             return;
         }
+    }
+
+    if matches!(mapped_status, "failed" | "cancelled")
+        && !proj_for_cleanup.is_empty()
+        && !workspace.is_empty()
+    {
+        let _ = cleanup_settled_worker_worktree_if_merged(
+            Path::new(&proj_for_cleanup),
+            Path::new(workspace),
+            branch,
+            true,
+        );
     }
 
     let (auto_launched_deps, blocked_deps) = release_dependent_assignments(
@@ -4592,6 +4690,9 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     doc["cancel_actor"] = record.actor.to_json();
     doc["cancel_note"] = json!(record.note);
     doc["updated_at"] = json!(now_iso());
+    let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
+    let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
+    let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
     let _ = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
@@ -4602,6 +4703,20 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         &cc.storage
             .cmd_id(&format!("cancel-work-rec:{assignment_id}")),
     );
+    let worktree_cleanup = if !was_parked
+        && cancel_res["cancelled_local"].as_u64() == Some(0)
+        && !proj_for_cleanup.is_empty()
+        && !ws_for_cleanup.is_empty()
+    {
+        cleanup_settled_worker_worktree_if_merged(
+            Path::new(&proj_for_cleanup),
+            Path::new(&ws_for_cleanup),
+            branch_for_cleanup.as_deref(),
+            true,
+        )
+    } else {
+        Value::Null
+    };
     let (_, blocked_deps) = if let Some(root) = cc.data_root {
         release_dependent_assignments(
             cc.storage.client,
@@ -4625,6 +4740,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
             "cancel_note": record.note,
             "blocked_dependents": blocked_deps,
             "cancel": cancel_res,
+            "worktree_cleanup": worktree_cleanup,
         })
         .to_string(),
         is_error: false,
@@ -4737,6 +4853,7 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
         }
         "accept" => {
             let mut landed = false;
+            let mut already_merged = false;
             let mut landed_sha = None;
             let mut branch_tip = None;
             let mut land_base = None;
@@ -4805,6 +4922,7 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                             };
                         }
                         landed = outcome.landed;
+                        already_merged = outcome.already_merged;
                         landed_sha = outcome.landed_sha;
                         branch_tip = Some(outcome.branch_tip);
                         land_base = Some(outcome.base);
@@ -4851,18 +4969,31 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     is_error: true,
                 };
             }
-            let worktree_cleanup =
-                if landed && !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
-                    cleanup_managed_worker_worktree(
+            let worktree_cleanup = if !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
+                let is_already_merged = already_merged
+                    || (!land
+                        && dirty_in_worktree.is_empty()
+                        && matches!(
+                            worker_worktree_is_merged_into_head(
+                                Path::new(&proj_for_cleanup),
+                                Path::new(&workspace_str),
+                                branch_for_cleanup.as_deref(),
+                            ),
+                            Ok(true)
+                        ));
+                if landed || is_already_merged {
+                    cleanup_settled_worker_worktree_if_merged(
                         Path::new(&proj_for_cleanup),
                         Path::new(&workspace_str),
                         branch_for_cleanup.as_deref(),
                         true,
-                        false,
                     )
                 } else {
                     Value::Null
-                };
+                }
+            } else {
+                Value::Null
+            };
             ToolRun::Finished {
                 output: json!({
                     "ok": true,
@@ -8566,6 +8697,91 @@ mod land_worker_branch_tests {
             "a missing path is not a git repo: {}",
             path.display()
         );
+    }
+
+    #[test]
+    fn cleanup_settled_worker_worktree_removes_only_clean_merged_managed_worktrees() {
+        let repo = scratch_repo("cleanup-settled");
+        let dir = repo.path.clone();
+        let wt_root = dir.join("data/worktrees");
+        std::fs::create_dir_all(&wt_root).unwrap();
+
+        // 1. Clean merged (no extra commits) -> cleaned and branch deleted.
+        let clean_ws = wt_root.join("asgn-clean-merged");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-clean-merged",
+                clean_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let outcome = land_worker_branch(&dir, "worker/asgn-clean-merged", "asgn-clean-merged")
+            .expect("already-merged is Ok");
+        assert!(!outcome.landed);
+        assert!(outcome.already_merged);
+        let cleaned = cleanup_settled_worker_worktree_if_merged(
+            &dir,
+            &clean_ws,
+            Some("worker/asgn-clean-merged"),
+            true,
+        );
+        assert_eq!(cleaned["cleaned"], json!(true), "{cleaned}");
+        assert_eq!(cleaned["branch_deleted"], json!(true), "{cleaned}");
+        assert!(!clean_ws.exists());
+
+        // 2. Dirty merged -> retained.
+        let dirty_ws = wt_root.join("asgn-dirty-merged");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-dirty-merged",
+                dirty_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(dirty_ws.join("wip.txt"), "keep\n").unwrap();
+        let dirty_res = cleanup_settled_worker_worktree_if_merged(
+            &dir,
+            &dirty_ws,
+            Some("worker/asgn-dirty-merged"),
+            true,
+        );
+        assert_eq!(dirty_res["cleaned"], json!(false), "{dirty_res}");
+        assert_eq!(dirty_res["reason"], json!("dirty_worktree_retained"));
+        assert!(dirty_ws.join("wip.txt").is_file());
+
+        // 3. Clean unmerged -> retained.
+        let unmerged_ws = wt_root.join("asgn-unmerged");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-unmerged",
+                unmerged_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(unmerged_ws.join("new.txt"), "commit me\n").unwrap();
+        git(&unmerged_ws, &["add", "new.txt"]);
+        git(&unmerged_ws, &["commit", "-m", "unmerged"]);
+        let unmerged_res = cleanup_settled_worker_worktree_if_merged(
+            &dir,
+            &unmerged_ws,
+            Some("worker/asgn-unmerged"),
+            true,
+        );
+        assert_eq!(unmerged_res["cleaned"], json!(false), "{unmerged_res}");
+        assert_eq!(unmerged_res["reason"], json!("unmerged_commits_retained"));
+        assert!(unmerged_ws.is_dir());
     }
 }
 

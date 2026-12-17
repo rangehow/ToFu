@@ -886,3 +886,75 @@ fn the_reload_report_publishes_the_closed_requester_set() {
         .ends_with("manager-reload-journal.json"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn health_reports_checkout_source_fingerprint_and_source_stale() {
+    let empty_root = scratch_server("health-no-checkout");
+    let empty_serving = empty_root.join("target/release/tofu-manager");
+    write_candidate(&empty_serving, &"0".repeat(64));
+    let empty_server = server_with(&empty_root, &empty_serving, RELEASE_HOST);
+    let empty_health = health_of(&empty_server);
+    assert_eq!(empty_health["checkoutSourceFingerprint"], Value::Null);
+    assert_eq!(empty_health["sourceStale"], json!(false));
+    std::fs::remove_dir_all(&empty_root).unwrap();
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = scratch_server("health-checkout-fp");
+    for rel in crate::source_identity::inputs(&repo).unwrap() {
+        let dest = root.join(&rel);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(repo.join(&rel), dest).unwrap();
+    }
+    let serving = root.join("target/release/tofu-manager");
+    write_candidate(&serving, &"1".repeat(64));
+    let mut server = server_with(&root, &serving, RELEASE_HOST);
+    let initial = crate::fingerprint::cached_checkout_source_fingerprint(&root).unwrap();
+    Arc::get_mut(&mut server).unwrap().source_fingerprint = initial.clone();
+
+    let health = health_of(&server);
+    assert_eq!(health["checkoutSourceFingerprint"], json!(initial));
+    assert_eq!(health["sourceStale"], json!(false));
+
+    // Mutate source on disk: /health must keep serving the cached fingerprint until refresh runs.
+    std::fs::write(
+        root.join("packages/tofu-manager/src/lib.rs"),
+        b"// edited manager source for health drift check\n",
+    )
+    .unwrap();
+    let cached_health = health_of(&server);
+    assert_eq!(cached_health["checkoutSourceFingerprint"], json!(initial));
+    assert_eq!(cached_health["sourceStale"], json!(false));
+
+    let refreshed = crate::fingerprint::refresh_checkout_source_fingerprint(&root).unwrap();
+    assert_ne!(refreshed, initial);
+    let stale_health = health_of(&server);
+    assert_eq!(stale_health["checkoutSourceFingerprint"], json!(refreshed));
+    assert_eq!(stale_health["sourceStale"], json!(true));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_adopts_published_candidate_even_with_identical_bytes_when_running_unpublished() {
+    use std::os::unix::fs::symlink;
+
+    let root = scratch_server("reload-adopt-published");
+    let serving = root.join("target/release/tofu-manager");
+    let fp = crate::fingerprint::installed_source_fingerprint().to_owned();
+    write_candidate(&serving, &fp);
+    let slot_dir = root.join("data/releases/manager").join("a".repeat(64));
+    let published = slot_dir.join("tofu-manager");
+    write_candidate(&published, &fp);
+    symlink(&slot_dir, root.join("data/releases/manager-current")).unwrap();
+    assert_eq!(
+        crate::certification::sha256_file(&serving).unwrap(),
+        crate::certification::sha256_file(&published).unwrap()
+    );
+
+    let server = server_with(&root, &serving, RELEASE_HOST);
+    let payload = json!({"expectedFingerprint": fp});
+    let (status, resp) = server.reload("test", payload.as_object().unwrap(), "api");
+    assert_eq!(status, 202, "{resp}");
+    assert_eq!(resp["reloading"], json!(true), "{resp}");
+    std::fs::remove_dir_all(root).unwrap();
+}

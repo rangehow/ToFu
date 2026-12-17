@@ -7719,6 +7719,7 @@ mod smart_429_failover_tests {
             circuit_breaker: Some(cb),
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let pauses = Mutex::new(Vec::<f64>::new());
         let pause = |s: f64| pauses.lock().unwrap().push(s);
@@ -7848,6 +7849,7 @@ mod smart_429_failover_tests {
             circuit_breaker: Some(Arc::clone(&cb)),
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let probe = |m: &str| provider.healthy_providers_for_model(m);
         let cfg = SessionConfig {
@@ -7924,6 +7926,7 @@ mod smart_429_failover_tests {
             circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let out2 = run_with_runtime(
             &cfg,
@@ -7998,6 +8001,7 @@ mod smart_429_failover_tests {
             circuit_breaker: Some(cb),
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let probe = |m: &str| provider.healthy_providers_for_model(m);
         let cfg = SessionConfig {
@@ -8084,6 +8088,7 @@ mod smart_429_failover_tests {
             circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: 0,
         };
         let mut caps = HashMap::new();
         caps.insert("text-only".into(), vec!["text".into()]);

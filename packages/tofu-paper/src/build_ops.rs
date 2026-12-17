@@ -43,6 +43,7 @@ const DISCOVERY_SKIP_DIRS: &[&str] = &[
     "texmf",
 ];
 
+const MAX_TEX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const ARCHIVE_MAX_PATH_CHARS: usize = 512;
 const ARCHIVE_MAX_DEPTH: usize = 32;
 const ARCHIVE_SUFFIXES: &[&str] = &[
@@ -300,13 +301,36 @@ fn contained_path_fs(root: &Path, candidate_raw: &Path) -> PaperResult<PathBuf> 
     Ok(resolved)
 }
 
-fn read_regular_bounded(
-    root: &Path,
-    path: &Path,
-    byte_limit: Option<usize>,
-) -> PaperResult<Vec<u8>> {
+fn read_regular_bounded(root: &Path, path: &Path, byte_limit: usize) -> PaperResult<Vec<u8>> {
     let resolved = contained_path_fs(root, path)?;
-    let meta = fs::symlink_metadata(&resolved)
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            &resolved,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = fs::symlink_metadata(&resolved).map_err(|_| {
+            PaperError::build_error("source_path", "Cannot read paper source safely")
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(PaperError::build_error(
+                "source_path",
+                "Paper inputs must be regular files",
+            ));
+        }
+        File::open(&resolved).map_err(|_| {
+            PaperError::build_error("source_path", "Cannot read paper source safely")
+        })?
+    };
+    let meta = file
+        .metadata()
         .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
     if !meta.file_type().is_file() {
         return Err(PaperError::build_error(
@@ -314,32 +338,23 @@ fn read_regular_bounded(
             "Paper inputs must be regular files",
         ));
     }
-    if let Some(lim) = byte_limit {
-        if meta.len() as usize > lim {
-            return Err(PaperError::build_error(
-                "source_limit",
-                "Paper input exceeds the file byte limit",
-            ));
-        }
+    let limit_u64 = byte_limit as u64;
+    if meta.len() > limit_u64 {
+        return Err(PaperError::build_error(
+            "source_limit",
+            "Paper input exceeds the file byte limit",
+        ));
     }
-    let mut file = File::open(&resolved)
-        .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
     let mut buf = Vec::new();
-    if let Some(lim) = byte_limit {
-        let mut handle = file.take((lim as u64).saturating_add(1));
-        handle.read_to_end(&mut buf).map_err(|_| {
-            PaperError::build_error("source_path", "Cannot read paper source safely")
-        })?;
-        if buf.len() > lim {
-            return Err(PaperError::build_error(
-                "source_limit",
-                "Paper input exceeds the file byte limit",
-            ));
-        }
-    } else {
-        file.read_to_end(&mut buf).map_err(|_| {
-            PaperError::build_error("source_path", "Cannot read paper source safely")
-        })?;
+    let mut handle = file.take(limit_u64.saturating_add(1));
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
+    if buf.len() > byte_limit {
+        return Err(PaperError::build_error(
+            "source_limit",
+            "Paper input exceeds the file byte limit",
+        ));
     }
     Ok(buf)
 }
@@ -785,7 +800,7 @@ pub fn extract_tex_style_stems_graph(payload: &Value) -> PaperResult<Value> {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let bytes = read_regular_bounded(&canon_root, &path, Some(4 * 1024 * 1024))?;
+        let bytes = read_regular_bounded(&canon_root, &path, MAX_TEX_SOURCE_BYTES)?;
         let raw_text = String::from_utf8_lossy(&bytes);
         let text = strip_tex_line_comments(&raw_text);
 
@@ -934,7 +949,7 @@ fn tex_includes_target(root: &Path, main: &Path, edited: &Path) -> PaperResult<b
         if !seen.insert(path.clone()) {
             continue;
         }
-        let bytes = read_regular_bounded(root, &path, Some(4 * 1024 * 1024))?;
+        let bytes = read_regular_bounded(root, &path, MAX_TEX_SOURCE_BYTES)?;
         let text = strip_tex_line_comments(&String::from_utf8_lossy(&bytes));
         let path_parent = path.parent().unwrap_or(root);
         for cap in include_re().captures_iter(&text) {
@@ -968,7 +983,7 @@ fn resolve_main_fs(root: &Path, edited: &Path, main_file: &str) -> PaperResult<P
     let edited_path = contained_path_fs(&canon_root, edited)?;
     if !main_file.is_empty() {
         let main = contained_path_fs(&canon_root, Path::new(main_file))?;
-        let bytes = read_regular_bounded(&canon_root, &main, Some(4 * 1024 * 1024))?;
+        let bytes = read_regular_bounded(&canon_root, &main, MAX_TEX_SOURCE_BYTES)?;
         let text = strip_tex_line_comments(&String::from_utf8_lossy(&bytes));
         if !documentclass_re().is_match(&text) {
             return Err(PaperError::build_error(
@@ -979,7 +994,7 @@ fn resolve_main_fs(root: &Path, edited: &Path, main_file: &str) -> PaperResult<P
         return Ok(main);
     }
     if is_tex_suffix(&edited_path) {
-        let bytes = read_regular_bounded(&canon_root, &edited_path, Some(4 * 1024 * 1024))?;
+        let bytes = read_regular_bounded(&canon_root, &edited_path, MAX_TEX_SOURCE_BYTES)?;
         let raw_text = String::from_utf8_lossy(&bytes);
         if let Some(cap) = tex_root_re().captures(&raw_text) {
             if let Some(hint) = cap.get(1) {
@@ -1008,7 +1023,7 @@ fn resolve_main_fs(root: &Path, edited: &Path, main_file: &str) -> PaperResult<P
                     continue;
                 }
                 let resolved = contained_path_fs(&canon_root, &p)?;
-                let bytes = read_regular_bounded(&canon_root, &resolved, Some(4 * 1024 * 1024))?;
+                let bytes = read_regular_bounded(&canon_root, &resolved, MAX_TEX_SOURCE_BYTES)?;
                 let text = strip_tex_line_comments(&String::from_utf8_lossy(&bytes));
                 if documentclass_re().is_match(&text) {
                     candidates.push(resolved);
@@ -1586,7 +1601,7 @@ fn scan_local_tex_documents_inner(
                         if meta.file_type().is_dir() {
                             pending.push(cp);
                         } else if is_tex_suffix(&cp) {
-                            let data = read_regular_bounded(&root, &cp, None)?;
+                            let data = read_regular_bounded(&root, &cp, MAX_TEX_SOURCE_BYTES)?;
                             let text = strip_tex_line_comments(&String::from_utf8_lossy(&data));
                             if documentclass_re().is_match(&text) {
                                 let relative = cp
@@ -1604,7 +1619,7 @@ fn scan_local_tex_documents_inner(
                         }
                     }
                 } else if is_tex_suffix(&current) {
-                    let data = read_regular_bounded(&root, &current, None)?;
+                    let data = read_regular_bounded(&root, &current, MAX_TEX_SOURCE_BYTES)?;
                     let text = strip_tex_line_comments(&String::from_utf8_lossy(&data));
                     if documentclass_re().is_match(&text) {
                         let relative = current
@@ -3803,5 +3818,42 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(rep["observed_memory_bytes"], 800);
+    }
+
+    #[test]
+    fn scan_local_tex_documents_warns_on_oversized_tex_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let big = root.join("big.tex");
+        {
+            let mut file = File::create(&big).expect("create big.tex");
+            file.write_all(b"\\documentclass{article}\n")
+                .expect("write header");
+            file.set_len((MAX_TEX_SOURCE_BYTES + 1) as u64)
+                .expect("extend sparse big.tex");
+        }
+
+        for rel in [".", "big.tex"] {
+            let res = scan_local_tex_documents(&json!({
+                "settings": {"projectPath": root.to_string_lossy()},
+                "payload": {"path": rel},
+            }))
+            .expect("scan_local_tex_documents should return diagnostics instead of failing");
+            assert_eq!(
+                res["documents"].as_array().map(Vec::len),
+                Some(0),
+                "oversized .tex must not be discovered for path={rel}"
+            );
+            let diags = res["diagnostics"].as_array().expect("diagnostics array");
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| { d["severity"] == "warning" && d["code"] == "source_limit" }),
+                "expected source_limit warning for path={rel}, got: {diags:?}"
+            );
+        }
+
+        let dir_err = read_regular_bounded(&root, &root, MAX_TEX_SOURCE_BYTES).unwrap_err();
+        assert_eq!(dir_err.code.as_deref(), Some("source_path"));
     }
 }

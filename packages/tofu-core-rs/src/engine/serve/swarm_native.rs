@@ -1369,6 +1369,7 @@ impl LaunchPort {
                                 circuit_breaker: Some(circuit_breaker),
                                 wire_extras: None,
                                 oauth_manager: None,
+                                owner_user_id,
                             };
                             let exec = if spec.runtime != "native" {
                                 run_external_subagent_session(
@@ -2197,6 +2198,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
         wire_extras: None,
         oauth_manager: Some(Arc::clone(&ctx.oauth_manager)),
+        owner_user_id: ctx.owner_user_id,
     };
 
     let cmd_prefix = format!("swarm-worker:{task_id}:{}", claim.fencing_token);

@@ -539,9 +539,13 @@ fn exact_pin() -> &'static Regex {
     })
 }
 
+fn pin_separators() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(r"[-_.]+").expect("static pattern"))
+}
+
 /// `_exact_pin_exemptions`: normalized names of the exact `==` pins of the sources' manifests.
 pub fn exact_pin_exemptions(sources: &[String]) -> Vec<String> {
-    let separators = Regex::new(r"[-_.]+").expect("static pattern");
     let mut names = BTreeSet::new();
     for source in sources {
         let path = pyos::join(source, "pyproject.toml");
@@ -567,7 +571,7 @@ pub fn exact_pin_exemptions(sources: &[String]) -> Vec<String> {
             };
             let head = requirement.split(';').next().unwrap_or_default();
             if let Some(found) = exact_pin().captures(head) {
-                names.insert(separators.replace_all(&found[1], "-").to_lowercase());
+                names.insert(pin_separators().replace_all(&found[1], "-").to_lowercase());
             }
         }
     }
@@ -1207,6 +1211,51 @@ struct Completed {
     stderr: String,
 }
 
+/// Trailing diagnostic lines kept from a `uv` pre-warm output stream.
+const WARM_OUTPUT_TAIL_LINES: usize = 5;
+
+/// Drain a child stream to EOF so `uv` cannot deadlock on a full pipe, keeping
+/// at most the last `WARM_OUTPUT_TAIL_LINES` capped by `STDERR_TAIL_BYTES`.
+async fn drain_bounded_tail<R: tokio::io::AsyncRead + Unpin>(stream: Option<&mut R>) -> String {
+    let Some(stream) = stream else {
+        return String::new();
+    };
+    let mut tail = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let overflow = tail
+                    .len()
+                    .saturating_add(n)
+                    .saturating_sub(crate::errors::STDERR_TAIL_BYTES);
+                if overflow > 0 {
+                    let drop_len = overflow.min(tail.len());
+                    tail.drain(..drop_len);
+                    truncated = true;
+                }
+                let keep_from = n.saturating_sub(crate::errors::STDERR_TAIL_BYTES);
+                tail.extend_from_slice(&buffer[keep_from..n]);
+            }
+        }
+    }
+    let mut start = 0;
+    if truncated {
+        while start < tail.len() && (tail[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+    }
+    let mut end = tail.len();
+    while end > start && tail[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let text = crate::errors::stderr_tail_text(&tail[start..end], truncated);
+    let lines = pyos::splitlines(&text);
+    lines[lines.len().saturating_sub(WARM_OUTPUT_TAIL_LINES)..].join("\n")
+}
+
 /// TERM the group, wait the leader through the grace, KILL what remains.
 #[cfg(unix)]
 async fn retire_process_group(pid: i32, child: &mut tokio::process::Child) {
@@ -1215,7 +1264,7 @@ async fn retire_process_group(pid: i32, child: &mut tokio::process::Child) {
     let _ = tokio::time::timeout(RETIRE_GRACE_SECONDS, child.wait()).await;
     // SAFETY: as above; ESRCH (nothing left) is the expected outcome.
     unsafe { libc::killpg(pid, libc::SIGKILL) };
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(RETIRE_GRACE_SECONDS, child.wait()).await;
 }
 
 /// `_run_warm`: one uv warm as an owned process group, retired on every exit.
@@ -1255,19 +1304,11 @@ async fn run_warm(
     let mut stderr = child.stderr.take();
     let outcome = {
         let collect = async {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let read_out = async {
-                if let Some(s) = stdout.as_mut() {
-                    let _ = s.read_to_end(&mut out).await;
-                }
-            };
-            let read_err = async {
-                if let Some(s) = stderr.as_mut() {
-                    let _ = s.read_to_end(&mut err).await;
-                }
-            };
-            let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
-            (out, err, status)
+            tokio::join!(
+                drain_bounded_tail(stdout.as_mut()),
+                drain_bounded_tail(stderr.as_mut()),
+                child.wait(),
+            )
         };
         tokio::select! {
             (out, err, status) = collect => {
@@ -1280,8 +1321,8 @@ async fn run_warm(
                 };
                 Ok(Completed {
                     returncode,
-                    stdout: String::from_utf8_lossy(&out).into_owned(),
-                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                    stdout: out,
+                    stderr: err,
                 })
             }
             _ = tokio::time::sleep(Duration::from_secs(WARM_SECONDS)) => Err(WarmFailure::Incomplete(format!(
@@ -1337,19 +1378,11 @@ async fn run_warm(
     let mut stderr = child.stderr().take();
     let outcome = {
         let collect = async {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let read_out = async {
-                if let Some(s) = stdout.as_mut() {
-                    let _ = s.read_to_end(&mut out).await;
-                }
-            };
-            let read_err = async {
-                if let Some(s) = stderr.as_mut() {
-                    let _ = s.read_to_end(&mut err).await;
-                }
-            };
-            let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
-            (out, err, status)
+            tokio::join!(
+                drain_bounded_tail(stdout.as_mut()),
+                drain_bounded_tail(stderr.as_mut()),
+                child.wait(),
+            )
         };
         tokio::select! {
             (out, err, status) = collect => {
@@ -1359,8 +1392,8 @@ async fn run_warm(
                 };
                 Ok(Completed {
                     returncode,
-                    stdout: String::from_utf8_lossy(&out).into_owned(),
-                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                    stdout: out,
+                    stderr: err,
                 })
             }
             _ = tokio::time::sleep(Duration::from_secs(WARM_SECONDS)) => Err(WarmFailure::Incomplete(format!(
@@ -1374,6 +1407,15 @@ async fn run_warm(
         let _ = Box::into_pin(child.kill()).await;
     }
     outcome
+}
+
+fn warm_python_import_args(command: &str) -> [String; 4] {
+    [
+        "python".into(),
+        "-c".into(),
+        "import importlib, sys; importlib.import_module(sys.argv[1])".into(),
+        command.replace('-', "_"),
+    ]
 }
 
 /// The host's shutdown signal for running warms.
@@ -1403,11 +1445,7 @@ pub async fn prewarm_vendored_launcher(
     propagate_proxy_env(ctx, &mut env).await;
     ctx.ensure_writable_caches(&mut env);
     let mut warm: Vec<String> = argv[..argv.len() - 1].to_vec();
-    warm.extend([
-        "python".into(),
-        "-c".into(),
-        format!("import {}", command.replace('-', "_")),
-    ]);
+    warm.extend(warm_python_import_args(command));
     let completed = match run_warm(&warm, &env, stop).await {
         Ok(completed) => completed,
         Err(WarmFailure::Cancelled) => {
@@ -1426,7 +1464,7 @@ pub async fn prewarm_vendored_launcher(
             completed.stderr
         };
         let lines = pyos::splitlines(pyjson::py_strip(&output));
-        let joined = lines[lines.len().saturating_sub(5)..].join(" | ");
+        let joined = lines[lines.len().saturating_sub(WARM_OUTPUT_TAIL_LINES)..].join(" | ");
         let message = format!("uv warm exited {}: {joined}", completed.returncode);
         if is_index_unreachable(&joined) {
             note_unreachable(ctx, &format!("package index unreachable: {joined}")).await;
@@ -1556,6 +1594,122 @@ mod tests {
         .unwrap();
         let source = dir.path().to_string_lossy().into_owned();
         assert_eq!(exact_pin_exemptions(&[source]), vec!["exact-pkg", "marked"]);
+    }
+
+    #[test]
+    fn exact_pin_exemptions_normalizes_separators_across_sources_and_calls() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir_a.path().join("pyproject.toml"),
+            "[project]\nname = \"a\"\ndependencies = [\"Foo__Bar..Baz---Qux==1.0\", \"Triple===2.0\", \"Loose>=1.0\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir_b.path().join("pyproject.toml"),
+            "[project]\nname = \"b\"\ndependencies = [\"foo-bar-baz-qux==1.0\", \"With_Extra[a,b]==3.0; sys_platform == 'linux'\"]\n",
+        )
+        .unwrap();
+        let sources = vec![
+            dir_a.path().to_string_lossy().into_owned(),
+            dir_b.path().to_string_lossy().into_owned(),
+        ];
+        let expected = vec!["foo-bar-baz-qux", "triple", "with-extra"];
+        assert_eq!(exact_pin_exemptions(&sources), expected);
+        assert_eq!(exact_pin_exemptions(&sources), expected);
+        assert!(std::ptr::eq(pin_separators(), pin_separators()));
+    }
+
+    #[test]
+    fn warm_python_import_passes_module_via_argv() {
+        let args = warm_python_import_args("my-server;import os");
+        assert_eq!(
+            args,
+            [
+                "python",
+                "-c",
+                "import importlib, sys; importlib.import_module(sys.argv[1])",
+                "my_server;import os",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_bounded_tail_handles_utf8_boundary_and_empty_streams() {
+        assert_eq!(drain_bounded_tail::<std::io::Cursor<&[u8]>>(None).await, "");
+        let data = "中".repeat(crate::errors::STDERR_TAIL_BYTES);
+        let mut cursor = std::io::Cursor::new(data.as_bytes());
+        let tail = drain_bounded_tail(Some(&mut cursor)).await;
+        assert!(tail.len() <= crate::errors::STDERR_TAIL_BYTES);
+        assert!(!tail.is_empty());
+        assert!(tail.chars().all(|c| c == '中'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_warm_drains_oversized_stdout_and_stderr_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("out.txt");
+        let err_path = dir.path().join("err.txt");
+        let single_line_path = dir.path().join("single.txt");
+
+        let mut out_body = String::new();
+        let mut err_body = String::new();
+        for i in 0..2000 {
+            out_body.push_str(&format!(
+                "stdout-noise-{i:06}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+            ));
+            err_body.push_str(&format!(
+                "stderr-noise-{i:06}-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
+            ));
+        }
+        out_body.push_str("out-1\nout-2\nout-3\nout-4\nout-5\n");
+        err_body.push_str("err-1\nerr-2\nerr-3\nerr-4\nerr-5\n");
+        std::fs::write(&out_path, &out_body).unwrap();
+        std::fs::write(&err_path, &err_body).unwrap();
+
+        let single_line = format!("{}END\n", "z".repeat(crate::errors::STDERR_TAIL_BYTES * 4));
+        std::fs::write(&single_line_path, &single_line).unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat \"$1\"; cat \"$2\" >&2".into(),
+            "sh".into(),
+            out_path.to_string_lossy().into_owned(),
+            err_path.to_string_lossy().into_owned(),
+        ];
+        let stop = CancellationToken::new();
+        let completed = tokio::time::timeout(Duration::from_secs(10), run_warm(&argv, &env, &stop))
+            .await
+            .expect("run_warm must drain pipes without deadlocking");
+        let Ok(completed) = completed else {
+            panic!("run_warm failed unexpectedly");
+        };
+        assert_eq!(completed.returncode, 0);
+        assert!(completed.stdout.len() <= crate::errors::STDERR_TAIL_BYTES);
+        assert!(completed.stderr.len() <= crate::errors::STDERR_TAIL_BYTES);
+        assert_eq!(completed.stdout, "out-1\nout-2\nout-3\nout-4\nout-5");
+        assert_eq!(completed.stderr, "err-1\nerr-2\nerr-3\nerr-4\nerr-5");
+
+        let single_argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat \"$1\" >&2".into(),
+            "sh".into(),
+            single_line_path.to_string_lossy().into_owned(),
+        ];
+        let completed =
+            tokio::time::timeout(Duration::from_secs(10), run_warm(&single_argv, &env, &stop))
+                .await
+                .expect("run_warm must drain single-line stderr without deadlocking");
+        let Ok(completed) = completed else {
+            panic!("run_warm failed unexpectedly on single line");
+        };
+        assert!(completed.stderr.len() <= crate::errors::STDERR_TAIL_BYTES);
+        assert!(completed.stderr.ends_with("END"));
     }
 
     #[test]

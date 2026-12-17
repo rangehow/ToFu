@@ -96,10 +96,16 @@ fi
 
 # Assert the checkout's frontend bundle before staging (AGENTS.md: the frontend
 # bundle is an artifact, never an assumption).
-SRC_FRONTEND_DIGEST=""
-if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
-  SRC_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$ROOT")"
-fi
+command -v node >/dev/null 2>&1 || {
+  echo "missing required tool 'node': cannot assert frontend bundle digest" >&2
+  exit 1
+}
+FRONTEND_DIGEST_TOOL="$ROOT/scripts/frontend_bundle_digest.mjs"
+[[ -f "$FRONTEND_DIGEST_TOOL" ]] || {
+  echo "missing required frontend digest tool: $FRONTEND_DIGEST_TOOL" >&2
+  exit 1
+}
+SRC_FRONTEND_DIGEST="$(node "$FRONTEND_DIGEST_TOOL" --project "$ROOT")"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/contracts" "$STAGE/static/vite"
@@ -185,19 +191,19 @@ else
 fi
 
 # Re-measure the staged frontend bundle and assert exact digest parity with the checkout.
-if [[ -n "$SRC_FRONTEND_DIGEST" ]]; then
-  STAGED_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE")"
-  node - "$SRC_FRONTEND_DIGEST" "$STAGED_FRONTEND_DIGEST" <<'NODE'
+STAGED_FRONTEND_DIGEST="$(node "$FRONTEND_DIGEST_TOOL" --project "$STAGE")"
+node - "$SRC_FRONTEND_DIGEST" "$STAGED_FRONTEND_DIGEST" <<'NODE'
 const src = JSON.parse(process.argv[2]);
 const staged = JSON.parse(process.argv[3]);
-if (src.manifestSha256 !== staged.manifestSha256 || src.treeSha256 !== staged.treeSha256) {
+const shaRe = /^[0-9a-f]{64}$/;
+if (!shaRe.test(src.manifestSha256) || !shaRe.test(src.treeSha256) ||
+    src.manifestSha256 !== staged.manifestSha256 || src.treeSha256 !== staged.treeSha256) {
   console.error(
     `staged frontend bundle digest mismatch: checkout=(${src.manifestSha256}, ${src.treeSha256}) staged=(${staged.manifestSha256}, ${staged.treeSha256})`
   );
   process.exit(30);
 }
 NODE
-fi
 
 strip_debug() {
   local file="$1"

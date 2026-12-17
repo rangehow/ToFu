@@ -23,6 +23,9 @@ use tofu_model_routing::health::{
 use tofu_model_routing::native_route::{
     capability_routes_for_authority, native_route_finalize, native_route_prepare,
 };
+use tofu_model_routing::rate_limit::{
+    parse_upstream_response_meta, resolve_exact_reset_at_ms, unwrap_provider_error_message,
+};
 use tofu_model_routing::selection::CompiledAuthority;
 use tofu_model_routing::traversal::{
     compile_candidates, compile_fallbacks, diversify_fallback_candidates, CompileOptions,
@@ -615,12 +618,30 @@ pub(super) fn record_candidate_failure(
     cand: &CompatCandidate,
     status_code: Option<i64>,
     kind: &str,
+    headers: &[(&str, &str)],
+    raw_body: &str,
 ) {
     let now_ms = now_millis();
+    let now_u64 = u64::try_from(now_ms).unwrap_or(0);
     let now_s = (now_ms as f64) / 1000.0;
+    let (retry_after_secs, response_meta) =
+        parse_upstream_response_meta(headers.iter().copied(), now_u64);
+    let parse_body = kind == "insufficient_quota" || matches!(status_code, Some(402 | 429 | 529));
+    let body_for_reset = if parse_body { raw_body } else { "" };
+    let exact_reset_ms = resolve_exact_reset_at_ms(None, &response_meta, body_for_reset, now_u64);
+    let cooldown_seconds = exact_reset_ms
+        .map(|reset_ms| (reset_ms.saturating_sub(now_u64) as f64) / 1000.0)
+        .or_else(|| retry_after_secs.filter(|&s| s > 0).map(|s| s as f64));
     let target = cand.health_target(status_code, kind);
     let reason = classify_failure(status_code, kind);
-    routes.record_route_failure(&cand.tenant_id, cand.owner_id, target, reason, None, now_s);
+    routes.record_route_failure(
+        &cand.tenant_id,
+        cand.owner_id,
+        target,
+        reason,
+        cooldown_seconds,
+        now_s,
+    );
     if kind == "insufficient_quota"
         && cand.owner_id > 0
         && !cand.provider_id.trim().is_empty()
@@ -632,6 +653,15 @@ pub(super) fn record_candidate_failure(
             &cand.credential_id,
             &cand.subscription_account_id,
         );
+        let exact_reset_at_ms = exact_reset_ms.and_then(|ms| i64::try_from(ms).ok());
+        let detail = unwrap_provider_error_message(raw_body).unwrap_or_else(|| {
+            let trimmed = raw_body.trim();
+            if trimmed.is_empty() {
+                "insufficient_quota".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        });
         let store = routes.store_arc();
         let owner_id = cand.owner_id;
         crate::spawn_task(async move {
@@ -639,8 +669,8 @@ pub(super) fn record_candidate_failure(
                 &store,
                 owner_id,
                 &supply_id,
-                "insufficient_quota",
-                None,
+                &detail,
+                exact_reset_at_ms,
                 now_ms,
             )
             .await;
@@ -992,7 +1022,14 @@ mod tests {
 
         // 2. When owner 1's backup cred_b is ALSO transiently cooled, same-model retry
         //    only surfaces transiently cooled cred_b and STILL excludes durably exhausted cred_a.
-        record_candidate_failure(&routes, &cands_1[0], Some(529), "upstream_http_error");
+        record_candidate_failure(
+            &routes,
+            &cands_1[0],
+            Some(529),
+            "upstream_http_error",
+            &[],
+            "",
+        );
         let retry_1 = resolve_compat_candidates(
             &routes,
             &owner_ctx(1, Some("t1")),

@@ -15,7 +15,7 @@ function page(t, file = 'index.html', search = '', checkout = {}) {
     if (!script.src) return script.textContent;
     const name = path.basename(script.src);
     return name === 'checkout.js' && checkout !== null
-      ? 'const checkoutLinks = ' + JSON.stringify(checkout) + ';'
+      ? 'const checkoutLinks = ' + JSON.stringify(checkout) + '; const afdianProfile = "https://ifdian.net/a/rangehow_tofu";'
       : read(name);
   }).join('\n');
   window.eval(js);
@@ -106,8 +106,37 @@ test('calculation demo flags unsupported numbers and updates on edits and langua
   assert.equal(new URL(link.href).searchParams.get('lang'), 'en');
 });
 
-test('the creator profile is a contact option for CNY early bird only, never proof of payment', t => {
-  const doc = page(t, 'index.html', '?lang=zh&currency=CNY&profile=https://evil.example', null);
+test('the published early bird offer links only to the supplied CNY item and requires order verification', t => {
+  for (const lang of ['zh', 'en']) {
+    const doc = page(t, 'index.html', '?lang=' + lang + '&currency=CNY&pay=https://evil.example&paid=1', null);
+    doc.querySelector('.hero-cta [data-offer="early"]').click();
+    const pay = doc.querySelector('#pay');
+    assert.equal(pay.href, 'https://ifdian.net/item/95719e2cf9e611f1b31a525400c8052f');
+    assert.equal(pay.hidden, false);
+    assert.equal(pay.target, '_blank');
+    assert.equal(pay.rel, 'noopener noreferrer');
+    assert.match(pay.textContent, lang === 'zh' ? /爱发电/ : /Afdian/);
+    assert.equal(doc.querySelector('#orderPrice').textContent, '¥199');
+    assert.match(doc.querySelector('#orderTerm').textContent, /365/);
+    assert.match(doc.querySelector('#fulfillment').textContent, lang === 'zh' ? /核款/ : /payment verification/);
+    assert.equal(doc.querySelector('#creatorProfile').hasAttribute('href'), false);
+    const product = doc.querySelector('#product');
+    for (const id of ['monthly', 'annual', 'student', 'pilot', 'lab', 'team']) {
+      product.value = id;
+      product.dispatchEvent(new doc.defaultView.Event('change'));
+      assert.equal(pay.hasAttribute('href'), false);
+      assert.equal(pay.hidden, true);
+    }
+    doc.querySelector('dialog').close();
+    doc.querySelector('#curUsd').click();
+    doc.querySelector('[data-offer="early"]').click();
+    assert.equal(pay.hasAttribute('href'), false);
+    assert.equal(doc.querySelector('#creatorProfile').hasAttribute('href'), false);
+  }
+});
+
+test('without an item, the creator profile is a contact option only for CNY early bird', t => {
+  const doc = page(t, 'index.html', '?lang=zh&currency=CNY&profile=https://evil.example', {});
   doc.querySelector('.hero-cta [data-offer="early"]').click();
   const profile = doc.querySelector('#creatorProfile');
   assert.equal(profile.href, 'https://ifdian.net/a/rangehow_tofu');

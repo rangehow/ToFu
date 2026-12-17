@@ -69,6 +69,16 @@ outcomes. The `wal_group_` tests in
 [wal_buffer_tests.rs](../packages/tofu-db/src/wal_buffer_tests.rs) cover
 both fallback modes, strict acknowledgement, byte identity and crash recovery.
 
+Borrowing a prepared batch from the sequencer required copying each encoded
+envelope into transaction history and its block IDs into the result. The
+sequencer now keeps the response channels and the byte totals from group
+admission. It hands ownership of the prepared transactions to the engine,
+which moves the buffers into their destinations after a successful WAL
+submission. The sequence order and the group totals survive the handoff.
+Reference commits also reuse the shared verified read for durable blocks
+and authority roots. They discard the handle after the check. Skipping
+the read would hide a missing or corrupt block before submission.
+
 ## Visibility follows acknowledgement
 
 Problem: group commit moved the physical WAL write off the authority, but

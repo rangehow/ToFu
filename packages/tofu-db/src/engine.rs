@@ -281,7 +281,7 @@ impl BatchTransaction {
         let deferred =
             !self.block_payloads.is_empty() && carried_bytes <= MAX_CARRIED_PAYLOAD_BYTES;
         let envelope = TransactionEnvelope {
-            block_ids: block_ids.clone(),
+            block_ids,
             inline_payload: self.inline_payload,
             authority_state_update: None,
         };
@@ -296,6 +296,7 @@ impl BatchTransaction {
         } else {
             envelope.encode()?
         };
+        let block_ids = envelope.block_ids;
         let wal_encoded_bytes = encoded_envelope
             .len()
             .checked_add(WAL_RECORD_OVERHEAD_BYTES)
@@ -1575,13 +1576,12 @@ impl Engine {
             .cloned()
             .map(BatchTransaction::prepare)
             .collect::<io::Result<Vec<_>>>()?;
-        let prepared_references = prepared.iter().collect::<Vec<_>>();
-        self.commit_prepared_batch(&prepared_references)
+        self.commit_prepared_batch(prepared)
     }
 
     pub(crate) fn commit_prepared_batch(
         &mut self,
-        transactions: &[&PreparedBatchTransaction],
+        transactions: Vec<PreparedBatchTransaction>,
     ) -> io::Result<Vec<CommitResult>> {
         self.require_write_admission()?;
         if transactions.is_empty() || transactions.len() > MAX_GROUP_TRANSACTIONS {
@@ -1592,7 +1592,7 @@ impl Engine {
         }
 
         let mut logical_payload_bytes = 0_usize;
-        for transaction in transactions {
+        for transaction in &transactions {
             logical_payload_bytes = logical_payload_bytes
                 .checked_add(transaction.logical_payload_bytes())
                 .ok_or_else(|| {
@@ -1622,7 +1622,7 @@ impl Engine {
             .sum();
         self.prepare_append_maintenance(needs_rotation, must_rotate, upcoming_wal_bytes)?;
 
-        for transaction in transactions {
+        for transaction in &transactions {
             // Preparation already hashed each payload into `block_ids`;
             // staging reuses those identities instead of re-hashing.
             for (id, payload) in transaction
@@ -1686,19 +1686,22 @@ impl Engine {
             sealed_log: self.state.sealed_log.clone(),
         };
         let mut results = Vec::with_capacity(transactions.len());
-        for (index, ((transaction, record_hash), envelope)) in
-            transactions.iter().zip(hashes).zip(envelopes).enumerate()
+        for (index, ((transaction, record_hash), envelope)) in transactions
+            .into_iter()
+            .zip(hashes)
+            .zip(envelopes)
+            .enumerate()
         {
             let sequence = first_sequence + index as u64;
             self.record_committed(CommittedTransaction {
                 sequence,
                 record_hash,
                 envelope,
-                encoded_envelope: transaction.encoded_envelope.clone(),
+                encoded_envelope: transaction.encoded_envelope,
             });
             results.push(CommitResult {
                 sequence,
-                block_ids: transaction.block_ids.clone(),
+                block_ids: transaction.block_ids,
             });
         }
         self.state = next;
@@ -5151,7 +5154,7 @@ impl Engine {
                     // Already-durable references stay identifier-only; the
                     // read preserves commit-time detection of a missing
                     // block.
-                    self.blocks.get(*block_id)?;
+                    self.blocks.get_shared(*block_id)?;
                     carried.push(None);
                 }
             }
@@ -5173,7 +5176,7 @@ impl Engine {
                     authority_state_carried = Some(payload);
                 }
                 None => {
-                    self.blocks.get(root)?;
+                    self.blocks.get_shared(root)?;
                 }
             }
         }

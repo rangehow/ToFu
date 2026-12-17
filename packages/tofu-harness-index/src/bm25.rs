@@ -1118,10 +1118,13 @@ impl Bm25Index {
             score: f64,
             term_mask: u64,
             extra_terms: Vec<usize>,
-            loaded_doc: Option<DocMeta>,
+            // Only legacy postings need metadata during scoring. Keep the
+            // payload out of the common path's hash table and ranking vector.
+            loaded_doc: Option<Box<LightDocMeta>>,
         }
 
         let mut candidates: HashMap<String, CandidateAccum> = HashMap::new();
+        let mut pending_legacy = Vec::new();
 
         // Reusable key buffers to avoid per-term heap allocations.
         let mut df_buf = self.df_prefix();
@@ -1145,6 +1148,31 @@ impl Bm25Index {
             let idf = (1.0 + ratio).ln();
             let bit = if use_bitmask { 1u64 << term_idx } else { 0 };
 
+            let add_term = |entry: &mut CandidateAccum, tf: u32| {
+                if entry.token_len > 0 {
+                    let tf_f = f64::from(tf);
+                    entry.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + entry.length_norm);
+                    if use_bitmask {
+                        entry.term_mask |= bit;
+                    } else {
+                        entry.extra_terms.push(term_idx);
+                    }
+                }
+            };
+            let first_posting = |token_len: u32, tf, loaded_doc| {
+                let dl = f64::from(token_len);
+                let mut entry = CandidateAccum {
+                    token_len,
+                    length_norm: BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)),
+                    score: 0.0,
+                    term_mask: 0,
+                    extra_terms: Vec::new(),
+                    loaded_doc,
+                };
+                add_term(&mut entry, tf);
+                entry
+            };
+
             post_buf.truncate(post_base_len);
             post_buf.extend_from_slice(term.as_bytes());
             post_buf.push(0);
@@ -1164,55 +1192,33 @@ impl Bm25Index {
                 // exact BM25 score inline in canonical `term_idx` order with zero
                 // per-candidate `Vec` allocation for queries <= 64 unique terms.
                 if let Some(entry) = candidates.get_mut(doc_id) {
-                    if entry.token_len > 0 {
-                        let tf_f = f64::from(tf);
-                        entry.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + entry.length_norm);
-                        if use_bitmask {
-                            entry.term_mask |= bit;
-                        } else {
-                            entry.extra_terms.push(term_idx);
-                        }
-                    }
+                    add_term(entry, tf);
+                } else if let Some(token_len) = doc_len_opt {
+                    candidates.insert(doc_id.to_owned(), first_posting(token_len, tf, None));
                 } else {
-                    let (token_len, loaded_doc) = match doc_len_opt {
-                        Some(dl) => (dl, None),
-                        None => {
-                            let Some(doc) = self.get_document(kv, doc_id)? else {
-                                return Err(IndexError::Codec(format!(
-                                    "dangling posting references missing DocMeta '{doc_id}'"
-                                )));
-                            };
-                            (doc.token_len, Some(doc))
-                        }
-                    };
-                    let (length_norm, score, term_mask, extra_terms) = if token_len == 0 {
-                        (0.0, 0.0, 0, Vec::new())
-                    } else {
-                        let dl = f64::from(token_len);
-                        let length_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl));
-                        let tf_f = f64::from(tf);
-                        let score = idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
-                        if use_bitmask {
-                            (length_norm, score, bit, Vec::new())
-                        } else {
-                            (length_norm, score, 0, vec![term_idx])
-                        }
-                    };
-                    candidates.insert(
-                        doc_id.to_string(),
-                        CandidateAccum {
-                            token_len,
-                            length_norm,
-                            score,
-                            term_mask,
-                            extra_terms,
-                            loaded_doc,
-                        },
-                    );
+                    pending_legacy.push((doc_id.to_owned(), tf));
                 }
                 Ok(())
             })?;
+
+            // Streaming visitors may hold the transaction exclusively. Resolve
+            // missing lengths after this scan, before accumulating the next term.
+            for (doc_id, tf) in pending_legacy.drain(..) {
+                let Some(doc) = self.get_document(kv, &doc_id)? else {
+                    return Err(IndexError::Codec(format!(
+                        "dangling posting references missing DocMeta '{doc_id}'"
+                    )));
+                };
+                // Validate the full record as before, but release its term list now.
+                let loaded_doc = Box::new(LightDocMeta {
+                    namespace: doc.namespace,
+                    metadata: doc.metadata,
+                    created_at_ms: doc.created_at_ms,
+                });
+                candidates.insert(doc_id, first_posting(doc.token_len, tf, Some(loaded_doc)));
+            }
         }
+        drop(pending_legacy);
 
         if candidates.is_empty() {
             return Ok((query_terms, Vec::new()));
@@ -1281,7 +1287,7 @@ pub(crate) struct DeferredBm25Hit {
     pub(crate) doc_id: String,
     pub(crate) score: f64,
     pub(crate) matched_terms: Vec<String>,
-    pub(crate) loaded_doc: Option<DocMeta>,
+    pub(crate) loaded_doc: Option<Box<LightDocMeta>>,
 }
 
 pub(crate) struct DeferredFilteredBm25Hit {
@@ -1289,7 +1295,7 @@ pub(crate) struct DeferredFilteredBm25Hit {
     pub(crate) score: f64,
     pub(crate) matched_terms: Vec<String>,
     pub(crate) created_at_ms: u64,
-    pub(crate) loaded_doc: Option<DocMeta>,
+    pub(crate) loaded_doc: Option<Box<LightDocMeta>>,
 }
 
 struct ScoredCandidate {
@@ -1297,7 +1303,7 @@ struct ScoredCandidate {
     score: f64,
     term_mask: u64,
     extra_terms: Vec<usize>,
-    loaded_doc: Option<DocMeta>,
+    loaded_doc: Option<Box<LightDocMeta>>,
 }
 
 fn materialize_matched_terms(

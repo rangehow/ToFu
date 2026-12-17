@@ -590,6 +590,21 @@ fn allowed_request(head: &HttpRequestHead, port: u16, write: bool) -> bool {
     true
 }
 
+fn provider_data_root(writer: &mut TcpStream, project: &Path) -> Option<PathBuf> {
+    match bootstrap_providers::configured_data_root(project) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            eprintln!("[bootstrap] Invalid project .env: {err}");
+            write_json_response(
+                writer,
+                500,
+                &json!({"ok": false, "error": "Could not read project configuration"}),
+            );
+            None
+        }
+    }
+}
+
 fn handle_connection(stream: TcpStream, shared: &ServerShared) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -611,9 +626,10 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
                     let templates = if shared.empty_templates {
                         Vec::new()
                     } else {
-                        let env = envpolicy::process_environment();
-                        let data_root =
-                            bootstrap_providers::bootstrap_data_root(&shared.project, &env);
+                        let Some(data_root) = provider_data_root(&mut writer, &shared.project)
+                        else {
+                            return;
+                        };
                         bootstrap_providers::load_provider_templates(
                             &shared.project,
                             &data_root,
@@ -841,8 +857,9 @@ fn handle_save_config(
         return;
     }
 
-    let env = envpolicy::process_environment();
-    let data_root = bootstrap_providers::bootstrap_data_root(&shared.project, &env);
+    let Some(data_root) = provider_data_root(writer, &shared.project) else {
+        return;
+    };
     let templates = if shared.empty_templates {
         Vec::new()
     } else {
@@ -851,7 +868,13 @@ fn handle_save_config(
     let live_models = if shared.skip_discovery || base_url.is_empty() {
         Vec::new()
     } else {
-        bootstrap_providers::discover_models(&base_url, &api_key, &templates, 10, &env)
+        bootstrap_providers::discover_models(
+            &base_url,
+            &api_key,
+            &templates,
+            10,
+            &envpolicy::process_environment(),
+        )
     };
     if !live_models.is_empty() && !custom_model {
         let chosen = bootstrap_providers::choose_model(&live_models, &model);

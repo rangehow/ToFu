@@ -41,8 +41,14 @@ use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::resident::{ActiveTurnRegistry, LiveAttempt};
 use crate::engine::stop_attribution::{RestartLookup, StopAttribution};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Matches `restart_budget.NATIVE_SERVICE_STOP_SECONDS` in `tofu-manager`
+/// (`packages/tofu-manager/src/resident.rs`): the supervisor's upper stop
+/// contract before SIGKILL.
+pub const SUPERVISOR_STOP_CONTRACT: Duration = Duration::from_secs(100);
 
 /// The stop reason the supervisor sends for a planned restart (SIGTERM, the
 /// `--manager-fd` lifecycle pipe closing, or a manager that is already gone).
@@ -284,10 +290,36 @@ pub fn drain_for_stop_with(
     stop: StopKind,
     restart: RestartLookup,
 ) -> RestartDrainReport {
+    drain_for_stop_with_grace(
+        registry,
+        stop,
+        restart,
+        Duration::ZERO,
+        SUPERVISOR_STOP_CONTRACT,
+    )
+}
+
+/// Two-phase cooperative drain bounded by the supervisor's stop contract.
+///
+/// 1. Quiesce admission (`begin_quiesce`) so the successor accepts new work and
+///    in-flight turns/polling tools observe quiesce.
+/// 2. For [`StopKind::PlannedRestart`], wait cooperatively on the registry's
+///    condvar up to `cooperative_wait` for attempts to settle or reach a
+///    resumable boundary without cancelling them.
+/// 3. If unmarked attempts still remain, escalate **only** unmarked attempts
+///    via [`ActiveTurnRegistry::cancel_unmarked_for_stop`] (marked-resumable
+///    attempts are never force-cancelled) and wait up to `unwind_wait`.
+pub fn drain_for_stop_with_grace(
+    registry: &Arc<ActiveTurnRegistry>,
+    stop: StopKind,
+    restart: RestartLookup,
+    cooperative_wait: Duration,
+    unwind_wait: Duration,
+) -> RestartDrainReport {
     let started = Instant::now();
     registry.begin_quiesce();
     let quiesced = registry.is_quiescing();
-    let running_at_start = registry.active_count();
+    let active_at_start = registry.active_count();
     // An attempt the stop itself cancelled earlier (the shutdown hook fires
     // before this drain) already carries `forced: false`; repeating the same
     // attribution at the drain's start keeps the identity on it.
@@ -295,22 +327,39 @@ pub fn drain_for_stop_with(
         registry.record_stop_attribution(&attribution);
     }
 
-    // The stop's decision is a state, not a clock. Each live attempt is classified
-    // by the one fact it can report: whether its committed work sits at a resumable
-    // boundary. An attempt that says yes is left alone (a successor resumes it); an
-    // attempt that reports no boundary at all — it is inside a provider call, a tool
-    // call, its first step — is the stop's to settle, and the stop settles it *by
-    // name* with its own cause rather than silently after a timeout. Asking it to
-    // stop is what makes the observable state reachable: the loop unwinds, drops its
-    // registration, and the wait below ends on the count, not on the clock.
-    let (resumable, settled_by_stop) = classify_live(registry.live_attempts());
-    if !settled_by_stop.is_empty() {
-        if let Some(attribution) = StopAttribution::new(stop.reason(), restart.clone(), true) {
-            registry.cancel_all_for_stop(&attribution);
+    if stop == StopKind::PlannedRestart && !cooperative_wait.is_zero() {
+        let _ = registry.wait_until_drained_for(cooperative_wait);
+    }
+
+    let (_, initial_unmarked) = classify_live(registry.live_attempts());
+    let settled_by_stop = if !initial_unmarked.is_empty() {
+        match StopAttribution::new(stop.reason(), restart.clone(), true) {
+            Some(attribution) => registry.cancel_unmarked_for_stop(&attribution),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let still_live = registry.wait_until_drained_for(unwind_wait);
+    let still_running = still_live.len();
+
+    let forced_set: BTreeSet<&str> = settled_by_stop.iter().map(String::as_str).collect();
+    let mut resumable_set: BTreeSet<String> = still_live
+        .iter()
+        .filter(|attempt| {
+            attempt.at_resumable_boundary && !forced_set.contains(attempt.attempt_id.as_str())
+        })
+        .map(|attempt| attempt.attempt_id.clone())
+        .collect();
+    if stop == StopKind::PlannedRestart {
+        for attempt_id in registry.quiesce_resumable_attempts() {
+            if !forced_set.contains(attempt_id.as_str()) {
+                resumable_set.insert(attempt_id);
+            }
         }
     }
-    let still_live = registry.wait_until_drained();
-    let still_running = still_live.len();
+    let resumable: Vec<String> = resumable_set.into_iter().collect();
+    let running_at_start = active_at_start.max(resumable.len() + settled_by_stop.len());
 
     let report = RestartDrainReport {
         stop,

@@ -461,6 +461,9 @@ fn every_full_catalog_history_compaction_fault_keeps_slot_named_segments() {
     let (seed, old, recent) = HISTORY_SEED.get_or_init(|| {
         let (vfs, mut engine) = full_catalog_engine();
         let (old, recent) = full_catalog_history(&mut engine);
+        // Each replay chooses a fresh segment UUID. Its manifest hash must
+        // encounter the same shard prerequisites as the fault-free trace.
+        prepare_fault_shards(&vfs);
         std::mem::forget(engine);
         vfs.crash().unwrap();
         (vfs, old, recent)

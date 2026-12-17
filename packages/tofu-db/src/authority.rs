@@ -3318,6 +3318,11 @@ impl AuthorityDatabase {
         self.entities.set_overlay_budget_for_test(bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_background_merge_entries_for_test(&self, entries: usize) {
+        self.entities.set_background_merge_entries_for_test(entries);
+    }
+
     /// Test switch for the commit-path WAL-pressure merge watermark.
     #[cfg(test)]
     pub(crate) fn set_overlay_wal_watermark_for_test(&mut self, bytes: u64) {

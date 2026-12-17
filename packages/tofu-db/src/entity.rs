@@ -7073,6 +7073,13 @@ impl EntityDatabase {
         self.overlay_budget_bytes = bytes;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_background_merge_entries_for_test(&self, entries: usize) {
+        assert!((Self::MERGE_CHUNK_ENTRIES_MIN..=Self::MERGE_CHUNK_ENTRIES).contains(&entries));
+        self.background_merge_chunk_entries_adaptive
+            .store(entries, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn overlay_drain_signal(&self) -> Arc<crate::entity_overlay::OverlayDrainSignal> {
         Arc::clone(&self.overlay_drain)
     }

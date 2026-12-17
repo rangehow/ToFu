@@ -327,6 +327,11 @@
     populateConversationBar(isActive);
     if (scene === 'shell-active') {
       mountConversationFixture();
+    } else if (scene === 'desktop-enabled' || scene === 'desktop-uncertain') {
+      populateConversationBar(true);
+      mountConversationFixture();
+      const { mountDesktopControl } = await import('/designs/ui-lab/surfaces.js');
+      await mountDesktopControl(lang, scene === 'desktop-uncertain');
     } else if (scene === 'settings') {
       document.querySelectorAll('#settingsModal .theme-option').forEach(opt => {
         opt.classList.toggle('active', opt.getAttribute('data-theme-value') === theme || opt.dataset.theme === theme);
@@ -1121,6 +1126,7 @@
       ['topbar-title', '.topbar-title'],
       ['new-chat-btn', '.new-chat-btn'],
       ['composer-box', '.input-box'],
+      ['desktop-revoke', '#desktopControlNotice:not([hidden]) button:not(:disabled)'],
       ['search-toggle', '.search-mode-toggle'],
       ['send-btn', '#sendBtn'],
       ['settings-panel', '#settingsModal.open .settings-panel'],

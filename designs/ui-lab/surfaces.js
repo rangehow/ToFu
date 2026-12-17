@@ -4,6 +4,29 @@ import { ensureSettingsModalMounted } from '../../frontend/src/features/settings
 import { filterSettingsTabs } from '../../frontend/src/features/settings/tab-filter.ts';
 import { openMemoryDialog, closeMemoryDialog } from '../../frontend/src/surfaces/memory-dialog/index.ts';
 import { createToolCardPresentation } from '../../frontend/src/conversation/ui/tool-cards/index.ts';
+import { createDesktopControl } from '../../frontend/src/conversation/ui/desktop-control.ts';
+import { ensureTemplateMounted } from '../../frontend/src/application-shell/template-mount.ts';
+
+// The real controller sees a local receipt only. No desktop or settings RPC.
+export async function mountDesktopControl(lang, loseReceipt) {
+  await setLanguage(lang);
+  ensureTemplateMounted('mobileSheet', 'mobileSheetTemplate', document);
+  const chat = { id: 'fixture', desktopEnabled: true, desktopControlEnabled: true };
+  const unexpected = () => { throw new Error('Revoke fixture cannot grant access'); };
+  const controller = createDesktopControl({
+    document, current: () => chat, eligible: () => false, checkpoint: () => () => true, t,
+    confirm: unexpected, create: unexpected, adopt: unexpected,
+    patch: async (id, patch) => {
+      if (id !== chat.id || patch.desktopControlEnabled !== false) unexpected();
+      if (!loseReceipt) return { ok: true };
+      loseReceipt = false;
+      return null;
+    },
+    changed() {}, warn() {},
+  });
+  controller.paint();
+  if (loseReceipt) await controller.toggle(true);
+}
 
 export async function mountSettings(lang) {
   await setLanguage(lang);

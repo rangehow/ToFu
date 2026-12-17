@@ -1310,15 +1310,26 @@ server when `--server URL` is passed:
   * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
   * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
     core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
-    `1,915 B` serialized OpenAI tools and `572 B` static coding guidance
+    `1,915 B` serialized OpenAI tools and `482 B` static coding guidance
     before workspace, project and request-specific content). The guidance
-    asks for call-site evidence when an API is ambiguous and small independent
-    boundary checks before scaling up custom tests. Required checks still run.
+    recommends checking call sites, grouping related reads, and sending a
+    known, safe verification command after an edit in the same response.
+    Commands wait for preceding edits. A failed edit can still be followed by
+    a successful command on unchanged files. Inspect both results. Each tool
+    keeps its own permissions, operation ID and result. A check that depends
+    on the edit output needs a subsequent response.
     `coding` adds `glob` and `grep_search` (6 tools);
     `full` mounts the full workspace tool surface. On OpenAI Chat, OpenAI
     Responses, Gemini, and OpenCode Go routes, Anthropic sliding `cache_control`
     breakpoints are never injected, keeping multi-turn wire prefixes 100%
     byte-immutable.
+  * A cold minimal turn previously built the full tool catalog and copied a
+    second parameter map for repair. The minimal surface now deserializes
+    just the three static file specifications from the same catalog and
+    composes the command schema for the workspace. A native minimal session
+    without MCP shares its advertised parameter map with the dispatcher.
+    Other profiles and dynamic tools retain separate dispatch and wire maps.
+    This avoids maintaining a second set of file schemas.
   * `--reasoning-effort off|none|minimal|low|medium|high|xhigh|max`: forwards
     reasoning control onto OpenAI Chat (`reasoning_effort`), OpenAI Responses
     (`reasoning.effort`), Anthropic Messages (`output_config.effort`), Gemini

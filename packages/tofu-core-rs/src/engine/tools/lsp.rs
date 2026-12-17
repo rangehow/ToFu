@@ -4530,6 +4530,9 @@ while body=$(read_msg); do
       send_msg '{{"jsonrpc":"2.0","id":2,"method":"window/workDoneProgress/create","params":{{"token":"t1"}}}}'
       send_msg '{{"jsonrpc":"2.0","id":2,"result":[{{"uri":"file://{file_uri}","range":{{"start":{{"line":0,"character":3}},"end":{{"line":0,"character":9}}}}}}]}}'
       ;;
+    *'"method":"shutdown"'*)
+      send_msg '{{"jsonrpc":"2.0","id":3,"result":null}}'
+      ;;
   esac
 done
 "#,
@@ -4569,7 +4572,11 @@ done
             "expected definition location, got: {locs} (raw={def})"
         );
 
-        thread::sleep(Duration::from_millis(80));
+        // The mock logs each inbound frame before replying. Its shutdown
+        // acknowledgement proves it consumed all earlier client replies
+        // before dropping the session kills the child.
+        sess.request("shutdown", Value::Null, LSP_REQUEST_TIMEOUT)
+            .expect("mock server acknowledged shutdown");
         drop(sess);
 
         let log = fs::read_to_string(&transcript).unwrap_or_default();
@@ -4587,8 +4594,13 @@ done
                 || (log.contains(r#""id":1"#) && log.contains(r#"[null,null]"#)),
             "client must answer workspace/configuration with array of nulls matching items.len(): {log}"
         );
-        assert!(
-            log.contains(r#""id":2"#) && log.contains(r#""result":null"#),
+        let null_replies = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid LSP transcript"))
+            .filter(|msg| msg["id"] == 2 && msg.get("result") == Some(&Value::Null))
+            .count();
+        assert_eq!(
+            null_replies, 2,
             "client must answer client/registerCapability & workDoneProgress/create with null: {log}"
         );
 

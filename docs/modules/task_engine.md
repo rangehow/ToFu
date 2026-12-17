@@ -103,6 +103,11 @@ a later round cannot silently switch provider or owner.
 - Artifacts and file changes are projected from committed tool effects, not
   from an optimistic renderer state.
 
+When rebuilding an archived Turn, `tofu-tasks::segments` skips synthetic and
+non-object rows before grouping tool calls. Counting those rows can split a
+single model round, placing assistant text between its tools or shifting the
+occurrence ID on resume. Legacy block IDs still use original archive positions.
+
 ## Structured and templated delegation
 
 Sub-agent delegation is a typed spawn request: role, brief, model/tool policy,

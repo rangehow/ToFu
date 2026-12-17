@@ -73,8 +73,11 @@ export function createConversationViewportPort(
   let layoutEpoch = 0;
   let needsResizePin = false;
 
+  const nearBottomAt = (top: number, height: number, distance = threshold): boolean => (
+    viewport.scrollHeight - top - height <= distance
+  );
   const nearBottom = (distance = threshold): boolean => (
-    viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= distance
+    nearBottomAt(viewport.scrollTop, viewport.clientHeight, distance)
   );
   const cancelLayout = (): void => {
     layoutEpoch += 1;
@@ -117,11 +120,12 @@ export function createConversationViewportPort(
      * at the physical bottom, which no upward reader movement does, unless the
      * pane also shrank in that layout (chrome above it grew): then the observed
      * pane height changed, which no reader movement does either. */
-    const paneResized = viewport.clientHeight !== lastClientHeight;
-    lastClientHeight = viewport.clientHeight;
-    const nearOne = delta < -0.5 && following ? nearBottom(1) : false;
+    const currentHeight = viewport.clientHeight;
+    const paneResized = currentHeight !== lastClientHeight;
+    lastClientHeight = currentHeight;
+    const nearOne = delta < -0.5 && following ? nearBottomAt(nextTop, currentHeight, 1) : false;
     if (delta < -0.5 && !(following && (nearOne || paneResized))) suspendFollow();
-    else if (delta > 0.5 && nearBottom()
+    else if (delta > 0.5 && nearBottomAt(nextTop, currentHeight)
       && (options.canFollowLatest?.() ?? true)) following = true;
     else if (delta < -0.5 && following && paneResized && !nearOne) needsResizePin = true;
     lastScrollTop = nextTop;
@@ -270,10 +274,15 @@ export function createConversationViewportPort(
         if (!target || !viewport.contains(root)) return;
         // Exact navigation must not race instant anchor corrections with a
         // native smooth animator. Only this viewport moves, never the page.
-        const nextTop = viewport.scrollTop + target.getBoundingClientRect().top
+        const rawTop = viewport.scrollTop + target.getBoundingClientRect().top
           - viewport.getBoundingClientRect().top - viewport.clientTop;
-        writeTopInstantly(viewport, nextTop);
-        lastScrollTop = viewport.scrollTop;
+        const scrollHeight = viewport.scrollHeight;
+        const clientHeight = (lastClientHeight = viewport.clientHeight);
+        const targetTop = Math.max(0, Math.min(rawTop, Math.max(0, scrollHeight - clientHeight)));
+        writeTopInstantly(viewport, targetTop);
+        // Record targetTop directly instead of reading viewport.scrollTop right after
+        // writing, which forces a synchronous layout flush on content-visibility turns.
+        lastScrollTop = targetTop;
         onScroll?.();
       };
       align();
@@ -370,12 +379,27 @@ export function createConversationViewportPort(
       // this leaf by a few pixels, and any write here (even a no-op) cancels
       // in-flight smooth or momentum scrolling. Correct fully only where the
       // browser could not anchor: scroll offset 0, opted out or unsupported.
-      const nativelyAnchored = Math.abs(viewport.scrollTop - snapshot.scrollTop) > 0.5;
-      const tolerance = nativelyAnchored ? viewport.clientHeight / 2 : 0.5;
+      const currentTop = viewport.scrollTop;
+      const nativelyAnchored = Math.abs(currentTop - snapshot.scrollTop) > 0.5;
+      const readClientHeight = (): number => (
+        lastClientHeight > 0 ? lastClientHeight : (lastClientHeight = viewport.clientHeight)
+      );
+      let cachedHeight: number | undefined;
+      const tolerance = nativelyAnchored ? (cachedHeight = readClientHeight()) / 2 : 0.5;
       if (Math.abs(correction) > tolerance) {
-        writeTopInstantly(viewport, viewport.scrollTop + correction);
+        const scrollHeight = viewport.scrollHeight;
+        const clientHeight = cachedHeight ?? readClientHeight();
+        const targetTop = Math.max(
+          0,
+          Math.min(currentTop + correction, Math.max(0, scrollHeight - clientHeight)),
+        );
+        writeTopInstantly(viewport, targetTop);
+        // Record targetTop directly instead of reading viewport.scrollTop right after
+        // writing, which forces a synchronous layout flush on content-visibility turns.
+        lastScrollTop = targetTop;
+      } else {
+        lastScrollTop = currentTop;
       }
-      lastScrollTop = viewport.scrollTop;
     },
     suspendFollow,
     followLatest(_root, intent) { followLatest(intent?.force !== false, intent?.defer === true); },

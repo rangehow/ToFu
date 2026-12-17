@@ -423,9 +423,11 @@ async function runCanary(artifactDir, manifestPath) {
       }
       if (message.method === 'Fetch.requestPaused') {
         progress.count += 1;
-        notifyBoot();
         const { requestId, request } = message.params;
+        // Start fulfill before notifying so observed.{conversations,folders}
+        // flip synchronously (before its first await) ahead of awaitBoot's check.
         void fulfill(cdp, sessionId, requestId, request, artifactDir, document, observed);
+        notifyBoot();
       }
     });
 
@@ -437,8 +439,10 @@ async function runCanary(artifactDir, manifestPath) {
     await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, sessionId);
     await cdp.send('Page.navigate', { url: `${CANARY_ORIGIN}/` }, sessionId);
 
-    await awaitBoot(progress, pageErrors, fatalConsole, ready, (fn) => { bootSignal = fn; });
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await awaitBoot(progress, pageErrors, fatalConsole, ready, observed, (fn) => { bootSignal = fn; });
+    if (ready.value && observed.conversations && observed.folders) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
     const evaluated = await cdp.send('Runtime.evaluate', {
       expression: 'window.__tofuCanary.unhandled',
       returnByValue: true,
@@ -460,7 +464,15 @@ async function runCanary(artifactDir, manifestPath) {
   }
 }
 
-function awaitBoot(progress, pageErrors, fatalConsole, ready, setSignal) {
+export function awaitBoot(
+  progress,
+  pageErrors,
+  fatalConsole,
+  ready,
+  observed,
+  setSignal,
+  timeoutMs = BOOT_TIMEOUT_MS,
+) {
   return new Promise((resolve, reject) => {
     let seen = progress.count;
     let settled = false;
@@ -476,15 +488,20 @@ function awaitBoot(progress, pageErrors, fatalConsole, ready, setSignal) {
     const armWatchdog = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
+        if (ready.value) {
+          finish(null);
+          return;
+        }
         finish(new Error(
-          `frontend bundle canary made no progress for ${BOOT_TIMEOUT_MS / 1000}s; `
+          `frontend bundle canary made no progress for ${timeoutMs / 1000}s; `
           + `page errors=${JSON.stringify(pageErrors.slice(0, 3))}, `
           + `console errors=${JSON.stringify(fatalConsole.slice(0, 3))}`,
         ));
-      }, BOOT_TIMEOUT_MS);
+      }, timeoutMs);
     };
     const check = () => {
-      if (pageErrors.length || fatalConsole.length || ready.value) {
+      if (pageErrors.length || fatalConsole.length
+          || (ready.value && observed.conversations && observed.folders)) {
         finish(null);
         return;
       }

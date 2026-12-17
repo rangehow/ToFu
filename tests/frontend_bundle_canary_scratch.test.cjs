@@ -63,3 +63,86 @@ test('every refused root is named instead of failing as a bare EACCES', async ()
     makeTemp: async () => { throw denied('EACCES'); },
   }), /no writable scratch directory for the Chromium profile: \/run\/user\/1000 \(EACCES\), \/dev\/shm \(EACCES\)/);
 });
+
+test('awaitBoot waits past ready until both catalog requests are observed while progress renews the watchdog', async (t) => {
+  const { awaitBoot } = await import(MODULE);
+  assert.equal(typeof awaitBoot, 'function');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const progress = { count: 1 };
+  const pageErrors = [];
+  const fatalConsole = [];
+  const ready = { value: true };
+  const observed = { conversations: false, folders: false };
+  let signal = null;
+  let settled = false;
+
+  const wait = awaitBoot(progress, pageErrors, fatalConsole, ready, observed, (fn) => { signal = fn; }, 40)
+    .then(() => { settled = true; });
+
+  await Promise.resolve();
+  assert.equal(settled, false);
+  assert.equal(typeof signal, 'function');
+
+  // Keep renewing the 40ms watchdog across 75ms of virtual time without settling early.
+  for (let i = 0; i < 3; i += 1) {
+    t.mock.timers.tick(25);
+    progress.count += 1;
+    signal();
+    await Promise.resolve();
+    assert.equal(settled, false);
+  }
+
+  // Observing only folders is not enough.
+  observed.folders = true;
+  progress.count += 1;
+  signal();
+  await Promise.resolve();
+  assert.equal(settled, false);
+
+  // Observing conversations completes the gate.
+  observed.conversations = true;
+  signal();
+  await wait;
+  assert.equal(settled, true);
+  assert.equal(signal, null);
+});
+
+test('awaitBoot resolves on watchdog expiry when ready is already true so caller reports missing catalog', async () => {
+  const { awaitBoot } = await import(MODULE);
+
+  const progress = { count: 1 };
+  const ready = { value: true };
+  const observed = { conversations: false, folders: true };
+  let signal = null;
+
+  await assert.doesNotReject(() => awaitBoot(
+    progress, [], [], ready, observed, (fn) => { signal = fn; }, 10,
+  ));
+  assert.equal(signal, null);
+  assert.equal(observed.conversations, false);
+});
+
+test('awaitBoot rejects on watchdog expiry when ready is still false', async () => {
+  const { awaitBoot } = await import(MODULE);
+
+  await assert.rejects(() => awaitBoot(
+    { count: 0 }, [], [], { value: false },
+    { conversations: false, folders: false }, () => {}, 10,
+  ), /frontend bundle canary made no progress for 0\.01s; page errors=\[\], console errors=\[\]/);
+});
+
+test('awaitBoot resolves immediately when a page or fatal console error arrives', async () => {
+  const { awaitBoot } = await import(MODULE);
+
+  const pageErrors = [];
+  let signal = null;
+  const wait = awaitBoot(
+    { count: 0 }, pageErrors, [], { value: false },
+    { conversations: false, folders: false }, (fn) => { signal = fn; }, 10,
+  );
+  pageErrors.push('boom');
+  signal();
+  await wait;
+  assert.equal(signal, null);
+});

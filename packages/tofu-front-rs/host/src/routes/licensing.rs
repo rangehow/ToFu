@@ -1,5 +1,6 @@
 //! Pure-Rust commercial licensing, workstation seat, export-gate, and provenance
 //! certificate HTTP routes on `tofu-front-host`:
+//! - `GET` / `HEAD` `/api/v4/licensing/workflows` — merchant-only member catalog
 //! - `GET` / `HEAD` `/api/v4/licensing/status` — O(1) cached owner entitlement report + plan catalog (`ETag` / `304`)
 //! - `GET` / `HEAD` `/api/v4/licensing/check?feature=<name>` — O(1) deliverable/export entitlement gate (`ETag` / `304`)
 //! - `POST` `/api/v4/licensing/activate` — fail-closed offline Ed25519 verification + atomic owner persistence
@@ -36,6 +37,7 @@ use crate::BoxBody;
 
 enum LicensingRoute {
     Status,
+    Workflows,
     Check,
     Activate,
     Devices,
@@ -51,6 +53,7 @@ enum LicensingRoute {
 
 fn match_route(path: &str) -> Option<LicensingRoute> {
     match path {
+        "/api/v4/licensing/workflows" => Some(LicensingRoute::Workflows),
         "/api/v4/licensing/status" => Some(LicensingRoute::Status),
         "/api/v4/licensing/check" => Some(LicensingRoute::Check),
         "/api/v4/licensing/activate" => Some(LicensingRoute::Activate),
@@ -94,7 +97,36 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     let route = match_route(path)?;
+    if matches!(
+        route,
+        LicensingRoute::AdminOverview
+            | LicensingRoute::AdminInitKey
+            | LicensingRoute::AdminMint
+            | LicensingRoute::AdminRevoke
+            | LicensingRoute::AdminUnrevoke
+    ) && routes.license_store().is_commercial_enforced()
+    {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "license_issuer_disabled",
+            "Issuer operations are disabled on verification-only installations.",
+            path,
+            request_id,
+        ));
+    }
     match route {
+        LicensingRoute::Workflows => {
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return None;
+            }
+            let mut response = handle_workflows(routes, method, path, principal, request_id).await;
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("private, no-store"),
+            );
+            Some(response)
+        }
         LicensingRoute::Status => {
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
@@ -291,6 +323,65 @@ fn map_device_error(
             request_id,
         ),
         DeviceError::Store(err) => map_store_error(method, path, request_id, err),
+    }
+}
+
+async fn handle_workflows(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    use crate::licensing::workflows::WorkflowAccess;
+    let (Some(ctx), Some(owner)) = (principal, require_owner_id(principal)) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let denied = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "subscription_required",
+            "An active subscription for this account is required.",
+            path,
+            request_id,
+        )
+    };
+    if ctx.via_open_mode
+        || !ctx.is_authenticated()
+        || ctx.is_process_agent()
+        || ctx.account_user_id.trim().is_empty()
+    {
+        return denied();
+    }
+    let store = std::sync::Arc::clone(routes.license_store());
+    let account = ctx.account_user_id.clone();
+    let tenant = ctx.tenant_id.clone();
+    match crate::spawn_blocking(move || {
+        store.subscriber_workflows(owner, &account, tenant.as_deref(), now_seconds() as u64)
+    })
+    .await
+    {
+        Ok(Ok(WorkflowAccess::Granted(data))) => {
+            v4_json_response(method, StatusCode::OK, &data, request_id)
+        }
+        Ok(Ok(WorkflowAccess::Denied)) => denied(),
+        Ok(Ok(WorkflowAccess::Disabled)) => v4_problem_with_code(
+            method,
+            StatusCode::NOT_FOUND,
+            "workflows_disabled",
+            "Member workflows are unavailable here.",
+            path,
+            request_id,
+        ),
+        _ => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "subscription_unavailable",
+            "Subscription verification is unavailable.",
+            path,
+            request_id,
+        ),
     }
 }
 
@@ -637,20 +728,17 @@ async fn handle_export_gate(
             request_id,
         );
     };
-    let feature = match parsed.get("feature").and_then(Value::as_str) {
-        Some(raw) if !raw.trim().is_empty() => match CommercialFeature::from_str(raw) {
-            Ok(f) => f,
-            Err(_) => {
-                return v4_bad_request(
-                    method,
-                    &format!("Unknown commercial feature: {raw}"),
-                    path,
-                    request_id,
-                )
-            }
-        },
-        _ => kind.default_feature(),
-    };
+    if parsed
+        .get("feature")
+        .is_some_and(|f| f.as_str() != Some(kind.default_feature().as_str()))
+    {
+        return v4_bad_request(
+            method,
+            "Feature does not match deliverable kind",
+            path,
+            request_id,
+        );
+    }
     let title = parsed
         .get("title")
         .and_then(Value::as_str)
@@ -668,7 +756,7 @@ async fn handle_export_gate(
 
     let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
-        store.evaluate_export_gate(&owner, tenant_opt, feature, kind, &title, pages, now)
+        store.evaluate_export_gate(&owner, tenant_opt, kind, &title, pages, now)
     })
     .await;
     match res {
@@ -1013,6 +1101,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paid_workflows_require_server_grant_matching_identity_and_active_payment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/api/v4/licensing/workflows";
+        let private_issuer = LicenseStore::new(dir.path(), vec![]);
+        let now = now_seconds() as u64;
+        let key = private_issuer.init_issuer_key(false, now).unwrap();
+        let issue = |params: Value| {
+            private_issuer
+                .admin_mint(serde_json::from_value(params).unwrap(), now)
+                .unwrap()
+                .minted
+                .remove(0)
+        };
+        let paid = issue(
+            json!({"tier":"pro","days":365,"order_ref":"paid","payment":{"currency":"CNY","amount_minor":19900}}),
+        );
+        let trial = issue(json!({"tier":"pro","days":14}));
+        let store = Arc::new(LicenseStore::new(dir.path(), vec![key.public_key_b64]));
+        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir.path())
+            .with_license_store(store.clone());
+        let mut member = owner_ctx(31);
+        member.via_open_mode = false;
+        member.scopes.clear();
+        let get = |ctx: AuthContext| {
+            let routes = &routes;
+            async move {
+                routes
+                    .handle(
+                        &Method::GET,
+                        path,
+                        None,
+                        &HeaderMap::new(),
+                        Bytes::new(),
+                        Some(&ctx),
+                        "subscriber",
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let root = dir.path().join("licensing");
+        let publish = |license_id: &str| {
+            std::fs::write(root.join("member-workflows.json"), serde_json::to_vec(&json!({
+                "revision":"r1",
+                "workflows":[{"title":"Review", "prompt":"Check figures"}],
+                "grants":[{"license_id":license_id,"owner_user_id":31,"tenant_id":"t1","account_user_id":"acct_31"}]
+            })).unwrap()).unwrap();
+        };
+        assert_eq!(get(member.clone()).await.status(), StatusCode::NOT_FOUND);
+        store.activate("31", Some("t1"), &paid.token, now).unwrap();
+        publish(&trial.license_id);
+        std::fs::write(root.join("revoked.json"), "[]").unwrap();
+        assert_eq!(get(member.clone()).await.status(), StatusCode::FORBIDDEN);
+        publish(&paid.license_id);
+        use crate::licensing::workflows::WorkflowAccess;
+        let access = |store: &LicenseStore, time| {
+            store
+                .subscriber_workflows(31, "acct_31", Some("t1"), time)
+                .unwrap()
+        };
+        assert!(matches!(
+            access(&private_issuer, now),
+            WorkflowAccess::Disabled
+        ));
+        let other = LicenseStore::new(
+            dir.path(),
+            vec![SigningKeypair::generate().unwrap().public_key_b64()],
+        );
+        assert!(matches!(access(&other, now), WorkflowAccess::Denied));
+        assert!(matches!(
+            access(&store, paid.expires_at.unwrap() + 1),
+            WorkflowAccess::Denied
+        ));
+        assert!(matches!(access(&store, now - 1), WorkflowAccess::Denied));
+        let catalog_path = root.join("member-workflows.json");
+        let mut duplicate: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        let grant = duplicate["grants"][0].clone();
+        duplicate["grants"].as_array_mut().unwrap().push(grant);
+        std::fs::write(&catalog_path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+        assert_eq!(
+            get(member.clone()).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        publish(&paid.license_id);
+        for wrong in [
+            owner_ctx(31),
+            AuthContext {
+                tenant_id: Some("t2".into()),
+                ..member.clone()
+            },
+            AuthContext {
+                owner_user_id: Some(32),
+                ..member.clone()
+            },
+            AuthContext {
+                account_user_id: "someone-else".into(),
+                ..member.clone()
+            },
+        ] {
+            assert_eq!(get(wrong).await.status(), StatusCode::FORBIDDEN);
+        }
+        let ok = get(member.clone()).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()["cache-control"], "private, no-store");
+        assert_eq!(
+            read_json(ok).await["data"],
+            json!({"revision":"r1","workflows":[{"title":"Review","prompt":"Check figures"}]})
+        );
+        private_issuer
+            .admin_set_revoked(&paid.license_id, true, now)
+            .unwrap();
+        assert_eq!(get(member.clone()).await.status(), StatusCode::FORBIDDEN);
+        std::fs::write(root.join("revoked.json"), "broken").unwrap();
+        assert_eq!(
+            get(member.clone()).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        std::fs::remove_file(root.join("revoked.json")).unwrap();
+        assert_eq!(get(member).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn full_rust_http_licensing_lifecycle_and_etag_304() {
         let dir = std::env::temp_dir().join(format!(
             "tofu-front-host-licensing-test-{}",
@@ -1044,6 +1256,41 @@ mod tests {
 
         // 2. GET status -> Community + ETag -> 304 Not Modified
         let p1 = owner_ctx(1);
+        for (method, path) in [
+            (Method::GET, "/api/v4/licensing/admin/overview"),
+            (Method::POST, "/api/v4/licensing/admin/init-key"),
+            (Method::POST, "/api/v4/licensing/admin/mint"),
+            (Method::POST, "/api/v4/licensing/admin/revoke"),
+            (Method::POST, "/api/v4/licensing/admin/unrevoke"),
+        ] {
+            let denied = routes
+                .handle(
+                    &method,
+                    path,
+                    None,
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                    Some(&p1),
+                    "consumer",
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+        let wrong_feature = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/export-gate",
+                None,
+                &HeaderMap::new(),
+                Bytes::from_static(br#"{"kind":"slides_pptx","feature":"priority_support"}"#),
+                Some(&p1),
+                "wrong-feature",
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_feature.status(), StatusCode::BAD_REQUEST);
+
         let resp = routes
             .handle(
                 &Method::GET,

@@ -83,7 +83,7 @@ describe('studio commercial admin console', () => {
     root.querySelector<HTMLButtonElement>('[data-studio-init-key]')?.click();
     await vi.waitFor(() => {
       expect(ports.initKey).toHaveBeenCalledTimes(1);
-      expect(root.textContent).toContain('TOFU_LICENSE_PUBLIC_KEYS=PUBKEY_B64');
+      expect(root.textContent).toContain('TOFU_DISTRIBUTION_PUBLIC_KEYS=PUBKEY_B64');
     });
 
     // 2. Mint Pro license
@@ -103,6 +103,8 @@ describe('studio commercial admin console', () => {
     // 4. Switch to deploy hub tab
     root.querySelector<HTMLButtonElement>('[data-studio-subtab="deploy"]')?.click();
     expect(root.textContent).toContain('docker-compose.commercial.yml');
+    expect(root.textContent).toContain('普通赞助');
+    expect(root.textContent).not.toContain('发出 3 份');
 
     root.remove();
   });

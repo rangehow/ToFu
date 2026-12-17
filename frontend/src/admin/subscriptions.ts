@@ -8,8 +8,9 @@ export type OrderFilter = keyof typeof filters;
 
 export function subscriptionLedger(data: AdminOverview) {
   const now = data.as_of ?? Math.floor(Date.now() / 1000);
-  const renewed = new Set(data.issued.filter(r => !r.revoked && !r.refunded_at).map(r => r.renewed_from));
-  const hasSuccessor = new Set(data.issued.filter(r => !r.refunded_at).map(r => r.renewed_from));
+  const renewed = new Set(
+    data.issued.flatMap(r => !r.revoked && r.refunded_at == null && r.renewed_from != null ? [r.renewed_from] : []),
+  );
   function state(r: IssuedLicenseRecord) {
     const refunded = r.refunded_at != null;
     const superseded = renewed.has(r.license_id);
@@ -20,7 +21,7 @@ export function subscriptionLedger(data: AdminOverview) {
       expired ? r.grace_until && now < r.grace_until && r.grace_until > r.expires_at! ? '宽限期' : '已过期' : '生效中';
     const pending = paid && active && !r.delivered_at;
     const remaining = active && r.expires_at ? Math.ceil((r.expires_at - now) / 86400) : undefined;
-    const canRefund = paid && !refunded && !hasSuccessor.has(r.license_id);
+    const canRefund = paid && !refunded && !superseded;
     return {
       active, pending, paid, remaining, status, canRefund,
       canRenew: canRefund && !r.revoked && Boolean(r.expires_at),

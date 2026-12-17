@@ -47,7 +47,7 @@ const SUBTREE_HEADER_BYTES: usize = 8 + 4 + 4;
 const SUBTREE_FOOTER_BYTES: usize = 32;
 /// Coalesced sequential read buffer ceiling derived from the spill run size
 /// (`IDS_PER_RUN * 32` = 2 MiB; reuses `backup_gc::IDS_PER_RUN`, zero new knobs).
-const SUBTREE_COALESCE_READ_BYTES: usize = IDS_PER_RUN * 32;
+pub(super) const SUBTREE_COALESCE_READ_BYTES: usize = IDS_PER_RUN * 32;
 
 /// Key for one cached immutable Merkle subtree.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -191,109 +191,242 @@ fn rename_replacing(
     sync_directory_barrier(vfs, dir)
 }
 
-fn read_bytes<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> io::Result<&'a [u8]> {
-    let end = cursor
-        .checked_add(len)
-        .filter(|end| *end <= buf.len())
-        .ok_or_else(|| invalid_data("subtree cache index is truncated"))?;
-    let slice = &buf[*cursor..end];
-    *cursor = end;
-    Ok(slice)
+/// Bounded sequential reader for `subtree.idx` backed by a reusable buffer of
+/// at most [`SUBTREE_COALESCE_READ_BYTES`].
+struct IndexChunkReader<'a> {
+    file: &'a mut dyn VfsFile,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+    file_offset: u64,
+    end_offset: u64,
 }
 
-fn read_u8(buf: &[u8], cursor: &mut usize) -> io::Result<u8> {
-    Ok(read_bytes(buf, cursor, 1)?[0])
-}
+impl<'a> IndexChunkReader<'a> {
+    fn new(
+        file: &'a mut dyn VfsFile,
+        buf: Vec<u8>,
+        filled: usize,
+        file_offset: u64,
+        end_offset: u64,
+    ) -> Self {
+        Self {
+            file,
+            buf,
+            pos: 0,
+            filled,
+            file_offset,
+            end_offset,
+        }
+    }
 
-fn read_bool(buf: &[u8], cursor: &mut usize) -> io::Result<bool> {
-    match read_u8(buf, cursor)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(invalid_data("subtree cache index boolean byte is invalid")),
+    fn remaining(&self) -> u64 {
+        (self.filled - self.pos) as u64 + (self.end_offset - self.file_offset)
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
+        if (dst.len() as u64) > self.remaining() {
+            return Err(invalid_data("subtree cache index is truncated"));
+        }
+        while !dst.is_empty() {
+            if self.pos == self.filled {
+                let avail = self.end_offset - self.file_offset;
+                if avail == 0 || self.buf.is_empty() {
+                    return Err(invalid_data("subtree cache index is truncated"));
+                }
+                let chunk = usize::try_from(avail)
+                    .unwrap_or(self.buf.len())
+                    .min(self.buf.len());
+                read_exact_at(self.file, self.file_offset, &mut self.buf[..chunk])?;
+                self.file_offset += chunk as u64;
+                self.pos = 0;
+                self.filled = chunk;
+            }
+            let take = dst.len().min(self.filled - self.pos);
+            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    fn read_array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut bytes = [0_u8; N];
+        self.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_vec(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        if (len as u64) > self.remaining() {
+            return Err(invalid_data("subtree cache index is truncated"));
+        }
+        let mut out = vec![0_u8; len];
+        self.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    fn read_u8(&mut self) -> io::Result<u8> {
+        Ok(self.read_array::<1>()?[0])
+    }
+
+    fn read_bool(&mut self) -> io::Result<bool> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid_data("subtree cache index boolean byte is invalid")),
+        }
+    }
+
+    fn read_u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_block_id(&mut self) -> io::Result<BlockId> {
+        Ok(BlockId(self.read_array::<32>()?))
     }
 }
 
-fn read_u32(buf: &[u8], cursor: &mut usize) -> io::Result<u32> {
-    let bytes: [u8; 4] = read_bytes(buf, cursor, 4)?
-        .try_into()
-        .map_err(|_| invalid_data("subtree cache index u32 is truncated"))?;
-    Ok(u32::from_le_bytes(bytes))
+/// Bounded sequential writer for `subtree.idx` that feeds BLAKE3 incrementally
+/// and flushes in slices of at most [`SUBTREE_COALESCE_READ_BYTES`].
+struct IndexChunkWriter<'a> {
+    file: &'a mut dyn VfsFile,
+    buf: Vec<u8>,
+    offset: u64,
+    hasher: blake3::Hasher,
 }
 
-fn read_u64(buf: &[u8], cursor: &mut usize) -> io::Result<u64> {
-    let bytes: [u8; 8] = read_bytes(buf, cursor, 8)?
-        .try_into()
-        .map_err(|_| invalid_data("subtree cache index u64 is truncated"))?;
-    Ok(u64::from_le_bytes(bytes))
+impl<'a> IndexChunkWriter<'a> {
+    fn new(file: &'a mut dyn VfsFile, estimated_bytes: usize) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(estimated_bytes.min(SUBTREE_COALESCE_READ_BYTES)),
+            offset: 0,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    fn write_raw(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            if self.buf.len() == SUBTREE_COALESCE_READ_BYTES {
+                self.flush()?;
+            }
+            let space = SUBTREE_COALESCE_READ_BYTES - self.buf.len();
+            let take = bytes.len().min(space);
+            let needed = self.buf.len() + take;
+            if needed > self.buf.capacity() {
+                let target = needed.next_power_of_two().min(SUBTREE_COALESCE_READ_BYTES);
+                self.buf.reserve_exact(target - self.buf.len());
+            }
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        Ok(())
+    }
+
+    fn write_hashed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.hasher.update(bytes);
+        self.write_raw(bytes)
+    }
+
+    fn write_u8(&mut self, value: u8) -> io::Result<()> {
+        self.write_hashed(&[value])
+    }
+
+    fn write_u32(&mut self, value: u32) -> io::Result<()> {
+        self.write_hashed(&value.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, value: u64) -> io::Result<()> {
+        self.write_hashed(&value.to_le_bytes())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all_at(self.offset, &self.buf)?;
+        self.offset = self
+            .offset
+            .checked_add(self.buf.len() as u64)
+            .ok_or_else(|| invalid_data("subtree cache index offset overflow"))?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let digest = *self.hasher.finalize().as_bytes();
+        self.write_raw(&digest)?;
+        self.write_raw(SUBTREE_MAGIC)?;
+        self.flush()
+    }
 }
 
-fn read_block_id(buf: &[u8], cursor: &mut usize) -> io::Result<BlockId> {
-    let bytes: [u8; 32] = read_bytes(buf, cursor, 32)?
-        .try_into()
-        .map_err(|_| invalid_data("subtree cache index block ID is truncated"))?;
-    Ok(BlockId(bytes))
-}
-
-fn encode_summary(out: &mut Vec<u8>, summary: &CachedSubtreeSummary) -> io::Result<()> {
+fn encode_summary(
+    out: &mut IndexChunkWriter<'_>,
+    summary: &CachedSubtreeSummary,
+) -> io::Result<()> {
     let first_len = u32::try_from(summary.first_key.len())
         .map_err(|_| invalid_data("subtree cache first_key length overflow"))?;
     let last_len = u32::try_from(summary.last_key.len())
         .map_err(|_| invalid_data("subtree cache last_key length overflow"))?;
     let roots_len = u32::try_from(summary.discovered_roots.len())
         .map_err(|_| invalid_data("subtree cache discovered_roots count overflow"))?;
-    out.extend_from_slice(&summary.block_id.0);
-    out.push(u8::from(summary.discover_persistent_roots));
-    out.push(summary.level);
-    out.extend_from_slice(&first_len.to_le_bytes());
-    out.extend_from_slice(&summary.first_key);
-    out.extend_from_slice(&last_len.to_le_bytes());
-    out.extend_from_slice(&summary.last_key);
-    out.extend_from_slice(&summary.page_count.to_le_bytes());
+    out.write_hashed(&summary.block_id.0)?;
+    out.write_u8(u8::from(summary.discover_persistent_roots))?;
+    out.write_u8(summary.level)?;
+    out.write_u32(first_len)?;
+    out.write_hashed(&summary.first_key)?;
+    out.write_u32(last_len)?;
+    out.write_hashed(&summary.last_key)?;
+    out.write_u64(summary.page_count)?;
     let (declared, pins) = summary.pin_tally.into_parts();
     match declared {
         Some(count) => {
-            out.push(1);
-            out.extend_from_slice(&(count as u64).to_le_bytes());
+            out.write_u8(1)?;
+            out.write_u64(count as u64)?;
         }
-        None => out.push(0),
+        None => out.write_u8(0)?,
     }
-    out.extend_from_slice(&(pins as u64).to_le_bytes());
-    out.extend_from_slice(&roots_len.to_le_bytes());
+    out.write_u64(pins as u64)?;
+    out.write_u32(roots_len)?;
     for root in &summary.discovered_roots {
-        out.extend_from_slice(&root.0);
+        out.write_hashed(&root.0)?;
     }
     Ok(())
 }
 
-fn decode_summary(buf: &[u8], cursor: &mut usize) -> io::Result<CachedSubtreeSummary> {
-    let block_id = read_block_id(buf, cursor)?;
-    let discover_persistent_roots = read_bool(buf, cursor)?;
-    let level = read_u8(buf, cursor)?;
-    let first_len = read_u32(buf, cursor)? as usize;
-    let first_key = read_bytes(buf, cursor, first_len)?.to_vec();
-    let last_len = read_u32(buf, cursor)? as usize;
-    let last_key = read_bytes(buf, cursor, last_len)?.to_vec();
-    let page_count = read_u64(buf, cursor)?;
-    let declared_count = if read_bool(buf, cursor)? {
-        let count = usize::try_from(read_u64(buf, cursor)?)
+fn decode_summary(reader: &mut IndexChunkReader<'_>) -> io::Result<CachedSubtreeSummary> {
+    let block_id = reader.read_block_id()?;
+    let discover_persistent_roots = reader.read_bool()?;
+    let level = reader.read_u8()?;
+    let first_len = reader.read_u32()? as usize;
+    let first_key = reader.read_vec(first_len)?;
+    let last_len = reader.read_u32()? as usize;
+    let last_key = reader.read_vec(last_len)?;
+    let page_count = reader.read_u64()?;
+    let declared_count = if reader.read_bool()? {
+        let count = usize::try_from(reader.read_u64()?)
             .map_err(|_| invalid_data("subtree cache declared pin count overflow"))?;
         Some(count)
     } else {
         None
     };
-    let pins = usize::try_from(read_u64(buf, cursor)?)
+    let pins = usize::try_from(reader.read_u64()?)
         .map_err(|_| invalid_data("subtree cache pin count overflow"))?;
     let pin_tally = PinCatalogTally::from_parts(declared_count, pins)?;
-    let roots_len = read_u32(buf, cursor)? as usize;
-    let max_roots = (buf.len().saturating_sub(*cursor)) / 32;
-    if roots_len > max_roots {
+    let roots_len = reader.read_u32()?;
+    if u64::from(roots_len) > reader.remaining() / 32 {
         return Err(invalid_data(
             "subtree cache index discovered_roots is truncated",
         ));
     }
-    let mut discovered_roots = Vec::with_capacity(roots_len);
+    let mut discovered_roots = Vec::with_capacity(roots_len as usize);
     for _ in 0..roots_len {
-        discovered_roots.push(read_block_id(buf, cursor)?);
+        discovered_roots.push(reader.read_block_id()?);
     }
     Ok(CachedSubtreeSummary {
         block_id,
@@ -372,6 +505,8 @@ pub(crate) struct SubtreeMarkStore {
     dead_file_bytes: u64,
     spill_opened: bool,
     dirty: bool,
+    #[cfg(test)]
+    last_append_chunk_buf_capacity: usize,
 }
 
 impl SubtreeMarkStore {
@@ -392,6 +527,8 @@ impl SubtreeMarkStore {
             dead_file_bytes: 0,
             spill_opened: false,
             dirty: false,
+            #[cfg(test)]
+            last_append_chunk_buf_capacity: 0,
         }
     }
 
@@ -482,166 +619,230 @@ impl SubtreeMarkStore {
             },
         )?;
         let idx_len_u64 = idx_file.len()?;
-        let idx_len = usize::try_from(idx_len_u64)
-            .map_err(|_| invalid_data("subtree cache index size overflow"))?;
-        if idx_len < SUBTREE_INDEX_HEADER_BYTES + SUBTREE_INDEX_FOOTER_BYTES {
+        let min_idx_len = (SUBTREE_INDEX_HEADER_BYTES + SUBTREE_INDEX_FOOTER_BYTES) as u64;
+        if idx_len_u64 < min_idx_len {
             return Err(invalid_data("subtree cache index is truncated"));
         }
-        let mut raw = vec![0_u8; idx_len];
-        read_exact_at(idx_file.as_mut(), 0, &mut raw)?;
-        drop(idx_file);
+        let footer_start = idx_len_u64 - SUBTREE_INDEX_FOOTER_BYTES as u64;
+        let body_start = SUBTREE_INDEX_HEADER_BYTES as u64;
+        let body_len = footer_start - body_start;
 
-        let footer_start = raw.len() - SUBTREE_INDEX_FOOTER_BYTES;
-        if &raw[..8] != SUBTREE_INDEX_MAGIC || &raw[footer_start + 32..] != SUBTREE_MAGIC {
+        // Pass 1: validate header/footer magic and stream header + body through
+        // BLAKE3 in bounded `SUBTREE_COALESCE_READ_BYTES` chunks before decoding
+        // or allocating any map from untrusted counts.
+        let mut header = [0_u8; SUBTREE_INDEX_HEADER_BYTES];
+        read_exact_at(idx_file.as_mut(), 0, &mut header)?;
+        let mut footer = [0_u8; SUBTREE_INDEX_FOOTER_BYTES];
+        read_exact_at(idx_file.as_mut(), footer_start, &mut footer)?;
+        if &header[..8] != SUBTREE_INDEX_MAGIC || &footer[32..] != SUBTREE_MAGIC {
             return Err(invalid_data("subtree cache index magic mismatch"));
         }
-        if blake3::hash(&raw[..footer_start]).as_bytes() != &raw[footer_start..footer_start + 32] {
+        let chunk_len = usize::try_from(body_len)
+            .unwrap_or(SUBTREE_COALESCE_READ_BYTES)
+            .min(SUBTREE_COALESCE_READ_BYTES);
+        let mut chunk_buf = vec![0_u8; chunk_len];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&header);
+        let mut hash_offset = body_start;
+        while hash_offset < footer_start {
+            let to_read = usize::try_from(footer_start - hash_offset)
+                .unwrap_or(chunk_len)
+                .min(chunk_len);
+            read_exact_at(idx_file.as_mut(), hash_offset, &mut chunk_buf[..to_read])?;
+            hasher.update(&chunk_buf[..to_read]);
+            hash_offset += to_read as u64;
+        }
+        if hasher.finalize().as_bytes() != &footer[..32] {
             return Err(invalid_data("subtree cache index BLAKE3 checksum mismatch"));
         }
-        let mut cursor = 8_usize;
-        let format_version = read_u32(&raw[..footer_start], &mut cursor)?;
-        let schema_version = read_u32(&raw[..footer_start], &mut cursor)?;
+        let format_version_bytes: [u8; 4] = header[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("subtree cache index u32 is truncated"))?;
+        let schema_version_bytes: [u8; 4] = header[12..16]
+            .try_into()
+            .map_err(|_| invalid_data("subtree cache index u32 is truncated"))?;
+        let format_version = u32::from_le_bytes(format_version_bytes);
+        let schema_version = u32::from_le_bytes(schema_version_bytes);
         if format_version != FORMAT_VERSION || schema_version != SUBTREE_INDEX_SCHEMA_VERSION {
             return Err(invalid_data("subtree cache index version mismatch"));
         }
-        let body = &raw[..footer_start];
-        let file_len = read_u64(body, &mut cursor)?;
-        let live_file_bytes = read_u64(body, &mut cursor)?;
-        let dead_file_bytes = read_u64(body, &mut cursor)?;
-        if live_file_bytes.checked_add(dead_file_bytes) != Some(file_len) {
-            return Err(invalid_data("subtree cache index byte accounting mismatch"));
-        }
-        let entry_count = read_u32(body, &mut cursor)? as usize;
-        let internal_count = read_u32(body, &mut cursor)? as usize;
-        let mut entries = HashMap::with_capacity(entry_count.min(body.len() / 64));
-        let mut reads = Vec::with_capacity(entry_count.min(body.len() / 64));
-        for _ in 0..entry_count {
-            let offset = read_u64(body, &mut cursor)?;
-            let id_count = read_u32(body, &mut cursor)?;
-            let digest: [u8; 32] = read_bytes(body, &mut cursor, 32)?
-                .try_into()
-                .map_err(|_| invalid_data("subtree cache index digest is truncated"))?;
-            let raw_references = read_u64(body, &mut cursor)?;
-            let summary = decode_summary(body, &mut cursor)?;
-            if summary.level > 1 {
-                return Err(invalid_data("subtree cache leaf entry has internal level"));
-            }
-            let key = SubtreeCacheKey {
-                root: summary.block_id,
-                discover_persistent_roots: summary.discover_persistent_roots,
-            };
-            let read = ActiveSubtreeRead {
-                offset,
-                id_count,
-                digest,
-            };
-            let end = offset
-                .checked_add(read.encoded_bytes())
-                .filter(|end| *end <= file_len)
-                .ok_or_else(|| invalid_data("subtree cache entry exceeds spill file bounds"))?;
-            let _ = end;
-            if entries
-                .insert(
-                    key,
-                    CachedSubtreeEntry {
-                        read: read.clone(),
-                        summary,
-                        raw_references,
-                    },
-                )
-                .is_some()
-            {
-                return Err(invalid_data("subtree cache index has duplicate leaf key"));
-            }
-            reads.push(read);
-        }
-        let mut internal_nodes = HashMap::with_capacity(internal_count.min(body.len() / 64));
-        for _ in 0..internal_count {
-            let summary = decode_summary(body, &mut cursor)?;
-            if summary.level < 1 {
-                return Err(invalid_data("subtree cache internal entry has leaf level"));
-            }
-            let child_count = read_u32(body, &mut cursor)? as usize;
-            if child_count == 0 || child_count > (body.len().saturating_sub(cursor)) / 33 {
-                return Err(invalid_data("subtree cache internal child count invalid"));
-            }
-            let mut children = Vec::with_capacity(child_count);
-            for _ in 0..child_count {
-                let root = read_block_id(body, &mut cursor)?;
-                let discover_persistent_roots = read_bool(body, &mut cursor)?;
-                children.push(SubtreeCacheKey {
-                    root,
-                    discover_persistent_roots,
-                });
-            }
-            let key = SubtreeCacheKey {
-                root: summary.block_id,
-                discover_persistent_roots: summary.discover_persistent_roots,
-            };
-            if internal_nodes
-                .insert(key, CachedInternalNode { summary, children })
-                .is_some()
-            {
-                return Err(invalid_data(
-                    "subtree cache index has duplicate internal key",
-                ));
-            }
-        }
-        if cursor != body.len() {
-            return Err(invalid_data("subtree cache index has trailing bytes"));
-        }
-        drop(raw);
 
-        for node in internal_nodes.values() {
-            for child in &node.children {
-                let child_level = entries
-                    .get(child)
-                    .map(|entry| entry.summary.level)
-                    .or_else(|| internal_nodes.get(child).map(|inner| inner.summary.level))
-                    .ok_or_else(|| invalid_data("subtree cache internal child is missing"))?;
-                if child_level >= node.summary.level {
+        // Pass 2: stream-decode sequentially using the same bounded chunk
+        // buffer (reusing its already-verified bytes when the body fit in one
+        // `SUBTREE_COALESCE_READ_BYTES` chunk).
+        let (prefilled, next_offset) = if body_len == chunk_buf.len() as u64 {
+            (chunk_buf.len(), footer_start)
+        } else {
+            (0, body_start)
+        };
+        let mut entries = HashMap::new();
+        let mut internal_nodes = HashMap::new();
+        let decode_result = (|| -> io::Result<(u64, u64, u64, bool)> {
+            let mut reader = IndexChunkReader::new(
+                idx_file.as_mut(),
+                chunk_buf,
+                prefilled,
+                next_offset,
+                footer_start,
+            );
+            let file_len = reader.read_u64()?;
+            let live_file_bytes = reader.read_u64()?;
+            let dead_file_bytes = reader.read_u64()?;
+            if live_file_bytes.checked_add(dead_file_bytes) != Some(file_len) {
+                return Err(invalid_data("subtree cache index byte accounting mismatch"));
+            }
+            let entry_count = reader.read_u32()? as usize;
+            let internal_count = reader.read_u32()? as usize;
+            let max_entries_hint = usize::try_from(reader.remaining() / 64).unwrap_or(usize::MAX);
+            let initial_entries = entry_count.min(max_entries_hint);
+            entries.reserve(initial_entries);
+            let mut reads = Vec::with_capacity(initial_entries);
+            for _ in 0..entry_count {
+                let offset = reader.read_u64()?;
+                let id_count = reader.read_u32()?;
+                let digest = reader.read_array::<32>()?;
+                let raw_references = reader.read_u64()?;
+                let summary = decode_summary(&mut reader)?;
+                if summary.level > 1 {
+                    return Err(invalid_data("subtree cache leaf entry has internal level"));
+                }
+                let key = SubtreeCacheKey {
+                    root: summary.block_id,
+                    discover_persistent_roots: summary.discover_persistent_roots,
+                };
+                let read = ActiveSubtreeRead {
+                    offset,
+                    id_count,
+                    digest,
+                };
+                let end = offset
+                    .checked_add(read.encoded_bytes())
+                    .filter(|end| *end <= file_len)
+                    .ok_or_else(|| invalid_data("subtree cache entry exceeds spill file bounds"))?;
+                let _ = end;
+                if entries
+                    .insert(
+                        key,
+                        CachedSubtreeEntry {
+                            read: read.clone(),
+                            summary,
+                            raw_references,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(invalid_data("subtree cache index has duplicate leaf key"));
+                }
+                reads.push(read);
+            }
+            let max_internals_hint = usize::try_from(reader.remaining() / 64).unwrap_or(usize::MAX);
+            internal_nodes.reserve(internal_count.min(max_internals_hint));
+            for _ in 0..internal_count {
+                let summary = decode_summary(&mut reader)?;
+                if summary.level < 1 {
+                    return Err(invalid_data("subtree cache internal entry has leaf level"));
+                }
+                let child_count = reader.read_u32()?;
+                if child_count == 0 || u64::from(child_count) > reader.remaining() / 33 {
+                    return Err(invalid_data("subtree cache internal child count invalid"));
+                }
+                let mut children = Vec::with_capacity(child_count as usize);
+                for _ in 0..child_count {
+                    let root = reader.read_block_id()?;
+                    let discover_persistent_roots = reader.read_bool()?;
+                    children.push(SubtreeCacheKey {
+                        root,
+                        discover_persistent_roots,
+                    });
+                }
+                let key = SubtreeCacheKey {
+                    root: summary.block_id,
+                    discover_persistent_roots: summary.discover_persistent_roots,
+                };
+                if internal_nodes
+                    .insert(key, CachedInternalNode { summary, children })
+                    .is_some()
+                {
                     return Err(invalid_data(
-                        "subtree cache internal level is not decreasing",
+                        "subtree cache index has duplicate internal key",
                     ));
                 }
             }
-        }
-
-        reads.sort_unstable_by_key(|read| read.offset);
-        let mut prev_end = 0_u64;
-        let mut summed_live = 0_u64;
-        for read in &reads {
-            if read.offset < prev_end {
-                return Err(invalid_data("subtree cache index has overlapping records"));
+            if reader.remaining() != 0 {
+                return Err(invalid_data("subtree cache index has trailing bytes"));
             }
-            let len = read.encoded_bytes();
-            prev_end = read
-                .offset
-                .checked_add(len)
-                .ok_or_else(|| invalid_data("subtree cache offset overflow"))?;
-            summed_live = summed_live
-                .checked_add(len)
-                .ok_or_else(|| invalid_data("subtree cache live byte overflow"))?;
-        }
-        if summed_live != live_file_bytes {
-            return Err(invalid_data("subtree cache live byte total mismatch"));
-        }
+            drop(reader);
+            drop(idx_file);
 
-        if vfs.metadata(path)? != FileKind::File {
-            return Err(invalid_data("subtree cache spill file is missing"));
-        }
-        let mut spill = vfs.open(
-            path,
-            OpenRequest {
-                read: true,
-                ..OpenRequest::default()
-            },
-        )?;
-        if spill.len()? != file_len {
-            return Err(invalid_data("subtree cache spill file length mismatch"));
-        }
-        visit_verified_records(spill.as_mut(), &reads, |_| Ok(true))?;
-        drop(spill);
+            for node in internal_nodes.values() {
+                for child in &node.children {
+                    let child_level = entries
+                        .get(child)
+                        .map(|entry| entry.summary.level)
+                        .or_else(|| internal_nodes.get(child).map(|inner| inner.summary.level))
+                        .ok_or_else(|| invalid_data("subtree cache internal child is missing"))?;
+                    if child_level >= node.summary.level {
+                        return Err(invalid_data(
+                            "subtree cache internal level is not decreasing",
+                        ));
+                    }
+                }
+            }
+
+            reads.sort_unstable_by_key(|read| read.offset);
+            let mut prev_end = 0_u64;
+            let mut summed_live = 0_u64;
+            for read in &reads {
+                if read.offset < prev_end {
+                    return Err(invalid_data("subtree cache index has overlapping records"));
+                }
+                let len = read.encoded_bytes();
+                prev_end = read
+                    .offset
+                    .checked_add(len)
+                    .ok_or_else(|| invalid_data("subtree cache offset overflow"))?;
+                summed_live = summed_live
+                    .checked_add(len)
+                    .ok_or_else(|| invalid_data("subtree cache live byte overflow"))?;
+            }
+            if summed_live != live_file_bytes {
+                return Err(invalid_data("subtree cache live byte total mismatch"));
+            }
+
+            if vfs.metadata(path)? != FileKind::File {
+                return Err(invalid_data("subtree cache spill file is missing"));
+            }
+            let mut spill = vfs.open(
+                path,
+                OpenRequest {
+                    read: true,
+                    ..OpenRequest::default()
+                },
+            )?;
+            if spill.len()? != file_len {
+                return Err(invalid_data("subtree cache spill file length mismatch"));
+            }
+            visit_verified_records(spill.as_mut(), &reads, |_| Ok(true))?;
+            drop(spill);
+            Ok((
+                file_len,
+                live_file_bytes,
+                dead_file_bytes,
+                !reads.is_empty(),
+            ))
+        })();
+        let (file_len, live_file_bytes, dead_file_bytes, has_reads) = match decode_result {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let had_allocated_maps = entries.capacity() > 0 || internal_nodes.capacity() > 0;
+                drop(entries);
+                drop(internal_nodes);
+                if had_allocated_maps {
+                    crate::reclaim_allocator_memory();
+                }
+                return Err(error);
+            }
+        };
 
         Ok(Some(Self {
             instance_id: Uuid::new_v4(),
@@ -655,8 +856,10 @@ impl SubtreeMarkStore {
             file_len,
             live_file_bytes,
             dead_file_bytes,
-            spill_opened: !reads.is_empty() || file_len > 0,
+            spill_opened: has_reads || file_len > 0,
             dirty: false,
+            #[cfg(test)]
+            last_append_chunk_buf_capacity: 0,
         }))
     }
 
@@ -684,42 +887,14 @@ impl SubtreeMarkStore {
         let mut internal_keys: Vec<SubtreeCacheKey> = self.internal_nodes.keys().copied().collect();
         internal_keys.sort_unstable_by_key(|k| (k.root, k.discover_persistent_roots));
 
-        let mut encoded = Vec::with_capacity(
-            SUBTREE_INDEX_HEADER_BYTES
-                + (leaf_keys.len() + internal_keys.len()) * 128
-                + SUBTREE_INDEX_FOOTER_BYTES,
-        );
-        encoded.extend_from_slice(SUBTREE_INDEX_MAGIC);
-        encoded.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        encoded.extend_from_slice(&SUBTREE_INDEX_SCHEMA_VERSION.to_le_bytes());
-        encoded.extend_from_slice(&self.file_len.to_le_bytes());
-        encoded.extend_from_slice(&self.live_file_bytes.to_le_bytes());
-        encoded.extend_from_slice(&self.dead_file_bytes.to_le_bytes());
-        encoded.extend_from_slice(&entry_count.to_le_bytes());
-        encoded.extend_from_slice(&internal_count.to_le_bytes());
-        for key in leaf_keys {
-            let entry = &self.entries[&key];
-            encoded.extend_from_slice(&entry.read.offset.to_le_bytes());
-            encoded.extend_from_slice(&entry.read.id_count.to_le_bytes());
-            encoded.extend_from_slice(&entry.read.digest);
-            encoded.extend_from_slice(&entry.raw_references.to_le_bytes());
-            encode_summary(&mut encoded, &entry.summary)?;
-        }
-        for key in internal_keys {
-            let node = &self.internal_nodes[&key];
-            encode_summary(&mut encoded, &node.summary)?;
-            let child_count = u32::try_from(node.children.len())
-                .map_err(|_| invalid_data("subtree cache child count overflow"))?;
-            encoded.extend_from_slice(&child_count.to_le_bytes());
-            for child in &node.children {
-                encoded.extend_from_slice(&child.root.0);
-                encoded.push(u8::from(child.discover_persistent_roots));
-            }
-        }
-        let digest = *blake3::hash(&encoded).as_bytes();
-        encoded.extend_from_slice(&digest);
-        encoded.extend_from_slice(SUBTREE_MAGIC);
-
+        let estimated_bytes = SUBTREE_INDEX_HEADER_BYTES
+            .saturating_add(
+                leaf_keys
+                    .len()
+                    .saturating_add(internal_keys.len())
+                    .saturating_mul(128),
+            )
+            .saturating_add(SUBTREE_INDEX_FOOTER_BYTES);
         let temp_path = self.directory.join(".run-new-subtree-idx.tmp");
         let write_result = (|| -> io::Result<()> {
             let mut file = self.vfs.open(
@@ -731,7 +906,39 @@ impl SubtreeMarkStore {
                     ..OpenRequest::default()
                 },
             )?;
-            file.write_all_at(0, &encoded)?;
+            let mut writer = IndexChunkWriter::new(file.as_mut(), estimated_bytes);
+            writer.write_hashed(SUBTREE_INDEX_MAGIC)?;
+            writer.write_u32(FORMAT_VERSION)?;
+            writer.write_u32(SUBTREE_INDEX_SCHEMA_VERSION)?;
+            writer.write_u64(self.file_len)?;
+            writer.write_u64(self.live_file_bytes)?;
+            writer.write_u64(self.dead_file_bytes)?;
+            writer.write_u32(entry_count)?;
+            writer.write_u32(internal_count)?;
+            for key in leaf_keys {
+                let entry = self.entries.get(&key).ok_or_else(|| {
+                    invalid_data("subtree cache leaf entry missing during persist")
+                })?;
+                writer.write_u64(entry.read.offset)?;
+                writer.write_u32(entry.read.id_count)?;
+                writer.write_hashed(&entry.read.digest)?;
+                writer.write_u64(entry.raw_references)?;
+                encode_summary(&mut writer, &entry.summary)?;
+            }
+            for key in internal_keys {
+                let node = self.internal_nodes.get(&key).ok_or_else(|| {
+                    invalid_data("subtree cache internal entry missing during persist")
+                })?;
+                encode_summary(&mut writer, &node.summary)?;
+                let child_count = u32::try_from(node.children.len())
+                    .map_err(|_| invalid_data("subtree cache child count overflow"))?;
+                writer.write_u32(child_count)?;
+                for child in &node.children {
+                    writer.write_hashed(&child.root.0)?;
+                    writer.write_u8(u8::from(child.discover_persistent_roots))?;
+                }
+            }
+            writer.finish()?;
             sync_all_barrier(file.as_mut())?;
             drop(file);
             rename_replacing(
@@ -757,13 +964,22 @@ impl SubtreeMarkStore {
         if removed_idx || removed_spill {
             let _ = sync_directory_barrier(self.vfs.as_ref(), &self.directory);
         }
-        self.entries = HashMap::new();
-        self.internal_nodes = HashMap::new();
+        let old_entries = std::mem::take(&mut self.entries);
+        let old_internals = std::mem::take(&mut self.internal_nodes);
+        let had_allocated_maps = !old_entries.is_empty()
+            || !old_internals.is_empty()
+            || old_entries.capacity() > 0
+            || old_internals.capacity() > 0;
         self.file_len = 0;
         self.live_file_bytes = 0;
         self.dead_file_bytes = 0;
         self.spill_opened = false;
         self.dirty = false;
+        drop(old_entries);
+        drop(old_internals);
+        if had_allocated_maps {
+            crate::reclaim_allocator_memory();
+        }
     }
 
     pub(crate) fn instance_id(&self) -> Uuid {
@@ -976,13 +1192,15 @@ impl SubtreeMarkStore {
                 id_count,
                 digest,
             };
-            if !chunk_buf.is_empty()
-                && chunk_buf.len().saturating_add(encoded.len()) > SUBTREE_COALESCE_READ_BYTES
-            {
+            let write_spill_slice = |file: &mut Option<Box<dyn VfsFile>>,
+                                     spill_opened: &mut bool,
+                                     offset: u64,
+                                     bytes: &[u8]|
+             -> io::Result<u64> {
                 let opened = match file.as_deref_mut() {
                     Some(existing) => existing,
                     None => {
-                        self.spill_opened = true;
+                        *spill_opened = true;
                         let opened = self.vfs.open(
                             &self.path,
                             OpenRequest {
@@ -994,16 +1212,28 @@ impl SubtreeMarkStore {
                         file.insert(opened).as_mut()
                     }
                 };
-                if let Err(error) = opened.write_all_at(chunk_offset, &chunk_buf) {
+                if let Err(error) = opened.write_all_at(offset, bytes) {
                     let _ = remove_if_exists(self.vfs.as_ref(), &self.index_path);
                     return Err(error);
                 }
-                chunk_offset = chunk_offset
-                    .checked_add(chunk_buf.len() as u64)
-                    .ok_or_else(|| invalid_data("subtree cache offset overflow"))?;
+                offset
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| invalid_data("subtree cache offset overflow"))
+            };
+            if !chunk_buf.is_empty()
+                && chunk_buf.len().saturating_add(encoded.len()) > SUBTREE_COALESCE_READ_BYTES
+            {
+                chunk_offset =
+                    write_spill_slice(&mut file, &mut self.spill_opened, chunk_offset, &chunk_buf)?;
                 chunk_buf.clear();
             }
-            chunk_buf.extend_from_slice(&encoded);
+            if chunk_buf.is_empty() && encoded.len() > SUBTREE_COALESCE_READ_BYTES {
+                chunk_offset =
+                    write_spill_slice(&mut file, &mut self.spill_opened, chunk_offset, &encoded)?;
+            } else {
+                chunk_buf.extend_from_slice(&encoded);
+            }
+            drop(encoded);
             next_offset = next_offset
                 .checked_add(encoded_len)
                 .ok_or_else(|| invalid_data("subtree cache offset overflow"))?;
@@ -1042,6 +1272,10 @@ impl SubtreeMarkStore {
                 let _ = remove_if_exists(self.vfs.as_ref(), &self.index_path);
                 return Err(error);
             }
+        }
+        #[cfg(test)]
+        {
+            self.last_append_chunk_buf_capacity = chunk_buf.capacity();
         }
         drop(chunk_buf);
         if let Err(error) = sync_all_barrier(opened.as_mut()) {
@@ -1101,16 +1335,31 @@ impl SubtreeMarkStore {
             if self.spill_opened || before_entries > 0 {
                 self.discard_persisted();
             } else {
-                self.internal_nodes.clear();
+                let old_internals = std::mem::take(&mut self.internal_nodes);
+                let had_internals = before_internals > 0
+                    || !old_internals.is_empty()
+                    || old_internals.capacity() > 0;
+                drop(old_internals);
                 self.dirty = false;
+                if had_internals {
+                    crate::reclaim_allocator_memory();
+                }
             }
             return Ok(());
         }
+        let mut shrank = false;
         if self.entries.capacity() > self.entries.len().saturating_mul(4) {
+            let before_cap = self.entries.capacity();
             self.entries.shrink_to_fit();
+            shrank |= self.entries.capacity() < before_cap;
         }
         if self.internal_nodes.capacity() > self.internal_nodes.len().saturating_mul(4) {
+            let before_cap = self.internal_nodes.capacity();
             self.internal_nodes.shrink_to_fit();
+            shrank |= self.internal_nodes.capacity() < before_cap;
+        }
+        if shrank {
+            crate::reclaim_allocator_memory();
         }
 
         if self.dead_file_bytes >= self.live_file_bytes && self.dead_file_bytes > 0 {
@@ -1204,6 +1453,11 @@ impl SubtreeMarkStore {
     #[cfg(test)]
     pub(crate) fn internal_entry_count(&self) -> usize {
         self.internal_nodes.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_append_chunk_buf_capacity_for_test(&self) -> usize {
+        self.last_append_chunk_buf_capacity
     }
 }
 
@@ -1479,13 +1733,16 @@ impl EpochMarks {
     }
 
     fn invalidate_shared_cache(&self) {
-        if let Some(slot) = &self.cache_slot {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(store) = guard.as_mut() {
-                    store.discard_persisted();
-                }
-                *guard = None;
-            }
+        let Some(slot) = &self.cache_slot else {
+            return;
+        };
+        let taken = slot.lock().ok().and_then(|mut guard| guard.take());
+        // Drop the invalidated store and unlink its persisted files outside
+        // `cache_slot`'s lock; `discard_persisted` reclaims allocator memory
+        // when the store held allocated maps.
+        if let Some(mut store) = taken {
+            store.discard_persisted();
+            drop(store);
         }
     }
 }

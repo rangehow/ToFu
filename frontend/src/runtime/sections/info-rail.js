@@ -377,6 +377,10 @@
   /* The length last written per track: a fractional px value does not
    * round-trip through the CSSOM serializer, so compare with the write. */
   const _railTrackLength = new WeakMap();
+  /* Last `.chat-container` dimensions delivered by `_onRailTrackResize`,
+   * reused when zero `.turn-ctx` rails exist so unchanged containers avoid
+   * forcing clientHeight/clientWidth layout reads. */
+  const _railContainerSize = new WeakMap();
 
   function _setRailTrack(rail, length) {
     if (_railTrackLength.get(rail) === length) return;
@@ -479,9 +483,24 @@
     let anyLive = false;
     const plan = [];
     for (const cont of containers) {
-      const paneClientH = cont.clientHeight;
+      const rails = cont.querySelectorAll('.turn-ctx');
+      const cachedSize = _railContainerSize.get(cont);
+      let paneClientH;
+      let paneClientW;
+      if (cachedSize && rails.length === 0) {
+        paneClientH = cachedSize.height;
+        paneClientW = cachedSize.width;
+      } else {
+        paneClientH = cont.clientHeight;
+        if (paneClientH <= 0) {
+          if (cachedSize) _railContainerSize.set(cont, { width: 0, height: 0 });
+          continue;
+        }
+        paneClientW = cont.clientWidth;
+        if (cachedSize) _railContainerSize.set(cont, { width: paneClientW, height: paneClientH });
+      }
       if (paneClientH <= 0) continue;
-      const railVisible = cont.clientWidth >= _RAIL_VISIBLE_MIN_WIDTH_PX;
+      const railVisible = paneClientW >= _RAIL_VISIBLE_MIN_WIDTH_PX;
       const nextRailVisible = railVisible ? 'true' : 'false';
       const writeRailVisible = cont.dataset.railVisible !== nextRailVisible;
       const paneHeight = paneClientH + 'px';
@@ -489,13 +508,13 @@
       const hidden = [];
       const live = [];
       if (!railVisible) {
-        for (const rail of cont.querySelectorAll('.turn-ctx')) hidden.push(rail);
-      } else {
+        for (const rail of rails) hidden.push(rail);
+      } else if (rails.length > 0) {
         if (hasIO) {
           _ensureContainerIntersectionObserver(cont);
           _syncVisibleRailHosts(cont);
         }
-        for (const rail of cont.querySelectorAll('.turn-ctx')) {
+        for (const rail of rails) {
           if (rail.hidden) {
             hidden.push(rail);
             continue;
@@ -505,6 +524,8 @@
           if (rail.offsetParent === null) hidden.push(rail);
           else live.push(rail);
         }
+      } else if (hasIO && _railActiveInViewHosts.get(cont)?.size) {
+        _syncVisibleRailHosts(cont);
       }
       if (live.length) anyLive = true;
       const transcript = live.length ? cont.querySelector('.chat-inner') : null;
@@ -521,7 +542,7 @@
          * at the next railed round even when that next round is still off-screen. */
         const nextHostByHost = new Map();
         const lastHostByLane = new Map();
-        for (const rail of cont.querySelectorAll('.turn-ctx')) {
+        for (const rail of rails) {
           if (rail.hidden) continue;
           const host = rail.parentElement;
           const lane = host?.parentElement;
@@ -599,8 +620,13 @@
      * always exists). */
     if (typeof document === 'undefined'
         || typeof document.querySelectorAll !== 'function') return;
-    runtimeScope.mountBackgroundAgents?.();
     _measureRailTracks();
+    /* Mount the background-agents dock in the write phase after `_measureRailTracks()`
+     * completes all layout reads and publishes the fresh `dataset.railVisible` latch
+     * (`backgroundAgentContextHost` reads it). `.turn-ctx` is `position: absolute`,
+     * so track lengths never depend on the dock's height; mounting beforehand forced
+     * a synchronous style/layout flush. */
+    runtimeScope.mountBackgroundAgents?.();
     _observeRailTrackLayout();
   }
 
@@ -610,10 +636,29 @@
    * resize can also move the agent section between card and fold, which
    * mounts in-flow content and so stays on the coalesced pass. */
   function _onRailTrackResize(entries) {
-    const containerResized = entries.some((entry) => entry.target.classList.contains('chat-container'));
-    // Short-circuit immediately during streaming growth (.chat-inner resize)
-    // when zero visible .turn-ctx rails exist in the viewport.
-    if (!containerResized && !_railTracksHadVisible) return;
+    let containerResized = false;
+    let containerSizeChanged = false;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry.target.classList.contains('chat-container')) continue;
+      containerResized = true;
+      const rect = entry.contentRect;
+      if (rect && typeof rect.width === 'number' && Number.isFinite(rect.width)
+          && typeof rect.height === 'number' && Number.isFinite(rect.height)) {
+        const width = Math.round(rect.width);
+        const height = Math.round(rect.height);
+        const prev = _railContainerSize.get(entry.target);
+        if (!prev || prev.width !== width || prev.height !== height) {
+          _railContainerSize.set(entry.target, { width, height });
+          containerSizeChanged = true;
+        }
+      } else {
+        containerSizeChanged = true;
+      }
+    }
+    // Short-circuit immediately during streaming growth (.chat-inner resize) or
+    // unchanged container deliveries when zero visible .turn-ctx rails exist.
+    if ((!containerResized || !containerSizeChanged) && !_railTracksHadVisible) return;
     _scheduleRailTracks();
   }
 
@@ -635,6 +680,10 @@
     const same = nodes.length === _railTracksObserved.length
       && nodes.every((n, i) => n === _railTracksObserved[i]);
     if (same) return;
+    for (let i = 0; i < _railTracksObserved.length; i += 1) {
+      const old = _railTracksObserved[i];
+      if (!nodes.includes(old)) _railContainerSize.delete(old);
+    }
     if (_railTracksRO) _railTracksRO.disconnect();
     else _railTracksRO = new ResizeObserver(_onRailTrackResize);
     _railTracksObserved = nodes;

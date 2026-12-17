@@ -1,5 +1,6 @@
 /** Viewport residency, scroll-anchor preservation, and history scroll / pagination triggers for ConversationSurface. */
 import { scheduleAnimationFrame } from './animation-frame-scheduler';
+import { isHiddenByWorldWorkspace } from './conversation-viewport';
 import type {
   ConversationLaneViewModel,
   ConversationTurnViewModel,
@@ -78,7 +79,11 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
   const { root, options, windowOptions, scrollAnchor, state, blockWindows, blockWindowEnds } = ports;
   const historyFlights = new Map<string, HistoryFlight>();
   let historyEpoch = 0;
-  let lastViewportTop = options.scrollViewport?.scrollTop ?? 0;
+  const viewportHidden = (viewport: HTMLElement | undefined): boolean => (
+    Boolean(viewport && isHiddenByWorldWorkspace(viewport))
+  );
+  let lastViewportTop = (scrollAnchor?.following || viewportHidden(options.scrollViewport))
+    ? 0 : (options.scrollViewport?.scrollTop ?? 0);
   let cancelHistoryFrame: (() => void) | null = null;
   let historyFrameEpoch = 0;
   /* Latest reader direction awaiting the viewport frame; null is a passive
@@ -138,7 +143,8 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
   );
 
   const withScrollAnchor = (writeDom: () => void): void => {
-    const preWriteViewportTop = options.scrollViewport?.scrollTop ?? 0;
+    const preWriteViewportTop = (scrollAnchor?.following || viewportHidden(options.scrollViewport))
+      ? lastViewportTop : (options.scrollViewport?.scrollTop ?? 0);
     const anchor = scrollAnchor?.capture(root);
     const focused = root.ownerDocument.activeElement as HTMLElement | null;
     const boundaryFocus = focused?.matches(
@@ -163,7 +169,7 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
     // Avoid a post-write forced layout read on the streaming tail-follow hot path:
     // scrollAnchor.restore() defers tail pinning to after layout, so scrollTop has
     // not changed synchronously during commitLatest.
-    lastViewportTop = (scrollAnchor?.following || anchor === undefined)
+    lastViewportTop = (scrollAnchor?.following || anchor === undefined || viewportHidden(options.scrollViewport))
       ? preWriteViewportTop
       : (options.scrollViewport?.scrollTop ?? 0);
   };

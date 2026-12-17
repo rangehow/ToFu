@@ -285,6 +285,7 @@ function _scheduleReflow() {
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
 let _lastToolbarReflowSig = '';
+let _lastToolbarReflowAtFloor = false;
 
 function _reflowToolbar() {
   if (_isComposerHidden()) {
@@ -322,8 +323,54 @@ function _reflowToolbar() {
     sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
       + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
   }
-  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
-  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w').trim();
+  if (sig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) return;
+
+  const maxW = vw - 48; /* 24px padding each side */
+  /* Floor the composer to the chat reading column so the input box lines up
+   * with the Turns above it, instead of collapsing to the (now much
+   * narrower) decluttered-toolbar content width — on a wide landscape display
+   * a ~540px toolbar under an 820px message column reads as "input too narrow".
+   * Read `--msg-measure`, the SINGLE source of the reading measure, so the
+   * composer tracks the message column per resolution; the measured toolbar
+   * width can still EXPAND beyond it when the content genuinely needs more
+   * room. The min(…,maxW) cap still wins on a narrow window so we never
+   * overflow the viewport.
+   *
+   * ⚠️ DO NOT read `.chat-inner`'s max-width here. It used to be the measure,
+   * but .chat-inner is now a three-track grid ([text][gap][rail]) whose
+   * max-width is the measure PLUS the rail furniture — reading it floored the
+   * composer at ~1178px under an 820px message column, i.e. an input box
+   * visibly wider than the text it belongs to. Measured desync in every
+   * roomy state before this changed; guarded by the composer-alignment
+   * assertion in packages/tofu-turn-lifecycle/tests. */
+  let readingFloor = 820;
+  const chatInner = document.querySelector('.chat-inner');
+  if (chatInner) {
+    const mw = parseFloat(
+      getComputedStyle(chatInner).getPropertyValue('--msg-measure'));
+    if (mw && isFinite(mw)) readingFloor = mw;
+  }
+  /* Add border width of .input-box (varies by theme: 1.5px default, 2.5px tofu) */
+  const boxCs = inputBox ? getComputedStyle(inputBox) : null;
+  const boxBorder = boxCs
+    ? (parseFloat(boxCs.borderLeftWidth) || 0)
+      + (parseFloat(boxCs.borderRightWidth) || 0)
+    : 3;
+  const clampedFloor = (Math.min(readingFloor, maxW) + boxBorder) + 'px';
+  const barClientW = bar.clientWidth;
+  const barScrollW = bar.scrollWidth;
+  /* Fast path: when the toolbar already fits at the reading floor (either
+   * using CSS's default fallback or already pinned to `clampedFloor`), skip
+   * the 9999px write-read-write blow-out completely. An existing oversized
+   * `--toolbar-w` (`existingToolbarW !== '' && existingToolbarW !== clampedFloor`)
+   * still runs the expansion so removing or shrinking a button can collapse it. */
+  if (barClientW > 0 && barScrollW <= barClientW
+      && (!existingToolbarW || existingToolbarW === clampedFloor)) {
+    _lastToolbarReflowSig = sig;
+    _lastToolbarReflowAtFloor = !existingToolbarW;
+    return;
+  }
 
   /* 1. Blow out max-width so toolbar lays out naturally */
   inputInner.style.transition = 'none';
@@ -373,40 +420,10 @@ function _reflowToolbar() {
    *    browser's gap/margin computation that getBoundingClientRect
    *    might not perfectly capture. */
   w = Math.ceil(w) + 1;
-  const maxW = vw - 48; /* 24px padding each side */
-  /* Floor the composer to the chat reading column so the input box lines up
-   * with the Turns above it, instead of collapsing to the (now much
-   * narrower) decluttered-toolbar content width — on a wide landscape display
-   * a ~540px toolbar under an 820px message column reads as "input too narrow".
-   * Read `--msg-measure`, the SINGLE source of the reading measure, so the
-   * composer tracks the message column per resolution; the measured toolbar
-   * width can still EXPAND beyond it when the content genuinely needs more
-   * room. The min(…,maxW) cap still wins on a narrow window so we never
-   * overflow the viewport.
-   *
-   * ⚠️ DO NOT read `.chat-inner`'s max-width here. It used to be the measure,
-   * but .chat-inner is now a three-track grid ([text][gap][rail]) whose
-   * max-width is the measure PLUS the rail furniture — reading it floored the
-   * composer at ~1178px under an 820px message column, i.e. an input box
-   * visibly wider than the text it belongs to. Measured desync in every
-   * roomy state before this changed; guarded by the composer-alignment
-   * assertion in packages/tofu-turn-lifecycle/tests. */
-  let readingFloor = 820;
-  const chatInner = document.querySelector('.chat-inner');
-  if (chatInner) {
-    const mw = parseFloat(
-      getComputedStyle(chatInner).getPropertyValue('--msg-measure'));
-    if (mw && isFinite(mw)) readingFloor = mw;
-  }
-  w = Math.min(Math.max(w, readingFloor), maxW);
-  /* Add border width of .input-box (varies by theme: 1.5px default, 2.5px tofu) */
-  const boxBorder = inputBox
-    ? (parseFloat(getComputedStyle(inputBox).borderLeftWidth) || 0)
-      + (parseFloat(getComputedStyle(inputBox).borderRightWidth) || 0)
-    : 3;
-  w += boxBorder;
+  w = Math.min(Math.max(w, readingFloor), maxW) + boxBorder;
 
   _lastToolbarReflowSig = sig;
+  _lastToolbarReflowAtFloor = false;
   inputInner.style.setProperty('--toolbar-w', w + 'px');
 
   /* Re-enable transition after a frame so the initial set is instant */

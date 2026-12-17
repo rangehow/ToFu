@@ -32,6 +32,8 @@ mod strict_storage;
 struct HubMockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
     credentials: Mutex<Vec<Value>>,
+    knowledge_docs: Mutex<Vec<Value>>,
+    knowledge_by_digest: Mutex<BTreeMap<(i64, String), Value>>,
     unexpected_ops: Mutex<Vec<String>>,
 }
 
@@ -115,6 +117,17 @@ impl ApiStoragePort for HubMockStore {
                 Ok(Value::Array(rows))
             }
             "knowledge.catalog" => Ok(json!({ "total": 0, "documents": [] })),
+            "knowledge.document.find_digest" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let sha = payload.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let existing = self
+                    .knowledge_by_digest
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, sha.to_owned()))
+                    .cloned();
+                Ok(existing.unwrap_or(Value::Null))
+            }
             other => {
                 self.unexpected_ops
                     .lock()
@@ -179,6 +192,25 @@ impl ApiStoragePort for HubMockStore {
                 row["revoked_at"] = Value::Null;
                 self.credentials.lock().unwrap().push(row);
                 Ok(json!({ "created": true }))
+            }
+            "knowledge.document.create" => {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                let doc = payload
+                    .get("document")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let sha = doc
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut by_digest = self.knowledge_by_digest.lock().unwrap();
+                if let Some(existing) = by_digest.get(&(owner, sha.clone())) {
+                    return Ok(json!({ "inserted": false, "document": existing.clone() }));
+                }
+                by_digest.insert((owner, sha), doc.clone());
+                self.knowledge_docs.lock().unwrap().push(doc.clone());
+                Ok(json!({ "inserted": true, "document": doc }))
             }
             other => {
                 self.unexpected_ops
@@ -1541,4 +1573,680 @@ async fn domestic_baidu_and_quark_cloud_drives_probe_browse_read_write_and_disco
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(disc["data"]["candidates"].is_array());
+}
+
+static TENANT_MOUNTS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(val) => std::env::set_var(self.key, val),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ModeRestoreGuard {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ModeRestoreGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+async fn register_local_mount(
+    routes: &NativeRoutes,
+    auth: &AuthContext,
+    id: &str,
+    mount_path: &std::path::Path,
+) {
+    let (status, body) = send(
+        routes,
+        Method::POST,
+        "/api/v4/resources/hub/items",
+        None,
+        auth,
+        Some(json!({
+            "id": id,
+            "category": "storage",
+            "subtype": "local_folder",
+            "name": format!("Mount {id}"),
+            "mount_path": mount_path.to_string_lossy(),
+            "access_mode": "read_write"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "register {id}: body={body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_mount_blocks_symlink_escape_on_nonexistent_targets_single_and_multitenant() {
+    use std::os::unix::fs::symlink;
+
+    let _env_lock = TENANT_MOUNTS_ENV_LOCK.lock().await;
+    let base = tempfile::tempdir().unwrap();
+    let data_dir = base.path().join("data");
+    let logs_dir = base.path().join("logs");
+    let outside = base.path().join("outside");
+    let single_mount = base.path().join("single-mount");
+    let tenant_root = base.path().join("tenants");
+    let tenant_mount = tenant_root.join("acme").join("u7").join("drive");
+    for dir in [&data_dir, &logs_dir, &outside, &single_mount, &tenant_mount] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+    symlink(&outside, single_mount.join("escape_link")).unwrap();
+    symlink(&outside, tenant_mount.join("escape_link")).unwrap();
+    symlink(
+        outside.join("dangling-target.txt"),
+        single_mount.join("dangling.txt"),
+    )
+    .unwrap();
+    symlink(
+        outside.join("secret.txt"),
+        single_mount.join("secret-link.txt"),
+    )
+    .unwrap();
+    symlink(
+        outside.join("secret.txt"),
+        tenant_mount.join("secret-link.txt"),
+    )
+    .unwrap();
+
+    let _env_guard = EnvVarGuard::set_path("TOFU_TENANT_MOUNTS_ROOT", &tenant_root);
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(&data_dir)
+        .with_logs_dir(&logs_dir);
+
+    let single_admin = principal(1, &["capabilities", "admin"]);
+    let mut tenant_admin = principal(7, &["capabilities", "admin"]);
+    tenant_admin.tenant_id = Some("acme".to_owned());
+
+    register_local_mount(&routes, &single_admin, "single", &single_mount).await;
+    register_local_mount(&routes, &tenant_admin, "tenant", &tenant_mount).await;
+
+    for (label, auth, item_id) in [
+        ("single", &single_admin, "single"),
+        ("tenant", &tenant_admin, "tenant"),
+    ] {
+        // write through symlink to nonexistent file
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/write"),
+            None,
+            auth,
+            Some(json!({
+                "action": "write",
+                "path": "/escape_link/new.txt",
+                "content": "pwned"
+            })),
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "{label} write via symlink must fail with 400/403, got {st} body={body}"
+        );
+        assert!(
+            !outside.join("new.txt").exists(),
+            "{label} created file outside"
+        );
+
+        // write through symlink with nested nonexistent parent dirs
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/write"),
+            None,
+            auth,
+            Some(json!({
+                "action": "write",
+                "path": "/escape_link/nested/deep/new.txt",
+                "content": "pwned"
+            })),
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "{label} nested write via symlink must fail with 400/403, got {st} body={body}"
+        );
+        assert!(
+            !outside.join("nested").exists(),
+            "{label} created nested dir outside"
+        );
+
+        // mkdir through symlink
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/write"),
+            None,
+            auth,
+            Some(json!({
+                "action": "mkdir",
+                "path": "/escape_link/sub/dir"
+            })),
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "{label} mkdir via symlink must fail with 400/403, got {st} body={body}"
+        );
+        assert!(!outside.join("sub").exists(), "{label} created dir outside");
+
+        // list through symlink
+        let (st, body) = send(
+            &routes,
+            Method::GET,
+            &format!("/api/v4/resources/hub/items/{item_id}/files"),
+            Some("path=/escape_link"),
+            auth,
+            None,
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "{label} list via symlink must fail with 400/403, got {st} body={body}"
+        );
+
+        // read via symlink
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/read"),
+            None,
+            auth,
+            Some(json!({ "path": "/secret-link.txt" })),
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "{label} read via symlink must fail with 400/403, got {st} body={body}"
+        );
+
+        // Legitimate write, mkdir, read, and list still succeed inside mount
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/write"),
+            None,
+            auth,
+            Some(json!({ "action": "mkdir", "path": "/safe/sub" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} safe mkdir failed: {body}");
+
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/write"),
+            None,
+            auth,
+            Some(json!({ "action": "write", "path": "/safe/sub/ok.txt", "content": "hello-safe" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} safe write failed: {body}");
+
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/read"),
+            None,
+            auth,
+            Some(json!({ "path": "/safe/sub/ok.txt" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} safe read failed: {body}");
+        assert_eq!(body["data"]["content"], "hello-safe");
+
+        // Overwriting with shorter content truncates the file cleanly.
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/write"),
+            None,
+            auth,
+            Some(json!({ "action": "write", "path": "/safe/sub/ok.txt", "content": "hi" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} safe overwrite failed: {body}");
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{item_id}/files/read"),
+            None,
+            auth,
+            Some(json!({ "path": "/safe/sub/ok.txt" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} safe re-read failed: {body}");
+        assert_eq!(body["data"]["content"], "hi");
+
+        // Listing root skips symlinks instead of following them outside.
+        let (st, body) = send(
+            &routes,
+            Method::GET,
+            &format!("/api/v4/resources/hub/items/{item_id}/files"),
+            Some("path=/"),
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} root list failed: {body}");
+        let listed_names: BTreeSet<&str> = body["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(listed_names.contains("safe"), "listed={listed_names:?}");
+        assert!(!listed_names.contains("escape_link"));
+        assert!(!listed_names.contains("secret-link.txt"));
+    }
+
+    // Writing directly to a dangling symlink must also be rejected and create nothing outside.
+    let (st, body) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/single/files/write",
+        None,
+        &single_admin,
+        Some(json!({
+            "action": "write",
+            "path": "/dangling.txt",
+            "content": "pwned"
+        })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+        "dangling symlink write must fail with 400/403, got {st} body={body}"
+    );
+    assert!(!outside.join("dangling-target.txt").exists());
+
+    // mkdir directly on an existing symlink must also fail with 400/403.
+    let (st, body) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/single/files/write",
+        None,
+        &single_admin,
+        Some(json!({ "action": "mkdir", "path": "/escape_link" })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+        "mkdir on symlink must fail with 400/403, got {st} body={body}"
+    );
+}
+
+#[tokio::test]
+async fn local_mount_rejects_config_data_log_dirs_and_fails_closed() {
+    let base = tempfile::tempdir().unwrap();
+    let data_dir = base.path().join("data");
+    let config_dir = data_dir.join("config");
+    let config_sub = config_dir.join("nested");
+    let data_sub = data_dir.join("nested");
+    let logs_dir = base.path().join("custom-logs");
+    let logs_sub = logs_dir.join("nested");
+    let ok_mount = base.path().join("ok-mount");
+    for dir in [&config_sub, &data_sub, &logs_sub, &ok_mount] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(&data_dir)
+        .with_logs_dir(&logs_dir);
+    let admin = principal(1, &["capabilities", "admin"]);
+
+    for (id, forbidden_path) in [
+        ("cfg", config_dir.as_path()),
+        ("cfg-sub", config_sub.as_path()),
+        ("data", data_dir.as_path()),
+        ("data-sub", data_sub.as_path()),
+        ("logs", logs_dir.as_path()),
+        ("logs-sub", logs_sub.as_path()),
+        ("parent", base.path()),
+    ] {
+        register_local_mount(&routes, &admin, id, forbidden_path).await;
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::GET,
+            &format!("/api/v4/resources/hub/items/{id}/files"),
+            Some("path=/"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{id}/files/write"),
+            None,
+            &admin,
+            Some(json!({ "action": "write", "path": "/x.txt", "content": "x" })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+    }
+
+    // Sibling directory outside protected dirs succeeds.
+    register_local_mount(&routes, &admin, "ok", &ok_mount).await;
+    let (st, body) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/ok/files",
+        Some("path=/"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ok mount failed: {body}");
+
+    // Legitimate fixture where config_dir and logs_dir do not exist yet still allows sibling mounts.
+    let fresh_data = base.path().join("fresh-data");
+    std::fs::create_dir_all(&fresh_data).unwrap();
+    let fresh_routes = NativeRoutes::with_store(Arc::new(HubMockStore::default()))
+        .with_data_dir(&fresh_data)
+        .with_logs_dir(base.path().join("absent-logs"));
+    register_local_mount(&fresh_routes, &admin, "ok-fresh", &ok_mount).await;
+    let (st, body) = send(
+        &fresh_routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/ok-fresh/files",
+        Some("path=/"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fresh sibling mount failed: {body}");
+
+    // Fail-closed when config_dir cannot be safely resolved (dangling symlink).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.path().join("missing-cfg"), fresh_data.join("config"))
+            .unwrap();
+        let (st, headers, body) = send_full(
+            &fresh_routes,
+            Method::GET,
+            "/api/v4/resources/hub/items/ok-fresh/files",
+            Some("path=/"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+    }
+
+    // Default logs_dir (sibling of data_dir) is also rejected when not overridden.
+    let default_data = base.path().join("default-data");
+    let default_logs = base.path().join("logs");
+    std::fs::create_dir_all(&default_data).unwrap();
+    std::fs::create_dir_all(&default_logs).unwrap();
+    let default_log_routes =
+        NativeRoutes::with_store(Arc::new(HubMockStore::default())).with_data_dir(&default_data);
+    register_local_mount(&default_log_routes, &admin, "def-logs", &default_logs).await;
+    let (st, headers, body) = send_full(
+        &default_log_routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/def-logs/files",
+        Some("path=/"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_hub_problem(
+        st,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "mount_forbidden",
+    );
+}
+
+#[tokio::test]
+async fn local_mount_read_is_bounded_on_large_sparse_file() {
+    use std::io::Write;
+
+    let base = tempfile::tempdir().unwrap();
+    let data_dir = base.path().join("data");
+    let logs_dir = base.path().join("logs");
+    let mount_dir = base.path().join("mount");
+    for dir in [&data_dir, &logs_dir, &mount_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let sparse_len: u64 = 24 * 1024 * 1024;
+    let sparse_path = mount_dir.join("large.log");
+    let mut file = std::fs::File::create(&sparse_path).unwrap();
+    let prefix = "A".repeat(16 * 1024);
+    file.write_all(prefix.as_bytes()).unwrap();
+    file.set_len(sparse_len).unwrap();
+    drop(file);
+
+    let routes = NativeRoutes::with_store(Arc::new(HubMockStore::default()))
+        .with_data_dir(&data_dir)
+        .with_logs_dir(&logs_dir);
+    let admin = principal(1, &["capabilities", "admin"]);
+    register_local_mount(&routes, &admin, "mnt", &mount_dir).await;
+
+    let max_bytes: usize = 4096;
+    let (st, body) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/mnt/files/read",
+        None,
+        &admin,
+        Some(json!({ "path": "/large.log", "max_bytes": max_bytes })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["data"]["truncated"], true);
+    assert_eq!(body["data"]["binary"], false);
+    assert_eq!(body["data"]["size_bytes"], sparse_len);
+    assert_eq!(body["data"]["file"]["size_bytes"], sparse_len);
+    let content = body["data"]["content"].as_str().unwrap();
+    assert_eq!(content.len(), max_bytes);
+    assert_eq!(content, &prefix[..max_bytes]);
+}
+
+#[tokio::test]
+async fn local_mount_import_knowledge_checks_format_symlinks_and_upload_ceiling() {
+    use std::io::Write;
+
+    let base = tempfile::tempdir().unwrap();
+    let data_dir = base.path().join("data");
+    let logs_dir = base.path().join("logs");
+    let mount_dir = base.path().join("mount");
+    let outside = base.path().join("outside");
+    for dir in [&data_dir, &logs_dir, &mount_dir, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(&data_dir)
+        .with_logs_dir(&logs_dir);
+    let admin = principal(1, &["capabilities", "admin"]);
+    register_local_mount(&routes, &admin, "kb", &mount_dir).await;
+
+    let ceiling = routes.max_mutation_body_bytes(&Method::POST, "/api/v4/knowledge/documents");
+
+    // Valid small markdown file.
+    std::fs::write(
+        mount_dir.join("note.md"),
+        "# Research Note\nConfinement works properly.\n",
+    )
+    .unwrap();
+
+    // Unsupported binary file: make unreadable on Unix (non-root) to prove it is never opened/read.
+    let bin_path = mount_dir.join("video.bin");
+    {
+        let mut f = std::fs::File::create(&bin_path).unwrap();
+        f.write_all(&[0x00, 0x01, 0x02, 0x03]).unwrap();
+        f.set_len((ceiling as u64) + 1024).unwrap();
+    }
+    #[cfg(unix)]
+    let _bin_mode_guard = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        ModeRestoreGuard {
+            path: bin_path.clone(),
+            mode: 0o644,
+        }
+    };
+
+    // Supported extension exceeding the existing HTTP/knowledge upload ceiling.
+    let huge_md_path = mount_dir.join("oversized.md");
+    {
+        let mut f = std::fs::File::create(&huge_md_path).unwrap();
+        f.write_all(b"# Oversized\n").unwrap();
+        f.set_len((ceiling as u64) + 1).unwrap();
+    }
+
+    // Outside file referenced by symlinks.
+    std::fs::write(outside.join("secret.md"), "# Secret\nDo not index.\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.md"), mount_dir.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), mount_dir.join("link.bin")).unwrap();
+        std::os::unix::fs::symlink(&outside, mount_dir.join("link_dir")).unwrap();
+    }
+
+    // 1. Single-file symlink targets are rejected (even with unsupported extension).
+    #[cfg(unix)]
+    for target in ["/link.md", "/link.bin", "/link_dir/secret.md", "/link_dir"] {
+        let (st, body) = send(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items/kb/files/import-knowledge",
+            None,
+            &admin,
+            Some(json!({ "path": target })),
+        )
+        .await;
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::FORBIDDEN,
+            "symlink import {target} must fail with 400/403, got {st} body={body}"
+        );
+    }
+
+    // 2. Single-file unsupported binary is skipped as unsupported without opening/reading it.
+    let (st, body) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/kb/files/import-knowledge",
+        None,
+        &admin,
+        Some(json!({ "path": "/video.bin" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "unsupported binary single import: {body}"
+    );
+    assert_eq!(body["data"]["imported_count"], 0);
+    assert_eq!(body["data"]["error_count"], 1);
+    assert_eq!(
+        body["data"]["errors"][0]["error"],
+        "This document format has no native parser"
+    );
+
+    // 3. Single-file oversized markdown is rejected with 413 without loading unbounded bytes.
+    let (st, headers, body) = send_full(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/kb/files/import-knowledge",
+        None,
+        &admin,
+        Some(json!({ "path": "/oversized.md" })),
+    )
+    .await;
+    assert_hub_problem(
+        st,
+        &headers,
+        &body,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    );
+
+    // 4. Folder import indexes only note.md, skips binary.bin & oversized.md without reading, skips symlinks.
+    let (st, body) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/kb/files/import-knowledge",
+        None,
+        &admin,
+        Some(json!({ "path": "/" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "folder import: {body}");
+    assert_eq!(body["data"]["imported_count"], 1, "body={body}");
+    let indexed = body["data"]["indexed"].as_array().unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0]["name"], "note.md");
+    let errors = body["data"]["errors"].as_array().unwrap();
+    let err_map: BTreeMap<&str, &str> = errors
+        .iter()
+        .filter_map(|e| Some((e["name"].as_str()?, e["error"].as_str()?)))
+        .collect();
+    assert_eq!(
+        err_map.get("video.bin").copied(),
+        Some("This document format has no native parser"),
+        "errors={errors:?}"
+    );
+    assert!(
+        err_map
+            .get("oversized.md")
+            .is_some_and(|msg| msg.contains("exceeds")),
+        "errors={errors:?}"
+    );
+    assert!(
+        !err_map.contains_key("link.md"),
+        "symlink should be skipped"
+    );
+    assert_eq!(store.knowledge_docs.lock().unwrap().len(), 1);
 }

@@ -6,6 +6,7 @@ import { escapeHtml } from '../html-safety';
 import { createProjectBrowseCoordinator } from '../core/project-browse-coordinator';
 import { createFolderBrowser } from '../features/project/folder-browser';
 import { createWorkspaceRail } from '../features/project/workspace-rail';
+import { ensureTemplateMounted } from '../application-shell/template-mount';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('project-presenters runtime dependency is unavailable: Api');
@@ -85,6 +86,7 @@ function _mpToggleReadOnly(index) {
 }
 
 function openProjectModal() {
+  ensureTemplateMounted("projectModal");
   _relinkOldPath = "";
   _gitRootHint = null;
   _renderProjectModalHint();
@@ -271,6 +273,7 @@ async function mpApplyFolders() {
     _updateProjectUI();
     // Rollback repaints only this still-current attachment, never a capability tier.
     if (!_prevProjectState.path && typeof onProjectCleared === 'function') onProjectCleared();
+    ensureTemplateMounted("projectModal");
     document.getElementById("projectModal").classList.add("open");
     const statusEl = document.getElementById("projectModalStatus");
     if (statusEl) {
@@ -471,6 +474,7 @@ let _projectFolderBrowserHandle = null;
 
 function _projectFolderBrowser() {
   if (_projectFolderBrowserHandle) return _projectFolderBrowserHandle;
+  ensureTemplateMounted("projectModal");
   const handle = createFolderBrowser({
     t: function (key, values) {
       return (typeof t === "function") ? t(key, values) : key;
@@ -516,6 +520,7 @@ let _projectWorkspaceRailHandle = null;
 
 function _projectWorkspaceRail() {
   if (_projectWorkspaceRailHandle) return _projectWorkspaceRailHandle;
+  ensureTemplateMounted("projectModal");
   const rail = createWorkspaceRail({
     t: function (key, values) {
       return (typeof t === "function") ? t(key, values) : key;

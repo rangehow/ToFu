@@ -3,6 +3,7 @@
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { _i18nLang, t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
+import { ensureTemplateMounted } from '../application-shell/template-mount';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('project-brain runtime dependency is unavailable: Api');
@@ -327,6 +328,7 @@ if (typeof showToast !== 'function') throw new Error('project-brain runtime depe
     var path = opts && opts.path ? String(opts.path) : _path();
     var overlay = document.getElementById('projectBrainOverlay');
     if (!overlay) return;
+    ensureTemplateMounted('projectBrainOverlay');
     overlay.hidden = false;
     _wire();
     if (!path) {

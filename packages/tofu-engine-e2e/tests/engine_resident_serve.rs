@@ -5322,7 +5322,7 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
         .query(
             "conversation.get",
             json!({
-                "user_id":OWNER_ID,"conv_id":conversation,"include_messages":false,
+                "user_id":OWNER_ID,"conv_id":conversation,"derive_messages":false,
             })
             .as_object(),
             None,
@@ -5443,7 +5443,7 @@ fn follow_up_turn_after_edited_regenerate_never_replays_replaced_ledger_spans() 
     let snapshot = client
         .query(
             "conversation.get",
-            json!({"user_id":OWNER_ID,"conv_id":conversation,"include_messages":false}).as_object(),
+            json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":false}).as_object(),
             None,
             None,
         )

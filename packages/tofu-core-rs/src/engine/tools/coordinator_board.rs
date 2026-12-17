@@ -1,6 +1,6 @@
 //! Read and update the durable board of the currently bound Coordinator Attempt.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,12 +141,39 @@ pub(super) fn execute(
     }
 }
 
+fn lookup_assignment_cached(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    id: &str,
+    cache: &mut HashMap<String, Option<Value>>,
+) -> Result<Option<Value>, String> {
+    if let Some(cached) = cache.get(id) {
+        return Ok(cached.clone());
+    }
+    let found = super::coordination_runtime::find_assignment(client, owner, id)?;
+    let doc = found.map(|(key, doc, _)| {
+        if key != id {
+            cache.insert(key, Some(doc.clone()));
+        }
+        if let Some(aid) = doc
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != id)
+        {
+            cache.insert(aid.to_owned(), Some(doc.clone()));
+        }
+        doc
+    });
+    cache.insert(id.to_owned(), doc.clone());
+    Ok(doc)
+}
+
 fn collect_orphaned_active_dispatch_ids(
     ctx: &StorageToolContext<'_>,
     scope: &tofu_contracts::coordinator_report::ReportScope,
     old_board: &Value,
 ) -> HashSet<String> {
-    let mut candidate_ids: HashSet<String> = HashSet::new();
+    let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
     if let Some(tasks) = old_board.get("tasks").and_then(Value::as_array) {
         for task in tasks {
             let status = task.get("status").and_then(Value::as_str).unwrap_or("");
@@ -192,13 +219,26 @@ fn collect_orphaned_active_dispatch_ids(
         };
 
     let norm_project = super::coordination_runtime::normalize_project_path(&scope.project_path);
+    let mut assignment_cache: HashMap<String, Option<Value>> = HashMap::new();
     let mut orphaned = HashSet::new();
 
     for aid in candidate_ids {
-        // 1. Check canonical `project.worker.assignment.v1`.
-        if let Ok(Some((_, doc, _))) =
-            super::coordination_runtime::find_assignment(ctx.client, scope.owner, &aid)
-        {
+        // 1. Check canonical `project.worker.assignment.v1` (fail closed on storage errors).
+        let assignment_doc = match lookup_assignment_cached(
+            ctx.client,
+            scope.owner,
+            &aid,
+            &mut assignment_cache,
+        ) {
+            Ok(doc) => doc,
+            Err(err) => {
+                eprintln!(
+                    "collect_orphaned_active_dispatch_ids: skipping assignment={aid}; find_assignment failed: {err}"
+                );
+                continue;
+            }
+        };
+        if let Some(doc) = assignment_doc {
             let doc_project = super::coordination_runtime::normalize_project_path(
                 doc["project_path"].as_str().unwrap_or(""),
             );
@@ -232,49 +272,67 @@ fn collect_orphaned_active_dispatch_ids(
                 if is_live || !jobs_available {
                     continue;
                 }
-                // Check if the worker conversation still has a queued turn waiting to drain.
-                let has_queued = !worker_conv.is_empty()
-                    && ctx
-                        .client
-                        .query(
-                            "queue.list",
-                            json!({"user_id": scope.owner, "conv_id": worker_conv}).as_object(),
-                            None,
-                            None,
-                        )
-                        .ok()
-                        .and_then(|v| v.as_array().map(|a| !a.is_empty()))
-                        .unwrap_or(false);
-                if has_queued {
-                    continue;
+                // Fail-closed check for a queued turn waiting to drain on `worker_conv`.
+                match super::coordination_runtime::has_queued_turn_or_skip(
+                    ctx.client,
+                    scope.owner,
+                    worker_conv,
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "collect_orphaned_active_dispatch_ids: skipping assignment={aid} conv={worker_conv}; queue.list failed: {err}"
+                        );
+                        continue;
+                    }
                 }
                 if status == "waiting_dependencies" {
-                    // Keep waiting_dependencies if any prerequisite assignment is still live.
-                    let has_live_dep =
-                        doc.get("waiting_on")
-                            .and_then(Value::as_array)
-                            .is_some_and(|deps| {
-                                deps.iter().filter_map(Value::as_str).any(|dep_id| {
-                                    super::coordination_runtime::find_assignment(
-                                        ctx.client,
-                                        scope.owner,
-                                        dep_id,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(
-                                        |(_, dep_doc, _)| {
-                                            let dconv = dep_doc["worker_conversation_id"]
-                                                .as_str()
-                                                .unwrap_or("");
-                                            let dtask = dep_doc["task_id"].as_str().unwrap_or("");
-                                            (!dtask.is_empty() && live_tasks.contains(dtask))
-                                                || (!dconv.is_empty() && live_convs.contains(dconv))
-                                        },
-                                    )
-                                })
-                            });
-                    if has_live_dep {
+                    // Keep waiting_dependencies if any prerequisite assignment is still live
+                    // or cannot be read (fail closed on transient storage errors).
+                    let mut keep_waiting = false;
+                    if let Some(deps) = doc.get("waiting_on").and_then(Value::as_array) {
+                        for dep_id in deps
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match lookup_assignment_cached(
+                                ctx.client,
+                                scope.owner,
+                                dep_id,
+                                &mut assignment_cache,
+                            ) {
+                                Ok(Some(dep_doc)) => {
+                                    let dconv =
+                                        dep_doc["worker_conversation_id"].as_str().unwrap_or("");
+                                    let dtask = dep_doc["task_id"].as_str().unwrap_or("");
+                                    let datt = dep_doc["attempt_id"].as_str().unwrap_or("");
+                                    let dderived = if dtask.is_empty() && !datt.is_empty() {
+                                        format!("conversation-attempt:{datt}")
+                                    } else {
+                                        dtask.to_owned()
+                                    };
+                                    if (!dderived.is_empty() && live_tasks.contains(&dderived))
+                                        || (!dconv.is_empty() && live_convs.contains(dconv))
+                                    {
+                                        keep_waiting = true;
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!(
+                                        "collect_orphaned_active_dispatch_ids: skipping waiting assignment={aid} dep={dep_id}; find_assignment failed: {err}"
+                                    );
+                                    keep_waiting = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if keep_waiting {
                         continue;
                     }
                 }
@@ -284,68 +342,84 @@ fn collect_orphaned_active_dispatch_ids(
         }
 
         // 2. Check canonical `project.dispatch` (`assignments` and `task_nodes` collections).
-        if let Ok(row) = super::coordination_runtime::project_dispatch_get(
+        match super::coordination_runtime::project_dispatch_get(
             ctx.client,
             scope.owner,
             &scope.project_path,
             "assignments",
             &aid,
         ) {
-            if let Some(val) = row.get("value").filter(|v| v.is_object()) {
-                if val.pointer("/grant/revoked").and_then(Value::as_bool) == Some(true)
-                    || val.get("canonicalDelivery").and_then(Value::as_bool) == Some(true)
-                {
+            Ok(row) => {
+                if let Some(val) = row.get("value").filter(|v| v.is_object()) {
+                    if val.pointer("/grant/revoked").and_then(Value::as_bool) == Some(true)
+                        || val.get("canonicalDelivery").and_then(Value::as_bool) == Some(true)
+                    {
+                        orphaned.insert(aid);
+                        continue;
+                    }
+                    let recipient = val
+                        .pointer("/request/recipientId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let attempt_id = val
+                        .pointer("/execution/attemptId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let task_id = if attempt_id.is_empty() {
+                        String::new()
+                    } else {
+                        format!("conversation-attempt:{attempt_id}")
+                    };
+                    let is_live = (!task_id.is_empty() && live_tasks.contains(&task_id))
+                        || (!recipient.is_empty() && live_convs.contains(recipient));
+                    if is_live || !jobs_available {
+                        continue;
+                    }
                     orphaned.insert(aid);
                     continue;
                 }
-                let recipient = val
-                    .pointer("/request/recipientId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let attempt_id = val
-                    .pointer("/execution/attemptId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let task_id = if attempt_id.is_empty() {
-                    String::new()
-                } else {
-                    format!("conversation-attempt:{attempt_id}")
-                };
-                let is_live = (!task_id.is_empty() && live_tasks.contains(&task_id))
-                    || (!recipient.is_empty() && live_convs.contains(recipient));
-                if is_live || !jobs_available {
-                    continue;
-                }
-                orphaned.insert(aid);
+            }
+            Err(err) => {
+                eprintln!(
+                    "collect_orphaned_active_dispatch_ids: skipping assignment={aid}; project.dispatch.get(assignments) failed: {err}"
+                );
                 continue;
             }
         }
-        if let Ok(row) = super::coordination_runtime::project_dispatch_get(
+        match super::coordination_runtime::project_dispatch_get(
             ctx.client,
             scope.owner,
             &scope.project_path,
             "task_nodes",
             &aid,
         ) {
-            if let Some(val) = row.get("value").filter(|v| v.is_object()) {
-                let st = val.get("status").and_then(Value::as_str).unwrap_or("");
-                if matches!(
-                    st,
-                    "completed" | "done" | "failed" | "cancelled" | "aborted" | "revoked"
-                ) {
+            Ok(row) => {
+                if let Some(val) = row.get("value").filter(|v| v.is_object()) {
+                    let st = val.get("status").and_then(Value::as_str).unwrap_or("");
+                    if matches!(
+                        st,
+                        "completed" | "done" | "failed" | "cancelled" | "aborted" | "revoked"
+                    ) {
+                        orphaned.insert(aid);
+                        continue;
+                    }
+                    let worker_conv = val
+                        .get("workerConversationId")
+                        .or_else(|| val.get("worker_conversation_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let is_live = !worker_conv.is_empty() && live_convs.contains(worker_conv);
+                    if is_live || !jobs_available {
+                        continue;
+                    }
                     orphaned.insert(aid);
                     continue;
                 }
-                let worker_conv = val
-                    .get("workerConversationId")
-                    .or_else(|| val.get("worker_conversation_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let is_live = !worker_conv.is_empty() && live_convs.contains(worker_conv);
-                if is_live || !jobs_available {
-                    continue;
-                }
-                orphaned.insert(aid);
+            }
+            Err(err) => {
+                eprintln!(
+                    "collect_orphaned_active_dispatch_ids: skipping assignment={aid}; project.dispatch.get(task_nodes) failed: {err}"
+                );
                 continue;
             }
         }
@@ -1285,5 +1359,354 @@ mod tests {
         assert!(history_keys.contains("Cancelled #39"));
         assert!(history_keys.contains("Zombie dispatch task"));
         assert!(history_keys.contains("Pending #28"));
+    }
+
+    struct BoardFaultProxy {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        fail_op: Arc<Mutex<Option<(String, Option<String>)>>>,
+        recorded: Arc<Mutex<Vec<(String, Value)>>>,
+        accept_thread: Option<JoinHandle<()>>,
+    }
+
+    impl BoardFaultProxy {
+        fn start(backend_port: u16) -> Self {
+            use std::io::Write;
+            use std::net::{TcpListener, TcpStream};
+            use tofu_contracts::storage_protocol::{read_frame, write_frame, Message, Response};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+            let port = listener.local_addr().expect("proxy addr").port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail_op: Arc<Mutex<Option<(String, Option<String>)>>> = Arc::new(Mutex::new(None));
+            let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let stop_bg = Arc::clone(&stop);
+            let fail_bg = Arc::clone(&fail_op);
+            let rec_bg = Arc::clone(&recorded);
+            let accept_thread = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let Ok((mut downstream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let fail_conn = Arc::clone(&fail_bg);
+                    let rec_conn = Arc::clone(&rec_bg);
+                    thread::spawn(move || {
+                        let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", backend_port))
+                        else {
+                            return;
+                        };
+                        let _ = downstream.set_nodelay(true);
+                        let _ = upstream.set_nodelay(true);
+                        while let Ok(msg) = read_frame(&mut downstream) {
+                            if let Message::Request(ref req) = msg {
+                                let payload_val = serde_json::from_slice::<Value>(&req.payload)
+                                    .unwrap_or(Value::Null);
+                                rec_conn
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push((req.operation.clone(), payload_val.clone()));
+                                let should_fail = fail_conn
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_ref()
+                                    .is_some_and(|(op, key_sub)| {
+                                        op == &req.operation
+                                            && key_sub.as_ref().is_none_or(|sub| {
+                                                payload_val
+                                                    .get("key")
+                                                    .and_then(Value::as_str)
+                                                    .is_some_and(|k| k.contains(sub.as_str()))
+                                            })
+                                    });
+                                if should_fail {
+                                    let err_resp = Message::Response(Response {
+                                        correlation_id: req.correlation_id,
+                                        schema_id: req.schema_id,
+                                        payload: Vec::new(),
+                                        status: 500,
+                                        error_code: Some("injected_fault".into()),
+                                        error_message: Some("injected transient error".into()),
+                                        retryable: false,
+                                    });
+                                    if write_frame(&mut downstream, &err_resp).is_err()
+                                        || downstream.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if write_frame(&mut upstream, &msg).is_err()
+                                || upstream.flush().is_err()
+                            {
+                                break;
+                            }
+                            loop {
+                                let Ok(resp) = read_frame(&mut upstream) else {
+                                    return;
+                                };
+                                let done =
+                                    !matches!(&resp, Message::ResponseChunk(c) if !c.final_chunk);
+                                if write_frame(&mut downstream, &resp).is_err()
+                                    || downstream.flush().is_err()
+                                {
+                                    return;
+                                }
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                port,
+                stop,
+                fail_op,
+                recorded,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn client(&self, owner: u64) -> Arc<StorageV2Client> {
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    AUTH_SECRET,
+                    owner,
+                    Some(TENANT_ID),
+                ))
+                .expect("proxy client"),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+
+        fn set_fail(&self, rule: Option<(&str, Option<&str>)>) {
+            *self.fail_op.lock().unwrap_or_else(|p| p.into_inner()) =
+                rule.map(|(op, key)| (op.to_owned(), key.map(str::to_owned)));
+        }
+
+        fn take_recorded(&self) -> Vec<(String, Value)> {
+            std::mem::take(&mut *self.recorded.lock().unwrap_or_else(|p| p.into_inner()))
+        }
+    }
+
+    impl Drop for BoardFaultProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn collect_orphaned_fails_closed_on_queue_and_assignment_errors_and_reuses_loaded_rows() {
+        let owner = 502u64;
+        let db = TestDb::start("orphan-fail-closed", owner);
+        let proxy = BoardFaultProxy::start(db.port);
+        let client = proxy.client(owner);
+        let proj_dir = db._root.join("project-fc");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_str = normalize_project_path(&proj_dir.to_string_lossy());
+
+        create_conv(&client, owner, "coord-fc", &proj_str);
+        create_conv(&client, owner, "worker-fc-dead", &proj_str);
+        create_conv(&client, owner, "worker-fc-dep", &proj_str);
+        create_conv(&client, owner, "worker-fc-live-dep", &proj_str);
+        let (_lt, _la, live_dep_task, _lf) = start_live_attempt(
+            &client,
+            owner,
+            "worker-fc-live-dep",
+            &proj_str,
+            "dep-worker",
+        );
+
+        for (aid, doc) in [
+            (
+                "aid-dead",
+                json!({
+                    "assignment_id": "aid-dead",
+                    "project_path": proj_str,
+                    "parent_conversation_id": "coord-fc",
+                    "worker_conversation_id": "worker-fc-dead",
+                    "task_id": "conversation-attempt:dead",
+                    "status": "running",
+                }),
+            ),
+            (
+                "aid-dep-dead",
+                json!({
+                    "assignment_id": "aid-dep-dead",
+                    "project_path": proj_str,
+                    "parent_conversation_id": "coord-fc",
+                    "worker_conversation_id": "worker-fc-dep",
+                    "task_id": "conversation-attempt:dep-dead",
+                    "status": "running",
+                }),
+            ),
+            (
+                "aid-dep-live",
+                json!({
+                    "assignment_id": "aid-dep-live",
+                    "project_path": proj_str,
+                    "parent_conversation_id": "coord-fc",
+                    "worker_conversation_id": "worker-fc-live-dep",
+                    "task_id": live_dep_task,
+                    "status": "running",
+                }),
+            ),
+            (
+                "aid-wait-1",
+                json!({
+                    "assignment_id": "aid-wait-1",
+                    "project_path": proj_str,
+                    "parent_conversation_id": "coord-fc",
+                    "worker_conversation_id": "worker-fc-wait-1",
+                    "task_id": "",
+                    "status": "waiting_dependencies",
+                    "waiting_on": ["aid-dep-dead"],
+                }),
+            ),
+            (
+                "aid-wait-2",
+                json!({
+                    "assignment_id": "aid-wait-2",
+                    "project_path": proj_str,
+                    "parent_conversation_id": "coord-fc",
+                    "worker_conversation_id": "worker-fc-wait-2",
+                    "task_id": "",
+                    "status": "waiting_dependencies",
+                    "waiting_on": ["aid-dep-dead"],
+                }),
+            ),
+            (
+                "aid-wait-live",
+                json!({
+                    "assignment_id": "aid-wait-live",
+                    "project_path": proj_str,
+                    "parent_conversation_id": "coord-fc",
+                    "worker_conversation_id": "worker-fc-wait-live",
+                    "task_id": "",
+                    "status": "waiting_dependencies",
+                    "waiting_on": ["aid-dep-live"],
+                }),
+            ),
+        ] {
+            record_put(
+                &client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &format!("{owner}:{aid}"),
+                doc,
+                None,
+                &format!("seed-{aid}"),
+            )
+            .unwrap();
+        }
+
+        let scope = tofu_contracts::coordinator_report::ReportScope {
+            owner,
+            project_path: proj_str.clone(),
+            coordinator_id: "coord-fc".to_owned(),
+            binding_revision: 1,
+        };
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: owner,
+            conversation_id: "coord-fc",
+            task_id: "task-fc",
+            turn_id: "turn-fc",
+            call_id: "call-fc",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let board = json!({
+            "tasks": [
+                {"title": "dead", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-dead"}},
+                {"title": "dep-dead", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-dep-dead"}},
+                {"title": "dep-live", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-dep-live"}},
+                {"title": "wait-1", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-wait-1"}},
+                {"title": "wait-2", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-wait-2"}},
+                {"title": "wait-live", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-wait-live"}},
+            ],
+        });
+
+        // 1. Transient `queue.list` error must fail closed (nothing marked orphaned).
+        proxy.set_fail(Some(("queue.list", None)));
+        let orphans = collect_orphaned_active_dispatch_ids(&ctx, &scope, &board);
+        assert!(
+            orphans.is_empty(),
+            "queue.list Err must not mark assignments orphaned: {orphans:?}"
+        );
+
+        // 2. Transient `record.get` error on `aid-dead` must keep `aid-dead` non-orphaned.
+        proxy.set_fail(Some(("record.get", Some("aid-dead"))));
+        let orphans = collect_orphaned_active_dispatch_ids(&ctx, &scope, &board);
+        assert!(
+            !orphans.contains("aid-dead"),
+            "find_assignment Err for aid-dead must fail closed: {orphans:?}"
+        );
+
+        // 3. Transient `record.get` error on prerequisite `aid-dep-dead` must keep
+        //    both `aid-dep-dead` and its `waiting_dependencies` dependents non-orphaned.
+        proxy.set_fail(Some(("record.get", Some("aid-dep-dead"))));
+        let orphans = collect_orphaned_active_dispatch_ids(&ctx, &scope, &board);
+        assert!(
+            !orphans.contains("aid-dep-dead")
+                && !orphans.contains("aid-wait-1")
+                && !orphans.contains("aid-wait-2"),
+            "prerequisite find_assignment Err must fail closed: {orphans:?}"
+        );
+        assert!(orphans.contains("aid-dead"));
+
+        // 4. Transient `project.dispatch.get` error must not mark a candidate missing/orphaned.
+        let missing_board = json!({
+            "tasks": [
+                {"title": "missing", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "aid-not-in-worker-ns"}},
+            ],
+        });
+        proxy.set_fail(Some(("project.dispatch.get", None)));
+        let orphans = collect_orphaned_active_dispatch_ids(&ctx, &scope, &missing_board);
+        assert!(
+            orphans.is_empty(),
+            "project.dispatch.get Err must fail closed: {orphans:?}"
+        );
+
+        // 5. Healthy run marks only verified dead rows orphaned, keeps live dep + dependent,
+        //    and loads `aid-dep-dead` and `aid-dep-live` only once each (reused from cache).
+        proxy.set_fail(None);
+        proxy.take_recorded();
+        let orphans = collect_orphaned_active_dispatch_ids(&ctx, &scope, &board);
+        let expected: HashSet<String> = ["aid-dead", "aid-dep-dead", "aid-wait-1", "aid-wait-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(orphans, expected);
+        let calls = proxy.take_recorded();
+        for dep in ["aid-dep-dead", "aid-dep-live"] {
+            let gets = calls
+                .iter()
+                .filter(|(op, p)| {
+                    op == "record.get"
+                        && p.get("key")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| k == format!("{owner}:{dep}"))
+                })
+                .count();
+            assert_eq!(
+                gets, 1,
+                "expected {dep} to be fetched once and reused across dependents, got {gets}"
+            );
+        }
     }
 }

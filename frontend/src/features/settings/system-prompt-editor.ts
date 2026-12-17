@@ -14,6 +14,7 @@
    module mirrors them into the modal and writes edits back on Apply.
    ═══════════════════════════════════════════════════════════════════ */
 
+import { ensureTemplateMounted } from '../../application-shell/template-mount';
 import { featureRegistry } from '../../feature-registry';
 
 interface SystemPromptBlock {
@@ -285,8 +286,10 @@ async function loadSystemPromptBlocks(): Promise<void> {
 }
 
 function openSystemPromptEditor(): void {
+  if (!document.getElementById('settingSystem')) return;
+  ensureTemplateMounted('sysPromptModal');
   const area = document.getElementById('sysPromptEditorArea');
-  if (!document.getElementById('settingSystem') || !(area instanceof HTMLTextAreaElement)) return;
+  if (!(area instanceof HTMLTextAreaElement)) return;
   area.value = inputValue('settingSystem');
   const status = document.getElementById('sysPromptEditorStatus');
   if (status) status.textContent = '';

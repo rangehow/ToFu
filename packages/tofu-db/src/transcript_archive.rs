@@ -546,6 +546,7 @@ fn read_page(
 /// Archive-backed sealed-prefix read: every sealed message in order.
 /// Returns `None` when the archive is absent, fenced, or corrupt — the
 /// caller's exact lane read is always the fallback.
+#[cfg(test)]
 pub(crate) fn read_sealed(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -568,35 +569,14 @@ pub(crate) fn read_sealed(
     Ok(Some(messages))
 }
 
-/// One archive window: (messages, total, start, end).
-type ArchiveWindow = (Vec<Value>, usize, usize, usize);
-
-/// Archive-backed bounded window: same fencing as `read_full`, with
-/// `legacy_messages`'s exact `[start, end)` semantics on the maintained
-/// total (window 0 means full; `before` clips from the left).
-pub(crate) fn read_window(
+fn read_slice_from_manifest(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
-    window: usize,
-    before: Option<i64>,
-    lane_message_count: u64,
-) -> io::Result<Option<ArchiveWindow>> {
-    let Some(archive) = load_archive(database, transaction, conversation_id, lane_message_count)?
-    else {
-        return Ok(None);
-    };
-    let total = archive.sealed_messages as usize;
-    let before = before
-        .filter(|value| *value >= 0)
-        .map(|value| (value as usize).min(total))
-        .unwrap_or(total);
-    let end = before.min(total);
-    let start = if window == 0 {
-        0
-    } else {
-        end.saturating_sub(window)
-    };
+    archive: &ArchiveManifest,
+    start: usize,
+    end: usize,
+) -> io::Result<Option<Vec<Value>>> {
     let mut messages = Vec::with_capacity(end - start);
     for page in &archive.pages {
         let page_end = (page.start + page.count) as usize;
@@ -618,6 +598,87 @@ pub(crate) fn read_window(
         return Ok(None);
     }
     STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(messages))
+}
+
+/// Archive-backed slice over `[start, end.min(sealed_messages))`, returning
+/// `(messages, sealed_messages)` while reading only overlapping pages.
+/// Returns `None` when no archive applies or `start >= sealed_messages`.
+pub(crate) fn read_sealed_range(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_message_count: u64,
+    start: usize,
+    end: usize,
+) -> io::Result<Option<(Vec<Value>, u64)>> {
+    let Some(archive) = load_archive(database, transaction, conversation_id, lane_message_count)?
+    else {
+        return Ok(None);
+    };
+    let sealed = archive.sealed_messages;
+    if start as u64 >= sealed {
+        return Ok(None);
+    }
+    let sealed_usize = usize::try_from(sealed)
+        .map_err(|_| invalid_data("transcript archive sealed count overflows usize"))?;
+    let slice_end = end.min(sealed_usize).max(start);
+    let Some(messages) = read_slice_from_manifest(
+        database,
+        transaction,
+        conversation_id,
+        &archive,
+        start,
+        slice_end,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((messages, sealed)))
+}
+
+/// One archive window: (messages, total, start, end).
+type ArchiveWindow = (Vec<Value>, usize, usize, usize);
+
+/// Archive-backed bounded window: same fencing as `read_sealed`, with
+/// `legacy_messages`'s exact `[start, end)` semantics over `lane_message_count`
+/// (window 0 means full; non-negative `before` clips from the left). Serves
+/// any window lying completely inside `[0, sealed_messages)` even when unsealed
+/// tail messages exist, reporting `total == lane_message_count`.
+pub(crate) fn read_window(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    window: usize,
+    before: Option<i64>,
+    lane_message_count: u64,
+) -> io::Result<Option<ArchiveWindow>> {
+    let Some(archive) = load_archive(database, transaction, conversation_id, lane_message_count)?
+    else {
+        return Ok(None);
+    };
+    let total = usize::try_from(lane_message_count)
+        .map_err(|_| invalid_data("turn lane count overflows usize"))?;
+    let sealed = usize::try_from(archive.sealed_messages)
+        .map_err(|_| invalid_data("transcript archive sealed count overflows usize"))?;
+    let end = before
+        .filter(|value| *value >= 0)
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX).min(total))
+        .unwrap_or(total);
+    let start = if window == 0 {
+        0
+    } else {
+        end.saturating_sub(window)
+    };
+    if end > sealed {
+        FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(None);
+    }
+    let Some(messages) =
+        read_slice_from_manifest(database, transaction, conversation_id, &archive, start, end)?
+    else {
+        return Ok(None);
+    };
     Ok(Some((messages, total, start, end)))
 }
 

@@ -7,7 +7,7 @@
 //! direct or misrouted `DIRECT` path fails automatically provisions an
 //! in-memory `tofu-egress` fallback listener and reconnects through it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -29,6 +29,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tokio_tungstenite::WebSocketStream;
 use url::Url;
 
@@ -38,8 +39,11 @@ use tofu_core_utils::network_auth::route_specs::{
     NetworkRoutePolicy, ProxyEnvironment, RequestRoute,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEAL_COOLDOWN: Duration = Duration::from_secs(60);
+/// Evict-only retention bound for pooled egress HTTP clients, matching
+/// `crate::routes::http_client::shared_reqwest_client_for_url`.
+const HTTP_CLIENT_CACHE_CAPACITY: usize = 32;
 const MAX_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -265,28 +269,94 @@ fn host_matches_no_proxy(host: &str, no_proxy: &str) -> bool {
     false
 }
 
+/// Format a URL or proxy string as origin-only (`scheme://host[:port]`),
+/// stripping userinfo, path, query, and fragment. Fails closed to
+/// `"[redacted-url]"` when parsing fails, the host is empty, or the scheme is
+/// outside the known HTTP/WebSocket/SOCKS set so malformed URLs (including
+/// embedded credentials or `bot<token>` strings) never leak into diagnostics.
+pub(crate) fn redact_url_origin(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return "[redacted-url]".to_owned();
+    };
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | "ws" | "wss" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return "[redacted-url]".to_owned();
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return "[redacted-url]".to_owned();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
+/// Send one WebSocket frame bounded by `CONNECT_TIMEOUT`.
+pub(super) async fn ws_send_bounded(
+    ws: &mut ChannelWebSocket,
+    msg: WsMessage,
+) -> Result<(), WsError> {
+    ws_send_with_timeout(ws, msg, CONNECT_TIMEOUT).await
+}
+
+async fn ws_send_with_timeout<S>(
+    ws: &mut WebSocketStream<S>,
+    msg: WsMessage,
+    timeout: Duration,
+) -> Result<(), WsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(timeout, ws.send(msg)).await {
+        Ok(res) => res,
+        Err(_) => Err(WsError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "WebSocket send timed out",
+        ))),
+    }
+}
+
+/// Send a WebSocket close frame bounded by `CONNECT_TIMEOUT`, ignoring errors.
+pub(super) async fn ws_close_bounded(ws: &mut ChannelWebSocket) {
+    let _ = ws_send_bounded(ws, WsMessage::Close(None)).await;
+}
+
 /// Convert `ws://` / `wss://` to `http://` / `https://` for HTTP-oriented
 /// route lookup, Mihomo rule matching, and HTTP/1.1 WebSocket upgrade.
 pub fn to_http_url(raw_url: &str) -> Result<Url, EgressError> {
-    let parsed = Url::parse(raw_url.trim())
-        .map_err(|err| EgressError::InvalidRequest(format!("Invalid URL {raw_url}: {err}")))?;
+    let parsed = Url::parse(raw_url.trim()).map_err(|err| {
+        EgressError::InvalidRequest(format!("Invalid URL {}: {err}", redact_url_origin(raw_url)))
+    })?;
     let mut http_url = parsed.clone();
     match parsed.scheme() {
         "http" | "https" => Ok(http_url),
         "ws" => {
-            http_url
-                .set_scheme("http")
-                .map_err(|_| EgressError::InvalidRequest(format!("Invalid ws URL: {raw_url}")))?;
+            http_url.set_scheme("http").map_err(|_| {
+                EgressError::InvalidRequest(format!(
+                    "Invalid ws URL: {}",
+                    redact_url_origin(raw_url)
+                ))
+            })?;
             Ok(http_url)
         }
         "wss" => {
-            http_url
-                .set_scheme("https")
-                .map_err(|_| EgressError::InvalidRequest(format!("Invalid wss URL: {raw_url}")))?;
+            http_url.set_scheme("https").map_err(|_| {
+                EgressError::InvalidRequest(format!(
+                    "Invalid wss URL: {}",
+                    redact_url_origin(raw_url)
+                ))
+            })?;
             Ok(http_url)
         }
-        other => Err(EgressError::InvalidRequest(format!(
-            "Unsupported scheme {other} in {raw_url}"
+        _ => Err(EgressError::InvalidRequest(format!(
+            "Unsupported URL scheme for {}",
+            redact_url_origin(raw_url)
         ))),
     }
 }
@@ -563,8 +633,16 @@ pub async fn tunnel_http_connect(
 /// read-only-selector `tofu-egress` healing synchronously (never mutating
 /// host-wide Mihomo `Selector` groups or reloading Mihomo when `tofu-egress`
 /// is already listening).
-fn heal_origin_blocking(http_url: &str) -> HealOutcome {
+fn heal_origin_with<F>(http_url: &str, heal_fn: F) -> HealOutcome
+where
+    F: FnOnce(&str) -> HealOutcome,
+{
     let origin = origin_key(http_url);
+    if origin.is_empty() {
+        return HealOutcome::NoAction {
+            reason: "target URL has no valid origin".to_owned(),
+        };
+    }
     {
         let mut cache = heal_cache().lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -586,13 +664,10 @@ fn heal_origin_blocking(http_url: &str) -> HealOutcome {
         cache.last_attempt.insert(origin.clone(), now);
     }
 
-    let Some(endpoint) = mihomo_healer::discover_controller() else {
-        return HealOutcome::NoAction {
-            reason: "no local Mihomo/Clash controller detected".to_owned(),
-        };
-    };
-    let client = LoopbackControllerClient::new(endpoint);
-    let outcome = mihomo_healer::heal_origin_readonly_selector(&client, http_url);
+    // Forward only the `scheme://host:port` origin so userinfo, query strings,
+    // and path tokens (such as Telegram `/bot<token>/...`) never reach the
+    // controller or probe target.
+    let outcome = heal_fn(&origin);
     if let HealOutcome::EgressBypassInjected {
         ref listener_url, ..
     } = outcome
@@ -602,12 +677,27 @@ fn heal_origin_blocking(http_url: &str) -> HealOutcome {
     outcome
 }
 
+fn heal_origin_blocking(http_url: &str) -> HealOutcome {
+    heal_origin_with(http_url, |origin| {
+        let Some(endpoint) = mihomo_healer::discover_controller() else {
+            return HealOutcome::NoAction {
+                reason: "no local Mihomo/Clash controller detected".to_owned(),
+            };
+        };
+        let client = LoopbackControllerClient::new(endpoint);
+        mihomo_healer::heal_origin_readonly_selector(&client, origin)
+    })
+}
+
 async fn try_heal_route(http_url: &Url) -> Option<EgressRoute> {
     if is_loopback_url(http_url) {
         return None;
     }
-    let url_str = http_url.as_str().to_owned();
-    let outcome = crate::spawn_blocking(move || heal_origin_blocking(&url_str))
+    let origin = origin_key(http_url.as_str());
+    if origin.is_empty() {
+        return None;
+    }
+    let outcome = crate::spawn_blocking(move || heal_origin_blocking(&origin))
         .await
         .ok()?;
     match outcome {
@@ -622,6 +712,102 @@ async fn try_heal_route(http_url: &Url) -> Option<EgressRoute> {
         }
         _ => None,
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HttpClientKey {
+    route: EgressRoute,
+    http1_only: bool,
+}
+
+#[derive(Default)]
+struct HttpClientCache {
+    entries: HashMap<HttpClientKey, (reqwest::Client, u64)>,
+    order: VecDeque<HttpClientKey>,
+    next_id: u64,
+}
+
+impl HttpClientCache {
+    fn get(&mut self, key: &HttpClientKey) -> Option<(reqwest::Client, u64)> {
+        let hit = self.entries.get(key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(hit)
+    }
+
+    fn insert_or_get(
+        &mut self,
+        key: HttpClientKey,
+        client: reqwest::Client,
+        capacity: usize,
+    ) -> (reqwest::Client, u64) {
+        if let Some(existing) = self.get(&key) {
+            return existing;
+        }
+        let cap = capacity.max(1);
+        while self.entries.len() >= cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let entry = (client, self.next_id);
+        self.entries.insert(key.clone(), entry.clone());
+        self.order.push_back(key);
+        entry
+    }
+
+    fn get_or_build_with<F>(
+        cache_lock: &Mutex<Self>,
+        route: &EgressRoute,
+        http1_only: bool,
+        capacity: usize,
+        build: F,
+    ) -> Result<(reqwest::Client, u64), EgressError>
+    where
+        F: FnOnce(&EgressRoute, bool) -> Result<reqwest::Client, EgressError>,
+    {
+        let key = HttpClientKey {
+            route: route.clone(),
+            http1_only,
+        };
+        if let Some(hit) = cache_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(hit);
+        }
+        let built = build(route, http1_only)?;
+        Ok(cache_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert_or_get(key, built, capacity))
+    }
+}
+
+fn http_client_cache() -> &'static Mutex<HttpClientCache> {
+    static CACHE: OnceLock<Mutex<HttpClientCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HttpClientCache::default()))
+}
+
+fn cached_http_client(
+    route: &EgressRoute,
+    http1_only: bool,
+) -> Result<reqwest::Client, EgressError> {
+    HttpClientCache::get_or_build_with(
+        http_client_cache(),
+        route,
+        http1_only,
+        HTTP_CLIENT_CACHE_CAPACITY,
+        build_http_client,
+    )
+    .map(|(client, _)| client)
 }
 
 fn build_http_client(
@@ -642,20 +828,29 @@ fn build_http_client(
         }
         EgressRoute::Proxy(proxy_url) => {
             let proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
-                EgressError::InvalidRequest(format!("Invalid proxy URL {proxy_url}: {err}"))
+                EgressError::InvalidRequest(format!(
+                    "Invalid proxy URL {}: {}",
+                    redact_url_origin(proxy_url),
+                    format_reqwest_error(err)
+                ))
             })?;
             builder = builder.proxy(proxy);
         }
     }
-    builder
-        .build()
-        .map_err(|err| EgressError::ConnectFailed(format!("Failed building HTTP client: {err}")))
+    builder.build().map_err(|err| {
+        EgressError::ConnectFailed(format!(
+            "Failed building HTTP client: {}",
+            format_reqwest_error(err)
+        ))
+    })
 }
 
-fn classify_reqwest_send_error(err: &reqwest::Error) -> EgressError {
-    let detail = err.to_string();
+fn classify_reqwest_send_error(err: reqwest::Error) -> EgressError {
+    let is_connect = err.is_connect() || err.is_dns();
+    let is_timeout = err.is_timeout();
+    let detail = format_reqwest_error(err);
     let lower = detail.to_ascii_lowercase();
-    if err.is_connect()
+    if is_connect
         || lower.contains("connect")
         || lower.contains("proxy")
         || lower.contains("dns")
@@ -665,7 +860,7 @@ fn classify_reqwest_send_error(err: &reqwest::Error) -> EgressError {
     {
         return EgressError::ConnectFailed(detail);
     }
-    if err.is_timeout() {
+    if is_timeout {
         return EgressError::ReadTimeout(detail);
     }
     EgressError::TransportAfterSend(detail)
@@ -680,7 +875,7 @@ async fn send_http_once(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<EgressHttpResponse, EgressError> {
-    let client = build_http_client(route, false)?;
+    let client = cached_http_client(route, false)?;
     let mut req = client.request(method.clone(), url.clone()).timeout(timeout);
     for (name, value) in headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
@@ -692,10 +887,7 @@ async fn send_http_once(
     if let Some(bytes) = body {
         req = req.body(bytes.to_vec());
     }
-    let response = req
-        .send()
-        .await
-        .map_err(|err| classify_reqwest_send_error(&err))?;
+    let response = req.send().await.map_err(classify_reqwest_send_error)?;
     let status = response.status().as_u16();
     let mut resp_headers = HashMap::new();
     for (k, v) in response.headers() {
@@ -708,9 +900,9 @@ async fn send_http_once(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| {
             if err.is_timeout() {
-                EgressError::ReadTimeout(err.to_string())
+                EgressError::ReadTimeout(format_reqwest_error(err))
             } else {
-                EgressError::TransportAfterSend(err.to_string())
+                EgressError::TransportAfterSend(format_reqwest_error(err))
             }
         })?;
         if out.len().saturating_add(chunk.len()) > max_bytes {
@@ -842,25 +1034,33 @@ fn ws_tls_connector() -> Result<TlsConnector, EgressError> {
 }
 
 fn to_ws_url(raw_url: &str) -> Result<Url, EgressError> {
-    let parsed = Url::parse(raw_url.trim())
-        .map_err(|err| EgressError::InvalidRequest(format!("Invalid URL {raw_url}: {err}")))?;
+    let parsed = Url::parse(raw_url.trim()).map_err(|err| {
+        EgressError::InvalidRequest(format!("Invalid URL {}: {err}", redact_url_origin(raw_url)))
+    })?;
     let mut ws_url = parsed.clone();
     match parsed.scheme() {
         "ws" | "wss" => Ok(ws_url),
         "http" => {
-            ws_url
-                .set_scheme("ws")
-                .map_err(|_| EgressError::InvalidRequest(format!("Invalid http URL: {raw_url}")))?;
+            ws_url.set_scheme("ws").map_err(|_| {
+                EgressError::InvalidRequest(format!(
+                    "Invalid http URL: {}",
+                    redact_url_origin(raw_url)
+                ))
+            })?;
             Ok(ws_url)
         }
         "https" => {
             ws_url.set_scheme("wss").map_err(|_| {
-                EgressError::InvalidRequest(format!("Invalid https URL: {raw_url}"))
+                EgressError::InvalidRequest(format!(
+                    "Invalid https URL: {}",
+                    redact_url_origin(raw_url)
+                ))
             })?;
             Ok(ws_url)
         }
-        other => Err(EgressError::InvalidRequest(format!(
-            "Unsupported WebSocket scheme {other} in {raw_url}"
+        _ => Err(EgressError::InvalidRequest(format!(
+            "Unsupported WebSocket URL scheme for {}",
+            redact_url_origin(raw_url)
         ))),
     }
 }
@@ -919,7 +1119,18 @@ async fn connect_websocket_via_reqwest(
     http_url: &Url,
     extra_headers: &[(String, String)],
 ) -> Result<ChannelWebSocket, EgressError> {
-    let client = build_http_client(route, true)?;
+    connect_websocket_via_reqwest_with_timeout(route, http_url, extra_headers, CONNECT_TIMEOUT)
+        .await
+}
+
+async fn connect_websocket_via_reqwest_with_timeout(
+    route: &EgressRoute,
+    http_url: &Url,
+    extra_headers: &[(String, String)],
+    timeout: Duration,
+) -> Result<ChannelWebSocket, EgressError> {
+    let client = cached_http_client(route, true)?;
+    let deadline = tokio::time::Instant::now() + timeout;
     let key = generate_websocket_key();
     let expected_accept = websocket_accept_key(&key);
 
@@ -937,10 +1148,10 @@ async fn connect_websocket_via_reqwest(
         req = req.header(header_name, header_value);
     }
 
-    let response = req
-        .send()
+    let response = tokio::time::timeout_at(deadline, req.send())
         .await
-        .map_err(|err| classify_reqwest_send_error(&err))?;
+        .map_err(|_| EgressError::ConnectFailed("WebSocket upgrade request timed out".to_owned()))?
+        .map_err(classify_reqwest_send_error)?;
 
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         return Err(EgressError::ConnectFailed(format!(
@@ -959,10 +1170,15 @@ async fn connect_websocket_via_reqwest(
         ));
     }
 
-    let upgraded = response
-        .upgrade()
+    let upgraded = tokio::time::timeout_at(deadline, response.upgrade())
         .await
-        .map_err(|err| EgressError::ConnectFailed(format!("WebSocket upgrade failed: {err}")))?;
+        .map_err(|_| EgressError::ConnectFailed("WebSocket upgrade timed out".to_owned()))?
+        .map_err(|err| {
+            EgressError::ConnectFailed(format!(
+                "WebSocket upgrade failed: {}",
+                format_reqwest_error(err)
+            ))
+        })?;
 
     Ok(
         WebSocketStream::from_raw_socket(ChannelWsStream::Upgraded(upgraded), Role::Client, None)
@@ -1005,7 +1221,10 @@ async fn connect_websocket_once(
         }
         EgressRoute::Proxy(proxy_raw) => {
             let proxy_url = Url::parse(proxy_raw).map_err(|err| {
-                EgressError::InvalidRequest(format!("Invalid proxy URL {proxy_raw}: {err}"))
+                EgressError::InvalidRequest(format!(
+                    "Invalid proxy URL {}: {err}",
+                    redact_url_origin(proxy_raw)
+                ))
             })?;
             if matches!(proxy_url.scheme(), "http" | "https") {
                 let tcp =
@@ -1064,11 +1283,169 @@ pub async fn connect_websocket(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use futures_util::SinkExt;
+    use crate::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+    use serde_json::{Map, Value};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
+
+    #[derive(Default)]
+    struct TestStoreInner {
+        records: BTreeMap<(String, String), (Value, i64)>,
+        fail_get_contains: Option<String>,
+    }
+
+    pub(in crate::routes::channels) struct TestChannelStore {
+        inner: Mutex<TestStoreInner>,
+        pub(in crate::routes::channels) changed: Arc<tokio::sync::Notify>,
+    }
+
+    impl TestChannelStore {
+        pub(in crate::routes::channels) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Mutex::new(TestStoreInner::default()),
+                changed: Arc::new(tokio::sync::Notify::new()),
+            })
+        }
+
+        pub(in crate::routes::channels) fn seed(&self, key: &str, value: Value) {
+            let mut st = self.inner.lock().unwrap();
+            st.records.insert(
+                (super::super::CHANNELS_NAMESPACE.to_owned(), key.to_owned()),
+                (value, 1),
+            );
+            self.changed.notify_waiters();
+        }
+
+        pub(in crate::routes::channels) fn get(&self, key: &str) -> Option<Value> {
+            self.inner
+                .lock()
+                .unwrap()
+                .records
+                .get(&(super::super::CHANNELS_NAMESPACE.to_owned(), key.to_owned()))
+                .map(|(v, _)| v.clone())
+        }
+
+        pub(in crate::routes::channels) fn set_fail_get_contains(&self, needle: Option<&str>) {
+            self.inner.lock().unwrap().fail_get_contains = needle.map(str::to_owned);
+        }
+    }
+
+    impl ApiStoragePort for TestChannelStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            let st = self.inner.lock().unwrap();
+            match operation {
+                "record.get" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                    if let Some(ref needle) = st.fail_get_contains {
+                        if key.contains(needle) {
+                            return Err(RouteStorageError::new(
+                                "database_unavailable",
+                                "simulated thread read failure",
+                                true,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    Ok(st
+                        .records
+                        .get(&(ns.to_owned(), key.to_owned()))
+                        .map(|(val, ver)| serde_json::json!({ "key": key, "value": val, "version": ver }))
+                        .unwrap_or(Value::Null))
+                }
+                "record.list" => Ok(Value::Array(Vec::new())),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            let mut st = self.inner.lock().unwrap();
+            match operation {
+                "record.put" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let expected = payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    let cur = st
+                        .records
+                        .get(&(ns.clone(), key.clone()))
+                        .map(|(_, v)| *v)
+                        .unwrap_or(0);
+                    if cur != expected {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version mismatch",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next = cur + 1;
+                    st.records.insert((ns, key.clone()), (val.clone(), next));
+                    self.changed.notify_waiters();
+                    Ok(serde_json::json!({ "key": key, "value": val, "version": next }))
+                }
+                _ => Ok(serde_json::json!({ "ok": true })),
+            }
+        }
+    }
+
+    pub(in crate::routes::channels) fn setup_test_routes(
+        store: Arc<TestChannelStore>,
+    ) -> (tempfile::TempDir, Arc<NativeRoutes>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        let routes = NativeRoutes::with_store(store).with_data_dir(dir.path().to_path_buf());
+        (dir, routes)
+    }
+
+    pub(in crate::routes::channels) async fn wait_status_until<F>(
+        notify: &Arc<tokio::sync::Notify>,
+        deadline: Duration,
+        mut pred: F,
+    ) where
+        F: FnMut() -> bool,
+    {
+        tokio::time::timeout(deadline, async {
+            loop {
+                let notified = notify.notified();
+                if pred() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for expected store state");
+    }
 
     #[test]
     fn connect_request_framing_and_basic_auth() {
@@ -1336,5 +1713,345 @@ mod tests {
         })
         .await
         .expect("title-case websocket header test timed out");
+    }
+
+    #[tokio::test]
+    async fn errors_redact_bot_tokens_and_proxy_credentials_including_malformed_urls() {
+        let bot_token = "987654:BOT_SUPERSECRET_TOKEN";
+        let proxy_secret = "SUPERSECRET";
+
+        // 1. to_http_url & to_ws_url with unsupported scheme and malformed inputs
+        let bad_urls = [
+            format!(
+                "ftp://user:{proxy_secret}@bad.example/bot{bot_token}/getUpdates?k={bot_token}"
+            ),
+            format!("http://user:{proxy_secret}@bad.example:99999/bot{bot_token}/sendMessage"),
+            format!("http://user:{proxy_secret}@[bad/bot{bot_token}"),
+            format!("not a url user:{proxy_secret}@bad bot{bot_token}"),
+            format!("ws://user:{proxy_secret}@bad:99999/bot{bot_token}"),
+            format!("mailto:user:{proxy_secret}@bad.example"),
+            format!("bot{bot_token}"),
+        ];
+        for raw in &bad_urls {
+            let http_err = to_http_url(raw).unwrap_err();
+            assert!(
+                !http_err.detail().contains(bot_token) && !http_err.detail().contains(proxy_secret),
+                "to_http_url leaked secret for {raw}: {}",
+                http_err.detail()
+            );
+            let ws_err = to_ws_url(raw).unwrap_err();
+            assert!(
+                !ws_err.detail().contains(bot_token) && !ws_err.detail().contains(proxy_secret),
+                "to_ws_url leaked secret for {raw}: {}",
+                ws_err.detail()
+            );
+        }
+
+        // 2. build_http_client & connect_websocket_once with invalid/malformed proxy URLs
+        let bad_proxies = [
+            format!("ftp://user:{proxy_secret}@bad"),
+            format!("http://user:{proxy_secret}@bad:99999"),
+            format!("http://user:{proxy_secret}@[bad"),
+            format!("not-a-proxy://user:{proxy_secret}@bad"),
+        ];
+        let dummy_ws = Url::parse("wss://example.com/ws").unwrap();
+        let dummy_http = Url::parse("https://example.com/ws").unwrap();
+        for proxy in &bad_proxies {
+            if let Err(err) = build_http_client(&EgressRoute::Proxy(proxy.clone()), false) {
+                assert!(
+                    !err.detail().contains(proxy_secret),
+                    "build_http_client leaked proxy secret for {proxy}: {}",
+                    err.detail()
+                );
+            }
+            if let Err(err) = connect_websocket_once(
+                &EgressRoute::Proxy(proxy.clone()),
+                &dummy_ws,
+                &dummy_http,
+                &[],
+            )
+            .await
+            {
+                assert!(
+                    !err.detail().contains(proxy_secret),
+                    "connect_websocket_once leaked proxy secret for {proxy}: {}",
+                    err.detail()
+                );
+            }
+        }
+
+        // 3. classify_reqwest_send_error strips URL containing bot token
+        assert_eq!(
+            redact_url_origin(&format!("http://user:{proxy_secret}@bad")),
+            "http://bad"
+        );
+        assert_eq!(
+            redact_url_origin(&format!(
+                "http://user:{proxy_secret}@bad:99999/bot{bot_token}"
+            )),
+            "[redacted-url]"
+        );
+        assert_eq!(
+            redact_url_origin(&format!("socks5h://user:{proxy_secret}@[::1]:1080/x?y=1#z")),
+            "socks5h://[::1]:1080"
+        );
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let client = build_http_client(&EgressRoute::Direct, false).unwrap();
+        let secret_url = format!("http://127.0.0.1:{closed_port}/bot{bot_token}/getUpdates");
+        let req_err = client.get(&secret_url).send().await.unwrap_err();
+        let classified = classify_reqwest_send_error(req_err);
+        assert!(classified.is_connect_failed());
+        assert!(
+            !classified.detail().contains(bot_token),
+            "classify_reqwest_send_error leaked bot token: {}",
+            classified.detail()
+        );
+
+        // 4. Body stream read error strips URL containing bot token
+        let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_port = trunc_listener.local_addr().unwrap().port();
+        let trunc_task = crate::spawn_task(async move {
+            let (mut sock, _) = trunc_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+        let trunc_url = format!("http://127.0.0.1:{trunc_port}/bot{bot_token}/getUpdates");
+        let body_err = http_request(
+            "GET",
+            &trunc_url,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            None,
+        )
+        .await
+        .unwrap_err();
+        trunc_task.await.unwrap();
+        assert!(
+            !body_err.detail().contains(bot_token),
+            "body read error leaked bot token: {}",
+            body_err.detail()
+        );
+
+        // 5. Proxy connect error with http://user:SUPERSECRET@bad (and closed proxy) never leaks password
+        let closed_proxy = format!("http://user:{proxy_secret}@127.0.0.1:{closed_port}");
+        let parsed_secret = Url::parse(&secret_url).unwrap();
+        let proxy_err = send_http_once(
+            &EgressRoute::Proxy(closed_proxy),
+            &Method::GET,
+            &parsed_secret,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !proxy_err.detail().contains(proxy_secret) && !proxy_err.detail().contains(bot_token),
+            "proxied send_http_once leaked secret: {}",
+            proxy_err.detail()
+        );
+
+        // 6. http://user:SUPERSECRET@bad passed as malformed proxy (missing host / invalid scheme)
+        let malformed_proxy = format!("http://user:{proxy_secret}@bad:notaport");
+        let err = build_http_client(&EgressRoute::Proxy(malformed_proxy), false).unwrap_err();
+        assert!(
+            !err.detail().contains(proxy_secret),
+            "malformed proxy leaked secret: {}",
+            err.detail()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_request_reuses_pooled_client_and_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = crate::spawn_task(async move {
+            let mut handled = 0usize;
+            while handled < 2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::AcqRel);
+                let mut buf = [0u8; 2048];
+                while handled < 2 {
+                    let n = match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    let _ = n;
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                    handled += 1;
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/ping");
+        let r1 = http_request("GET", &url, &[], None, Duration::from_secs(5), 1024, None)
+            .await
+            .unwrap();
+        let r2 = http_request("GET", &url, &[], None, Duration::from_secs(5), 1024, None)
+            .await
+            .unwrap();
+        assert_eq!(r1.body, b"ok");
+        assert_eq!(r2.body, b"ok");
+        server.await.unwrap();
+        assert_eq!(
+            accepts.load(Ordering::Acquire),
+            1,
+            "expected pooled reqwest::Client to reuse a single TCP keep-alive connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_websocket_via_reqwest_times_out_when_peer_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_srv = Arc::clone(&release);
+        let server = crate::spawn_task(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            accepted_srv.notify_one();
+            release_srv.notified().await;
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/ws")).unwrap();
+        let mut handle = crate::spawn_task(async move {
+            connect_websocket_via_reqwest_with_timeout(
+                &EgressRoute::Direct,
+                &url,
+                &[],
+                Duration::from_millis(80),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .expect("peer did not accept TCP connection");
+        let res = tokio::time::timeout(Duration::from_secs(3), &mut handle).await;
+        release.notify_one();
+        let _ = server.await;
+        match res {
+            Ok(Ok(Err(EgressError::ConnectFailed(_)))) => {}
+            Ok(Ok(Ok(_))) => panic!("unexpectedly succeeded on stalled reqwest WS upgrade"),
+            Ok(Ok(Err(err))) => panic!("expected ConnectFailed, got {err:?}"),
+            Ok(Err(join_err)) => panic!("task panicked: {join_err}"),
+            Err(_) => {
+                handle.abort();
+                panic!("connect_websocket_via_reqwest hung on stalled peer without timeout");
+            }
+        }
+    }
+
+    #[test]
+    fn heal_origin_forwards_origin_only_without_bot_token_or_userinfo() {
+        let mut seen = Vec::new();
+        let outcome = heal_origin_with(
+            "https://heal-origin-spec.invalid/bot987654:SECRET_TOK/getUpdates?offset=1#frag",
+            |target| {
+                seen.push(target.to_owned());
+                HealOutcome::NoAction {
+                    reason: "test".to_owned(),
+                }
+            },
+        );
+        assert!(matches!(outcome, HealOutcome::NoAction { .. }));
+        assert_eq!(seen, vec!["https://heal-origin-spec.invalid:443"]);
+
+        let mut seen_userinfo = Vec::new();
+        let _ = heal_origin_with(
+            "https://user:SUPERSECRET@heal-userinfo-spec.invalid:8443/bot987654:SECRET_TOK/send",
+            |target| {
+                seen_userinfo.push(target.to_owned());
+                HealOutcome::NoAction {
+                    reason: "test".to_owned(),
+                }
+            },
+        );
+        assert_eq!(
+            seen_userinfo,
+            vec!["https://heal-userinfo-spec.invalid:8443"]
+        );
+
+        let mut called_invalid = false;
+        let _ = heal_origin_with("ftp://user:SUPERSECRET@bad.invalid/botSECRET", |_| {
+            called_invalid = true;
+            HealOutcome::NoAction {
+                reason: "unexpected".to_owned(),
+            }
+        });
+        assert!(!called_invalid);
+    }
+
+    #[test]
+    fn http_client_cache_reuses_identical_key_and_bounds_growth() {
+        let cache = Mutex::new(HttpClientCache::default());
+        let builds = AtomicUsize::new(0);
+        let mk = |route: &EgressRoute, http1_only: bool| {
+            builds.fetch_add(1, Ordering::AcqRel);
+            build_http_client(route, http1_only)
+        };
+
+        let (_, id1) =
+            HttpClientCache::get_or_build_with(&cache, &EgressRoute::Direct, false, 4, mk).unwrap();
+        let (_, id2) =
+            HttpClientCache::get_or_build_with(&cache, &EgressRoute::Direct, false, 4, mk).unwrap();
+        assert_eq!(id1, id2, "identical (route, http1_only) must reuse client");
+        assert_eq!(builds.load(Ordering::Acquire), 1);
+
+        let (_, id_h1) =
+            HttpClientCache::get_or_build_with(&cache, &EgressRoute::Direct, true, 4, mk).unwrap();
+        assert_ne!(id1, id_h1, "http1_only must be part of the cache key");
+        assert_eq!(builds.load(Ordering::Acquire), 2);
+
+        // Insert many distinct dynamic proxy routes while periodically touching Direct.
+        for i in 0..16 {
+            let proxy = EgressRoute::Proxy(format!("http://127.0.0.1:{}", 20000 + i));
+            HttpClientCache::get_or_build_with(&cache, &proxy, false, 4, mk).unwrap();
+            let (_, direct_id) =
+                HttpClientCache::get_or_build_with(&cache, &EgressRoute::Direct, false, 4, mk)
+                    .unwrap();
+            assert_eq!(direct_id, id1, "hot Direct entry should stay retained");
+        }
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.entries.len(), 4);
+        assert_eq!(guard.order.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn ws_send_with_timeout_returns_timed_out_on_stalled_stream() {
+        let (client_io, _server_io) = tokio::io::duplex(1);
+        let mut ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let payload = "x".repeat(64);
+        let err = ws_send_with_timeout(
+            &mut ws,
+            Message::Text(payload.into()),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, WsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut IO error, got {err:?}"
+        );
     }
 }

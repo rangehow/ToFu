@@ -122,7 +122,7 @@ draining an unbounded overlay under authority. Operator full-drain contracts
 remain at their existing exclusive boundary.
 
 Replay coverage is `(commit_sequence, inclusive_key_prefix)`, with no key
-meaning the whole commit. A chunk consumes at most 2,048 oldest delta positions
+meaning the whole commit. An online slice consumes at most 2,048 oldest delta positions
 and targets an adaptive number of physical keys. For each consumed position,
 the key index proves whether a newer committed position dominates it. Obsolete
 positions advance coverage without rewriting tree pages. A latest version is
@@ -137,6 +137,28 @@ root/index pair. No acknowledged value depends on an uncommitted replacement.
 A chunk containing only obsolete positions still publishes coverage atomically;
 it does not confuse zero physical keys with no progress. The existing version-2
 root/WAL format remains sufficient and older readers replay the same suffix.
+
+### Exclusive full drain
+
+The caller of `merge_overlay_fully` already holds the writer until the
+entire suffix has been published. Applying the online slice limit to a
+bulk load previously produced several intermediate, separately synced
+roots even when all resulting pages fit in one WAL record.
+
+When all pending key and value capacities together fit the existing
+carried-payload budget, the writer checks where the first and last key
+route in the base tree. If the tree is empty or the two keys reach one
+leaf, one ordered traversal of the key index selects the latest version
+of each key. The normal encoded-page and reference checks still apply.
+A span across multiple leaves or an oversized encoding takes the bounded
+prefix path. This avoids attempting a tree-wide copy for scattered edits.
+Using a larger fixed slice would retain the unnecessary intermediate
+publications for other value sizes.
+
+When a publication covers the last record, the writer releases both
+persistent index roots at once. Existing reader handles keep their own
+paths alive and charged until the final reference drops. Partial coverage
+continues to remove only the records through the exact replay cursor.
 
 Both the historical-position bound and the 2-MiB carried-byte bound remain.
 Indexed dominance checks cost logarithmic work per visited position; they do
@@ -200,9 +222,35 @@ retain pacing wait count/time and foreground drain unpaces, verified by
 `background_pack::tests::rotation_drain_interrupts_only_adaptive_pacing_and_stop_interrupts_both`.
 
 The maintenance soft threshold remains 4,096 pending entries or half the
-launch-probed byte budget. Without a live drain driver the foreground hard
-backstop performs one chunk per tripped commit; with one, commits merge
-nothing (below).
+launch-probed byte budget. With a live drain driver, commits only signal
+pressure. Without a driver a tripped commit stages one bounded chunk.
+
+### Foreground merge and delta publication
+
+An embedded writer previously synced a separate root record before syncing
+the caller's delta. A slow sync shrank the adaptive slice to one key, even
+when a single incoming batch added hundreds of keys. This paid two WAL
+appends per batch while the backlog grew.
+
+`EntityDatabase::stage_merge_if_needed` now prepares the older prefix
+after OCC validation. The same transaction envelope carries its page
+references, its authority root and the caller's `EntityOverlay` record.
+The root directory always retains a cursor for this path. Even when every
+previous position was consumed, the incoming delta is still pending. The
+direct and authority writers both include all referenced children. An
+abandoned preparation advances neither the root nor the durable sequence.
+After the engine commits, one query publication retires the prefix and
+installs the suffix under one overlay write lock. The pending indexes
+provide exact entry and byte totals without a second pass over the delta.
+Buffered visibility continues to follow the configured acknowledgement
+barrier. Standalone maintenance and full drains can still publish a
+complete root when no suffix remains.
+
+Deferring the entire merge until close would increase retained state
+and replay work. Relaxing sync would change the durability guarantee.
+The tests in `entity_overlay_tests.rs` cover both cursor outcomes,
+overwrites, deletes, older readers, conflicting transactions, abandoned
+preparation, torn writes and reopening across a checkpoint.
 
 Problem (2026-11-11): even with the drain polled, the commit-path backstop
 still merged inside commits: it fires at the hard levels and whenever the
@@ -268,10 +316,10 @@ shorten, not remove, the starvation. Verify
 `maintenance::tests::a_long_scope_round_never_starves_the_background_overlay_drain`.
 Targets start at 64 distinct keys and adapt between 1 and 2,048 based on
 the measured chunk latency; historical scanning separately stops at 2,048 positions.
-The backstop and the background drain keep separate targets: the backstop's
-measures its whole in-lock slice, the drain's only its publication hold, so
-slow in-lock page work no longer shrinks the off-lock slices (at 1,000 sessions
-the shared target held background slices near 356 keys). Growth also stops at
+The foreground target measures incremental staging work when sharing the
+caller’s append, and the full hold for a standalone merge. The background
+drain keeps a separate target measuring only its publication hold.
+Growth also stops at
 the entries whose measured page bytes would fill the 2 MiB carried-WAL envelope
 (`next_adaptive_merge_chunk_entries`): a slice past it is encoded, discarded and
 encoded again at half size, which was a fifth of the drain's encodes. The

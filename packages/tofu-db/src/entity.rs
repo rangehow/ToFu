@@ -46,9 +46,8 @@ const MIN_INTERNAL_SPLIT_CHILDREN: usize =
     crate::generated_tofudb_ir::MIN_ENTITY_INTERNAL_SPLIT_CHILDREN;
 const MAX_NAMESPACE_BYTES: usize = 63;
 const MAX_TREE_DEPTH: usize = 16;
-/// Overlay scan slack: the merge trigger (`merge_overlay_if_needed`) fires
-/// at this many pending delta entries, so any single scanned range holds at
-/// most this many overlay entries and exact scan coverage always fits.
+/// Pending-position pressure triggers one bounded merge. A transaction
+/// may cross this mark and old readers can retain their own index roots.
 const OVERLAY_MAX_SCAN_ENTRIES: usize = 12_000;
 
 /// Overlay merge-trigger bounds. The defaults are the measured values
@@ -1354,11 +1353,11 @@ pub struct EntityDatabase {
     pub(crate) overlay_enabled: bool,
     /// Merge trigger bounds, from the measured defaults or the bounded
     /// operator overrides (`TOFU_DB_OVERLAY_BUDGET_BYTES` /
-    /// `TOFU_DB_OVERLAY_WAL_WATERMARK_BYTES`; see `merge_overlay_if_needed`).
+    /// `TOFU_DB_OVERLAY_WAL_WATERMARK_BYTES`; see `stage_merge_if_needed`).
     pub(crate) overlay_budget_bytes: usize,
     pub(crate) overlay_wal_watermark_bytes: u64,
     /// Shared with the background drain driver: while it is alive commits
-    /// never merge inline (see `merge_overlay_if_needed`).
+    /// never merge inline (see `stage_merge_if_needed`).
     overlay_drain: Arc<crate::entity_overlay::OverlayDrainSignal>,
     /// AIMD entry target for the next commit-path (in-lock) overlay merge
     /// chunk; see `MERGE_CHUNK_TIME_TARGET`. Lock-free so the backstop and read
@@ -1619,7 +1618,38 @@ pub(crate) struct PreparedEntityCommit {
     /// Deferred-application delta (`Some` on the overlay path): installed in
     /// the in-memory overlay at apply time and encoded as the envelope's
     /// `EntityOverlay` family record. On the legacy tree path it is `None`.
-    overlay_delta: Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    overlay_delta: Option<PreparedDelta>,
+}
+
+struct PreparedDelta {
+    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// The exact older prefix covered by this delta's new authority root.
+    /// No overlay positions retire until the shared WAL record commits.
+    merged: Option<MergeProgress>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeMode {
+    WithDelta,
+    SingleSlice,
+    FullDrain,
+}
+
+struct StagedMerge {
+    next_root: Option<BlockId>,
+    written_block_ids: Vec<BlockId>,
+    progress: MergeProgress,
+}
+
+struct MergeProgress {
+    /// None only for a complete, standalone merge with no incoming delta.
+    through: Option<OverlayPosition>,
+    limit: usize,
+    actual_entries: usize,
+    carried_bytes: usize,
+    block_count: usize,
+    consumed_positions: usize,
+    superseded_positions: usize,
 }
 
 impl PreparedEntityCommit {
@@ -1635,8 +1665,8 @@ impl PreparedEntityCommit {
         self.next_root
     }
 
-    /// Whether this commit defers its writes to the overlay instead of
-    /// publishing a new tree root; read-only, encodes nothing.
+    /// Whether this commit defers its new writes to the overlay. Its root
+    /// may also materialize a prefix of earlier commits.
     pub(crate) fn defers_to_overlay(&self) -> bool {
         self.overlay_delta.is_some()
     }
@@ -1646,7 +1676,7 @@ impl PreparedEntityCommit {
     pub(crate) fn overlay_record(&self) -> Option<Vec<u8>> {
         self.overlay_delta
             .as_ref()
-            .map(crate::entity_overlay::encode_overlay_delta)
+            .map(|delta| crate::entity_overlay::encode_overlay_delta(&delta.writes))
     }
 }
 
@@ -4066,6 +4096,31 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// An ordered key span routed to one old leaf cannot amplify a small
+    /// set of writes into replacements across an entire scattered tree.
+    fn routes_to_one_leaf(
+        &self,
+        mut root: Option<BlockId>,
+        first: &[u8],
+        last: &[u8],
+    ) -> io::Result<bool> {
+        for _ in 0..=MAX_TREE_DEPTH {
+            let Some(id) = root else { return Ok(true) };
+            match &*self.load_node(id)? {
+                RootNode::Page(Page::Leaf(_)) => return Ok(true),
+                RootNode::Page(Page::Internal(page)) => {
+                    let index = page.child_index_for(first);
+                    if index != page.child_index_for(last) {
+                        return Ok(false);
+                    }
+                    root = Some(page.block_id_at(index));
+                }
+                RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
+            }
+        }
+        Err(invalid_data("entity tree exceeds maximum depth"))
+    }
+
     fn subtract_mount_ranges(
         &self,
         mounts: Vec<RangeMount>,
@@ -5516,13 +5571,6 @@ impl EntityDatabase {
                 .authority_state_update
                 .ok_or_else(|| invalid_data("latest transaction has no authority state root"))?,
         };
-        if let Some(root) = root {
-            Tree {
-                backend: &engine,
-                page_cache: None,
-            }
-            .load_root(root)?;
-        }
         let overlay_enabled = write_overlay_enabled();
         let database = Self {
             persona: EntityPersona::Writer(engine),
@@ -5550,8 +5598,9 @@ impl EntityDatabase {
                 Self::MERGE_CHUNK_ENTRIES_INITIAL,
             ),
         };
-        // Replayed deltas are committed data regardless of the write-mode
-        // flag: reads merge the store whenever it is non-empty.
+        // Replay starts by loading and verifying the root through the
+        // new page cache, even for a complete tree without deltas.
+        // Replayed deltas are committed data regardless of the write mode.
         database.replay_overlay_deltas()?;
         Ok(database)
     }
@@ -6686,18 +6735,26 @@ impl EntityDatabase {
                 // head. Independent prepared transactions must not force a full
                 // physical drain merely because another transaction committed.
                 self.validate_overlay_transaction(&transaction)?;
-                {
+                let staged = {
                     let _ta_prepare_merge = crate::fsync_stats::StageTimer::new(
                         crate::fsync_stats::STAGE_TA_PREPARE_MERGE,
                     );
-                    self.merge_overlay_if_needed()?;
-                }
+                    self.stage_merge_if_needed()?
+                };
                 let _ta_prepare_fast =
                     crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TA_PREPARE_FAST);
                 let sequence = self.writer_engine()?.next_sequence()?;
-                let mut written_block_ids = transaction.staged_reference_blocks.clone();
+                let mut written_block_ids = transaction.staged_reference_blocks;
                 let mut next_root = self.root;
-                if !transaction.writes.is_empty() {
+                let merged = if let Some(merge) = staged {
+                    next_root = merge.next_root;
+                    if written_block_ids.is_empty() {
+                        written_block_ids = merge.written_block_ids;
+                    } else {
+                        written_block_ids.extend(merge.written_block_ids);
+                    }
+                    Some(merge.progress)
+                } else {
                     let tree = Tree {
                         backend: self.backend(),
                         page_cache: Some(self.page_cache.as_ref()),
@@ -6720,7 +6777,8 @@ impl EntityDatabase {
                         });
                         next_root = Some(tree.store_directory(&directory, &mut written_block_ids)?);
                     }
-                }
+                    None
+                };
                 written_block_ids.sort_unstable();
                 written_block_ids.dedup();
                 return Ok(PreparedEntityCommit {
@@ -6728,7 +6786,10 @@ impl EntityDatabase {
                     next_root,
                     written_block_ids,
                     root_record: None,
-                    overlay_delta: Some(transaction.writes.into_iter().collect()),
+                    overlay_delta: Some(PreparedDelta {
+                        writes: transaction.writes,
+                        merged,
+                    }),
                 });
             }
         }
@@ -7140,28 +7201,7 @@ impl EntityDatabase {
                 });
         }
         if let Some(delta) = prepared.overlay_delta {
-            let (mut delta_bytes, mut delta_entries) = (0_usize, 0_usize);
-            for (key, value) in &delta {
-                delta_bytes += key.len() + 16 + value.as_ref().map_or(0, Vec::len);
-                delta_entries += 1;
-            }
-            self.overlay
-                .write()
-                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
-                .apply_delta(committed_sequence, delta);
-            let prev_bytes = self
-                .overlay_trigger_bytes
-                .fetch_add(delta_bytes, std::sync::atomic::Ordering::AcqRel);
-            let prev_entries = self
-                .overlay_trigger_entries
-                .fetch_add(delta_entries, std::sync::atomic::Ordering::AcqRel);
-            if self.overlay_drain.driver_alive()
-                && (prev_entries.saturating_add(delta_entries)
-                    >= crate::entity_overlay::BACKGROUND_SOFT_ENTRIES
-                    || prev_bytes.saturating_add(delta_bytes) >= self.overlay_budget_bytes / 2)
-            {
-                self.overlay_drain.notify_drain_needed();
-            }
+            self.apply_overlay_update(committed_sequence, delta.merged, Some(delta.writes))?;
         }
         publication.finish(self);
         Ok(())
@@ -7676,14 +7716,22 @@ impl EntityDatabase {
         let current = self
             .merge_chunk_entries_adaptive
             .load(std::sync::atomic::Ordering::Acquire);
-        let outcome = self.merge_overlay_chunk_with_limit(current);
-        let elapsed = started.elapsed();
-        // Only a full slice proves capacity for growth. A nearly empty or
-        // highly overwritten overlay is not evidence that a large future
-        // slice fits. Slow errors still reduce the next admission size.
-        let next = match &outcome {
+        let outcome = self.merge_overlay_chunk_with_limit(current, MergeMode::SingleSlice);
+        self.observe_merge_slice(current, started.elapsed(), outcome.as_ref().copied());
+        outcome.map(|slice| slice.is_some())
+    }
+
+    fn observe_merge_slice(
+        &self,
+        current: usize,
+        elapsed: std::time::Duration,
+        sample: Result<Option<(usize, usize, usize)>, &io::Error>,
+    ) {
+        // Only a full slice proves capacity for growth. Failed slow work
+        // shrinks the next attempt without advancing the durable cursor.
+        let next = match sample {
             Ok(Some((limit, actual, carried))) => {
-                Self::next_adaptive_merge_chunk_entries(*limit, *actual, *carried, elapsed)
+                Self::next_adaptive_merge_chunk_entries(limit, actual, carried, elapsed)
             }
             Err(_) if elapsed > Self::MERGE_CHUNK_TIME_TARGET => {
                 Self::next_merge_chunk_entries(current, elapsed)
@@ -7692,37 +7740,79 @@ impl EntityDatabase {
         };
         self.merge_chunk_entries_adaptive
             .store(next, std::sync::atomic::Ordering::Release);
-        outcome.map(|slice| slice.is_some())
     }
 
     /// Returns the entry limit that fit, the entries merged and their carried bytes.
     fn merge_overlay_chunk_with_limit(
         &mut self,
-        mut chunk_entries: usize,
+        chunk_entries: usize,
+        mode: MergeMode,
     ) -> io::Result<Option<(usize, usize, usize)>> {
+        let Some(staged) = self.stage_merge_chunk(chunk_entries, mode)? else {
+            return Ok(None);
+        };
+        let next_root = staged.next_root;
+        let root_record = encode_root(self.writer_engine()?.next_sequence()?, next_root);
+        let committed = self
+            .writer_engine_mut()?
+            .commit_references_with_authority_state(
+                &root_record,
+                &staged.written_block_ids,
+                next_root,
+            )?;
+        let publication = self.begin_query_publication();
+        self.root = next_root;
+        let p = staged.progress;
+        let outcome = (p.limit, p.actual_entries, p.carried_bytes);
+        self.apply_overlay_update(committed.sequence, Some(p), None)?;
+        publication.finish(self);
+        Ok(Some(outcome))
+    }
+
+    /// A new delta in this same envelope always leaves a replay suffix.
+    /// Its cursor must never cover the sequence about to be appended.
+    fn stage_merge_chunk(
+        &self,
+        mut chunk_entries: usize,
+        mode: MergeMode,
+    ) -> io::Result<Option<StagedMerge>> {
         self.writer_engine()?.require_write_admission()?;
+        let tree = Tree {
+            backend: self.backend(),
+            page_cache: Some(self.page_cache.as_ref()),
+        };
+        let overlay = || {
+            self.overlay
+                .read()
+                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))
+        };
+        let mut complete = false;
+        if mode == MergeMode::FullDrain {
+            let span = {
+                let pending = overlay()?;
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                pending.drain_span(crate::transaction::MAX_CARRIED_PAYLOAD_BYTES)
+            };
+            if let Some((first, last)) = span {
+                let base = tree.split_root(self.root)?.base_root;
+                complete = tree.routes_to_one_leaf(base, &first, &last)?;
+            }
+        }
         // Bound both page count and actual staged bytes. Crossing the
         // carried-WAL byte ceiling would otherwise fsync hundreds of loose
         // pages synchronously under authority, turning one merge into a
         // multi-second DolphinFS stall. A single indivisible entry retains
         // the existing spill path rather than making its data unmergeable.
-        let (
-            actual_entries,
-            boundary,
-            directory,
-            written_block_ids,
-            next_root,
-            carried_bytes,
-            consumed_positions,
-            superseded_positions,
-        ) = loop {
+        loop {
             let select_timer =
                 crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_OVERLAY_SELECT);
-            let chunk = self
-                .overlay
-                .read()
-                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
-                .merge_chunk(chunk_entries, Self::MERGE_CHUNK_ENTRIES);
+            let chunk = if complete {
+                Some(overlay()?.complete_chunk())
+            } else {
+                overlay()?.merge_chunk(chunk_entries, Self::MERGE_CHUNK_ENTRIES)
+            };
             let Some(crate::entity_overlay::OverlayMergeChunk {
                 entries: batch,
                 position: boundary,
@@ -7734,10 +7824,6 @@ impl EntityDatabase {
             };
             drop(select_timer);
             let actual_entries = batch.len();
-            let tree = Tree {
-                backend: self.backend(),
-                page_cache: Some(self.page_cache.as_ref()),
-            };
             let mut directory = tree.split_root(self.root)?;
             let reclaim_below =
                 self.effective_tombstone_reclaim_below(self.oldest_live_pin_sequence()?);
@@ -7754,13 +7840,10 @@ impl EntityDatabase {
                 )?
             };
             directory.base_root = written_root;
-            directory.materialized = if self
-                .overlay
-                .read()
-                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
-                .has_work_after(&boundary)
+            directory.materialized = if mode == MergeMode::WithDelta
+                || (!complete && overlay()?.has_work_after(&boundary))
             {
-                Some(boundary.clone())
+                Some(boundary)
             } else {
                 None
             };
@@ -7788,16 +7871,25 @@ impl EntityDatabase {
             let fits_references = u32::try_from(written_block_ids.len()).is_ok();
             let fits_carried = carried_bytes <= crate::transaction::MAX_CARRIED_PAYLOAD_BYTES;
             if fits_references && (fits_carried || chunk_entries == 1) {
-                break (
-                    actual_entries,
-                    boundary,
-                    directory,
-                    written_block_ids,
+                return Ok(Some(StagedMerge {
                     next_root,
-                    carried_bytes,
-                    consumed_positions,
-                    superseded_positions,
-                );
+                    progress: MergeProgress {
+                        through: directory.materialized,
+                        limit: chunk_entries,
+                        actual_entries,
+                        carried_bytes,
+                        block_count: written_block_ids.len(),
+                        consumed_positions,
+                        superseded_positions,
+                    },
+                    written_block_ids,
+                }));
+            }
+            if complete {
+                // Page headers, splits or old values can push the result
+                // over budget. Retry the ordinary bounded prefix.
+                complete = false;
+                continue;
             }
             if chunk_entries == 1 {
                 return Err(invalid_data(
@@ -7805,48 +7897,64 @@ impl EntityDatabase {
                 ));
             }
             chunk_entries = (chunk_entries / 2).max(1);
-        };
-        let root_record = encode_root(self.writer_engine()?.next_sequence()?, next_root);
-        let committed = self
-            .writer_engine_mut()?
-            .commit_references_with_authority_state(&root_record, &written_block_ids, next_root)?;
-        // Prompt the single-fsync background packer immediately after large
-        // overlay merges so newly created CoW pages pack into immutable payload
-        // segments promptly without triggering loose per-file fsync spills.
-        if carried_bytes >= 64 * 1024 {
-            let _ = self
-                .writer_engine()?
-                .block_store_shared()
-                .wake_background_packer();
         }
-        let publication = self.begin_query_publication();
-        self.root = next_root;
+    }
+
+    /// Install the committed prefix and suffix under one overlay lock.
+    /// The enclosing query publication keeps readers on the old pair
+    /// until both the root and the new overlay view are ready.
+    fn apply_overlay_update(
+        &self,
+        committed_sequence: u64,
+        mut merged: Option<MergeProgress>,
+        writes: Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    ) -> io::Result<()> {
         let mut overlay = self
             .overlay
             .write()
             .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?;
-        overlay.note_merge_published(if directory.materialized.is_some() {
-            boundary
-        } else {
-            OverlayPosition {
-                sequence: committed.sequence,
+        if let Some(progress) = &mut merged {
+            debug_assert!(writes.is_none() || progress.through.is_some());
+            overlay.note_merge_published(progress.through.take().unwrap_or(OverlayPosition {
+                sequence: committed_sequence,
                 key: None,
-            }
-        });
+            }));
+        }
+        let appended = writes.is_some();
+        if let Some(writes) = writes {
+            overlay.apply_delta(committed_sequence, writes);
+        }
+        // Both indexes maintain exact totals including their nodes.
+        let bytes = overlay.bytes();
+        let entries = overlay.entries();
         self.overlay_trigger_bytes
-            .store(overlay.bytes(), std::sync::atomic::Ordering::Release);
+            .store(bytes, std::sync::atomic::Ordering::Release);
         self.overlay_trigger_entries
-            .store(overlay.entries(), std::sync::atomic::Ordering::Release);
-        crate::fsync_stats::note_overlay_merge(
-            actual_entries,
-            carried_bytes,
-            written_block_ids.len(),
-            consumed_positions,
-            superseded_positions,
-        );
+            .store(entries, std::sync::atomic::Ordering::Release);
         drop(overlay);
-        publication.finish(self);
-        Ok(Some((chunk_entries, actual_entries, carried_bytes)))
+        if let Some(progress) = merged {
+            if progress.carried_bytes >= 64 * 1024 {
+                let _ = self
+                    .writer_engine()?
+                    .block_store_shared()
+                    .wake_background_packer();
+            }
+            crate::fsync_stats::note_overlay_merge(
+                progress.actual_entries,
+                progress.carried_bytes,
+                progress.block_count,
+                progress.consumed_positions,
+                progress.superseded_positions,
+            );
+        }
+        if appended
+            && self.overlay_drain.driver_alive()
+            && (entries >= crate::entity_overlay::BACKGROUND_SOFT_ENTRIES
+                || bytes >= self.overlay_budget_bytes / 2)
+        {
+            self.overlay_drain.notify_drain_needed();
+        }
+        Ok(())
     }
 
     /// Drain all pending chunks for maintenance and structural publication.
@@ -7855,7 +7963,7 @@ impl EntityDatabase {
     /// bounds and leave the online adaptive slice unchanged.
     pub fn merge_overlay_fully(&mut self) -> io::Result<()> {
         while self
-            .merge_overlay_chunk_with_limit(Self::MERGE_CHUNK_ENTRIES)?
+            .merge_overlay_chunk_with_limit(Self::MERGE_CHUNK_ENTRIES, MergeMode::FullDrain)?
             .is_some()
         {}
         Ok(())
@@ -7868,7 +7976,7 @@ impl EntityDatabase {
     /// the rest). While the background drain driver is alive, the commit only
     /// reports WAL pressure to it and merges nothing: the driver prepares the
     /// same chunks off the authority mutex.
-    fn merge_overlay_if_needed(&mut self) -> io::Result<()> {
+    fn stage_merge_if_needed(&self) -> io::Result<Option<StagedMerge>> {
         // Lock-free trigger check: two atomic loads, never the overlay
         // lock (a running merge holds its write lock for the whole batch).
         let overlay_bytes = self
@@ -7886,26 +7994,30 @@ impl EntityDatabase {
                 let generation = self.writer_engine()?.state().active_log_generation;
                 self.overlay_drain.note_wal_pressure(generation);
             }
-            return Ok(());
+            return Ok(None);
         }
-        if overlay_bytes >= self.overlay_budget_bytes
-            || overlay_entries >= OVERLAY_MAX_SCAN_ENTRIES
-            || wal_pressure
+        if overlay_bytes < self.overlay_budget_bytes
+            && overlay_entries < OVERLAY_MAX_SCAN_ENTRIES
+            && !wal_pressure
         {
-            // Hard backstop, bounded (2026-09-21 FUSE brownout): this used
-            // to run a FULL overlay merge inside the foreground commit —
-            // seconds-to-minutes inside the authority hold on a degraded
-            // mount, wedging every other request behind its wire deadline.
-            // The commit path now merges ONE bounded chunk per commit (the
-            // identical slice the background drain commits): 2,048 entries
-            // per chunk drains far faster than one commit appends, so the
-            // backlog still converges, amortized across commits; a burst
-            // that outpaces the chunk rate degrades to the certified
-            // active-WAL-ceiling rotation path instead of one unbounded
-            // in-commit merge.
-            self.merge_overlay_chunk()?;
+            return Ok(None);
         }
-        Ok(())
+        // Only charge incremental tree work to the foreground slice. The
+        // caller pays for its WAL sync even when there is no merge. Charging
+        // that sync to the slice drove slow disks down to one key per commit.
+        let started = std::time::Instant::now();
+        let current = self
+            .merge_chunk_entries_adaptive
+            .load(std::sync::atomic::Ordering::Acquire);
+        let staged = self.stage_merge_chunk(current, MergeMode::WithDelta);
+        let sample = staged.as_ref().map(|candidate| {
+            candidate.as_ref().map(|merge| {
+                let p = &merge.progress;
+                (p.limit, p.actual_entries, p.carried_bytes)
+            })
+        });
+        self.observe_merge_slice(current, started.elapsed(), sample);
+        staged
     }
 
     /// Tree-materializing structural operations (range capsule extraction)

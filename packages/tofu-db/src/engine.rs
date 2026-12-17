@@ -281,7 +281,7 @@ impl BatchTransaction {
         let deferred =
             !self.block_payloads.is_empty() && carried_bytes <= MAX_CARRIED_PAYLOAD_BYTES;
         let envelope = TransactionEnvelope {
-            block_ids: block_ids.clone(),
+            block_ids,
             inline_payload: self.inline_payload,
             authority_state_update: None,
         };
@@ -296,6 +296,7 @@ impl BatchTransaction {
         } else {
             envelope.encode()?
         };
+        let block_ids = envelope.block_ids;
         let wal_encoded_bytes = encoded_envelope
             .len()
             .checked_add(WAL_RECORD_OVERHEAD_BYTES)
@@ -769,23 +770,30 @@ impl Engine {
         let mut recovery_ids = BTreeSet::new();
         let mut history_recovery_ids = BTreeSet::new();
         let mut has_payload_references = false;
-        recovery_ids.extend(state.history_manifest_block_id);
-        recovery_ids.extend(state.authority_state_root.flatten());
-        history_recovery_ids.extend(state.history_manifest_block_id);
-        history_recovery_ids.extend(state.authority_state_root.flatten());
-        for record in &recovery.records {
-            check_cancelled()?;
-            // Replay below remains the authority for malformed/ambiguous tails.
-            if TransactionEnvelope::visit_recovery_ids(&record.payload, |id, is_carried_or_root| {
-                has_payload_references = true;
-                recovery_ids.insert(id);
-                if is_carried_or_root {
-                    history_recovery_ids.insert(id);
+        // Without a selected catalog there are no packed or historical
+        // locations to resolve. Skip the entire envelope prepass and its
+        // ID indexes. Replay still verifies every carried hash, checks
+        // identifier-only references and records loose sync obligations.
+        let has_catalog =
+            state.payload_manifest_block_id.is_some() || state.history_manifest_block_id.is_some();
+        if has_catalog {
+            recovery_ids.extend(state.history_manifest_block_id);
+            recovery_ids.extend(state.authority_state_root.flatten());
+            history_recovery_ids.extend(state.history_manifest_block_id);
+            history_recovery_ids.extend(state.authority_state_root.flatten());
+            for record in &recovery.records {
+                check_cancelled()?;
+                // Replay below remains the authority for malformed/ambiguous tails.
+                let visit = |id, is_carried_or_root| {
+                    has_payload_references = true;
+                    recovery_ids.insert(id);
+                    if is_carried_or_root {
+                        history_recovery_ids.insert(id);
+                    }
+                };
+                if TransactionEnvelope::visit_recovery_ids(&record.payload, visit).is_err() {
+                    break;
                 }
-            })
-            .is_err()
-            {
-                break;
             }
         }
         profile.set_work(Work::SelectedRecoveryIds, recovery_ids.len() as u64);
@@ -1506,7 +1514,6 @@ impl Engine {
         let sequence = self.state.durable_sequence.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "transaction sequence overflow")
         })?;
-        crate::fsync_stats::note_wal_append();
         let root_hash = {
             let _wal_timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL);
             match self.wal.append(sequence, self.state.root_hash, &envelope) {
@@ -1576,13 +1583,12 @@ impl Engine {
             .cloned()
             .map(BatchTransaction::prepare)
             .collect::<io::Result<Vec<_>>>()?;
-        let prepared_references = prepared.iter().collect::<Vec<_>>();
-        self.commit_prepared_batch(&prepared_references)
+        self.commit_prepared_batch(prepared)
     }
 
     pub(crate) fn commit_prepared_batch(
         &mut self,
-        transactions: &[&PreparedBatchTransaction],
+        transactions: Vec<PreparedBatchTransaction>,
     ) -> io::Result<Vec<CommitResult>> {
         self.require_write_admission()?;
         if transactions.is_empty() || transactions.len() > MAX_GROUP_TRANSACTIONS {
@@ -1593,7 +1599,7 @@ impl Engine {
         }
 
         let mut logical_payload_bytes = 0_usize;
-        for transaction in transactions {
+        for transaction in &transactions {
             logical_payload_bytes = logical_payload_bytes
                 .checked_add(transaction.logical_payload_bytes())
                 .ok_or_else(|| {
@@ -1623,7 +1629,7 @@ impl Engine {
             .sum();
         self.prepare_append_maintenance(needs_rotation, must_rotate, upcoming_wal_bytes)?;
 
-        for transaction in transactions {
+        for transaction in &transactions {
             // Preparation already hashed each payload into `block_ids`;
             // staging reuses those identities instead of re-hashing.
             for (id, payload) in transaction
@@ -1687,19 +1693,22 @@ impl Engine {
             sealed_log: self.state.sealed_log.clone(),
         };
         let mut results = Vec::with_capacity(transactions.len());
-        for (index, ((transaction, record_hash), envelope)) in
-            transactions.iter().zip(hashes).zip(envelopes).enumerate()
+        for (index, ((transaction, record_hash), envelope)) in transactions
+            .into_iter()
+            .zip(hashes)
+            .zip(envelopes)
+            .enumerate()
         {
             let sequence = first_sequence + index as u64;
             self.record_committed(CommittedTransaction {
                 sequence,
                 record_hash,
                 envelope,
-                encoded_envelope: transaction.encoded_envelope.clone(),
+                encoded_envelope: transaction.encoded_envelope,
             });
             results.push(CommitResult {
                 sequence,
-                block_ids: transaction.block_ids.clone(),
+                block_ids: transaction.block_ids,
             });
         }
         self.state = next;
@@ -5240,7 +5249,7 @@ impl Engine {
                     // Already-durable references stay identifier-only; the
                     // read preserves commit-time detection of a missing
                     // block.
-                    self.blocks.get(*block_id)?;
+                    self.blocks.get_shared(*block_id)?;
                     carried.push(None);
                 }
             }
@@ -5262,7 +5271,7 @@ impl Engine {
                     authority_state_carried = Some(payload);
                 }
                 None => {
-                    self.blocks.get(root)?;
+                    self.blocks.get_shared(root)?;
                 }
             }
         }

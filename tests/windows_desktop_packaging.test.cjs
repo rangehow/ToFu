@@ -526,6 +526,63 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
   }
 });
 
+function writeReleaseFixture(dir, name, windows, arm) {
+  if (windows) return writeFakeBin(dir, name + ".exe", 4096, name, false, arm ? 0xaa64 : 0x8664);
+  // A thin, little-endian mach_header_64. These fixtures are never executed.
+  const header = Buffer.alloc(32);
+  header.writeUInt32LE(0xfeedfacf);
+  header.writeUInt32LE(arm ? 0x0100000c : 0x01000007, 4);
+  header.writeUInt32LE(arm ? 0 : 3, 8);
+  header.writeUInt32LE(2, 12); // MH_EXECUTE
+  fs.writeFileSync(path.join(dir, name), Buffer.concat([header, Buffer.from(name)]), { mode: 0o755 });
+}
+
+for (const platform of ["windows-x86_64", "windows-arm64", "darwin-x86_64", "darwin-arm64"]) {
+  test(`updater ${platform} checks architecture before emitting any release files`, () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-updater-arch-"));
+    try {
+      const repo = path.join(work, "repo");
+      const bins = path.join(work, "bins");
+      makeSyntheticCheckout(repo);
+      fs.mkdirSync(bins);
+      const windows = platform.startsWith("windows-");
+      const arm = platform.endsWith("-arm64");
+      const primary = ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tofu-overleaf-mcp",
+        "tofu-node", "tofu-fabric", "tofu-manager"];
+      for (const variant of ["matching", "mislabeled", "mixed"]) {
+        const out = path.join(work, variant);
+        for (const name of primary) {
+          const wrong = variant === "mislabeled" || (variant === "mixed" && name === "tofu-manager");
+          writeReleaseFixture(bins, name, windows, wrong ? !arm : arm);
+        }
+        const run = spawnSync("bash", [path.join(repo, "scripts/package_release.sh"), "bundle",
+          "--platform", platform, "--version", "0.20.0", "--bin-dir", bins, "--out", out], { encoding: "utf8" });
+        if (variant === "matching") {
+          assert.equal(run.status, 0, run.stderr);
+          const record = JSON.parse(fs.readFileSync(path.join(out, `platform-${platform}.json`), "utf8"));
+          assert.equal(record.platform, platform);
+          assert.equal(record.artifact.sha256, sha256File(path.join(out, record.artifact.file)));
+          if (platform === "darwin-arm64") {
+            // A deduplicated stage also carries a text alias table in bin/.
+            const stage = path.join(work, "deduplicated");
+            execFileSync("bash", [path.join(repo, "scripts/stage_native_bundle.sh"), "--platform",
+              platform, "--bin-dir", bins, "--no-hardlink-dups", stage, "0.20.0"]);
+            assert.ok(fs.existsSync(path.join(stage, "bin/hardlinks.tsv")));
+          }
+        } else {
+          assert.notEqual(run.status, 0, variant);
+          assert.ok(run.stderr.includes(platform), run.stderr);
+          if (variant === "mixed") assert.match(run.stderr, /bin\/tofu-manager/);
+          assert.deepEqual(fs.readdirSync(out).filter(f => !f.startsWith("stage-")), []);
+          assert.ok(!fs.existsSync(path.join(out, `stage-${platform}`, "release-slot.json")));
+        }
+      }
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  });
+}
+
 test("macOS cross-build uses launcher architecture and checks the mounted payload before attesting", () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-dmg-test-"));
   try {

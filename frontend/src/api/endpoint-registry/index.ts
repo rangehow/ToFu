@@ -8,25 +8,26 @@ import { createBootstrapEndpoints } from './bootstrap';
 import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
 import { createConversationsEndpoints } from './conversations';
-import { createTranslateEndpoints } from './translate';
-import { createChatEndpoints } from './chat';
 import { createActivityEndpoints } from './activity';
-import { createHealthEndpoints } from './health';
 import { createClientErrorEndpoints } from './client-error';
-import { createClientCrashEndpoints } from './client-crash';
-import { createNetworkEndpoints } from './network';
-import { createServerConfigEndpoints } from './server-config';
-import { createFeaturesEndpoints } from './features';
-import { createProvidersEndpoints } from './providers';
-import { createTasksEndpoints } from './tasks';
 import { createArtifactsEndpoints } from './artifacts';
 import { createMotionEndpoints } from './motion';
+import type { createTranslateEndpoints } from './translate';
+import type { createChatEndpoints } from './chat';
+import type { createHealthEndpoints } from './health';
+import type { createClientCrashEndpoints } from './client-crash';
+import type { createNetworkEndpoints } from './network';
+import type { createServerConfigEndpoints } from './server-config';
+import type { createFeaturesEndpoints } from './features';
+import type { createProvidersEndpoints } from './providers';
+import type { createTasksEndpoints } from './tasks';
 
-function createLazyAsyncDomain<T extends object>(
+export function createLazyAsyncDomain<T extends object>(
   owner: Record<string, unknown>,
   ports: EndpointPorts,
   key: string,
   load: () => Promise<(ports: EndpointPorts) => T>,
+  syncMembers?: Partial<NoInfer<T>>,
 ): T {
   let loaded: T | null = null;
   let loading: Promise<T> | null = null;
@@ -49,6 +50,9 @@ function createLazyAsyncDomain<T extends object>(
     get(_target, prop) {
       if (prop === 'then') return undefined;
       if (loaded) return (loaded as Record<PropertyKey, unknown>)[prop];
+      if (syncMembers && Object.prototype.hasOwnProperty.call(syncMembers, prop)) {
+        return (syncMembers as Record<PropertyKey, unknown>)[prop];
+      }
       return (...args: unknown[]) => ensure().then((instance) => {
         const member = (instance as Record<PropertyKey, unknown>)[prop];
         if (typeof member !== 'function') {
@@ -77,21 +81,31 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     bootstrap: createBootstrapEndpoints(ports),
     folders: createFoldersEndpoints(ports),
     users: createUsersEndpoints(ports),
-    tasks: createTasksEndpoints(ports),
     conversations: createConversationsEndpoints(ports),
-    translate: createTranslateEndpoints(ports),
-    chat: createChatEndpoints(ports),
     activity: createActivityEndpoints(ports),
-    health: createHealthEndpoints(ports),
+    // Kept eager: artifacts.js fires Api.clientError.report() without .catch(),
+    // relying on onError: 'null' never rejecting when offline.
     clientError: createClientErrorEndpoints(ports),
-    clientCrash: createClientCrashEndpoints(ports),
-    network: createNetworkEndpoints(ports),
-    serverConfig: createServerConfigEndpoints(ports),
-    features: createFeaturesEndpoints(ports),
-    providers: createProvidersEndpoints(ports),
     artifacts: createArtifactsEndpoints(ports),
     motion: createMotionEndpoints(ports),
   };
+
+  registry.tasks = createLazyAsyncDomain(registry, ports, 'tasks', () => import('./tasks').then(m => m.createTasksEndpoints));
+  registry.translate = createLazyAsyncDomain(registry, ports, 'translate', () => import('./translate').then(m => m.createTranslateEndpoints));
+  // Preserve bindTaskAffinity's synchronous string return before ./chat loads.
+  registry.chat = createLazyAsyncDomain(
+    registry,
+    ports,
+    'chat',
+    () => import('./chat').then(m => m.createChatEndpoints),
+    { bindTaskAffinity: (taskId: string, convId: string, key: string) => ports._bindTaskAffinity(taskId, convId, key) },
+  );
+  registry.health = createLazyAsyncDomain(registry, ports, 'health', () => import('./health').then(m => m.createHealthEndpoints));
+  registry.clientCrash = createLazyAsyncDomain(registry, ports, 'clientCrash', () => import('./client-crash').then(m => m.createClientCrashEndpoints));
+  registry.network = createLazyAsyncDomain(registry, ports, 'network', () => import('./network').then(m => m.createNetworkEndpoints));
+  registry.serverConfig = createLazyAsyncDomain(registry, ports, 'serverConfig', () => import('./server-config').then(m => m.createServerConfigEndpoints));
+  registry.features = createLazyAsyncDomain(registry, ports, 'features', () => import('./features').then(m => m.createFeaturesEndpoints));
+  registry.providers = createLazyAsyncDomain(registry, ports, 'providers', () => import('./providers').then(m => m.createProvidersEndpoints));
 
   registry.paperFolders = createLazyAsyncDomain(registry, ports, 'paperFolders', () => import('./paper-folders').then(m => m.createPaperFoldersEndpoints));
   registry.pricing = createLazyAsyncDomain(registry, ports, 'pricing', () => import('./pricing').then(m => m.createPricingEndpoints));

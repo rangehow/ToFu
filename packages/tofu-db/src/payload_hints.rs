@@ -5,7 +5,7 @@
 //! still passes the segment's CRC/content-hash checks. Missing, stale, torn or
 //! unwritable cache files leave the ordinary catalog lookup authoritative.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 
@@ -76,6 +76,120 @@ impl PayloadHints {
 
     fn len(&self) -> usize {
         self.sorted.len() + self.entries.len()
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn ids_in_segments(&self, segments: &HashSet<Uuid>) -> HashSet<BlockId> {
+        if segments.is_empty() || self.len() == 0 {
+            return HashSet::new();
+        }
+        let mut matched = HashSet::new();
+        for &(id, segment_id) in &self.sorted {
+            if segments.contains(&segment_id) {
+                matched.insert(id);
+            }
+        }
+        for (&id, segment_id) in &self.entries {
+            if segments.contains(segment_id) {
+                matched.insert(id);
+            }
+        }
+        matched
+    }
+
+    pub(crate) fn remap_existing_from(
+        &mut self,
+        id: BlockId,
+        dropped_segments: &HashSet<Uuid>,
+        new_segment_id: Uuid,
+    ) -> bool {
+        if let Ok(slot) = self.sorted.binary_search_by(|entry| entry.0.cmp(&id)) {
+            if let Some((_, current)) = self.sorted.get_mut(slot) {
+                if dropped_segments.contains(current) {
+                    if *current != new_segment_id {
+                        *current = new_segment_id;
+                        self.dirty = true;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(current) = self.entries.get_mut(&id) {
+            if dropped_segments.contains(current) {
+                if *current != new_segment_id {
+                    *current = new_segment_id;
+                    self.dirty = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn remap_segment(&mut self, old_segment_id: Uuid, new_segment_id: Uuid) {
+        if old_segment_id == new_segment_id {
+            return;
+        }
+        for (_, segment_id) in &mut self.sorted {
+            if *segment_id == old_segment_id {
+                *segment_id = new_segment_id;
+                self.dirty = true;
+            }
+        }
+        for segment_id in self.entries.values_mut() {
+            if *segment_id == old_segment_id {
+                *segment_id = new_segment_id;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_ordered(&self) -> Vec<(BlockId, Uuid)> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend(self.sorted.iter().copied());
+        for id in &self.insertion_order {
+            if let Some(&segment_id) = self.entries.get(id) {
+                out.push((*id, segment_id));
+            }
+        }
+        out
+    }
+
+    /// Replaces the hint set with deduplicated `(BlockId, Uuid)` pairs in FIFO
+    /// order (oldest first, newest last), trimming from the oldest end to the
+    /// active capacity (bounded by `MAX_PERSISTED_PAYLOAD_HINTS`). Leaves the
+    /// dirty flag untouched when the resulting sequence is identical.
+    pub(crate) fn replace_ordered(&mut self, entries: Vec<(BlockId, Uuid)>) {
+        let cap = self.capacity.min(MAX_ENTRIES);
+        let start = entries.len().saturating_sub(cap);
+        let selected = &entries[start..];
+        if selected.len() == self.len() && self.ordered().eq(selected.iter().copied()) {
+            return;
+        }
+        self.sorted.clear();
+        self.entries.clear();
+        self.insertion_order.clear();
+        if selected.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            self.sorted.extend(selected.iter().copied());
+        } else {
+            for &(id, segment_id) in selected {
+                if self.entries.insert(id, segment_id).is_none() {
+                    self.insertion_order.push_back(id);
+                }
+            }
+        }
+        if self.sorted.is_empty() {
+            self.sorted = VecDeque::new();
+        }
+        if self.entries.is_empty() {
+            self.entries = HashMap::new();
+            self.insertion_order = VecDeque::new();
+        }
+        self.dirty = true;
     }
 
     fn ordered(&self) -> impl Iterator<Item = (BlockId, Uuid)> + '_ {
@@ -395,5 +509,67 @@ mod tests {
         assert!(hints.candidate(id, &PayloadManifest::default()).is_none());
         hints.resize(0);
         assert_eq!(hints.len(), 0);
+    }
+
+    #[test]
+    fn remap_and_replace_preserve_order_bounds_and_dirty_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let id = |n| BlockId([n; 32]);
+        let seg_a = Uuid::new_v4();
+        let seg_b = Uuid::new_v4();
+        let seg_c = Uuid::new_v4();
+        let seg_d = Uuid::new_v4();
+        let mut initial = PayloadHints::new(16 * 192 * 4);
+        initial.remember(id(1), seg_a);
+        initial.remember(id(3), seg_b);
+        initial.save(root.path(), &RealVfs).unwrap();
+
+        let mut hints = PayloadHints::load(root.path(), &RealVfs, 16 * 192 * 4);
+        assert_eq!(hints.sorted.len(), 2);
+        assert!(!hints.dirty);
+        hints.remember(id(2), seg_a);
+        hints.save(root.path(), &RealVfs).unwrap();
+        assert!(!hints.dirty);
+
+        let dropped = HashSet::from([seg_a]);
+        assert_eq!(
+            hints.ids_in_segments(&dropped),
+            HashSet::from([id(1), id(2)])
+        );
+        // Must not overwrite a block already residing in a non-dropped segment.
+        assert!(!hints.remap_existing_from(id(3), &dropped, seg_c));
+        assert!(!hints.dirty);
+        assert!(hints.remap_existing_from(id(1), &dropped, seg_c));
+        assert!(hints.dirty);
+        assert_eq!(hints.segment_id(id(1)), Some(seg_c));
+        assert_eq!(hints.segment_id(id(2)), Some(seg_a));
+
+        hints.remap_segment(seg_a, seg_d);
+        assert_eq!(hints.segment_id(id(2)), Some(seg_d));
+        assert_eq!(hints.segment_id(id(3)), Some(seg_b));
+
+        hints.dirty = false;
+        let current = hints.snapshot_ordered();
+        hints.replace_ordered(current.clone());
+        assert!(!hints.dirty);
+
+        // Exceeding capacity keeps the trailing (newest) entries.
+        hints.replace_ordered(vec![
+            (id(10), seg_b),
+            (id(5), seg_c),
+            (id(20), seg_d),
+            (id(1), seg_c),
+            (id(9), seg_b),
+        ]);
+        assert!(hints.dirty);
+        assert_eq!(
+            hints.snapshot_ordered(),
+            vec![
+                (id(5), seg_c),
+                (id(20), seg_d),
+                (id(1), seg_c),
+                (id(9), seg_b),
+            ]
+        );
     }
 }

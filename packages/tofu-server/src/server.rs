@@ -2,14 +2,16 @@
 //!
 //! `run_serve` binds the listener, transitions the lifecycle, logs the boot
 //! report (including every explicit gap), waits for SIGINT/SIGTERM, and then
-//! lets the front host stop accepting. There is no drain deadline: in-flight
-//! connections finish or are dropped when the process exits, and no hardware
-//! probe sizes anything here.
+//! drains the front host and every background subsystem concurrently within
+//! the supervisor's `TOFU_SHUTDOWN_HARD_SECS` contract (minus the binary's
+//! `RUNTIME_SHUTDOWN_JOIN_SECONDS` reserve) before emitting `server.stopped`.
 //!
 //! `run_check` composes the same graph without binding, so an operator or a
 //! test can inspect the truthful composition report.
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -20,6 +22,44 @@ use crate::instance_lock::InstanceLock;
 use crate::lifecycle::LifecycleState;
 use crate::logging::{LogLevel, Logger};
 use crate::ServerError;
+
+/// Matches `DEFAULT_WORKER_SHUTDOWN_HARD_SECS` and `worker_shutdown_hard_seconds`
+/// in `packages/tofu-manager/src/manager/{mod,lifecycle_ops}.rs`
+/// (`TOFU_SHUTDOWN_HARD_SECS`, clamped to `5.0..=300.0`, default `30.0`;
+/// `tofu-manager` keeps its own `WORKER_TERMINATE_TIMEOUT_MARGIN = 5.0` on top).
+const DEFAULT_WORKER_SHUTDOWN_HARD_SECS: f64 = 30.0;
+const MIN_WORKER_SHUTDOWN_HARD_SECS: f64 = 5.0;
+const MAX_WORKER_SHUTDOWN_HARD_SECS: f64 = 300.0;
+/// Matches `RUNTIME_SHUTDOWN_JOIN_SECONDS` in
+/// `packages/tofu-server/src/bin/tofu_server.rs` so `run_serve` finishes and
+/// logs `server.stopped` before `runtime.shutdown_timeout(2s)` runs.
+const RUNTIME_SHUTDOWN_JOIN_SECONDS: f64 = 2.0;
+
+thread_local! {
+    static EXECUTION_SHUTDOWN_INCOMPLETE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record that `NativeExecution::shutdown` ran on the current thread and hit
+/// its deadline with detached worker threads or background-command cleanup.
+pub(crate) fn record_execution_shutdown_incomplete() {
+    EXECUTION_SHUTDOWN_INCOMPLETE.with(|flag| flag.set(true));
+}
+
+pub(crate) fn parse_shutdown_budget_secs(raw: Option<&str>) -> Duration {
+    let hard_secs = raw
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(DEFAULT_WORKER_SHUTDOWN_HARD_SECS)
+        .clamp(MIN_WORKER_SHUTDOWN_HARD_SECS, MAX_WORKER_SHUTDOWN_HARD_SECS);
+    Duration::from_secs_f64((hard_secs - RUNTIME_SHUTDOWN_JOIN_SECONDS).max(0.0))
+}
+
+/// Effective shutdown budget derived from the supervisor contract
+/// (`28s` default = `30s` hard limit minus `2s` runtime shutdown join reserve).
+pub(crate) fn shutdown_budget() -> Duration {
+    let raw = std::env::var("TOFU_SHUTDOWN_HARD_SECS").ok();
+    parse_shutdown_budget_secs(raw.as_deref())
+}
 
 /// Compose and serve until SIGINT/SIGTERM.
 pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), ServerError> {
@@ -52,8 +92,8 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         supervisor.set_local_port(local.port());
     }
-    let channel_supervisor = tofu_front_host::routes::channels::supervisor::start(Arc::clone(
-        &composition.native_routes,
+    let channel_supervisor = Arc::new(tofu_front_host::routes::channels::supervisor::start(
+        Arc::clone(&composition.native_routes),
     ));
     let (admin_key_result, _) = tokio::join!(
         composition.host.bootstrap_personal_admin_key(),
@@ -139,16 +179,39 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let stop_billing_reaper = Arc::new(crate::timer_schedule::Stop::default());
     #[cfg(unix)]
     let stop_knowledge = Arc::new(crate::timer_schedule::Stop::default());
+    let shutdown_started = Arc::new(OnceLock::<(Instant, Duration)>::new());
     let stopping = Arc::clone(&stop_timer_recovery);
     let stopping_billing_reaper = Arc::clone(&stop_billing_reaper);
     #[cfg(unix)]
     let stopping_knowledge = Arc::clone(&stop_knowledge);
-    tokio::spawn(async move {
-        shutdown.await;
+    let signal_channels = Arc::clone(&channel_supervisor);
+    let signal_remote_access = composition.native_routes.remote_access_supervisor();
+    let signal_execution = Arc::clone(&composition.execution);
+    let signal_started = Arc::clone(&shutdown_started);
+    let signal_logger = Arc::clone(&logger);
+    let signal_task = tokio::spawn(async move {
+        let signal_name = shutdown.await;
+        let budget = shutdown_budget();
+        signal_logger.info(
+            "server.shutdown.signal",
+            &[
+                ("signal", signal_name.to_owned()),
+                ("budget_ms", budget.as_millis().to_string()),
+            ],
+        );
         stopping.cancel();
         stopping_billing_reaper.cancel();
         #[cfg(unix)]
         stopping_knowledge.cancel();
+        signal_channels.begin_stop();
+        if let Some(supervisor) = &signal_remote_access {
+            supervisor.begin_stop();
+        }
+        signal_execution.begin_shutdown();
+        // Record the outer start instant immediately after `begin_shutdown` so
+        // `hard_deadline` is never earlier than the execution host's recorded
+        // deadline, allowing wedged-thread warnings to flush before `server.stopped`.
+        let _ = signal_started.set((Instant::now(), budget));
         lifecycle.transition(LifecycleState::Draining);
         let _ = shutdown_tx.send(());
     });
@@ -230,37 +293,91 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         })
     });
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
+    signal_task.abort();
     stop_timer_recovery.cancel();
     stop_billing_reaper.cancel();
     #[cfg(unix)]
     stop_knowledge.cancel();
-    let _ = foreground_orphan_sweep.await;
-    let _ = timer_recovery.await;
-    let _ = billing_reaper.await;
-    #[cfg(unix)]
-    if let Some(worker) = knowledge_worker {
-        let _ = worker.await;
-    }
-    if let Some(sweeper) = dispatch_sweeper {
-        sweeper.abort();
-        let _ = sweeper.await;
-    }
-    channel_supervisor.stop().await;
-    served.map_err(|error| ServerError::Serve(error.to_string()))?;
+    channel_supervisor.begin_stop();
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
-        let _ = supervisor.stop().await;
+        supervisor.begin_stop();
     }
-    // Cancel active execution tokens up front, then offload blocking thread
-    // joins to Tokio's blocking pool so shutdown never stalls worker threads.
+    let (started_at, budget) = match shutdown_started.get().copied() {
+        Some(pair) => pair,
+        None => {
+            let budget = shutdown_budget();
+            logger.info(
+                "server.shutdown.signal",
+                &[
+                    ("signal", "serve_exit".to_owned()),
+                    ("budget_ms", budget.as_millis().to_string()),
+                ],
+            );
+            composition.execution.begin_shutdown();
+            *shutdown_started.get_or_init(|| (Instant::now(), budget))
+        }
+    };
+    // Idempotent if the signal task already cancelled active execution tokens.
     composition.execution.begin_shutdown();
-    let execution = Arc::clone(&composition.execution);
-    let _ = tokio::task::spawn_blocking(move || execution.shutdown()).await;
-    composition.lifecycle.transition(LifecycleState::Stopped);
-    logger.info(
-        "server.stopped",
-        &[("lifecycle", composition.lifecycle.state().to_string())],
+    let hard_deadline_std = started_at + budget;
+    let hard_deadline = tokio::time::Instant::from_std(hard_deadline_std);
+    log_stage_outcome(
+        &logger,
+        &StageOutcome {
+            stage: "http_serve",
+            elapsed_ms: started_at.elapsed().as_millis(),
+            timed_out: Instant::now() >= hard_deadline_std,
+        },
     );
-    Ok(())
+    if let Some(sweeper) = &dispatch_sweeper {
+        sweeper.abort();
+    }
+    #[cfg(not(unix))]
+    let knowledge_worker: Option<tokio::task::JoinHandle<()>> = None;
+    let channel_stop = {
+        let supervisor = Arc::clone(&channel_supervisor);
+        tokio::spawn(async move {
+            supervisor.stop().await;
+            true
+        })
+    };
+    let remote_access_stop =
+        composition
+            .native_routes
+            .remote_access_supervisor()
+            .map(|supervisor| {
+                tokio::spawn(async move { supervisor.stop_until(hard_deadline).await.is_some() })
+            });
+    let execution_stop = {
+        let execution = Arc::clone(&composition.execution);
+        tokio::task::spawn_blocking(move || {
+            EXECUTION_SHUTDOWN_INCOMPLETE.with(|flag| flag.set(false));
+            execution.shutdown();
+            !EXECUTION_SHUTDOWN_INCOMPLETE.with(|flag| flag.replace(false))
+        })
+    };
+    // None of the remaining post-serve subsystems require `execution` to stay
+    // un-drained once `serve` has returned and `begin_shutdown()` has refused
+    // new starts, and `composition` (owning `native_routes` and storage) stays
+    // alive until after all 8 concurrent stages finish or hit `hard_deadline`.
+    let timed_out_stages = drain_post_serve_stages(
+        &logger,
+        hard_deadline,
+        PostServeShutdownStages {
+            foreground_orphan_sweep: Some(foreground_orphan_sweep),
+            timer_recovery: Some(timer_recovery),
+            billing_reaper: Some(billing_reaper),
+            knowledge_worker,
+            dispatch_sweeper,
+            channel_supervisor: Some(channel_stop),
+            remote_access_supervisor: remote_access_stop,
+            execution: Some(execution_stop),
+        },
+    )
+    .await;
+    composition.lifecycle.transition(LifecycleState::Stopped);
+    emit_server_stopped(&logger, composition.lifecycle.state(), &timed_out_stages);
+    served.map_err(|error| ServerError::Serve(error.to_string()))
 }
 
 /// Compose without binding and return the truthful report.
@@ -325,7 +442,7 @@ async fn recover_orphaned_turns_on_boot(
 }
 
 #[cfg(unix)]
-fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, ServerError> {
+fn shutdown_signal() -> Result<impl std::future::Future<Output = &'static str>, ServerError> {
     use tokio::signal::unix::{signal, SignalKind};
     let subscribe = |kind| {
         signal(kind).map_err(|error| ServerError::Serve(format!("register {kind:?}: {error}")))
@@ -334,15 +451,15 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, ServerErro
     let mut interrupt = subscribe(SignalKind::interrupt())?;
     Ok(async move {
         tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
+            _ = terminate.recv() => "sigterm",
+            _ = interrupt.recv() => "sigint",
         }
     })
 }
 
 /// The Windows supervisor requests shutdown by closing the worker's piped stdin.
 #[cfg(not(unix))]
-async fn shutdown_signal() {
+async fn shutdown_signal() -> &'static str {
     #[cfg(windows)]
     {
         let supervised = std::env::var("TOFU_MANAGED_BY")
@@ -364,14 +481,165 @@ async fn shutdown_signal() {
                     }
                     let _ = stdin_tx.send(());
                 });
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = stdin_rx => {}
-            }
-            return;
+            return tokio::select! {
+                _ = tokio::signal::ctrl_c() => "sigint",
+                _ = stdin_rx => "stdin_eof",
+            };
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+    "sigint"
+}
+
+struct StageOutcome {
+    stage: &'static str,
+    elapsed_ms: u128,
+    timed_out: bool,
+}
+
+fn log_stage_outcome(logger: &Logger, outcome: &StageOutcome) {
+    let level = if outcome.timed_out {
+        LogLevel::Warn
+    } else {
+        LogLevel::Info
+    };
+    logger.event(
+        level,
+        "server.shutdown.stage",
+        &[
+            ("stage", outcome.stage.to_owned()),
+            ("elapsed_ms", outcome.elapsed_ms.to_string()),
+            ("timed_out", outcome.timed_out.to_string()),
+        ],
+    );
+}
+
+async fn await_unit_stage(
+    logger: &Logger,
+    stage: &'static str,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    deadline: tokio::time::Instant,
+) -> Option<&'static str> {
+    let mut handle = handle?;
+    let started = tokio::time::Instant::now();
+    let timed_out = match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(_) => false,
+        Err(_) => {
+            handle.abort();
+            true
+        }
+    };
+    log_stage_outcome(
+        logger,
+        &StageOutcome {
+            stage,
+            elapsed_ms: started.elapsed().as_millis(),
+            timed_out,
+        },
+    );
+    timed_out.then_some(stage)
+}
+
+async fn await_bool_stage(
+    logger: &Logger,
+    stage: &'static str,
+    handle: Option<tokio::task::JoinHandle<bool>>,
+    deadline: tokio::time::Instant,
+) -> Option<&'static str> {
+    let mut handle = handle?;
+    let started = tokio::time::Instant::now();
+    let timed_out = match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(Ok(completed)) => !completed,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            handle.abort();
+            true
+        }
+    };
+    log_stage_outcome(
+        logger,
+        &StageOutcome {
+            stage,
+            elapsed_ms: started.elapsed().as_millis(),
+            timed_out,
+        },
+    );
+    timed_out.then_some(stage)
+}
+
+#[derive(Default)]
+struct PostServeShutdownStages {
+    foreground_orphan_sweep: Option<tokio::task::JoinHandle<()>>,
+    timer_recovery: Option<tokio::task::JoinHandle<()>>,
+    billing_reaper: Option<tokio::task::JoinHandle<()>>,
+    knowledge_worker: Option<tokio::task::JoinHandle<()>>,
+    dispatch_sweeper: Option<tokio::task::JoinHandle<()>>,
+    channel_supervisor: Option<tokio::task::JoinHandle<bool>>,
+    remote_access_supervisor: Option<tokio::task::JoinHandle<bool>>,
+    execution: Option<tokio::task::JoinHandle<bool>>,
+}
+
+async fn drain_post_serve_stages(
+    logger: &Logger,
+    deadline: tokio::time::Instant,
+    stages: PostServeShutdownStages,
+) -> Vec<&'static str> {
+    let (fg, timer, billing, knowledge, dispatch, channels, remote_access, execution) = tokio::join!(
+        await_unit_stage(
+            logger,
+            "foreground_orphan_sweep",
+            stages.foreground_orphan_sweep,
+            deadline,
+        ),
+        await_unit_stage(logger, "timer_recovery", stages.timer_recovery, deadline),
+        await_unit_stage(logger, "billing_reaper", stages.billing_reaper, deadline),
+        await_unit_stage(
+            logger,
+            "knowledge_worker",
+            stages.knowledge_worker,
+            deadline,
+        ),
+        await_unit_stage(
+            logger,
+            "dispatch_sweeper",
+            stages.dispatch_sweeper,
+            deadline,
+        ),
+        await_bool_stage(
+            logger,
+            "channel_supervisor",
+            stages.channel_supervisor,
+            deadline,
+        ),
+        await_bool_stage(
+            logger,
+            "remote_access_supervisor",
+            stages.remote_access_supervisor,
+            deadline,
+        ),
+        await_bool_stage(logger, "execution", stages.execution, deadline),
+    );
+    [
+        fg,
+        timer,
+        billing,
+        knowledge,
+        dispatch,
+        channels,
+        remote_access,
+        execution,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn emit_server_stopped(logger: &Logger, lifecycle: LifecycleState, timed_out_stages: &[&str]) {
+    let mut fields = vec![("lifecycle", lifecycle.to_string())];
+    if !timed_out_stages.is_empty() {
+        fields.push(("timed_out_stages", timed_out_stages.join(",")));
+    }
+    logger.info("server.stopped", &fields);
 }
 
 #[cfg(test)]
@@ -390,5 +658,123 @@ mod tests {
             local_login_url(ipv6, "tofu_admin_abc"),
             "http://[::1]:15000/?token=tofu_admin_abc"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_stages_run_concurrently_abort_stuck_and_record_timed_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MarkDropped(Arc<AtomicBool>);
+        impl Drop for MarkDropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("server.log");
+        let logger = Logger::new(LogLevel::Info, Some(&log_path)).expect("logger");
+
+        let stuck_aborted = Arc::new(AtomicBool::new(false));
+        let stuck_aborted_bg = Arc::clone(&stuck_aborted);
+        let stuck = tokio::spawn(async move {
+            let _guard = MarkDropped(stuck_aborted_bg);
+            std::future::pending::<()>().await;
+        });
+        let fast_done = Arc::new(AtomicBool::new(false));
+        let fast_done_bg = Arc::clone(&fast_done);
+        let fast = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            fast_done_bg.store(true, Ordering::SeqCst);
+        });
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(80);
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(300),
+            drain_post_serve_stages(
+                &logger,
+                deadline,
+                PostServeShutdownStages {
+                    foreground_orphan_sweep: Some(stuck),
+                    timer_recovery: Some(fast),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("drain_post_serve_stages hung past shared deadline");
+
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "shutdown stages exceeded deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            fast_done.load(Ordering::SeqCst),
+            "fast stage must run concurrently and finish before deadline"
+        );
+        // Yield once so Tokio finishes dropping the aborted task.
+        tokio::task::yield_now().await;
+        assert!(
+            stuck_aborted.load(Ordering::SeqCst),
+            "stuck stage JoinHandle must be aborted at deadline"
+        );
+        assert_eq!(timed_out, vec!["foreground_orphan_sweep"]);
+
+        emit_server_stopped(&logger, LifecycleState::Stopped, &timed_out);
+        let text = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(
+            text.contains("event=server.shutdown.stage")
+                && text.contains("stage=foreground_orphan_sweep")
+                && text.contains("timed_out=true"),
+            "missing stuck stage telemetry: {text}"
+        );
+        assert!(
+            text.contains("stage=timer_recovery") && text.contains("timed_out=false"),
+            "missing fast stage telemetry: {text}"
+        );
+        assert!(
+            text.contains("event=server.stopped")
+                && text.contains("timed_out_stages=foreground_orphan_sweep"),
+            "missing timed_out_stages in server.stopped: {text}"
+        );
+
+        let clean_path = dir.path().join("clean.log");
+        let clean_logger = Logger::new(LogLevel::Info, Some(&clean_path)).expect("clean logger");
+        emit_server_stopped(&clean_logger, LifecycleState::Stopped, &[]);
+        let clean_text = std::fs::read_to_string(&clean_path).expect("read clean log");
+        assert!(clean_text.contains("event=server.stopped"));
+        assert!(!clean_text.contains("timed_out_stages"));
+    }
+
+    #[test]
+    fn shutdown_budget_honors_supervisor_contract_and_clamps_bounds() {
+        assert_eq!(parse_shutdown_budget_secs(None), Duration::from_secs(28));
+        assert_eq!(
+            parse_shutdown_budget_secs(Some("30")),
+            Duration::from_secs(28)
+        );
+        assert_eq!(
+            parse_shutdown_budget_secs(Some("12.5")),
+            Duration::from_secs_f64(10.5)
+        );
+        // Matches `tofu-manager`'s `5.0..=300.0` clamp minus `2.0s` runtime join reserve.
+        assert_eq!(
+            parse_shutdown_budget_secs(Some("1")),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            parse_shutdown_budget_secs(Some("600")),
+            Duration::from_secs(298)
+        );
+        // Invalid, zero, negative, NaN, and infinite values fall back to default (28s).
+        for bad in ["", "   ", "0", "-5", "NaN", "inf", "-inf", "abc"] {
+            assert_eq!(
+                parse_shutdown_budget_secs(Some(bad)),
+                Duration::from_secs(28),
+                "unexpected budget for {bad:?}"
+            );
+        }
     }
 }

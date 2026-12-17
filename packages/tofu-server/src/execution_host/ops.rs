@@ -196,6 +196,15 @@ pub struct TaskSnapshot {
     pub last_activity_at_ms: u64,
 }
 
+/// Outcome of [`ExecutionHostPort::shutdown_until`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShutdownSummary {
+    pub active: usize,
+    pub joined: usize,
+    pub detached: usize,
+    pub detached_threads: Vec<String>,
+}
+
 /// The single resident-execution boundary.
 pub trait ExecutionHostPort: Send + Sync {
     fn capability(&self) -> HostCapability;
@@ -235,6 +244,19 @@ pub trait ExecutionHostPort: Send + Sync {
     /// the number of tasks that were still active. New starts are refused
     /// afterwards.
     fn shutdown(&self, reason: &str) -> usize;
+
+    /// Cancel every active task with `reason` and wait until `deadline` for
+    /// worker threads to exit, detaching any thread still running past
+    /// `deadline`. New starts are refused afterwards.
+    fn shutdown_until(&self, reason: &str, _deadline: std::time::Instant) -> ShutdownSummary {
+        let active = self.shutdown(reason);
+        ShutdownSummary {
+            active,
+            joined: active,
+            detached: 0,
+            detached_threads: Vec::new(),
+        }
+    }
 }
 
 /// Whether `operation` has a live implementation in this owner.

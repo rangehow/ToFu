@@ -468,6 +468,23 @@ impl Drop for Engine {
                 );
             }
         }
+        let mut priority_blocks = Vec::with_capacity(3);
+        if let Some(id) = self.state.history_manifest_block_id {
+            priority_blocks.push(id);
+        }
+        if let Some(id) = self
+            .history_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.payload_index_root_id)
+        {
+            priority_blocks.push(id);
+        }
+        if let Some(id) = self.state.authority_state_root.flatten() {
+            priority_blocks.push(id);
+        }
+        if !priority_blocks.is_empty() {
+            self.blocks.note_boot_priority_blocks(&priority_blocks);
+        }
         if let Err(error) = self.blocks.save_read_hints() {
             crate::engine_log::warn(
                 "read_hints",

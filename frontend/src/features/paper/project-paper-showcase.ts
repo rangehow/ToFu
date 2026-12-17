@@ -20,7 +20,7 @@
 import '../../styles/application/03-paper-project-showcase.css';
 import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
-import { createButton } from '../../ui';
+import { createButton, createDisclosureSummary } from '../../ui';
 import {
   fetchProjectPaperOverviewResult,
   getCachedPaperProjects,
@@ -865,7 +865,7 @@ export function createProjectPaperShowcase(
       if (orphans.length) {
         const details = el('details', 'pps-catalog-disclosure', body);
         details.open = Boolean(q) || orphans.some(r => r.id === activeMs.id);
-        el('summary', '', details).textContent = `${t('paper.showcase.revisions')} (${orphans.length})`;
+        details.append(createDisclosureSummary(details.ownerDocument, `${t('paper.showcase.revisions')} (${orphans.length})`));
         const list = el('div', 'pps-catalog-list', details);
         for (const rev of orphans) list.append(makeRow(rev, true));
       }
@@ -874,7 +874,7 @@ export function createProjectPaperShowcase(
       if (aux.length) {
         const details = el('details', 'pps-catalog-disclosure', body);
         details.open = Boolean(q) || aux.some(a => a.id === activeMs.id);
-        el('summary', '', details).textContent = `${t('paper.showcase.otherFiles')} (${aux.length})`;
+        details.append(createDisclosureSummary(details.ownerDocument, `${t('paper.showcase.otherFiles')} (${aux.length})`));
         const list = el('div', 'pps-catalog-list', details);
         for (const item of aux) list.append(makeRow(item, true));
       }

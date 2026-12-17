@@ -551,8 +551,7 @@
 [data-theme="tofu"] .ptool-tool-search-header{
   border-bottom-color: color-mix(in srgb, var(--accent) 14%, transparent);
 }
-[data-theme="tofu"] .ptool-tool-search-header .ptool-icon,
-[data-theme="tofu"] .ptool-tool-search-name{ color: var(--search-purple); }
+[data-theme="tofu"] .ptool-tool-search-header .ptool-icon{ color: var(--search-purple); }
 [data-theme="tofu"] .ptool-tool-search-count{
   color: var(--search-purple);
   background: color-mix(in srgb, var(--accent) 12%, transparent);

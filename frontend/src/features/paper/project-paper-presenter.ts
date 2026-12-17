@@ -15,6 +15,7 @@
  *  - Lazy, abort-safe PDF & raster figure preview mounting.
  */
 import { t } from '../../i18n';
+import { createDisclosureSummary } from '../../ui/disclosure';
 import { iconHtml } from '../../icons';
 import {
   getCachedPdfThumbnail,
@@ -990,9 +991,7 @@ export function createManuscriptPicker(options: ManuscriptPickerOptions): HTMLEl
         const details = document.createElement('details');
         details.className = 'paper-ms-disclosure';
         details.open = Boolean(q) || filteredOrphans.some(r => r.id === activeMs?.id);
-        const sum = document.createElement('summary');
-        sum.textContent = `${t('paper.showcase.revisions')} (${filteredOrphans.length})`;
-        details.append(sum);
+        details.append(createDisclosureSummary(document, `${t('paper.showcase.revisions')} (${filteredOrphans.length})`));
         for (const rev of filteredOrphans) details.append(buildOptionRow(rev, { indent: true }));
         listBody.append(details);
       }
@@ -1001,9 +1000,7 @@ export function createManuscriptPicker(options: ManuscriptPickerOptions): HTMLEl
         const details = document.createElement('details');
         details.className = 'paper-ms-disclosure';
         details.open = Boolean(q) || filteredAux.some(a => a.id === activeMs?.id);
-        const sum = document.createElement('summary');
-        sum.textContent = `${t('paper.showcase.otherFiles')} (${filteredAux.length})`;
-        details.append(sum);
+        details.append(createDisclosureSummary(document, `${t('paper.showcase.otherFiles')} (${filteredAux.length})`));
         for (const aux of filteredAux) details.append(buildOptionRow(aux, { indent: true }));
         listBody.append(details);
       }

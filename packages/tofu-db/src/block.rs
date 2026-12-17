@@ -412,11 +412,22 @@ fn hex_nibble(value: u8) -> io::Result<u8> {
 /// resource budget on long-lived authorities.
 const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Byte-bounded CLOCK cache over verified block payloads. Population happens
-/// only after the full on-disk verification path (magic, version, CRC32C,
-/// content hash) has run, never at write time, so a corruption test that
-/// rewrites a block behind the store still observes the failure on its next
-/// read.
+/// A decompression result is never a verified block, even if its source
+/// and a requested payload happen to have the same content ID.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum BlockCacheKey {
+    Payload(BlockId),
+    HistoryChunk {
+        source: BlockId,
+        source_bytes: u32,
+        index: u32,
+    },
+}
+
+/// One byte-bounded CLOCK for verified block payloads and history chunks.
+/// Ordinary payloads enter only after on-disk verification. A history chunk
+/// can only save decompression after comparing the actual compressed bytes
+/// read from the source. Its requested slice still needs a full content hash.
 ///
 /// Each entry is charged its payload's allocated capacity plus a fixed
 /// metadata overhead (slot, index entry, shared-vector header), so the one
@@ -427,8 +438,8 @@ const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// exact byte-budget accounting. Each entry carries a monotonic generation so
 /// lazy removal tombstones in the CLOCK ring never alias a later reinsertion.
 struct BlockPayloadCache {
-    entries: HashMap<BlockId, CacheEntry>,
-    clock: VecDeque<(BlockId, u64)>,
+    entries: HashMap<BlockCacheKey, CacheEntry>,
+    clock: VecDeque<(BlockCacheKey, u64)>,
     next_generation: u64,
     resident_bytes: usize,
     capacity_bytes: usize,
@@ -459,6 +470,10 @@ impl BlockPayloadCache {
     }
 
     fn get(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
+        self.get_key(BlockCacheKey::Payload(id))
+    }
+
+    fn get_key(&self, id: BlockCacheKey) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.get(&id)?;
         if !entry.referenced.load(Ordering::Relaxed) {
             entry.referenced.store(true, Ordering::Relaxed);
@@ -470,11 +485,15 @@ impl BlockPayloadCache {
     /// full `get` would perform, and a miss never needed it.
     fn peek_shared(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
         self.entries
-            .get(&id)
+            .get(&BlockCacheKey::Payload(id))
             .map(|entry| Arc::clone(&entry.payload))
     }
 
     fn insert_shared(&mut self, id: BlockId, payload: Arc<Vec<u8>>) {
+        self.insert_key(BlockCacheKey::Payload(id), payload);
+    }
+
+    fn insert_key(&mut self, id: BlockCacheKey, payload: Arc<Vec<u8>>) {
         let charge = cache_charge(&payload);
         if self.capacity_bytes == 0 || charge > self.capacity_bytes {
             return;
@@ -524,6 +543,10 @@ impl BlockPayloadCache {
     }
 
     fn remove(&mut self, id: BlockId) {
+        self.remove_key(BlockCacheKey::Payload(id));
+    }
+
+    fn remove_key(&mut self, id: BlockCacheKey) {
         if let Some(removed) = self.entries.remove(&id) {
             self.resident_bytes -= removed.charge;
             if self.entries.is_empty() {
@@ -887,6 +910,15 @@ impl Drop for BackgroundPackerRegistration {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HistoryRead<'a> {
+    /// Only ordinary point reads may populate the shared chunk cache.
+    Point,
+    /// Bulk maintenance and dedup probes preserve foreground cache residency.
+    Uncached,
+    Recovery(&'a CarriedRecoveryLookup),
+}
+
 enum HistorySourceEncoding {
     Raw,
     ChunkedZstd { chunk_ends: Box<[u32]> },
@@ -901,7 +933,13 @@ struct HistorySourceHandle {
     encoding: HistorySourceEncoding,
 }
 impl HistorySourceHandle {
-    fn read_payload_slice(&self, offset: u32, bytes: &mut [u8]) -> io::Result<()> {
+    fn read_payload_slice(
+        &self,
+        source: BlockId,
+        offset: u32,
+        bytes: &mut [u8],
+        cache: Option<&RwLock<BlockPayloadCache>>,
+    ) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -937,16 +975,47 @@ impl HistorySourceHandle {
                     let expected_chunk_len = (self.source_bytes as usize
                         - chunk_idx * V2_CHUNK_BYTES)
                         .min(V2_CHUNK_BYTES);
-                    let chunk = decompress_block_chunk(
-                        &comp_buf[c_start - comp_start..c_end - comp_start],
-                        expected_chunk_len,
-                    )?;
+                    let compressed = &comp_buf[c_start - comp_start..c_end - comp_start];
                     let chunk_logical_start = chunk_idx * V2_CHUNK_BYTES;
                     let slice_start = start.saturating_sub(chunk_logical_start);
                     let slice_end = (end - chunk_logical_start).min(expected_chunk_len);
                     let copy_len = slice_end - slice_start;
-                    bytes[dest_pos..dest_pos + copy_len]
-                        .copy_from_slice(&chunk[slice_start..slice_end]);
+                    let target = &mut bytes[dest_pos..dest_pos + copy_len];
+                    let key = BlockCacheKey::HistoryChunk {
+                        source,
+                        source_bytes: self.source_bytes,
+                        index: chunk_idx as u32,
+                    };
+                    // An immutable ID alone cannot detect a damaged file.
+                    // Re-read every requested frame, including on hits. The
+                    // cached suffix is the exact input to the Zstd decoder.
+                    let (cached, admit) =
+                        cache
+                            .and_then(|cache| cache.read().ok())
+                            .map_or((None, false), |cache| {
+                                let charge = expected_chunk_len
+                                    + compressed.len()
+                                    + BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
+                                (cache.get_key(key), charge <= cache.capacity_bytes)
+                            });
+                    if let Some(chunk) =
+                        cached.filter(|chunk| chunk.get(expected_chunk_len..) == Some(compressed))
+                    {
+                        target.copy_from_slice(&chunk[slice_start..slice_end]);
+                    } else {
+                        let mut chunk = decompress_block_chunk(compressed, expected_chunk_len)?;
+                        target.copy_from_slice(&chunk[slice_start..slice_end]);
+                        // Charge both buffers as a single allocation under
+                        // the existing shared CLOCK budget. No cache lock
+                        // spans I/O, decompression or validation.
+                        if let Some(cache) = cache.filter(|_| admit) {
+                            chunk.reserve_exact(compressed.len());
+                            chunk.extend_from_slice(compressed);
+                            if let Ok(mut cache) = cache.write() {
+                                cache.insert_key(key, Arc::new(chunk));
+                            }
+                        }
+                    }
                     dest_pos += copy_len;
                 }
                 Ok(())
@@ -1508,7 +1577,7 @@ impl TraversalReader<'_> {
     fn get_after_location_table(&self, id: BlockId) -> io::Result<Vec<u8>> {
         let blocks = self.blocks;
         if self.locations.is_none() {
-            return blocks.get_uncached_recorded(id);
+            return blocks.get_uncached_recorded(id, HistoryRead::Uncached);
         }
         // Blocks written since the catalog was captured are mostly loose;
         // reading them directly skips the catalog-wide candidate walk.
@@ -1517,7 +1586,7 @@ impl TraversalReader<'_> {
                 return Ok(payload);
             }
         }
-        blocks.get_uncached_recorded(id)
+        blocks.get_uncached_recorded(id, HistoryRead::Uncached)
     }
 
     /// [`TraversalReader::get`] for a batch of one pass, each listed block
@@ -3116,7 +3185,7 @@ impl BlockStore {
         {
             return Ok(id);
         }
-        match self.get_from_history_with_lookup(id, Some(lookup)) {
+        match self.get_from_history_with_lookup(id, HistoryRead::Recovery(lookup)) {
             Ok(Some(existing)) if existing == payload => {
                 if let Some((_, verified)) = lookup.locations.get_mut(&id) {
                     *verified = true;
@@ -3221,7 +3290,7 @@ impl BlockStore {
         {
             return Ok((*payload).clone());
         }
-        let payload = self.get_uncached_with_history_lookup(id, Some(lookup))?;
+        let payload = self.get_uncached(id, HistoryRead::Recovery(lookup))?;
         self.cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
@@ -4511,7 +4580,7 @@ impl BlockStore {
                 return Ok(payload);
             }
         }
-        let payload = self.get_uncached(id)?;
+        let payload = self.get_uncached(id, HistoryRead::Point)?;
         let shared = Arc::new(payload);
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
@@ -4645,7 +4714,7 @@ impl BlockStore {
             if !catalog.sources.contains(&location.source) {
                 return Ok(false);
             }
-            match self.read_history_location(id, location) {
+            match self.read_history_location_for(id, location, HistoryRead::Uncached) {
                 Ok(payload) => {
                     found = Some(payload);
                     Ok(true)
@@ -4746,13 +4815,13 @@ impl BlockStore {
     }
 
     fn get_from_history(&self, id: BlockId) -> io::Result<Option<Vec<u8>>> {
-        self.get_from_history_with_lookup(id, None)
+        self.get_from_history_with_lookup(id, HistoryRead::Uncached)
     }
 
     fn get_from_history_with_lookup(
         &self,
         id: BlockId,
-        lookup: Option<&CarriedRecoveryLookup>,
+        read: HistoryRead<'_>,
     ) -> io::Result<Option<Vec<u8>>> {
         let _resolve = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_HISTORY_RESOLVE,
@@ -4768,7 +4837,7 @@ impl BlockStore {
         let mut found = None;
         let mut copy_error = None;
         let mut visit = |location: crate::history_payload::PayloadLocation| match self
-            .read_history_location(id, location)
+            .read_history_location_for(id, location, read)
         {
             Ok(payload) => {
                 found = Some(payload);
@@ -4785,9 +4854,11 @@ impl BlockStore {
             }
             Err(error) => Err(error),
         };
-        let prepared = lookup
-            .and_then(|lookup| lookup.history.as_ref())
-            .filter(|(captured, _)| Arc::ptr_eq(captured, &catalog));
+        let prepared = match read {
+            HistoryRead::Recovery(lookup) => lookup.history.as_ref(),
+            _ => None,
+        }
+        .filter(|(captured, _)| Arc::ptr_eq(captured, &catalog));
         match prepared.and_then(|(_, prepared)| prepared.visit_locations(id, &mut visit)) {
             Some(result) => result?,
             None => catalog.visit_locations(self, id, &mut visit)?,
@@ -4926,10 +4997,38 @@ impl BlockStore {
         Ok(handle)
     }
 
+    fn invalidate_history_source(&self, source: BlockId, source_bytes: u32) -> io::Result<()> {
+        self.history_source_handles
+            .lock()
+            .map_err(|_| io::Error::other("history source cache lock poisoned"))?
+            .entries
+            .remove(&source);
+        if let Ok(mut cache) = self.cache.write() {
+            for index in 0..(source_bytes as usize).div_ceil(V2_CHUNK_BYTES) {
+                cache.remove_key(BlockCacheKey::HistoryChunk {
+                    source,
+                    source_bytes,
+                    index: index as u32,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn read_history_location(
         &self,
         id: BlockId,
         location: crate::history_payload::PayloadLocation,
+    ) -> io::Result<Vec<u8>> {
+        self.read_history_location_for(id, location, HistoryRead::Point)
+    }
+
+    fn read_history_location_for(
+        &self,
+        id: BlockId,
+        location: crate::history_payload::PayloadLocation,
+        read: HistoryRead<'_>,
     ) -> io::Result<Vec<u8>> {
         if location
             .offset
@@ -4947,13 +5046,14 @@ impl BlockStore {
         };
         match opened {
             Ok(handle) => {
-                let result = handle.read_payload_slice(location.offset, &mut payload);
+                let result = handle.read_payload_slice(
+                    location.source,
+                    location.offset,
+                    &mut payload,
+                    matches!(read, HistoryRead::Point).then_some(&self.cache),
+                );
                 if let Err(error) = result {
-                    self.history_source_handles
-                        .lock()
-                        .map_err(|_| io::Error::other("history source cache lock poisoned"))?
-                        .entries
-                        .remove(&location.source);
+                    self.invalidate_history_source(location.source, location.source_bytes)?;
                     return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
                         invalid_data("history payload source was truncated")
                     } else {
@@ -4976,11 +5076,7 @@ impl BlockStore {
             crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
         );
         if BlockId::for_payload(&payload) != id {
-            self.history_source_handles
-                .lock()
-                .map_err(|_| io::Error::other("history source cache lock poisoned"))?
-                .entries
-                .remove(&location.source);
+            self.invalidate_history_source(location.source, location.source_bytes)?;
             return Err(invalid_data("history payload content hash mismatch"));
         }
         Ok(payload)
@@ -5011,7 +5107,7 @@ impl BlockStore {
         if let Some(payload) = cache_hit {
             return Ok((*payload).clone());
         }
-        let payload = self.get_uncached_recorded(id)?;
+        let payload = self.get_uncached_recorded(id, HistoryRead::Point)?;
         self.cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
@@ -5038,7 +5134,7 @@ impl BlockStore {
         if let Some(payload) = cached {
             return Ok((*payload).clone());
         }
-        self.get_uncached_recorded(id)
+        self.get_uncached_recorded(id, HistoryRead::Uncached)
     }
 
     #[cfg(test)]
@@ -5410,9 +5506,9 @@ impl BlockStore {
         PublishedCatalogAnswer::Absent(published.publication)
     }
 
-    fn get_uncached_recorded(&self, id: BlockId) -> io::Result<Vec<u8>> {
+    fn get_uncached_recorded(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
         let uncached_probe = std::time::Instant::now();
-        let uncached = self.get_uncached(id);
+        let uncached = self.get_uncached(id, read);
         let uncached_nanos = uncached_probe.elapsed().as_nanos() as u64;
         match &uncached {
             Ok(_) => crate::fsync_stats::note_stage_elapsed(
@@ -5439,16 +5535,8 @@ impl BlockStore {
     /// probe as well. Content addressing makes the segment and loose
     /// copies interchangeable — both paths verify the payload hash on
     /// read.
-    fn get_uncached(&self, id: BlockId) -> io::Result<Vec<u8>> {
-        self.get_uncached_with_history_lookup(id, None)
-    }
-
-    fn get_uncached_with_history_lookup(
-        &self,
-        id: BlockId,
-        lookup: Option<&CarriedRecoveryLookup>,
-    ) -> io::Result<Vec<u8>> {
-        match self.get_from_history_with_lookup(id, lookup) {
+    fn get_uncached(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
+        match self.get_from_history_with_lookup(id, read) {
             Ok(Some(payload)) => return Ok(payload),
             Ok(None) => {}
             Err(error)

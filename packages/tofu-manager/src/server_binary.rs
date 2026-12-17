@@ -300,6 +300,34 @@ pub fn serve_argv(listen: &str, legacy_args: &[String]) -> Result<Vec<String>, S
     Ok(argv)
 }
 
+/// Build the managed worker command for both restart admission and spawn.
+pub(crate) fn worker_argv(env: &Env, port: u16, args: &[String]) -> Result<Vec<String>, String> {
+    // Mirror tofu-server config::validate_no_tls before committing to a drain.
+    // The server checks its environment even with the legacy --no-tls flag.
+    if env.get("TOFU_TLS").is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "tls" | "https"
+        )
+    }) {
+        return Err("TOFU_TLS requests HTTPS/HTTP2, unsupported by tofu-server".into());
+    }
+    for name in ["TLS_CERTFILE", "TLS_KEYFILE"] {
+        if env.get(name).is_some_and(|value| !value.trim().is_empty()) {
+            return Err(format!("{name} requests TLS, unsupported by tofu-server"));
+        }
+    }
+    let address = listen(env.get("BIND_HOST").map(String::as_str), port, args);
+    let argv = serve_argv(&address, args)?;
+    // tofu-server's parse_cli parses the final --listen value as a SocketAddr.
+    // Check after the native override, without resolving or binding a listener.
+    argv[2]
+        .trim()
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| "--listen requires a socket address".to_owned())?;
+    Ok(argv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

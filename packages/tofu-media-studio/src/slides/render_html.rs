@@ -749,7 +749,7 @@ fn line_div(el: &Value, theme: &Value, idx: usize) -> Result<String, String> {
         if arrow.iter().any(val_truthy) {
             let ah = ARROWHEAD_LENGTH as i64;
             markers = format!(
-                "<defs><marker id=\"ah{idx}\" markerWidth=\"10\" markerHeight=\"10\" refX=\"{ah}\" refY=\"3\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,0 L{ah},3 L0,6 Z\" fill=\"{color}\"/></marker></defs>"
+                "<defs><marker id=\"ah{idx}\" markerWidth=\"10\" markerHeight=\"10\" refX=\"{ah}\" refY=\"3\" orient=\"auto-start-reverse\" markerUnits=\"strokeWidth\"><path d=\"M0,0 L{ah},3 L0,6 Z\" fill=\"{color}\"/></marker></defs>"
             );
             if arrow.first().is_some_and(val_truthy) {
                 attrs.push_str(&format!(" marker-start=\"url(#ah{idx})\""));

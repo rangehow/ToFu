@@ -144,6 +144,10 @@ native right-docked `createDrawer` Sources panel, and renders inline
 Markdown paragraphs (`p.md-image-only[data-image-count]`) as responsive
 side-by-side grids or horizontal snap strips with shared Lightbox zoom.
 
+The text renderer cancels pending citation and media mounts when replay
+withdraws evidence or replaces the answer. Retiring the block closes its
+source preview or drawer even if the reply never loaded a rich card.
+
 **Alternatives rejected:** forcing the model to emit JSON citations or HTML
 layouts wastes frontier output tokens and pollutes subsequent turns; fetching
 remote third-party favicons leaks reading activity and fails offline/intranet

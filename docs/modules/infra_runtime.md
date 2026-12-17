@@ -124,6 +124,13 @@ the supervisor's effective loopback port (default `15001`) to the managed
 worker, so the browser door attaches even when the supervisor was started
 without an explicit `TOFU_SUPERVISOR_PORT`.
 
+Before preparing binaries or draining the worker, the manager builds the
+replacement command with the same `server_binary::worker_argv` used at spawn.
+Unsupported flags, an invalid final `--listen` address and TLS requests
+through `TOFU_TLS`, `TLS_CERTFILE` or `TLS_KEYFILE` trigger a validation
+refusal. The current launch options and failure budget stay intact
+because retrying the same invalid command cannot restore service.
+
 For a Git source installation, the manager selects the committed revision when
 the restart begins. A private Git index materializes that revision under
 `target/tofu-managed-server`; one Cargo invocation prepares the complete

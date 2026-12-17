@@ -40,11 +40,6 @@ pub struct BibEntry {
 
 fn re_entry_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"@([A-Za-z]+)\s*[{(]\s*").expect("static regex"))
-}
-
-fn re_entry_head_no_ws() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"@([A-Za-z]+)\s*[{(]").expect("static regex"))
 }
 
@@ -81,13 +76,6 @@ fn re_bib_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"@\s*([A-Za-z]+)\s*[{(]\s*([^,\s\}]{1,256})").expect("static regex")
-    })
-}
-
-fn re_field_head() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(doi|title|author|year)\s*=\s*([{"']?)"#).expect("static regex")
     })
 }
 
@@ -261,37 +249,14 @@ pub fn parse_bib_entries(text: &str, max_entries: usize) -> (Vec<BibEntry>, Vec<
     let mut entries = Vec::new();
     let mut duplicates = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for cap in re_entry_head().captures_iter(text) {
-        let entry_type = cap[1].to_ascii_lowercase();
-        if matches!(entry_type.as_str(), "comment" | "preamble" | "string") {
-            continue;
-        }
-        let m_full = cap.get_match();
-        let search_end = slice_chars_end(text, m_full.end(), 300);
-        let Some(rel_comma) = text[m_full.end()..search_end].find(',') else {
-            continue;
-        };
-        let comma = m_full.end() + rel_comma;
-        let key = text[m_full.end()..comma].trim();
-        if key.is_empty() || key.chars().count() > 256 || !re_bib_key_valid().is_match(key) {
-            continue;
-        }
-        let line = text[..m_full.start()]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            + 1;
-        if seen.contains(key) {
-            if !duplicates.iter().any(|d| d == key) {
-                duplicates.push(key.to_owned());
+    for record in bib_records(text) {
+        let key = &record.entry.key;
+        if !seen.insert(key.clone()) {
+            if !duplicates.contains(key) {
+                duplicates.push(key.clone());
             }
         } else {
-            seen.insert(key.to_owned());
-            entries.push(BibEntry {
-                key: key.to_owned(),
-                entry_type,
-                line,
-            });
+            entries.push(record.entry);
             if entries.len() >= max_entries {
                 break;
             }
@@ -762,97 +727,147 @@ pub fn synthesize_bibtex(work: &Value, raw_type: &str) -> (String, String) {
     (format!("@{entry_type}{{{key},\n{body}\n}}"), key)
 }
 
-fn balanced_end_bytes(text: &str, start_byte: usize, max_chars: usize, opener: char) -> usize {
-    let closer = if opener == '{' { '}' } else { ')' };
-    let cap_byte = slice_chars_end(text, start_byte, max_chars);
-    let mut depth = 1i32;
-    for (rel_idx, ch) in text[start_byte..cap_byte].char_indices() {
-        if ch == opener {
-            depth += 1;
-        } else if ch == closer {
-            depth -= 1;
-            if depth == 0 {
-                return start_byte + rel_idx + ch.len_utf8();
-            }
+type BibFields<'a> = HashMap<&'static str, &'a str>;
+
+fn read_bib_field<'a>(fields: &mut BibFields<'a>, name: &str, raw: &'a str) -> Option<()> {
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let Some(name) = ["doi", "title", "author", "year"]
+        .into_iter()
+        .find(|key| name.eq_ignore_ascii_case(key))
+    else {
+        return Some(());
+    };
+    let raw = raw.trim();
+    let literal = raw
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+    let (value, limit) = literal.map_or((raw, 64), |s| (s.trim(), 2000));
+    let end = slice_chars_end(value, 0, limit);
+    // A prefix or an arbitrary choice of conflicting identifiers could
+    // resolve to a different work. Do not fall back to a title-only lookup.
+    if name == "doi" {
+        let conflicting = fields.get(name).is_some_and(|prior| {
+            !strip_doi_wrapper(prior).eq_ignore_ascii_case(strip_doi_wrapper(value))
+        });
+        if end < value.len() || conflicting {
+            return None;
         }
     }
-    cap_byte
+    fields.entry(name).or_insert(&value[..end]);
+    Some(())
 }
 
-fn extract_field_value(body: &str, end_byte: usize, token: &str) -> String {
-    if end_byte > body.len() {
-        return String::new();
-    }
-    if token == "{" {
-        let end = balanced_end_bytes(body, end_byte, 4096, '{');
-        let slice_end = if end > end_byte {
-            // drop the closing '}' if balanced_end_bytes ended on '}'
-            let prev = body[end_byte..end]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| end_byte + i)
-                .unwrap_or(end_byte);
-            prev
-        } else {
-            end_byte
-        };
-        return body[end_byte..slice_end].chars().take(2000).collect();
-    }
-    if token == "\"" {
-        return match body[end_byte..].find('"') {
-            Some(rel) => body[end_byte..end_byte + rel].chars().take(2000).collect(),
-            None => String::new(),
-        };
-    }
-    let mut stop = body.len();
-    for (rel, ch) in body[end_byte..].char_indices() {
-        if matches!(ch, ',' | '\n' | '}') {
-            stop = end_byte + rel;
-            break;
+// Field names only have meaning between top-level separators. Notes, URLs
+// and even titles can contain literal "doi = ..." text. Require the closing
+// delimiter within the existing entry budget before trusting any fields.
+fn bib_body<'a>(
+    text: &'a str,
+    head: regex::Match<'_>,
+    directive: bool,
+) -> Option<(usize, Option<BibFields<'a>>)> {
+    let closer = if head.as_str().ends_with('{') {
+        '}'
+    } else {
+        ')'
+    };
+    let body = &text[head.end()..];
+    let mut fields = HashMap::new();
+    let mut valid = true;
+    let mut start = 0;
+    let mut assignment = None;
+    let mut depth = 0;
+    let mut quoted = false;
+    for (i, ch) in body.char_indices().take(65_536) {
+        match ch {
+            '{' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            '"' if depth == 0 => quoted = !quoted,
+            _ if depth > 0 || quoted => continue,
+            '@' if !directive => return None,
+            '=' if start > 0 && assignment.is_none() => assignment = Some(i),
+            '=' => valid = false,
+            _ if ch == ',' || ch == closer => {
+                if let Some(eq) = assignment.take() {
+                    valid &= read_bib_field(&mut fields, body[start..eq].trim(), &body[eq + 1..i])
+                        .is_some();
+                } else if start > 0 && !body[start..i].trim().is_empty() {
+                    valid = false;
+                }
+                if ch == closer {
+                    return Some((head.end() + i + 1, (valid && start > 0).then_some(fields)));
+                }
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    body[end_byte..stop].trim().chars().take(64).collect()
+    None
+}
+
+struct BibRecord<'a> {
+    entry: BibEntry,
+    fields: Option<BibFields<'a>>,
+    range: std::ops::Range<usize>,
+}
+
+// Advance past the whole body, even for directives and conflicting fields.
+// A missing closer keeps the head for diagnostics and allows later recovery.
+fn bib_records(text: &str) -> impl Iterator<Item = BibRecord<'_>> {
+    let mut next = 0;
+    let mut line = 1;
+    let mut counted = 0;
+    re_entry_head().captures_iter(text).filter_map(move |cap| {
+        let head = cap.get_match();
+        if head.start() < next {
+            return None;
+        }
+        let entry_type = cap[1].to_ascii_lowercase();
+        let directive = matches!(entry_type.as_str(), "comment" | "preamble" | "string");
+        let (end, fields) = bib_body(text, head, directive).unwrap_or((head.end(), None));
+        next = end;
+        if directive {
+            return None;
+        }
+        let body = text[head.end()..].trim_start();
+        let (key, _) = body[..slice_chars_end(body, 0, 300)].split_once(',')?;
+        let key = key.trim();
+        if key.is_empty() || key.chars().count() > 256 || !re_bib_key_valid().is_match(key) {
+            return None;
+        }
+        line += text[counted..head.start()]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        counted = head.start();
+        Some(BibRecord {
+            entry: BibEntry {
+                key: key.to_owned(),
+                entry_type,
+                line,
+            },
+            fields,
+            range: head.start()..end,
+        })
+    })
 }
 
 pub fn collect_bib_entries(bib_text: &str, source_file: &str) -> Vec<Value> {
-    let (heads, _) = parse_bib_entries(bib_text, MAX_BIB_ENTRIES);
-    let wanted: HashMap<&str, usize> = heads.iter().map(|e| (e.key.as_str(), e.line)).collect();
-    let mut found: HashMap<String, Value> = HashMap::new();
-
-    for cap in re_entry_head_no_ws().captures_iter(bib_text) {
-        let entry_type = cap[1].to_ascii_lowercase();
-        if matches!(entry_type.as_str(), "comment" | "preamble" | "string") {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for record in bib_records(bib_text) {
+        let BibEntry {
+            key,
+            entry_type,
+            line,
+        } = record.entry;
+        if !seen.insert(key.clone()) {
             continue;
         }
-        let m_full = cap.get_match();
-        let search_end = slice_chars_end(bib_text, m_full.end(), 300);
-        let Some(rel_comma) = bib_text[m_full.end()..search_end].find(',') else {
-            continue;
-        };
-        let comma = m_full.end() + rel_comma;
-        let key = bib_text[m_full.end()..comma].trim();
-        let Some(&line_no) = wanted.get(key) else {
-            continue;
-        };
-        if found.contains_key(key) {
-            continue;
-        }
-        let opener = bib_text[..m_full.end()].chars().next_back().unwrap_or('{');
-        let end = balanced_end_bytes(bib_text, m_full.end(), 65536, opener);
-        let body = if comma < end {
-            &bib_text[comma + 1..end]
-        } else {
-            ""
-        };
-        let mut fields: HashMap<String, String> = HashMap::new();
-        for fcap in re_field_head().captures_iter(body) {
-            let name = fcap[1].to_ascii_lowercase();
-            fields.entry(name).or_insert_with(|| {
-                let token = &fcap[2];
-                extract_field_value(body, fcap.get_match().end(), token)
-            });
-        }
-        let author_raw = fields.get("author").map(String::as_str).unwrap_or("");
+        let fields = record.fields.unwrap_or_default();
+        let author_raw = fields.get("author").copied().unwrap_or("");
         let authors: Vec<String> = re_and_split()
             .split(author_raw)
             .map(str::trim)
@@ -860,29 +875,22 @@ pub fn collect_bib_entries(bib_text: &str, source_file: &str) -> Vec<Value> {
             .map(str::to_owned)
             .collect();
         let first_author = authors.first().cloned().unwrap_or_default();
-        found.insert(
-            key.to_owned(),
-            json!({
-                "key": key,
-                "entry_type": entry_type,
-                "line": line_no,
-                "source_file": source_file,
-                "doi": fields.get("doi").map(|s| s.trim()).unwrap_or(""),
-                "title": fields.get("title").map(|s| s.trim()).unwrap_or(""),
-                "author": first_author,
-                "authors": authors,
-                "year": fields.get("year").map(|s| s.trim()).unwrap_or(""),
-            }),
-        );
-        if found.len() >= wanted.len() {
+        entries.push(json!({
+            "key": key,
+            "entry_type": entry_type,
+            "line": line,
+            "source_file": source_file,
+            "doi": fields.get("doi").copied().unwrap_or(""),
+            "title": fields.get("title").copied().unwrap_or(""),
+            "author": first_author,
+            "authors": authors,
+            "year": fields.get("year").copied().unwrap_or(""),
+        }));
+        if entries.len() >= MAX_BIB_ENTRIES {
             break;
         }
     }
-
-    heads
-        .into_iter()
-        .filter_map(|e| found.remove(&e.key))
-        .collect()
+    entries
 }
 
 pub fn round_n(val: f64, digits: i32) -> f64 {
@@ -1165,15 +1173,24 @@ pub fn plan_append_bib_entries(
 
     for (bibtex, key) in entries {
         validate_key(key)?;
-        let mut doi = String::new();
-        for fcap in re_field_head().captures_iter(bibtex) {
-            if fcap[1].eq_ignore_ascii_case("doi") {
-                doi = extract_field_value(bibtex, fcap.get_match().end(), &fcap[2])
-                    .trim()
-                    .to_ascii_lowercase();
-                break;
-            }
-        }
+        let block = bibtex.trim();
+        let fields = bib_records(block)
+            .next()
+            .filter(|record| record.range == (0..block.len()) && record.entry.key == *key)
+            .and_then(|record| record.fields)
+            .ok_or_else(|| {
+                PaperError::build_error(
+                    "bibtex_invalid",
+                    format!(
+                        "Expected one complete BibTeX record with key {key} and no conflicting DOI"
+                    ),
+                )
+            })?;
+        let doi = fields
+            .get("doi")
+            .copied()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if existing_keys.contains(key) || (!doi.is_empty() && existing_dois.contains(&doi)) {
             skipped.push(key.clone());
             continue;
@@ -1183,13 +1200,6 @@ pub fn plan_append_bib_entries(
             return Err(PaperError::build_error(
                 "bib_limit",
                 format!("Appending would exceed the {max_entries}-entry .bib cap"),
-            ));
-        }
-        let block = bibtex.trim();
-        if !re_bib_head().is_match(block) {
-            return Err(PaperError::build_error(
-                "bibtex_invalid",
-                format!("Entry {key} has no parseable BibTeX head"),
             ));
         }
         blocks.push(block.to_owned());
@@ -2980,6 +2990,143 @@ mod deep_pass2_tests {
         let rewritten =
             rewrite_bibtex_key("@article{old_key,\n  title={Hi}\n}", "new_key").unwrap();
         assert_eq!(bibtex_key_of(&rewritten), "new_key");
+    }
+
+    #[test]
+    fn bibtex_nested_entry_cannot_shadow_a_cited_record() {
+        let bib = r#"@comment{Old example: @article{edition, doi={10.1000/draft}}}
+@misc{manual, note={Example @misc{phantom, title={Placeholder}}}}
+@article{edition, doi={10.1000/edition}}"#;
+        let (heads, duplicates) = parse_bib_entries(bib, MAX_BIB_ENTRIES);
+        assert!(duplicates.is_empty(), "{duplicates:?}");
+        assert_eq!(heads.len(), 2);
+        let entries = collect_bib_entries(bib, "refs.bib");
+        assert_eq!(entries[1]["line"], 3);
+        assert_eq!(entries[1]["doi"], "10.1000/edition");
+    }
+
+    #[test]
+    fn bibtex_append_binds_one_record_to_the_requested_key() {
+        for bib in [
+            "@article{other, title={Not the requested key}}",
+            "@article{claim, title={One}} @article{other, title={Two}}",
+            "@comment{claim, title={Placeholder}}",
+        ] {
+            let err = plan_append_bib_entries(
+                "",
+                &[(bib.into(), "claim".into())],
+                MAX_BIB_ENTRIES,
+                MAX_BIB_BYTES,
+            )
+            .unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
+        }
+    }
+
+    #[test]
+    fn bibtex_note_cannot_override_the_claimed_doi() {
+        let bib = r#"@article{edition,
+            note = {Earlier version, doi = {10.1000/draft}},
+            title = {Shared Title}, doi = {10.1000/edition}
+        }"#;
+        let entries = collect_bib_entries(bib, "refs.bib");
+        let draft = json!({"display_name": "Shared Title", "doi": "10.1000/draft"});
+        let row = classify_citation(&entries[0], Some(&draft), 1.0);
+        assert_eq!(row["status"], "mismatch", "{row}");
+        assert_eq!(row["evidence"]["claimed_doi"], "10.1000/edition");
+        assert_eq!(row["evidence"]["doi"], "10.1000/draft");
+        let edition = json!({"display_name": "Shared Title", "doi": "10.1000/edition"});
+        assert_eq!(
+            classify_citation(&entries[0], Some(&edition), 1.0)["status"],
+            "verified"
+        );
+    }
+
+    #[test]
+    fn bibtex_quoted_examples_supply_no_citation_evidence() {
+        let bib = r#"@misc{example,
+            note = "Example, doi={10.1000/example}, title={Example Title}",
+            url = {https://example.invalid/?doi=10.1000/other}
+        }"#;
+        let entries = collect_bib_entries(bib, "refs.bib");
+        assert_eq!(entries[0]["doi"], "");
+        assert_eq!(entries[0]["title"], "");
+        let work = json!({"display_name": "Example Title", "doi": "10.1000/example"});
+        assert_eq!(
+            classify_citation(&entries[0], Some(&work), 1.0)["status"],
+            "mismatch"
+        );
+    }
+
+    #[test]
+    fn bibtex_only_top_level_fields_supply_metadata_and_duplicate_dois() {
+        let incoming = r#"@article(edition,
+            note = "Earlier version ), doi = {10.1000/draft}, title = {Wrong}",
+            abstract = {Examples: {author = {Someone}}, year = 1999},
+            title = "The {\"O}ther, Revised", author = {Li, Wei and Bo Chen},
+            DOI = "10.1000/edition", year = 2024)"#;
+        let entries = collect_bib_entries(incoming, "refs.bib");
+        assert_eq!(entries[0]["title"], r#"The {\"O}ther, Revised"#);
+        assert_eq!(entries[0]["authors"], json!(["Li, Wei", "Bo Chen"]));
+        assert_eq!(entries[0]["year"], "2024");
+        assert_eq!(entries[0]["doi"], "10.1000/edition");
+
+        let plan = plan_append_bib_entries(
+            "@article{draft, doi={10.1000/draft}}",
+            &[
+                (incoming.into(), "edition".into()),
+                (
+                    "@article{copy, doi={10.1000/EDITION}}".into(),
+                    "copy".into(),
+                ),
+            ],
+            MAX_BIB_ENTRIES,
+            MAX_BIB_BYTES,
+        )
+        .unwrap();
+        assert_eq!(plan["added"], json!(["edition"]));
+        assert_eq!(plan["skipped"], json!(["copy"]));
+    }
+
+    #[test]
+    fn incomplete_bibtex_keeps_the_source_location_without_certifying_partial_fields() {
+        let bib = "\n@misc{broken, title={Shared Title}, note={unfinished\n\
+                   @misc{next, doi={10.1000/next}}";
+        let entries = collect_bib_entries(bib, "refs.bib");
+        assert_eq!(entries[0]["key"], "broken");
+        assert_eq!(entries[0]["source_file"], "refs.bib");
+        assert_eq!(entries[0]["line"], 2);
+        assert_eq!(entries[0]["title"], "");
+        assert_eq!(entries[0]["doi"], "");
+        assert_eq!(entries[1]["doi"], "10.1000/next");
+        let err = plan_append_bib_entries(
+            "",
+            &[(bib.into(), "broken".into())],
+            MAX_BIB_ENTRIES,
+            MAX_BIB_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
+    }
+
+    #[test]
+    fn bibtex_does_not_select_a_partial_or_conflicting_doi() {
+        let long_suffix = "a".repeat(2000);
+        for claim in [
+            format!("doi = {{10.1000/{long_suffix}}}"),
+            "doi = {10.1000/draft}, DOI = {10.1000/edition}".into(),
+            "note = {No comma before the claim} doi = {10.1000/edition}".into(),
+        ] {
+            let bib = format!("@misc{{ambiguous, title = {{Shared Title}}, {claim}}}");
+            let entries = collect_bib_entries(&bib, "refs.bib");
+            assert_eq!(entries[0]["doi"], "");
+            assert_eq!(entries[0]["title"], "");
+        }
+        let same = "@misc{ok, doi={10.1000/Edition}, DOI={https://doi.org/10.1000/edition}}";
+        assert_eq!(
+            collect_bib_entries(same, "refs.bib")[0]["doi"],
+            "10.1000/Edition"
+        );
     }
 
     #[test]

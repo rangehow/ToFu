@@ -11,6 +11,71 @@ use super::index::VectorIndex;
 use super::quantization::{decode_neighbors_into, decode_stored_vector, QueryVector, StoredVector};
 use super::schema::{DistanceMetric, KeyScratch, VectorHit, HNSW_M, HNSW_M_MAX0};
 
+/// One uncached search on one KV snapshot. Upper layers can compare the same
+/// neighbor repeatedly. At layer zero each score is consumed once, so this
+/// map also serves as the beam's visited set.
+pub(super) struct QueryDistances<'a> {
+    query: QueryVector<'a>,
+    metric: DistanceMetric,
+    pending: HashMap<u64, Option<f32>>,
+}
+
+impl<'a> QueryDistances<'a> {
+    pub(super) fn new(query: QueryVector<'a>, metric: DistanceMetric, ef: usize) -> Self {
+        Self {
+            query,
+            metric,
+            pending: HashMap::with_capacity(ef.saturating_mul(4)),
+        }
+    }
+
+    fn read<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        id: u64,
+    ) -> Result<Option<f32>, IndexError> {
+        let mut dist = None;
+        kv.get_with(scratch.vvec_key(id), &mut |bytes| {
+            dist = Some(distance_from_raw_vvec(
+                bytes,
+                self.query.values.len(),
+                self.metric,
+                &self.query,
+            )?);
+            Ok(())
+        })?;
+        Ok(dist)
+    }
+
+    fn upper_distance<K: KvRead + ?Sized>(
+        &mut self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        id: u64,
+    ) -> Result<Option<f32>, IndexError> {
+        if let Some(&dist) = self.pending.get(&id) {
+            return Ok(dist);
+        }
+        let dist = self.read(kv, scratch, id)?;
+        self.pending.insert(id, dist);
+        Ok(dist)
+    }
+
+    fn visit_base<K: KvRead + ?Sized>(
+        &mut self,
+        kv: &K,
+        scratch: &mut KeyScratch,
+        id: u64,
+    ) -> Result<Option<f32>, IndexError> {
+        // A missing vector and an already visited node both have no score left.
+        match self.pending.insert(id, None) {
+            Some(dist) => Ok(dist),
+            None => self.read(kv, scratch, id),
+        }
+    }
+}
+
 /// Reusable scratch buffers for HNSW beam search, avoiding per-layer heap churn.
 pub(super) struct HnswSearchScratch {
     visited: HashSet<u64>,
@@ -169,29 +234,26 @@ impl VectorIndex {
         kv: &K,
         scratch: &mut KeyScratch,
         neighbors_buf: &mut Vec<u64>,
-        dim: usize,
-        metric: DistanceMetric,
-        qv: &QueryVector<'_>,
+        distances: &mut QueryDistances<'_>,
         start_ep: u64,
         from_level: u8,
-        to_level: u8,
-    ) -> Result<(u64, Option<f32>), IndexError> {
+    ) -> Result<u64, IndexError> {
+        if from_level == 0 {
+            return Ok(start_ep);
+        }
         let mut curr_id = start_ep;
-        let mut curr_dist_opt =
-            self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, curr_id)?;
-        let mut curr_dist = curr_dist_opt.unwrap_or(f32::INFINITY);
+        let mut curr_dist = distances
+            .upper_distance(kv, scratch, curr_id)?
+            .unwrap_or(f32::INFINITY);
 
-        for lc in (to_level..=from_level).rev() {
+        for lc in (1..=from_level).rev() {
             loop {
                 self.read_neighbors_into(kv, scratch, curr_id, lc, neighbors_buf)?;
                 let mut best_id = curr_id;
                 let mut best_dist = curr_dist;
-                let mut best_found = curr_dist_opt.is_some();
 
                 for &nb_id in neighbors_buf.iter() {
-                    let Some(d) =
-                        self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, nb_id)?
-                    else {
+                    let Some(d) = distances.upper_distance(kv, scratch, nb_id)? else {
                         continue;
                     };
                     if d.total_cmp(&best_dist) == Ordering::Less
@@ -199,7 +261,6 @@ impl VectorIndex {
                     {
                         best_dist = d;
                         best_id = nb_id;
-                        best_found = true;
                     }
                 }
                 if best_id == curr_id {
@@ -207,11 +268,10 @@ impl VectorIndex {
                 }
                 curr_id = best_id;
                 curr_dist = best_dist;
-                curr_dist_opt = if best_found { Some(best_dist) } else { None };
             }
         }
 
-        Ok((curr_id, curr_dist_opt))
+        Ok(curr_id)
     }
 
     pub(super) fn greedy_descend_cached<K: KvRead + ?Sized>(
@@ -261,25 +321,19 @@ impl VectorIndex {
         Ok(curr_id)
     }
 
-    pub(super) fn search_layer_zerocopy<K: KvRead + ?Sized>(
+    pub(super) fn search_base_zerocopy<K: KvRead + ?Sized>(
         &self,
         kv: &K,
         scratch: &mut KeyScratch,
         neighbors_buf: &mut Vec<u64>,
-        dim: usize,
-        metric: DistanceMetric,
-        qv: &QueryVector<'_>,
+        mut distances: QueryDistances<'_>,
         entry_point: u64,
-        entry_dist: Option<f32>,
         ef: usize,
-        level: u8,
     ) -> Result<Vec<(f32, u64)>, IndexError> {
-        let mut visited: HashSet<u64> = HashSet::with_capacity(ef.saturating_mul(4));
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
         let mut results: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
 
-        if let Some(ep_dist) = entry_dist {
-            visited.insert(entry_point);
+        if let Some(ep_dist) = distances.visit_base(kv, scratch, entry_point)? {
             candidates.push(MinCand {
                 dist: ep_dist,
                 id: entry_point,
@@ -296,14 +350,9 @@ impl VectorIndex {
                 break;
             }
 
-            self.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
+            self.read_neighbors_into(kv, scratch, curr.id, 0, neighbors_buf)?;
             for &nb_id in neighbors_buf.iter() {
-                if !visited.insert(nb_id) {
-                    continue;
-                }
-                let Some(d) =
-                    self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, nb_id)?
-                else {
+                let Some(d) = distances.visit_base(kv, scratch, nb_id)? else {
                     continue;
                 };
                 let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
@@ -394,31 +443,25 @@ impl VectorIndex {
         Ok(())
     }
 
-    pub(super) fn search_layer_filtered_zerocopy<K, F>(
+    pub(super) fn search_base_filtered_zerocopy<K, F>(
         &self,
         kv: &K,
         scratch: &mut KeyScratch,
         neighbors_buf: &mut Vec<u64>,
-        dim: usize,
-        metric: DistanceMetric,
-        qv: &QueryVector<'_>,
+        mut distances: QueryDistances<'_>,
         entry_point: u64,
-        entry_dist: Option<f32>,
         ef: usize,
-        level: u8,
         predicate: &mut F,
     ) -> Result<Vec<(f32, String)>, IndexError>
     where
         K: KvRead + ?Sized,
         F: FnMut(&str) -> Result<bool, IndexError>,
     {
-        let mut visited: HashSet<u64> = HashSet::with_capacity(ef.saturating_mul(4));
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
         let mut matched: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
         let mut doc_ids: HashMap<u64, String> = HashMap::with_capacity(ef + 1);
 
-        if let Some(ep_dist) = entry_dist {
-            visited.insert(entry_point);
+        if let Some(ep_dist) = distances.visit_base(kv, scratch, entry_point)? {
             candidates.push(MinCand {
                 dist: ep_dist,
                 id: entry_point,
@@ -439,14 +482,9 @@ impl VectorIndex {
                 break;
             }
 
-            self.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
+            self.read_neighbors_into(kv, scratch, curr.id, 0, neighbors_buf)?;
             for &nb_id in neighbors_buf.iter() {
-                if !visited.insert(nb_id) {
-                    continue;
-                }
-                let Some(d) =
-                    self.distance_to_node_zerocopy(kv, scratch, dim, metric, qv, nb_id)?
-                else {
+                let Some(d) = distances.visit_base(kv, scratch, nb_id)? else {
                     continue;
                 };
                 let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
@@ -718,23 +756,6 @@ impl VectorIndex {
         let present = decoded.is_some();
         cache.insert(internal_id, decoded);
         Ok(present)
-    }
-
-    pub(super) fn distance_to_node_zerocopy<K: KvRead + ?Sized>(
-        &self,
-        kv: &K,
-        scratch: &mut KeyScratch,
-        dim: usize,
-        metric: DistanceMetric,
-        qv: &QueryVector<'_>,
-        internal_id: u64,
-    ) -> Result<Option<f32>, IndexError> {
-        let mut dist = None;
-        kv.get_with(scratch.vvec_key(internal_id), &mut |bytes| {
-            dist = Some(distance_from_raw_vvec(bytes, dim, metric, qv)?);
-            Ok(())
-        })?;
-        Ok(dist)
     }
 
     pub(super) fn distance_to_node_cached<K: KvRead + ?Sized>(

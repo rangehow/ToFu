@@ -74,6 +74,17 @@ fn parse_scope_id(
     Ok(declared.flatten())
 }
 
+/// Resolve a configured storage scope ID. Missing or blank settings use the
+/// personal scope (1), while an explicitly invalid ID is rejected.
+pub fn parse_configured_scope_id(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("1")
+        .parse()
+        .ok()
+        .filter(|id| *id > 0)
+}
+
 /// Read the authenticated owner and loopback connection parameters published by the manager.
 pub fn read_connection_file(path: &Path) -> Result<ClientConfig, String> {
     read_connection_file_for_owner(path, None)
@@ -368,6 +379,16 @@ mod tests {
             let err = read_connection_file_for_owner(&path, expected_owner).unwrap_err();
             assert_eq!(err, expected_err, "case {name}");
         }
+    }
+
+    #[test]
+    fn configured_scope_defaults_missing_values_and_refuses_invalid_ids() {
+        assert_eq!(parse_configured_scope_id(None), Some(1));
+        assert_eq!(parse_configured_scope_id(Some(" ")), Some(1));
+        assert_eq!(parse_configured_scope_id(Some(" 7 ")), Some(7));
+        assert_eq!(parse_configured_scope_id(Some("0")), None);
+        assert_eq!(parse_configured_scope_id(Some("-7")), None);
+        assert_eq!(parse_configured_scope_id(Some("invalid")), None);
     }
 
     #[test]

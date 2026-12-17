@@ -45,7 +45,10 @@ An omitted host defaults to loopback, and a legacy TofuDB document may omit
 the backend and use the configured owner when both owner fields are absent.
 Declared host and backend values must be strings. Declared owner IDs must be
 positive integers. When a document includes both spellings of an owner or
-tenant field, their values must agree.
+tenant field, their values must agree. The API worker and manager-supervised
+execution host use the same configured `TOFUDB_OWNER_ID` for that check and
+for compatible legacy documents. A directly launched execution engine reads
+its owner from its connection document.
 
 ## Settings database panel
 

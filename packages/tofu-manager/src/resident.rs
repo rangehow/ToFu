@@ -1627,8 +1627,9 @@ impl ResidentService {
                 self.service_name()
             ))
         })?;
-        let env = self.process_environment(environment);
+        let mut env = self.process_environment(environment);
         let execution_paths = if self.kind == Kind::Execution {
+            env.insert("TOFU_MANAGED_BY".into(), "supervisor".into());
             let data_root = plan
                 .get("dataRoot")
                 .and_then(Value::as_str)

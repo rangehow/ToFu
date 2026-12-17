@@ -7,8 +7,9 @@
  * search, UTF-8 text preview, mkdir, quick text file save, and 1-click Chat handoff.
  */
 import { t } from '../../i18n';
-import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
+import { createAlert, createButton, createDialog, toast } from '../../ui';
 import type { DevicesClient } from '../../features/devices/client';
+import { appendDriveQuota, driveList, drivePreview, driveSearch } from '../../features/devices/drive-view';
 import { el } from '../../features/devices/dom';
 import type {
   CloudDriveEntry, CloudDriveReadResult, HubResourceItem,
@@ -22,16 +23,6 @@ export interface DriveBrowserPorts {
   onProbe?(): void;
   onEdit?(): void;
   onClose?(): void;
-}
-
-function formatBytes(bytes: number): string {
-  const gib = 1024 ** 3;
-  const mib = 1024 ** 2;
-  if (bytes >= 1024 * gib) return `${(bytes / (1024 * gib)).toFixed(2)} TiB`;
-  if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`;
-  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${bytes} B`;
 }
 
 function splitCrumbs(path: string): Array<{ label: string; path: string }> {
@@ -170,49 +161,14 @@ export function openCloudDriveBrowser(ports: DriveBrowserPorts): () => void {
     banner.append(dot, copy);
     body.append(banner);
 
-    const used = item.last_probe?.storage_used_bytes;
-    const total = item.last_probe?.storage_total_bytes;
-    if (typeof used === 'number' && typeof total === 'number' && total > 0) {
-      const ratio = Math.min(1, Math.max(0, used / total));
-      const pct = Math.round(ratio * 100);
-      const meterBlock = el('div', 'rh-meter-block');
-      const head = el('div', 'rh-meter-block__head');
-      head.append(
-        el('span', '', t('devicesPage.drawer.diskCapacity')),
-        el('strong', '', `${formatBytes(used)} / ${formatBytes(total)} (${pct}%)`),
-      );
-      const bar = el('div', 'rh-meter');
-      const fill = el('div', pct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill');
-      fill.style.width = `${pct}%`;
-      bar.append(fill);
-      meterBlock.append(head, bar);
-      body.append(meterBlock);
-    }
+    appendDriveQuota(body, t('devicesPage.drawer.diskCapacity'),
+      item.last_probe?.storage_used_bytes, item.last_probe?.storage_total_bytes);
 
-    // Toolbar: search + refresh + mkdir + write
-    const toolbar = el('div', 'rh-gdrive__toolbar');
-    const searchInput = document.createElement('input');
-    searchInput.type = 'search';
-    searchInput.className = 'rh-colab__input rh-gdrive__search';
-    searchInput.placeholder = t('devicesPage.hub.browser.searchPlaceholder');
-    searchInput.value = searchQuery;
-    searchInput.addEventListener('input', () => { searchQuery = searchInput.value; });
-    searchInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        searchQuery = searchInput.value;
-        void loadFiles();
-      }
-    });
+    const toolbar = driveSearch(
+      t('devicesPage.hub.browser.searchPlaceholder'), searchQuery, loading,
+      value => { searchQuery = value; }, loadFiles,
+    );
     toolbar.append(
-      searchInput,
-      createButton({
-        label: t('devicesPage.gdrive.searchBtn'),
-        variant: 'secondary',
-        size: 'sm',
-        disabled: loading,
-        onClick: () => { void loadFiles(); },
-      }),
       createButton({
         label: t('devicesPage.colab.refresh'),
         variant: 'ghost',
@@ -382,28 +338,9 @@ export function openCloudDriveBrowser(ports: DriveBrowserPorts): () => void {
       body.append(crumbsEl);
     }
 
-    // File list
-    if (loading) {
-      const spin = el('div', 'devices-loading ui-row');
-      spin.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }), el('span', '', t('devicesPage.loading')));
-      body.append(spin);
-    } else if (!files.length) {
-      body.append(el('p', 'devices-muted', t('devicesPage.gdrive.noFiles')));
-    } else {
-      const list = el('div', 'rh-gdrive__list');
-      for (const entry of files) {
-        const row = el('div', 'rh-gdrive__row');
-        const infoBox = el('div', 'rh-gdrive__info');
-        infoBox.append(
-          el('strong', 'rh-gdrive__name', `${entry.is_folder ? '📁' : '📄'} ${entry.name}`),
-          el('span', 'devices-muted', entry.is_folder
-            ? t('devicesPage.gdrive.folderLabel')
-            : [
-                typeof entry.size_bytes === 'number' ? formatBytes(entry.size_bytes) : '',
-                entry.modified_time ? entry.modified_time.slice(0, 16).replace('T', ' ') : '',
-              ].filter(Boolean).join(' · ')),
-        );
-        const rowBtns = el('div', 'rh-colab__actions');
+    body.append(driveList(
+      files, loading, entry => entry.modified_time?.slice(0, 16).replace('T', ' '),
+      (entry, rowBtns) => {
         if (entry.is_folder) {
           rowBtns.append(createButton({
             label: t('devicesPage.gdrive.openFolder'),
@@ -475,35 +412,10 @@ export function openCloudDriveBrowser(ports: DriveBrowserPorts): () => void {
             },
           }));
         }
-        row.append(infoBox, rowBtns);
-        list.append(row);
-      }
-      body.append(list);
-    }
-
-    // Preview card
+      },
+    ));
     if (preview) {
-      const preCard = el('div', 'rh-gdrive__preview');
-      const preHead = el('div', 'rh-gdrive__preview-head');
-      preHead.append(
-        el('strong', '', preview.file.name),
-        createButton({
-          label: t('common.close'),
-          variant: 'ghost',
-          size: 'sm',
-          onClick: () => { preview = null; render(); },
-        }),
-      );
-      preCard.append(preHead);
-      if (preview.binary) {
-        preCard.append(el('p', 'devices-muted', `${t('devicesPage.gdrive.binaryPreview')} (${formatBytes(preview.size_bytes)})`));
-      } else {
-        const pre = document.createElement('pre');
-        pre.className = 'rh-gdrive__preview-code';
-        pre.textContent = preview.content || '';
-        preCard.append(pre);
-      }
-      body.append(preCard);
+      body.append(drivePreview(preview, () => { preview = null; render(); }));
     }
 
     // Footer actions

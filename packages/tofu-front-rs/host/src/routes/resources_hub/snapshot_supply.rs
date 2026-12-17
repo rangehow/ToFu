@@ -3,7 +3,6 @@ use crate::routes::{
     now_seconds, oauth, oauth_accounts, oauth_ext, NativeRoutes, RouteStorageError,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use tofu_model_routing::subscriptions::{
     classify_provider, known_plan_subscription_ids, ProviderRole,
 };
@@ -11,7 +10,7 @@ use tofu_resource_fabric::hub::{
     HubActionHint, HubCategory, HubHealthStatus, HubMetric, HubResourceItem, HubSourceKind,
 };
 use tofu_resource_fabric::supply::{
-    is_local_hosted_provider, is_zero_cost_offering, ResourceCharter, SupplyHealthLedger,
+    project_routing_provider_supply, ResourceCharter, RoutingProviderKind, SupplyHealthLedger,
     SupplyTier, SupplyUnit,
 };
 
@@ -295,259 +294,7 @@ pub(super) async fn collect_model_supply(
                 });
             }
 
-            let plan_ids = known_plan_subscription_ids();
-            let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut total_offerings_by_provider: BTreeMap<String, usize> = BTreeMap::new();
-            if let Some(offerings) = routing_val["document"]
-                .get("offerings")
-                .and_then(Value::as_array)
-            {
-                for off in offerings {
-                    if off.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    let pid = off.get("provider_id").and_then(Value::as_str).unwrap_or("");
-                    let mid = off
-                        .get("model")
-                        .and_then(|m| m.get("model_id").and_then(Value::as_str))
-                        .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
-                        .unwrap_or("");
-                    if pid.is_empty() || mid.is_empty() {
-                        continue;
-                    }
-                    *total_offerings_by_provider
-                        .entry(pid.to_owned())
-                        .or_insert(0) += 1;
-                    let inp = off
-                        .get("pricing")
-                        .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
-                    let out = off
-                        .get("pricing")
-                        .and_then(|p| p.get("output_per_million").and_then(Value::as_f64));
-                    if is_zero_cost_offering(pid, mid, inp, out) {
-                        free_offerings_by_provider
-                            .entry(pid.to_owned())
-                            .or_default()
-                            .push(mid.to_owned());
-                    }
-                }
-            }
-            let mut base_url_by_provider: BTreeMap<String, String> = BTreeMap::new();
-            if let Some(connections) = routing_val["document"]
-                .get("connections")
-                .and_then(Value::as_array)
-            {
-                for conn in connections {
-                    if conn.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    let pid = conn
-                        .get("provider_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let url = conn
-                        .get("base_url")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if !pid.is_empty() {
-                        if let Some(u) = url {
-                            base_url_by_provider
-                                .entry(pid.to_owned())
-                                .or_insert_with(|| sanitize_proxy_url(u));
-                        }
-                    }
-                }
-            }
-
-            // Support BOTH canonical v2 array (`providers: [{"provider_id": ...}]`)
-            // and legacy object map (`providers: {"pid": {...}}`).
-            let mut provider_entries: Vec<(String, &Map<String, Value>)> = Vec::new();
-            match routing_val["document"].get("providers") {
-                Some(Value::Array(arr)) => {
-                    for item in arr {
-                        if let Some(pobj) = item.as_object() {
-                            let pid = pobj
-                                .get("provider_id")
-                                .or_else(|| pobj.get("id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim();
-                            if !pid.is_empty() {
-                                provider_entries.push((pid.to_owned(), pobj));
-                            }
-                        }
-                    }
-                }
-                Some(Value::Object(map)) => {
-                    for (pid, pval) in map {
-                        if let Some(pobj) = pval.as_object() {
-                            provider_entries.push((pid.clone(), pobj));
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            for (pid_owned, pobj) in provider_entries {
-                let pid = &pid_owned;
-                let enabled = pobj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                if !enabled {
-                    continue;
-                }
-                highlights.model_providers += 1;
-                let name = pobj
-                    .get("name")
-                    .or_else(|| pobj.get("display_name"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(pid);
-                let base_url = pobj
-                    .get("base_url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(sanitize_proxy_url)
-                    .or_else(|| base_url_by_provider.get(pid).cloned());
-                let model_count = pobj
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or_else(|| total_offerings_by_provider.get(pid).copied().unwrap_or(0));
-                let (role, linked_sub) = classify_provider(pid, &plan_ids);
-                let local = is_local_hosted_provider(pid, base_url.as_deref());
-                let free_models = free_offerings_by_provider.get(pid);
-                let free_model_count = free_models.map(Vec::len).unwrap_or(0);
-                highlights.free_models += free_model_count;
-                let supply_tier = if local {
-                    highlights.local_models += 1;
-                    SupplyTier::LocalHosted
-                } else {
-                    match role {
-                        ProviderRole::SubscriptionPrimary => SupplyTier::Subscription,
-                        ProviderRole::SubscriptionApiCredit => {
-                            highlights.companion_credits += 1;
-                            SupplyTier::CompanionCredit
-                        }
-                        ProviderRole::Standalone
-                            if free_model_count > 0 && free_model_count == model_count =>
-                        {
-                            SupplyTier::Free
-                        }
-                        ProviderRole::Standalone => SupplyTier::PaidByo,
-                    }
-                };
-                supply_units.push(SupplyUnit {
-                    id: format!("provider:{pid}"),
-                    label: name.to_owned(),
-                    provider: name.to_owned(),
-                    tier: supply_tier,
-                    runtime: Some("tofu_native".into()),
-                    model_id: None,
-                    family: linked_sub.clone().or_else(|| Some(pid.clone())),
-                    local_only: local,
-                    enabled: true,
-                    resets_at_ms: None,
-                    expires_at_ms: None,
-                    used_percent: None,
-                    unit_cost_usd_per_mtok: if local || supply_tier == SupplyTier::Free {
-                        Some(0.0)
-                    } else {
-                        None
-                    },
-                });
-                if let Some(fmodels) = free_models {
-                    for mid in fmodels.iter().take(12) {
-                        supply_units.push(SupplyUnit {
-                            id: format!("free_api:{pid}:{mid}"),
-                            label: format!("{name} (Free) · {mid}"),
-                            provider: format!("{name} (:free)"),
-                            tier: SupplyTier::Free,
-                            runtime: Some("tofu_native".into()),
-                            model_id: Some(mid.clone()),
-                            family: Some(pid.clone()),
-                            local_only: false,
-                            enabled: true,
-                            resets_at_ms: None,
-                            expires_at_ms: None,
-                            used_percent: None,
-                            unit_cost_usd_per_mtok: Some(0.0),
-                        });
-                    }
-                }
-                let mut metrics = Vec::new();
-                if model_count > 0 {
-                    metrics.push(HubMetric::text("Models", model_count.to_string()));
-                }
-                if free_model_count > 0 {
-                    metrics.push(
-                        HubMetric::text("Free", format!("{free_model_count} free"))
-                            .with_tone("success"),
-                    );
-                }
-                if supply_tier == SupplyTier::CompanionCredit {
-                    metrics.push(HubMetric::text("Tier", "API Credit 赠金").with_tone("success"));
-                } else if local {
-                    metrics.push(HubMetric::text("Tier", "Local Free").with_tone("success"));
-                }
-                let mut tags = vec!["provider".into(), "llm".into()];
-                if supply_tier == SupplyTier::CompanionCredit {
-                    tags.push("credit".into());
-                }
-                if free_model_count > 0 || local {
-                    tags.push("free".into());
-                }
-                items.push(HubResourceItem {
-                    id: format!("provider:{pid}"),
-                    category: HubCategory::Subscriptions,
-                    subtype: if supply_tier == SupplyTier::CompanionCredit {
-                        "companion_credit".into()
-                    } else if local {
-                        "local_llm_serve".into()
-                    } else {
-                        "model_provider".into()
-                    },
-                    name: name.to_owned(),
-                    provider: Some(match supply_tier {
-                        SupplyTier::CompanionCredit => "Companion API Credit".into(),
-                        SupplyTier::LocalHosted => "Local GPU LLM".into(),
-                        SupplyTier::Free => "Free Model API".into(),
-                        _ => "Model API".into(),
-                    }),
-                    status: HubHealthStatus::Online,
-                    summary: if free_model_count > 0 {
-                        format!("{model_count} model(s) · {free_model_count} zero-cost free tier")
-                    } else if model_count > 0 {
-                        format!("{model_count} model(s) configured")
-                    } else {
-                        "Configured LLM provider".into()
-                    },
-                    location: local.then(|| "Local / LAN".into()),
-                    endpoint: base_url,
-                    mount_path: None,
-                    access_mode: None,
-                    linked_subscription: linked_sub,
-                    metrics,
-                    tags,
-                    notes: None,
-                    source: HubSourceKind::Providers,
-                    managed: false,
-                    enabled: true,
-                    has_secret: !local,
-                    version: None,
-                    last_probe: None,
-                    action: Some(HubActionHint {
-                        kind: "open_settings_tab".into(),
-                        target: Some(if supply_tier == SupplyTier::CompanionCredit {
-                            "subscriptions".into()
-                        } else {
-                            "api".into()
-                        }),
-                    }),
-                    supply_tier: Some(supply_tier),
-                    free_quota: (free_model_count > 0 || local).then_some(true),
-                    meta: Some(json!({ "provider_id": pid, "free_model_count": free_model_count })),
-                });
-            }
+            append_provider_supply_from_doc(&routing_val["document"], acc);
         }
         Err(_) => {
             sources.insert("subscriptions".into(), "degraded".into());
@@ -555,4 +302,328 @@ pub(super) async fn collect_model_supply(
     }
 
     acc.aggregate_rev = aggregate_rev;
+}
+
+pub(super) fn append_provider_supply_from_doc(doc: &Value, acc: &mut SnapshotAccumulator) {
+    let items = &mut acc.items;
+    let supply_units = &mut acc.supply_units;
+    let highlights = &mut acc.highlights;
+    let plan_ids = known_plan_subscription_ids();
+    let projected = project_routing_provider_supply(doc, |pid_lower| {
+        let (role, linked_sub) = classify_provider(pid_lower, &plan_ids);
+        let kind = match role {
+            ProviderRole::SubscriptionPrimary => RoutingProviderKind::SubscriptionPrimary,
+            ProviderRole::SubscriptionApiCredit => RoutingProviderKind::SubscriptionApiCredit,
+            ProviderRole::Standalone => RoutingProviderKind::Standalone,
+        };
+        (kind, linked_sub)
+    });
+
+    for provider in projected {
+        let pid = &provider.provider_id;
+        let name = &provider.label;
+        highlights.model_providers += 1;
+        let base_url = provider
+            .base_url
+            .as_deref()
+            .map(sanitize_proxy_url)
+            .filter(|s| !s.is_empty());
+        let model_count = provider.total_model_count;
+        let local = provider.is_local_hosted;
+        let runtime = provider.runtime;
+        let free_model_count = provider.free_models.len();
+        highlights.free_models += free_model_count;
+        let supply_tier = if local {
+            highlights.local_models += 1;
+            SupplyTier::LocalHosted
+        } else {
+            match provider.kind {
+                RoutingProviderKind::SubscriptionPrimary => SupplyTier::Subscription,
+                RoutingProviderKind::SubscriptionApiCredit => {
+                    highlights.companion_credits += 1;
+                    SupplyTier::CompanionCredit
+                }
+                RoutingProviderKind::Standalone
+                    if free_model_count > 0 && free_model_count == model_count =>
+                {
+                    SupplyTier::Free
+                }
+                RoutingProviderKind::Standalone => SupplyTier::PaidByo,
+            }
+        };
+        let linked_sub = provider.linked_subscription;
+        supply_units.push(SupplyUnit {
+            id: format!("provider:{pid}"),
+            label: name.clone(),
+            provider: name.clone(),
+            tier: supply_tier,
+            runtime: Some(runtime.into()),
+            model_id: None,
+            family: linked_sub.clone().or_else(|| Some(pid.clone())),
+            local_only: local,
+            enabled: true,
+            resets_at_ms: None,
+            expires_at_ms: None,
+            used_percent: None,
+            unit_cost_usd_per_mtok: if local || supply_tier == SupplyTier::Free {
+                Some(0.0)
+            } else {
+                None
+            },
+        });
+        for mid in &provider.free_models {
+            supply_units.push(SupplyUnit {
+                id: format!("free_api:{pid}:{mid}"),
+                label: format!("{name} (Free) · {mid}"),
+                provider: format!("{name} (:free)"),
+                tier: SupplyTier::Free,
+                runtime: Some(runtime.into()),
+                model_id: Some(mid.clone()),
+                family: Some(pid.clone()),
+                local_only: false,
+                enabled: true,
+                resets_at_ms: None,
+                expires_at_ms: None,
+                used_percent: None,
+                unit_cost_usd_per_mtok: Some(0.0),
+            });
+        }
+        let mut metrics = Vec::new();
+        if model_count > 0 {
+            metrics.push(HubMetric::text("Models", model_count.to_string()));
+        }
+        if free_model_count > 0 {
+            metrics.push(
+                HubMetric::text("Free", format!("{free_model_count} free")).with_tone("success"),
+            );
+        }
+        if supply_tier == SupplyTier::CompanionCredit {
+            metrics.push(HubMetric::text("Tier", "API Credit 赠金").with_tone("success"));
+        } else if local {
+            metrics.push(HubMetric::text("Tier", "Local Free").with_tone("success"));
+        }
+        let mut tags = vec!["provider".into(), "llm".into()];
+        if supply_tier == SupplyTier::CompanionCredit {
+            tags.push("credit".into());
+        }
+        if free_model_count > 0 || local {
+            tags.push("free".into());
+        }
+        items.push(HubResourceItem {
+            id: format!("provider:{pid}"),
+            category: HubCategory::Subscriptions,
+            subtype: if supply_tier == SupplyTier::CompanionCredit {
+                "companion_credit".into()
+            } else if local {
+                "local_llm_serve".into()
+            } else {
+                "model_provider".into()
+            },
+            name: name.to_owned(),
+            provider: Some(match supply_tier {
+                SupplyTier::CompanionCredit => "Companion API Credit".into(),
+                SupplyTier::LocalHosted => "Local GPU LLM".into(),
+                SupplyTier::Free => "Free Model API".into(),
+                _ => "Model API".into(),
+            }),
+            status: HubHealthStatus::Online,
+            summary: if free_model_count > 0 {
+                format!("{model_count} model(s) · {free_model_count} zero-cost free tier")
+            } else if model_count > 0 {
+                format!("{model_count} model(s) configured")
+            } else {
+                "Configured LLM provider".into()
+            },
+            location: local.then(|| "Local / LAN".into()),
+            endpoint: base_url,
+            mount_path: None,
+            access_mode: None,
+            linked_subscription: linked_sub,
+            metrics,
+            tags,
+            notes: None,
+            source: HubSourceKind::Providers,
+            managed: false,
+            enabled: true,
+            has_secret: !local,
+            version: None,
+            last_probe: None,
+            action: Some(HubActionHint {
+                kind: "open_settings_tab".into(),
+                target: Some(if supply_tier == SupplyTier::CompanionCredit {
+                    "subscriptions".into()
+                } else {
+                    "api".into()
+                }),
+            }),
+            supply_tier: Some(supply_tier),
+            free_quota: (free_model_count > 0 || local).then_some(true),
+            meta: Some(json!({ "provider_id": pid, "free_model_count": free_model_count })),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tofu_resource_fabric::supply::build_waterfall;
+
+    #[test]
+    fn append_provider_supply_resolves_v2_accesses_excludes_stale_drops_12_cap_and_tags_local_cli()
+    {
+        let mut offerings = vec![
+            json!({
+                "offering_id": "off-ag-free",
+                "provider_access_id": "pa-ag",
+                "enabled": true,
+                "model": {"model_id": "gemini-2.5-flash:free"},
+            }),
+            json!({
+                "offering_id": "off-or-paid",
+                "provider_access_id": "pa-or",
+                "enabled": true,
+                "model": {"model_id": "claude-sonnet"},
+            }),
+            json!({
+                "offering_id": "off-or-disabled",
+                "provider_access_id": "pa-or",
+                "enabled": false,
+                "model": {"model_id": "disabled-model:free"},
+            }),
+            json!({
+                "offering_id": "off-or-stale",
+                "provider_access_id": "pa-or",
+                "enabled": true,
+                "stale": true,
+                "model": {"model_id": "stale-model:free"},
+            }),
+            json!({
+                "offering_id": "off-or-disabled-access",
+                "provider_access_id": "pa-or-disabled",
+                "enabled": true,
+                "model": {"model_id": "blocked-access:free"},
+            }),
+            json!({
+                "offering_id": "off-vllm",
+                "provider_access_id": "pa-vllm",
+                "enabled": true,
+                "model": {"model_id": "qwen-32b"},
+            }),
+        ];
+        for i in 1..=15 {
+            offerings.push(json!({
+                "offering_id": format!("off-or-{i:02}"),
+                "provider_access_id": "pa-or",
+                "enabled": true,
+                "model": {"model_id": format!("open-model-{i:02}:free")},
+            }));
+        }
+
+        let doc = json!({
+            "providers": [
+                {"provider_id": "local_cli:antigravity", "name": "Antigravity CLI", "enabled": true},
+                {"provider_id": "LOCAL_CLI:Opencode", "name": "OpenCode CLI Upper", "enabled": true},
+                {"provider_id": "custom_vllm", "name": "Local vLLM", "enabled": true},
+                {"provider_id": "openrouter", "name": "OpenRouter", "enabled": true},
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-ag", "provider_id": "local_cli:antigravity", "enabled": true},
+                {"provider_access_id": "pa-oc", "provider_id": "LOCAL_CLI:Opencode", "enabled": true},
+                {"provider_access_id": "pa-vllm", "provider_id": "custom_vllm", "enabled": true},
+                {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true},
+                {"provider_access_id": "pa-or-disabled", "provider_id": "openrouter", "enabled": false},
+            ],
+            "connections": [
+                {"connection_id": "c-ag", "provider_access_id": "pa-ag", "base_url": "http://127.0.0.1:9999", "enabled": true},
+                {"connection_id": "c-vllm", "provider_access_id": "pa-vllm", "base_url": "http://127.0.0.1:8000/v1", "enabled": true},
+                {"connection_id": "c-or", "provider_access_id": "pa-or", "base_url": "https://user:secret@openrouter.ai/api/v1", "enabled": true},
+            ],
+            "offerings": offerings,
+        });
+
+        let mut acc = SnapshotAccumulator::default();
+        append_provider_supply_from_doc(&doc, &mut acc);
+
+        let ag_provider = acc
+            .supply_units
+            .iter()
+            .find(|u| u.id == "provider:local_cli:antigravity")
+            .expect("antigravity provider unit");
+        assert_eq!(ag_provider.runtime.as_deref(), Some("local_cli"));
+        assert_eq!(ag_provider.tier, SupplyTier::Subscription);
+        assert!(!ag_provider.local_only);
+
+        let ag_free = acc
+            .supply_units
+            .iter()
+            .find(|u| u.id == "free_api:local_cli:antigravity:gemini-2.5-flash:free")
+            .expect("antigravity free unit");
+        assert_eq!(ag_free.runtime.as_deref(), Some("local_cli"));
+
+        let oc_upper = acc
+            .supply_units
+            .iter()
+            .find(|u| u.id == "provider:LOCAL_CLI:Opencode")
+            .expect("uppercase local_cli unit");
+        assert_eq!(oc_upper.runtime.as_deref(), Some("local_cli"));
+        assert_eq!(oc_upper.tier, SupplyTier::Subscription);
+
+        let vllm = acc
+            .supply_units
+            .iter()
+            .find(|u| u.id == "provider:custom_vllm")
+            .expect("vllm provider unit");
+        assert_eq!(vllm.tier, SupplyTier::LocalHosted);
+        assert!(vllm.local_only);
+        assert_eq!(vllm.runtime.as_deref(), Some("tofu_native"));
+
+        let or_free: Vec<&SupplyUnit> = acc
+            .supply_units
+            .iter()
+            .filter(|u| u.id.starts_with("free_api:openrouter:"))
+            .collect();
+        assert_eq!(
+            or_free.len(),
+            15,
+            "all 15 enabled non-stale free models must be emitted without truncation"
+        );
+        assert!(or_free
+            .iter()
+            .all(|u| u.runtime.as_deref() == Some("tofu_native")));
+
+        let or_item = acc
+            .items
+            .iter()
+            .find(|i| i.id == "provider:openrouter")
+            .expect("openrouter hub item");
+        assert_eq!(
+            or_item.endpoint.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert!(
+            or_item
+                .metrics
+                .iter()
+                .any(|m| m.label == "Models" && m.value == "16"),
+            "expected 16 total non-stale enabled offerings, got {:?}",
+            or_item.metrics
+        );
+        assert_eq!(acc.highlights.free_models, 16);
+
+        // Exhausting openrouter's credential marks its provider and all 15 free units cooled.
+        let now = 1_800_000_000_000i64;
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("openrouter", "cred-or", ""),
+            "quota exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        let wf = build_waterfall(&acc.supply_units, &ledger, now + 1_000);
+        let free_tier = wf.iter().find(|t| t.tier == SupplyTier::Free).unwrap();
+        assert_eq!(
+            (free_tier.total, free_tier.healthy, free_tier.cooled),
+            (16, 1, 15)
+        );
+    }
 }

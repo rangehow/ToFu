@@ -52,6 +52,83 @@ fn exact_scan_cosine_dot_and_l2() {
 }
 
 #[test]
+fn filtered_exact_scan_resolves_all_document_ids_in_one_scan() {
+    use crate::kv::{KvEntry, KvRead};
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct CountingKv {
+        inner: MemKv,
+        gets: Cell<usize>,
+        scans: Cell<usize>,
+    }
+    impl KvRead for CountingKv {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+            self.gets.set(self.gets.get() + 1);
+            self.inner.get(key)
+        }
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
+            self.scans.set(self.scans.get() + 1);
+            self.inner.scan_prefix(prefix)
+        }
+    }
+
+    let mut kv = CountingKv::default();
+    let idx = test_vec_index(DistanceMetric::Cosine);
+    for i in (0..EXACT_SCAN_THRESHOLD).rev() {
+        idx.upsert_vector(&mut kv.inner, &format!("d{i:03}"), &[1.0, 0.0])
+            .unwrap();
+    }
+    let mut checked = 0;
+    let hits = idx
+        .search_vectors_filtered(&kv, &[1.0, 0.0], 2, |id| {
+            checked += 1;
+            Ok(id != "d000")
+        })
+        .unwrap();
+    assert_eq!(checked, EXACT_SCAN_THRESHOLD);
+    assert_eq!([&hits[0].doc_id, &hits[1].doc_id], ["d001", "d002"]);
+    // One vmeta get and one ordered scan each for vvec and vdoc.
+    assert_eq!((kv.gets.get(), kv.scans.get()), (1, 2));
+}
+
+#[test]
+fn filtered_exact_scan_never_substitutes_a_different_document_for_a_missing_id() {
+    use crate::kv::KvWrite;
+
+    let idx = test_vec_index(DistanceMetric::Cosine);
+    let mut kv = MemKv::new();
+    for id in ["hidden", "removed", "visible", "later"] {
+        idx.upsert_vector(&mut kv, id, &[1.0, 0.0]).unwrap();
+    }
+    idx.delete_vector(&mut kv, "removed").unwrap();
+    let mut keys = KeyScratch::new(idx.scope());
+    // An orphan mapping in the gap is never decoded. A rejected vector's
+    // distance error must remain deferred until after its predicate.
+    kv.put(keys.vdoc_key(2).to_vec(), vec![0xff]).unwrap();
+    kv.put(keys.vvec_key(1).to_vec(), Vec::new()).unwrap();
+    let search =
+        |kv: &MemKv| idx.search_vectors_filtered(kv, &[1.0, 0.0], 2, |id| Ok(id != "hidden"));
+    let hits = search(&kv).unwrap();
+    assert_eq!([&hits[0].doc_id, &hits[1].doc_id], ["later", "visible"]);
+
+    kv.put(keys.vdoc_key(3).to_vec(), vec![0xff]).unwrap();
+    assert!(
+        matches!(search(&kv), Err(IndexError::Codec(e)) if e.contains("non-UTF8 vdoc for id 3"))
+    );
+    kv.delete(keys.vdoc_key(3)).unwrap();
+    let mut other = KeyScratch::new(&IndexScope::for_tenant("other", "vecs").unwrap());
+    kv.put(other.vdoc_key(3).to_vec(), b"private".to_vec())
+        .unwrap();
+    assert_eq!(
+        search(&kv),
+        Err(IndexError::Codec(
+            "missing vdoc entry for internal vector id 3".into()
+        ))
+    );
+}
+
+#[test]
 fn dimension_metric_and_non_finite_validation() {
     let mut kv = MemKv::new();
     let idx = test_vec_index(DistanceMetric::Cosine);

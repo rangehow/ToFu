@@ -1,0 +1,30 @@
+/* Shared by the project summary and Paper Mode's guide. */
+.paper-guide-language {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+.paper-guide-language > :first-child { margin-inline-end: var(--space-1); }
+.paper-guide-language [aria-pressed="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+.paper-guide-language [role="status"] { margin-inline-start: auto; }
+.paper-guide-language [hidden] { display: none; }
+.paper-guide-prose { min-width: 0; overflow-wrap: anywhere; }
+.paper-guide-prose .katex-display {
+  margin: var(--space-2) 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: var(--space-1) 0;
+}
+.paper-guide-prose .katex:not(.katex-display > .katex) {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+}

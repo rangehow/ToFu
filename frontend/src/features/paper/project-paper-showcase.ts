@@ -19,6 +19,7 @@
  */
 import '../../styles/application/03-paper-project-showcase.css';
 import { ensureI18nDomains, isI18nDomainLoaded, t } from '../../i18n';
+import { guideProse, mountGuideLanguage } from './guide-prose';
 import { iconHtml } from '../../icons';
 import { createButton, createDisclosureSummary } from '../../ui';
 import {
@@ -124,6 +125,7 @@ export function createProjectPaperShowcase(
   let currentOverview: PaperProjectOverview | null = null;
   let isLoading = false;
   let loadError = false;
+  let requestedGuide = false;
   let expanded = options.defaultExpanded ?? (options.variant === 'world');
   let fetchGeneration = 0;
   let fetchController: AbortController | null = null;
@@ -183,6 +185,7 @@ export function createProjectPaperShowcase(
   const setExpanded = (next: boolean): void => {
     if (expanded === next) return;
     expanded = next;
+    requestedGuide = next;
     const key = normalizePathKey(currentPath);
     if (key && options.defaultExpanded === undefined) {
       expandedByProject.set(`${options.variant}::${key}`, next);
@@ -304,7 +307,7 @@ export function createProjectPaperShowcase(
       const dot = el('span', 'paper-status-dot', titleBtn);
       dot.dataset.status = ms.compile_status;
       dot.setAttribute('aria-hidden', 'true');
-      el('span', 'pps-strip-title', titleBtn).textContent = display.title;
+      guideProse(el('span', 'pps-strip-title', titleBtn), display.title, false);
     }
 
     if (ms.venue_hint) {
@@ -467,12 +470,9 @@ export function createProjectPaperShowcase(
     } else {
       const sheet = el('div', 'pps-cover-sheet', coverStage);
       el('span', 'pps-cover-sheet-badge', sheet).textContent = ms.venue_hint || (!ms.main_tex_path && ms.pdf_rel_path ? 'PDF' : t('paper.showcase.sourcePreviewBadge'));
-      el('strong', 'pps-cover-sheet-title', sheet).textContent = display.title;
+      guideProse(el('strong', 'pps-cover-sheet-title', sheet), display.title, false);
       if (ms.authors.length) {
         el('span', 'pps-cover-sheet-authors', sheet).textContent = ms.authors.slice(0, 3).join(', ');
-      }
-      if (ms.abstract_text) {
-        el('p', 'pps-cover-sheet-abstract', sheet).textContent = formatPaperProse(ms.abstract_text).slice(0, 140);
       }
       if (resolvedPdf && ms.compile_status !== 'error') {
         void renderPdfCoverThumbnail(resolvedPdf, 240, signal).then(dataUrl => {
@@ -487,7 +487,7 @@ export function createProjectPaperShowcase(
 
     const heroBody = el('div', 'pps-hero-body', hero);
     const titleEl = el('h3', 'pps-title', heroBody);
-    titleEl.textContent = display.title;
+    guideProse(titleEl, display.title, !display.isGenericTitle);
     titleEl.title = display.pathHint ? `${display.title} — ${display.pathHint}` : display.title;
 
     const subBits = el('div', 'pps-subtitle', heroBody);
@@ -607,11 +607,13 @@ export function createProjectPaperShowcase(
       }
       btn.addEventListener('click', () => {
         if (activeTab === def.id) return;
+        requestedGuide = true;
         activeTab = def.id;
         paint();
       });
     }
 
+    const toolbar = el('div', 'pps-language', detailCol);
     const panel = el('div', 'pps-panel', detailCol);
     panel.setAttribute('role', 'tabpanel');
 
@@ -624,6 +626,7 @@ export function createProjectPaperShowcase(
     } else {
       renderPapersCatalogPanel(panel, overview, classified, ms);
     }
+    mountGuideLanguage(body, toolbar, ms, signal, requestedGuide);
   }
 
   function renderGuidePanel(
@@ -631,9 +634,14 @@ export function createProjectPaperShowcase(
     overview: PaperProjectOverview,
     ms: PaperManuscriptOverview,
   ): void {
-    const list = el('ol', 'pps-guide-list', panel);
+    let list = el('ol', 'pps-guide-list pps-guide-reading', panel);
     list.setAttribute('aria-label', t('paper.showcase.guideTitle'));
     for (const step of ms.reading_guide) {
+      if (step.id === 'recent_iteration') {
+        el('h4', 'pps-guide-heading', panel).textContent = t('paper.fastRead.revision');
+        list = el('ol', 'pps-guide-list pps-guide-revision', panel);
+        list.start = step.step;
+      }
       const presented = presentGuideStep(step, ms);
       const li = el('li', 'pps-guide-item', list);
       const btn = el('button', 'pps-guide-step', li);
@@ -646,28 +654,28 @@ export function createProjectPaperShowcase(
       el('span', 'pps-step-title', body).textContent = localizedGuideStepTitle(step);
       const snippet = presented.summary || presented.bullets[0] || '';
       if (snippet) {
-        el('span', 'pps-step-summary', body).textContent = snippet;
+        guideProse(el('span', 'pps-step-summary', body), snippet);
       }
 
-      if (step.page_hint && step.page_hint > 0) {
-        el('span', 'pps-step-jump', btn).textContent = t('paper.showcase.pageShort', { page: step.page_hint });
-      } else if (isInspectableSourceFile(step.source_file)) {
-        const chip = el('span', 'pps-step-jump', btn);
-        chip.textContent = formatShortSourceLoc(step.source_file, step.line);
-        chip.title = step.source_file;
+      const check = step.id === 'open_review_items';
+      if (step.status === 'empty' && !check) {
+        btn.disabled = true;
+        continue;
       }
+      const page = ms.pdf_url && step.id !== 'recent_iteration' ? step.page_hint : null;
+      const chip = el('span', 'pps-step-jump', btn);
+      chip.textContent = check ? t('paper.fastRead.subChecks')
+        : page ? t('paper.fastRead.jumpToPage', { page }) : t('paper.fastRead.readStep');
 
       btn.addEventListener('click', () => {
-        const guideView = step.id === 'open_review_items' ? 'checks' : 'roadmap';
+        const guideView = check ? 'checks' : 'roadmap';
         dispatchOpen({
           projectPath: overview.project_path,
           projectId: overview.project_id,
           manuscriptId: ms.id,
           overview,
-          page: step.page_hint,
+          page,
           sectionAnchor: step.section_anchor,
-          sourceFile: isInspectableSourceFile(step.source_file) ? step.source_file : undefined,
-          line: step.line,
           stepId: step.id,
           guideView,
           tab: 'overview',
@@ -705,8 +713,9 @@ export function createProjectPaperShowcase(
         onObserve: (node, start) => lazy.observe(node, start),
       });
 
+      if (fig.caption) guideProse(el('span', 'pps-step-summary', thumbBtn), fig.caption);
       const foot = el('span', 'pps-fig-thumb-tag', thumbBtn);
-      foot.textContent = fig.page_hint
+      foot.textContent = ms.pdf_url && fig.page_hint
         ? `${label} · ${t('paper.showcase.pageShort', { page: fig.page_hint })}`
         : label;
 
@@ -716,9 +725,9 @@ export function createProjectPaperShowcase(
           projectId: overview.project_id,
           manuscriptId: ms.id,
           overview,
-          page: fig.page_hint,
-          sourceFile: isInspectableSourceFile(fig.source_file) ? fig.source_file : undefined,
-          line: fig.line,
+          page: ms.pdf_url ? fig.page_hint : null,
+          sourceFile: !(ms.pdf_url && fig.page_hint) && isInspectableSourceFile(fig.source_file) ? fig.source_file : undefined,
+          line: ms.pdf_url && fig.page_hint ? undefined : fig.line,
           guideView: 'figures',
           tab: 'overview',
         });
@@ -733,7 +742,7 @@ export function createProjectPaperShowcase(
     issues: PaperManuscriptOverview['check_health']['issues'],
   ): void {
     if (ms.check_health.review_summary) {
-      el('p', 'pps-review-summary', panel).textContent = formatPaperProse(ms.check_health.review_summary);
+      guideProse(el('p', 'pps-review-summary', panel), ms.check_health.review_summary);
     }
     if (!issues.length) {
       el('div', 'pps-empty-inline', panel).textContent = emptyChecksLabel(ms);
@@ -748,8 +757,8 @@ export function createProjectPaperShowcase(
       const dot = el('span', 'pps-severity-dot', btn);
       dot.dataset.severity = issue.severity;
       dot.setAttribute('aria-hidden', 'true');
-      el('span', 'pps-issue-msg', btn).textContent = formatPaperProse(issue.message);
-      const loc = issue.page_hint
+      guideProse(el('span', 'pps-issue-msg', btn), issue.message);
+      const loc = ms.pdf_url && issue.page_hint
         ? t('paper.showcase.pageShort', { page: issue.page_hint })
         : isInspectableSourceFile(issue.source_file)
           ? formatShortSourceLoc(issue.source_file, issue.line)
@@ -761,9 +770,9 @@ export function createProjectPaperShowcase(
           projectId: overview.project_id,
           manuscriptId: ms.id,
           overview,
-          page: issue.page_hint,
-          sourceFile: isInspectableSourceFile(issue.source_file) ? issue.source_file : undefined,
-          line: issue.line,
+          page: ms.pdf_url ? issue.page_hint : null,
+          sourceFile: !(ms.pdf_url && issue.page_hint) && isInspectableSourceFile(issue.source_file) ? issue.source_file : undefined,
+          line: ms.pdf_url && issue.page_hint ? undefined : issue.line,
           guideView: 'checks',
           tab: 'overview',
         });
@@ -1004,6 +1013,7 @@ export function createProjectPaperShowcase(
   function setProjectPath(projectPath: string): void {
     const clean = normalizePathKey(projectPath);
     if (clean === currentPath) return;
+    requestedGuide = false;
     cancelFetch();
     currentPath = clean;
     selectedManuscriptId = '';

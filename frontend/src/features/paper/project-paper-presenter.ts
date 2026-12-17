@@ -15,6 +15,7 @@
  *  - Lazy, abort-safe PDF & raster figure preview mounting.
  */
 import { t } from '../../i18n';
+import { formatGuideProse } from './guide-prose';
 import { createDisclosureSummary } from '../../ui/disclosure';
 import { iconHtml } from '../../icons';
 import {
@@ -502,57 +503,26 @@ export function formatCompactCount(n: number): string {
   return String(n);
 }
 
-/**
- * Clean up plain-text prose extracted from LaTeX so broken math stripping
- * artifacts (`$ $`, `vs.\ `, `$0.7334$`, `~`) read naturally without inventing
- * missing mathematical symbols.
- */
+/** Plain alternative text for image captions and native tooltips only. */
 export function formatPaperProse(raw: string | null | undefined): string {
-  if (!raw) return '';
-  let text = raw
-    // Leading LaTeX float/environment leak markers (e.g. `table[t] ...`, `itemize ...`)
-    .replace(/^(?:table|figure)\*?\[[!htbpH]+\]\s*/i, '')
-    .replace(/^(?:itemize|enumerate|equation|align\*?|alltt)\s+/i, '')
-    // LaTeX inter-word space after abbreviations (`vs.\ `, `e.g.\ `, `i.e.\ `)
-    .replace(/([A-Za-z0-9.])\\\s+/g, '$1 ')
-    // LaTeX thin/medium math spaces (`\,`, `\;`, `\:`, `\!`)
-    .replace(/\\[,;:!]/g, ' ')
-    // Inline `\( ... \)` math delimiters
-    .replace(/\\\(|\\\)/g, '')
-    // Escaped literal punctuation (`\{`, `\}`, `\%`, `\_`, `\&`, `\#`)
-    .replace(/\\([{}%_&#])/g, '$1')
-    // Non-breaking ties
-    .replace(/~/g, ' ')
-    // Empty math delimiter pairs left behind when backend strips operators
-    // (e.g. `train$ $eval` -> `train · eval`, `32%$ $80%` -> `32% · 80%`)
-    .replace(/([^\s])\$\s+\$([^\s])/g, '$1 · $2')
-    .replace(/\$\s*\$/g, ' ')
-    // Unwrap short inline `$...$` expressions into clean text without raw `$`
-    .replace(/\$([^$\n]{1,64})\$/g, (_match, inner: string) => (
-      inner.trim().replace(/\s+/g, ' ')
-    ))
-    // Clean orphaned double spaces and stray space before punctuation
-    .replace(/\s+/g, ' ')
-    .replace(/\s+([,.;:!?])/g, '$1')
-    .trim();
-
-  // Strip stray unmatched dollar signs only when adjacent to whitespace
-  text = text.replace(/(^|\s)\$(\s|$)/g, ' ').replace(/\s+/g, ' ').trim();
-  return text;
+  return formatGuideProse(raw)
+    .replace(/\\[()[\]]/g, '')
+    .replace(/\$\$([^$]+)\$\$|\$([^$]+)\$/g, (_, block, inline) => block ?? inline);
 }
 
 function proseNormKey(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
 }
 
-const INSPECTABLE_SOURCE_RE = /\.(?:tex|ltx|bib|log|sty|cls|md)$/i;
+const INSPECTABLE_SOURCE_RE = /\.(?:tex|ltx|bib|log)$/i;
 
 /** Return true only when `rawPath` names a real file (not a directory like `paper3/acl2027/`). */
 export function isInspectableSourceFile(rawPath: string | null | undefined): boolean {
   if (!rawPath) return false;
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.endsWith('/') || trimmed.endsWith('\\')) return false;
-  return INSPECTABLE_SOURCE_RE.test(trimmed);
+  return !/^(?:[\\/]|[A-Za-z]:)|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)
+    && INSPECTABLE_SOURCE_RE.test(trimmed);
 }
 
 export function formatShortSourceLoc(rawPath: string | null | undefined, line?: number | null): string {
@@ -592,13 +562,32 @@ export function emptyChecksLabel(ms: PaperManuscriptOverview): string {
 export function presentGuideStep(step: ReadingGuideStep, ms?: PaperManuscriptOverview): {
   summary: string;
   bullets: string[];
-  hiddenCount: number;
 } {
-  let summary = formatPaperProse(step.summary);
+  let summary = formatGuideProse(step.summary);
+  if (ms && step.id === 'open_review_items') {
+    const counts = [
+      ms.check_health.open_blocker_count && t('paper.showcase.healthBlockers', { count: ms.check_health.open_blocker_count }),
+      ms.check_health.warning_count && t('paper.showcase.healthWarnings', { count: ms.check_health.warning_count }),
+    ].filter(Boolean);
+    return {
+      summary: counts.join(' · ') || emptyChecksLabel(ms),
+      bullets: [],
+    };
+  }
+  if (ms && step.id === 'recent_iteration') {
+    const { changed_files: files, recent_commits: commits } = ms.recent_changes;
+    return {
+      summary: files.length ? t('paper.fastRead.changedFiles', { count: files.length })
+        : commits[0]?.summary || t('paper.fastRead.noRecentChanges'),
+      bullets: commits.slice(files.length ? 0 : 1).map(commit => commit.summary),
+    };
+  }
+  if (step.status === 'empty') return { summary: t('paper.fastRead.noExcerpt'), bullets: [] };
   const cleanedBullets: string[] = [];
   const seen = new Set<string>();
 
-  if (summary) seen.add(proseNormKey(summary));
+  const summaryKey = proseNormKey(summary);
+  if (summaryKey) seen.add(summaryKey);
 
   const rawBullets = Array.isArray(step.bullets) ? step.bullets : [];
   const nonLog = step.id === 'recent_iteration'
@@ -607,10 +596,10 @@ export function presentGuideStep(step: ReadingGuideStep, ms?: PaperManuscriptOve
   const sourceBullets = nonLog.length > 0 ? nonLog : rawBullets;
 
   for (const raw of sourceBullets) {
-    const cleaned = formatPaperProse(raw);
+    const cleaned = formatGuideProse(raw);
     if (!cleaned) continue;
     const key = proseNormKey(cleaned);
-    if (!key || seen.has(key)) continue;
+    if (!key || seen.has(key) || (step.id === 'problem_and_claims' && summaryKey.includes(key))) continue;
     seen.add(key);
     cleanedBullets.push(cleaned);
   }
@@ -621,11 +610,9 @@ export function presentGuideStep(step: ReadingGuideStep, ms?: PaperManuscriptOve
     else if (step.id === 'open_review_items') summary = ms ? emptyChecksLabel(ms) : t('toolCard.check.unknown');
   }
 
-  const droppedLogs = rawBullets.length - sourceBullets.length;
   return {
     summary,
     bullets: cleanedBullets,
-    hiddenCount: droppedLogs,
   };
 }
 

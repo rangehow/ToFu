@@ -150,12 +150,14 @@ impl LifecycleManager {
             return obj(json!({"ok": false, "message": environment_error}));
         }
         let status = self.lock_status(s);
+        let worker_running = status.truthy("running");
+        let launcher_alive = !worker_running && Self::launcher_is_alive(s);
         let mut bound_install = None;
         if let Some(expected) = preparation.installation_binding {
-            if status.truthy("running") || Self::launcher_is_alive(s) {
+            if worker_running || launcher_alive {
                 let worker = Self::worker(s);
                 let locked_worker_matches =
-                    !status.truthy("running") || worker.get("pid") == status.get("pid");
+                    !worker_running || worker.get("pid") == status.get("pid");
                 if !locked_worker_matches || !self.worker_matches_installation(s, &worker, expected)
                 {
                     return obj(json!({"ok": false, "message": INSTALL_STORAGE_MISMATCH}));
@@ -167,7 +169,7 @@ impl LifecycleManager {
                 }
             }
         }
-        if status.truthy("running") {
+        if worker_running {
             let identity_error = self.identity_error(s, &status);
             if identity_error.is_none() {
                 self.reconcile_live_worker_port(s, &status);
@@ -222,27 +224,37 @@ impl LifecycleManager {
                 self.status_locked(s, false),
             );
         }
-        if let Some(args) = server_args.and_then(Value::as_array) {
-            let cleaned: Vec<String> = args.iter().map(value_text).collect();
-            if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
-                return obj(json!({"ok": false, "message": "serverArgs exceeds safety limit"}));
-            }
-            s.state.insert("serverArgs".into(), json!(cleaned));
-        }
-        if server_env.is_some() {
-            Self::set_server_environment(s, project_environment.unwrap_or_default(), &forwarded);
-        }
-        if server_args.is_some() || server_env.is_some() {
-            self.refresh_port(s);
-        }
-        let launch_data_dir = if let Some(launch) = &bound_install {
-            launch.data_directory.clone()
-        } else if let Some(prepared) = &prepared {
-            persistent_data_path(&self.project, &prepared.environment)
-        } else if explicit || server_env.is_some() {
-            crate::datapaths::storage_data_directory(&self.project, &Self::server_env(s))
-        } else {
+        let launch_data_dir = if launcher_alive {
+            // The recorded generation already owns the launch settings, even
+            // before it publishes its instance lock.
             self.worker_data_directory(s)
+        } else {
+            if let Some(args) = server_args.and_then(Value::as_array) {
+                let cleaned: Vec<String> = args.iter().map(value_text).collect();
+                if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
+                    return obj(json!({"ok": false, "message": "serverArgs exceeds safety limit"}));
+                }
+                s.state.insert("serverArgs".into(), json!(cleaned));
+            }
+            if server_env.is_some() {
+                Self::set_server_environment(
+                    s,
+                    project_environment.unwrap_or_default(),
+                    &forwarded,
+                );
+            }
+            if server_args.is_some() || server_env.is_some() {
+                self.refresh_port(s);
+            }
+            if let Some(launch) = &bound_install {
+                launch.data_directory.clone()
+            } else if let Some(prepared) = &prepared {
+                persistent_data_path(&self.project, &prepared.environment)
+            } else if explicit || server_env.is_some() {
+                crate::datapaths::storage_data_directory(&self.project, &Self::server_env(s))
+            } else {
+                self.worker_data_directory(s)
+            }
         };
         let status = crate::lockstatus::read_lock_status(&self.project, &launch_data_dir);
         let (conflict, foreign) = self.port_conflict(s, &status);
@@ -264,11 +276,13 @@ impl LifecycleManager {
             );
         }
         s.state.insert("desired".into(), json!("running"));
-        self.settle_departed_worker(s);
+        if !launcher_alive {
+            self.settle_departed_worker(s);
+        }
         if explicit {
             Self::clear_failure_budget(s);
         }
-        if Self::launcher_is_alive(s) {
+        if launcher_alive {
             Self::set_observed(s, "starting", "");
             self.save_logged(s);
             let pid = Self::worker(s).get("pid").cloned().unwrap_or(Value::Null);

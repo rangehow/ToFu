@@ -484,6 +484,79 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn duplicate_start_preserves_the_admitted_configuration_before_the_instance_lock() {
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        let fx = ScratchManager::new("duplicate-start");
+        let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let original_port = reserved.local_addr().unwrap().port();
+        let other_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let other_port = other_listener.local_addr().unwrap().port();
+        drop(reserved);
+        let original_data = fx.dir.join("data");
+        let storage_selection = "a".repeat(64);
+        let original_args = json!(["--port", original_port.to_string()]);
+        let original_env = json!({"TOFU_DATA_DIR": original_data});
+
+        // The first generation is alive but blocked before publishing its lock.
+        let mut launcher = Command::new("sh")
+            .args(["-c", "read _", "tofu-server"])
+            .current_dir(&fx.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i64::from(launcher.id());
+        {
+            let mut s = fx.mgr.lock();
+            s.state.insert("desired".into(), json!("running"));
+            s.state.insert("observed".into(), json!("starting"));
+            s.state.insert("port".into(), json!(original_port));
+            s.state.insert("serverArgs".into(), original_args.clone());
+            s.state.insert("serverEnv".into(), original_env.clone());
+            s.state
+                .insert("serverEnvOverrides".into(), original_env.clone());
+            s.state.insert("worker".into(), json!({
+                "pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid).unwrap(),
+                "spawnedAt": now(), "dataDirectory": original_data,
+                "storageSelectionSha256": storage_selection,
+            }));
+        }
+
+        let result = fx.mgr.start(
+            Some(&json!(["--port", other_port.to_string()])),
+            Some(&json!({"TOFU_DATA_DIR": fx.dir.join("other/data")})),
+            "duplicate-start",
+            true,
+        );
+        let original_listener = TcpListener::bind(("127.0.0.1", original_port)).unwrap();
+        let conflict = fx.mgr.start(None, None, "duplicate-start", true);
+        drop(launcher.stdin.take());
+        launcher.wait().unwrap();
+
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["alreadyRunning"], true);
+        assert_eq!(result["launcherPid"], pid);
+        assert_eq!(result["port"], original_port);
+        let stored = crate::json::read_object(&fx.mgr.state_path);
+        assert_eq!(stored["serverArgs"], original_args);
+        assert_eq!(stored["serverEnv"], original_env);
+        assert_eq!(stored["serverEnvOverrides"], original_env);
+        assert_eq!(stored["worker"]["dataDirectory"], json!(original_data));
+        assert_eq!(
+            stored["worker"]["storageSelectionSha256"],
+            storage_selection
+        );
+        assert_eq!(conflict["ok"], false);
+        assert_eq!(conflict["observed"], "conflict");
+        assert_eq!(
+            conflict["port"],
+            original_listener.local_addr().unwrap().port()
+        );
+    }
+
     impl ScratchManager {
         fn new(label: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(

@@ -505,6 +505,24 @@ fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<()
     }
 }
 
+fn project_storage_health(result: &mut Object, payload: &Object) {
+    let Some(storage) = payload.get("storage").and_then(Value::as_object) else {
+        return;
+    };
+    result.insert(
+        "storageReady".into(),
+        json!(storage.get("ready").and_then(Value::as_bool)),
+    );
+    result.insert(
+        "storageState".into(),
+        json!(storage.get("state").and_then(Value::as_str)),
+    );
+    result.insert(
+        "storageError".into(),
+        json!(storage.get("last_error").and_then(Value::as_str)),
+    );
+}
+
 fn settle(
     result: &mut Object,
     scheme: &str,
@@ -521,14 +539,7 @@ fn settle(
         "readinessState".into(),
         payload.get("state").cloned().unwrap_or(Value::Null),
     );
-    result.insert(
-        "storageState".into(),
-        payload
-            .get("storage")
-            .and_then(|s| s.get("state"))
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
+    project_storage_health(result, payload);
     if ready {
         match probe_application_surface(port, scheme, timeout) {
             Ok(()) => {
@@ -569,7 +580,9 @@ pub fn probe_application_readiness(
     result.insert("livenessError".into(), Value::String(String::new()));
     result.insert("readinessError".into(), Value::String(String::new()));
     result.insert("readinessState".into(), Value::Null);
+    result.insert("storageReady".into(), Value::Null);
     result.insert("storageState".into(), Value::Null);
+    result.insert("storageError".into(), Value::Null);
     let Some(expected_pid) = expected_pid else {
         result.insert(
             "livenessError".into(),
@@ -654,6 +667,7 @@ pub fn probe_application_readiness(
             }
             Some((status, payload)) => settle(&mut result, scheme, port, *status, payload, timeout),
         }
+        project_storage_health(&mut result, &health);
         return result;
     }
     let error = if last_error.is_empty() {
@@ -722,6 +736,30 @@ mod tests {
         assert_eq!(result["liveness"], json!(true));
         assert_eq!(result["ready"], json!(true));
         assert_eq!(result["url"], json!(format!("http://localhost:{port}")));
+    }
+
+    #[test]
+    fn native_health_reports_storage_separately_from_application_readiness() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut responses = ready_surface(
+            "<script type=\"module\" src=\"static/vite/assets/main-abc.js\"></script>",
+            reply("{\"data\":{\"presets\":{}}}"),
+        );
+        responses[0] = reply(r#"{"ok":true,"ready":true}"#);
+        responses.insert(
+            1,
+            reply(
+                r#"{"ok":true,"pid":42,"storage":{"ready":false,"state":"unavailable","last_error":"authority is still starting"}}"#,
+            ),
+        );
+        serve_once(listener, responses);
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        assert_eq!(result["liveness"], true);
+        assert_eq!(result["ready"], true);
+        assert_eq!(result["storageReady"], false);
+        assert_eq!(result["storageState"], "unavailable");
+        assert_eq!(result["storageError"], "authority is still starting");
     }
 
     #[test]

@@ -293,6 +293,7 @@ pub(super) fn poll_until_ready(
     config: &CtlConfig,
     project_text: &str,
     wait_secs: f64,
+    is_ready: fn(&Value) -> bool,
 ) -> Option<Value> {
     let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
     let query = format!(
@@ -313,7 +314,7 @@ pub(super) fn poll_until_ready(
                     .get("observed")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let done = status_is_ready(&resp.json)
+                let done = is_ready(&resp.json)
                     || matches!(observed, "maintenance" | "conflict" | "crashloop")
                     || startup_is_stuck(&resp.json);
                 last = Some(resp.json);

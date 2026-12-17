@@ -913,7 +913,12 @@ pub(crate) fn with_supported_segment_version_for_test<T>(
 /// (magic, version, identity and layout) and no payload byte; the scan stops
 /// at the first newer segment. Staging files (`.new-*`) are not segments yet
 /// and are skipped. Returns how many segment headers it read.
-fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
+pub(crate) fn scan_legacy_segment_headers(
+    data_dir: &Path,
+    vfs: &dyn Vfs,
+    manifest: &mut crate::store_format::StoreFormatManifest,
+) -> io::Result<u64> {
+    let supported = supported_segment_version();
     let root = data_dir.join("payload-segments");
     let mut scanned = 0_u64;
     for entry in vfs.read_directory_entries(&root)? {
@@ -930,7 +935,7 @@ fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::R
         if kind != FileKind::File {
             continue;
         }
-        scanned += scan_segment_header(vfs, &entry.path, data_dir, supported)?;
+        scanned += scan_segment_header(vfs, &entry.path, data_dir, supported, manifest)?;
     }
     Ok(scanned)
 }
@@ -940,6 +945,7 @@ fn scan_segment_header(
     path: &Path,
     authority: &Path,
     supported: u32,
+    manifest: &mut crate::store_format::StoreFormatManifest,
 ) -> io::Result<u64> {
     let mut file = match vfs.open(
         path,
@@ -980,7 +986,19 @@ fn scan_segment_header(
             ),
         ));
     }
+    manifest.observe_segment(authority, path, version);
     Ok(1)
+}
+
+#[cfg(test)]
+fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
+    with_supported_segment_version_for_test(supported, || {
+        scan_legacy_segment_headers(
+            data_dir,
+            vfs,
+            &mut crate::store_format::StoreFormatManifest::initial(),
+        )
+    })
 }
 
 pub struct PayloadSegmentStore {
@@ -1031,7 +1049,7 @@ impl PayloadSegmentStore {
             data_dir,
             Arc::clone(&vfs),
             loaded_format.clone(),
-        );
+        )?;
         Self::open_with_vfs_and_format(data_dir, vfs, loaded_format.as_ref(), store_format)
     }
 
@@ -1054,9 +1072,7 @@ impl PayloadSegmentStore {
                 manifest.validate_segment_version(data_dir, supported_segment_version())?;
             }
             None => {
-                scan_segment_headers(data_dir, vfs.as_ref(), supported_segment_version())?;
-                // The scan proved every segment supported; persist the
-                // watermark so the next open is O(1) again.
+                // The tracker scanned both file families before returning.
                 store_format.persist_initial_if_absent();
             }
         }

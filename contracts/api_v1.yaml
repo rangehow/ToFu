@@ -14126,7 +14126,7 @@ paths:
                   properties:
                     tier: { type: string, enum: [pro, lab, enterprise] }
                     owner_prefix: { type: string }
-                    tenant_id: { type: string }
+                    tenant_id: { type: string, maxLength: 128 }
                     renew_license_id: { type: string, minLength: 1, maxLength: 160 }
                     display_name: { type: string }
                     billing_email: { type: string }

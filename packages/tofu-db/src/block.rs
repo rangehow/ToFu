@@ -6462,10 +6462,13 @@ impl BlockStore {
             if publication != 0 && built.covers_catalog(&current) {
                 built.covered_catalog_publication = publication;
             }
-            *self
-                .payload_routing
-                .write()
-                .map_err(|_| io::Error::other("payload routing lock was poisoned"))? = routing;
+            let replaced_routing = {
+                let mut routing_guard = self
+                    .payload_routing
+                    .write()
+                    .map_err(|_| io::Error::other("payload routing lock was poisoned"))?;
+                std::mem::replace(&mut *routing_guard, routing)
+            };
             let replaced = std::mem::replace(&mut *filter, built);
             let (blocks, covered) = (
                 filter.insertions,
@@ -6473,8 +6476,15 @@ impl BlockStore {
             );
             drop(installed);
             drop(filter);
-            // A replaced filter can be a gigabyte; free it outside the locks.
+            // A replaced filter can be a gigabyte (and the replaced routing
+            // table may also be large); free both outside every lock and return
+            // freed arena pages to the OS when a non-empty filter was replaced.
+            let had_non_empty_filter = !replaced.words.is_empty();
+            drop(replaced_routing);
             drop(replaced);
+            if had_non_empty_filter {
+                crate::reclaim_allocator_memory();
+            }
             crate::engine_log::info("packed_filter", &format!(
                 "step=built publication={publication} segments={} blocks={blocks} covered={covered} \
                  unreadable_segments={} elapsed_ms={}",

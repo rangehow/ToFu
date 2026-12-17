@@ -158,7 +158,11 @@ and session correctness:
   span metadata once per transaction. Validation starts after the last staged
   seal, reconciliation includes all groups after the projected boundary, and
   the archive mirror uses only the covered rows, including their inline
-  previews when available. Synchronous seals reuse the same rows. Conversation purge uses
+  previews when available. Synchronous seals reuse the same rows.
+  Era rollups and incremental archive snapshots read each episode interval
+  in one ordered scan scoped to the frame. A single episode uses a point
+  read. Slices skip gaps, while an era seal rejects the first missing or
+  unsealed episode before decoding later rows. Conversation purge uses
   `ledger_ops::record_prefix_range` across all `CONVERSATION_SCOPED_NAMESPACES`
   (including the new O(1) `SUBFRAME_RECEIPT_NAMESPACE` point index). Dead
   `EPISODE_TERM_NAMESPACE` writes and per-append `CONVERSATION_SEARCH_DIRTY`

@@ -102,6 +102,7 @@ const MAX_SYSTEM_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_RECALL_SPANS: u64 = 20;
 const LOAD_SLICE_MAX_BYTES: usize = 512 * 1024;
 const SPAN_META_MAX_BYTES: usize = MAX_ENTITY_INLINE_VALUE_BYTES;
+const EPISODE_SCAN_MAX_BYTES: usize = 1024 * 1024;
 /// Keep inline L1 preview payloads comfortably under `MAX_ENTITY_INLINE_VALUE_BYTES`
 /// so `SPAN_META_NAMESPACE` rows never spill to blob storage.
 const MAX_INLINE_L1_PREVIEW_BYTES: usize = MAX_ENTITY_INLINE_VALUE_BYTES / 2;
@@ -1699,7 +1700,13 @@ fn load_archive_index(
         );
         let end = format!("{prefix}{:016x}", meta.latest_episode_id.saturating_add(1));
         let mut found: BTreeMap<u64, EpisodeInfo> = BTreeMap::new();
-        for (_, value) in scan_doc_range(store, EPISODE_NAMESPACE, &start, &end, 1024 * 1024)? {
+        for (_, value) in scan_doc_range(
+            store,
+            EPISODE_NAMESPACE,
+            &start,
+            &end,
+            EPISODE_SCAN_MAX_BYTES,
+        )? {
             let episode: EpisodeBlock = serde_json::from_value(value)
                 .map_err(|_| invalid_data("ledger episode is malformed"))?;
             found.insert(
@@ -1878,22 +1885,55 @@ fn store_era(
     write_doc(store, ERA_NAMESPACE, &logical, &value, at_ms)
 }
 
-fn read_episode(
+/// Episode keys sort by ID within a frame. Scan the stored rows, even for
+/// sparse ranges, without enumerating or allocating for absent IDs.
+fn episode_rows(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
-    episode_id: u64,
-) -> io::Result<Option<EpisodeBlock>> {
-    let logical = format!(
-        "{}{:016x}",
-        frame_prefix(&owner.conversation_id, owner.frame_id)?,
-        episode_id
-    );
-    match read_doc(store, EPISODE_NAMESPACE, &logical)? {
-        Some((value, _)) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(|_| invalid_data("ledger episode is malformed")),
-        None => Ok(None),
-    }
+    (first, last): (u64, u64),
+) -> io::Result<impl Iterator<Item = (u64, Vec<u8>)>> {
+    let prefix = frame_prefix(&owner.conversation_id, owner.frame_id)?;
+    let start = format!("{prefix}{first:016x}");
+    let rows = if first == last {
+        store
+            .read_doc_bytes(EPISODE_NAMESPACE, &start)?
+            .map(|(bytes, _)| (start, bytes))
+            .into_iter()
+            .collect()
+    } else {
+        let end = last
+            .checked_add(1)
+            .map(|next| format!("{prefix}{next:016x}"));
+        store.scan_doc_bytes_range(
+            EPISODE_NAMESPACE,
+            &prefix,
+            Some(&start),
+            end.as_deref(),
+            EPISODE_SCAN_MAX_BYTES,
+        )?
+    };
+    Ok(rows.into_iter().filter_map(move |(key, bytes)| {
+        // Only canonical episode keys can fill a gap in a seal.
+        let id = key.strip_prefix(&prefix)?;
+        if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        Some((u64::from_str_radix(id, 16).ok()?, bytes))
+    }))
+}
+
+fn decode_episode(bytes: &[u8]) -> io::Result<EpisodeBlock> {
+    serde_json::from_slice(bytes).map_err(|_| invalid_data("ledger episode is malformed"))
+}
+
+fn read_episode_range(
+    store: &mut impl LedgerStore,
+    owner: &LedgerOwner,
+    range: (u64, u64),
+) -> io::Result<Vec<EpisodeBlock>> {
+    episode_rows(store, owner, range)?
+        .map(|(_, bytes)| decode_episode(&bytes))
+        .collect()
 }
 
 /// Mirrors the episode into the existing immutable compaction archive so the
@@ -2127,20 +2167,10 @@ fn apply_sync_fallbacks(
         let first_id = meta
             .latest_era_id
             .saturating_sub(era_ranges.len() as u64 - 1);
-        for (offset, (start_ep, end_ep)) in era_ranges.iter().enumerate() {
-            let mut episodes = Vec::new();
-            for episode_id in *start_ep..=*end_ep {
-                if let Some(episode) = read_episode(store, owner, episode_id)? {
-                    episodes.push(episode);
-                }
-            }
+        for (offset, &range) in era_ranges.iter().enumerate() {
+            let episodes = read_episode_range(store, owner, range)?;
             let era_id = first_id.saturating_add(offset as u64);
-            let era = synthesize_deterministic_era(
-                era_id,
-                owner.frame_id,
-                (*start_ep, *end_ep),
-                &episodes,
-            );
+            let era = synthesize_deterministic_era(era_id, owner.frame_id, range, &episodes);
             store_era(store, owner, &era, at_ms)?;
             archive.eras.push(EraInfo {
                 era_id,
@@ -2582,10 +2612,9 @@ impl LedgerOp {
                         &prefix,
                         Some(&start),
                         Some(&end),
-                        1024 * 1024,
+                        EPISODE_SCAN_MAX_BYTES,
                     )? {
-                        let episode: EpisodeBlock = serde_json::from_slice(&bytes)
-                            .map_err(|_| invalid_data("ledger episode is malformed"))?;
+                        let episode = decode_episode(&bytes)?;
                         if episode.covered_seq_range.1 <= bounds.episode_end_seq_lte {
                             episodes.push(episode);
                         }
@@ -2675,12 +2704,8 @@ impl LedgerOp {
                     episode_start,
                     episode_end,
                 } => {
-                    let mut episodes = Vec::new();
-                    for episode_id in *episode_start..=*episode_end {
-                        if let Some(episode) = read_episode(store, &request.owner, episode_id)? {
-                            episodes.push(episode);
-                        }
-                    }
+                    let episodes =
+                        read_episode_range(store, &request.owner, (*episode_start, *episode_end))?;
                     Ok(json!({ "episodes": episodes }))
                 }
                 LoadSliceKind::ArchiveSnapshot {
@@ -2693,19 +2718,19 @@ impl LedgerOp {
                         &request.owner.conversation_id,
                         request.owner.frame_id,
                     )?;
-                    let mut episodes = Vec::new();
-                    if meta.latest_episode_id > *after_episode_id {
-                        let start = after_episode_id.saturating_add(1);
-                        for episode_id in start..=meta.latest_episode_id {
-                            if let Some(ep) = read_episode(store, &request.owner, episode_id)? {
-                                episodes.push(ep);
-                            }
-                        }
+                    let episodes = if meta.latest_episode_id > *after_episode_id {
+                        read_episode_range(
+                            store,
+                            &request.owner,
+                            (after_episode_id + 1, meta.latest_episode_id),
+                        )?
                     } else if meta.latest_episode_id == 0 && *after_episode_id == 0 {
-                        if let Some(legacy) = legacy_episode_zero(store, &request.owner)? {
-                            episodes.push(legacy);
-                        }
-                    }
+                        legacy_episode_zero(store, &request.owner)?
+                            .into_iter()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let mut eras = Vec::new();
                     if meta.latest_era_id > *after_era_id {
                         let prefix =
@@ -2853,15 +2878,18 @@ impl LedgerOp {
                 if request.covered_episode_range.0 != meta.latest_era_covered_ep.saturating_add(1) {
                     return Err(stale_cas());
                 }
-                if request.covered_episode_range.1 - request.covered_episode_range.0 + 1 > 64 {
+                let (first, last) = request.covered_episode_range;
+                if last - first + 1 > 64 {
                     return Err(invalid_input("covered_episode_range"));
                 }
+                let mut rows = episode_rows(store, &request.owner, request.covered_episode_range)?;
                 let mut episodes = Vec::new();
-                for episode_id in request.covered_episode_range.0..=request.covered_episode_range.1
-                {
-                    let Some(episode) = read_episode(store, &request.owner, episode_id)? else {
+                for episode_id in first..=last {
+                    // A gap is a stale seal, even if a later episode is malformed.
+                    let Some((_, bytes)) = rows.next().filter(|(id, _)| *id == episode_id) else {
                         return Err(stale_cas());
                     };
+                    let episode = decode_episode(&bytes)?;
                     if episode.covered_seq_range.1 > meta.latest_sealed_seq {
                         return Err(stale_cas());
                     }
@@ -3438,6 +3466,8 @@ mod tests {
         term_scans: usize,
         meta_range_scans: usize,
         meta_bytes_read: usize,
+        episode_point_reads: usize,
+        episode_range_scans: usize,
     }
 
     impl LedgerStore for CountingByteStore {
@@ -3452,6 +3482,8 @@ mod tests {
         ) -> io::Result<Option<(Value, u64)>> {
             if namespace == SPAN_NAMESPACE {
                 self.span_point_reads += 1;
+            } else if namespace == EPISODE_NAMESPACE {
+                self.episode_point_reads += 1;
             }
             self.inner.read_doc(namespace, logical_key)
         }
@@ -3467,6 +3499,8 @@ mod tests {
             if namespace == SPAN_NAMESPACE {
                 self.span_point_reads += 1;
                 self.span_bytes_read += row.map_or(0, |(bytes, _)| bytes.len());
+            } else if namespace == EPISODE_NAMESPACE {
+                self.episode_point_reads += 1;
             }
             Ok(row.cloned())
         }
@@ -3506,6 +3540,8 @@ mod tests {
         ) -> io::Result<Vec<(String, Value)>> {
             if namespace == SPAN_NAMESPACE {
                 self.span_value_scans += 1;
+            } else if namespace == EPISODE_NAMESPACE {
+                self.episode_range_scans += 1;
             }
             self.inner.scan_doc_range(
                 namespace,
@@ -3528,6 +3564,8 @@ mod tests {
                 self.span_range_scans += 1;
             } else if namespace == SPAN_META_NAMESPACE {
                 self.meta_range_scans += 1;
+            } else if namespace == EPISODE_NAMESPACE {
+                self.episode_range_scans += 1;
             }
             let mut out = Vec::new();
             for ((ns, key), (bytes, _)) in &self.raw_docs {
@@ -3622,6 +3660,110 @@ mod tests {
             self.inner
                 .delete_ledger_archive_mirrors(conversation_id, archive_ids)
         }
+    }
+
+    fn rollup_owner() -> LedgerOwner {
+        LedgerOwner {
+            owner_user_id: 7,
+            conversation_id: "rollup".into(),
+            frame_id: FrameId(0),
+        }
+    }
+
+    fn rollup_seal(first: u64, last: u64) -> LedgerOp {
+        LedgerOp::SealEra(SealEraRequest {
+            owner: rollup_owner(),
+            expected_prev_era_covered_ep: first - 1,
+            covered_episode_range: (first, last),
+            fallback_deterministic: true,
+            era_payload: None,
+            created_at_ms: 2,
+        })
+    }
+
+    #[test]
+    fn episode_ranges_use_one_scan_per_slice_seal_and_incremental_snapshot() {
+        let mut store = CountingByteStore::default();
+        let owner = rollup_owner();
+        let prefix = frame_prefix(&owner.conversation_id, owner.frame_id).unwrap();
+        let batch = ERA_ROLLUP_BATCH_SIZE;
+        let mut meta = FrameMeta::new(owner.frame_id, None);
+        meta.latest_episode_id = batch + 128;
+        meta.latest_sealed_seq = meta.latest_episode_id;
+        store_meta(&mut store, &owner, &meta, 1).unwrap();
+        let mut expected = Vec::new();
+        for id in (1..=batch).chain([batch + 1, meta.latest_episode_id]) {
+            let mut episode = synthesize_deterministic_episode(id, owner.frame_id, (id, id), &[]);
+            episode.unresolved_threads.push(format!("failure {id}"));
+            let value = json!(episode);
+            store
+                .write_doc(EPISODE_NAMESPACE, &format!("{prefix}{id:016x}"), &value, 1)
+                .unwrap();
+            expected.push(value);
+        }
+        let load = |kind| {
+            LedgerOp::LoadSlice(LoadSliceRequest {
+                owner: owner.clone(),
+                kind,
+            })
+        };
+        let slice = load(LoadSliceKind::EraEpisodes {
+            episode_start: 1,
+            episode_end: batch,
+        })
+        .execute_on(&mut store)
+        .unwrap();
+        assert_eq!(slice["episodes"], json!(&expected[..batch as usize]));
+        let seal = rollup_seal(1, batch).execute_on(&mut store).unwrap();
+        assert_eq!(seal["covered_episode_end"], batch);
+        assert_eq!(
+            (store.episode_point_reads, store.episode_range_scans),
+            (0, 2)
+        );
+        let snapshot = load(LoadSliceKind::ArchiveSnapshot {
+            after_episode_id: batch,
+            after_era_id: 1,
+        })
+        .execute_on(&mut store)
+        .unwrap();
+        assert_eq!(snapshot["episodes"], json!(&expected[batch as usize..]));
+        assert_eq!(
+            (store.episode_point_reads, store.episode_range_scans),
+            (0, 3)
+        );
+    }
+
+    #[test]
+    fn episode_range_preserves_seal_conflicts_before_later_decode_errors() {
+        let mut store = MemoryLedgerStore::default();
+        let owner = rollup_owner();
+        let prefix = frame_prefix(&owner.conversation_id, owner.frame_id).unwrap();
+        let mut meta = FrameMeta::new(owner.frame_id, None);
+        let (first, last) = (u64::MAX - 2, u64::MAX);
+        meta.latest_era_covered_ep = first - 1;
+        meta.latest_episode_id = last;
+        meta.latest_sealed_seq = last;
+        store_meta(&mut store, &owner, &meta, 1).unwrap();
+        let episode = synthesize_deterministic_episode(first, owner.frame_id, (first, first), &[]);
+        let key = |id: u64| format!("{prefix}{id:016x}");
+        store
+            .write_doc(EPISODE_NAMESPACE, &key(first), &json!(episode), 1)
+            .unwrap();
+        store
+            .write_doc(EPISODE_NAMESPACE, &key(last), &json!({}), 1)
+            .unwrap();
+        let seal = rollup_seal(first, last);
+        assert_eq!(
+            seal.execute_on(&mut store).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(load_meta(&mut store, &owner).unwrap(), meta);
+        assert_eq!(
+            read_episode_range(&mut store, &owner, (first, last))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -3795,7 +3937,10 @@ mod tests {
             .execute_on(&mut store)
             .unwrap();
         assert_eq!(result["sync_fallback_episode_ranges"], json!([[1, 3]]));
-        assert_eq!(read_episode(&mut store, &owner, 1).unwrap(), Some(expected));
+        assert_eq!(
+            read_episode_range(&mut store, &owner, (1, 1)).unwrap(),
+            vec![expected]
+        );
         assert_eq!(store.span_bytes_read, 0);
     }
 

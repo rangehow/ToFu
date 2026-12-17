@@ -31,11 +31,17 @@ pub enum Protocol {
 
 impl Protocol {
     pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "openai" | "openai_chat" | "chat" => Some(Self::OpenAi),
+        let normalized = name.trim().to_ascii_lowercase();
+        if tofu_model_routing::health::GEMINI_WIRE_PROTOCOLS.contains(&normalized.as_str()) {
+            return Some(Self::Gemini);
+        }
+        if tofu_model_routing::health::OPENAI_COMPAT_WIRE_PROTOCOLS.contains(&normalized.as_str()) {
+            return Some(Self::OpenAi);
+        }
+        match normalized.as_str() {
+            "chat" => Some(Self::OpenAi),
             "anthropic" | "anthropic_messages" => Some(Self::Anthropic),
             "responses" | "openai_responses" => Some(Self::Responses),
-            "gemini" | "google" | "google_gemini" | "gemini_native" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -1990,5 +1996,20 @@ mod tests {
         assert!(out_schema.get("$defs").is_none());
         assert!(!crate::schema::has_schema_defs_or_refs(out_schema));
         assert_eq!(out_schema["properties"]["tag"]["type"], "string");
+    }
+
+    #[test]
+    fn protocol_parse_accepts_every_supported_native_wire_protocol() {
+        for &proto in tofu_model_routing::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS {
+            assert!(
+                Protocol::parse(proto).is_some(),
+                "Protocol::parse rejected {proto}"
+            );
+        }
+        for &proto in tofu_model_routing::health::GEMINI_WIRE_PROTOCOLS {
+            assert_eq!(Protocol::parse(proto), Some(Protocol::Gemini), "{proto}");
+        }
+        assert_eq!(Protocol::parse("local"), Some(Protocol::OpenAi));
+        assert_eq!(Protocol::parse("local_serve"), Some(Protocol::OpenAi));
     }
 }

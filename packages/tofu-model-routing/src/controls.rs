@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::domain::{ModelRef, NativeModelSelection, ProviderOfferingRef};
 use crate::error::RoutingError;
+use crate::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS;
 use crate::inference::{
     candidate_inference_metadata, resolve_inference_profile, validate_inference_profile,
 };
@@ -29,15 +30,17 @@ const BUILTIN_WIRE_FORMATS: &[&str] = &[
     "reasoning_split",
     "local_cli_effort_wire",
 ];
-const CHAT_PROTOCOLS: &[&str] = &[
-    "openai",
-    "openai_chat",
-    "openai_responses",
-    "anthropic",
-    "anthropic_messages",
-    "local",
-    "local_cli",
-];
+const CHAT_PROTOCOLS_BUF: [&str; SUPPORTED_NATIVE_WIRE_PROTOCOLS.len() + 1] = {
+    let mut out = [""; SUPPORTED_NATIVE_WIRE_PROTOCOLS.len() + 1];
+    let mut i = 0;
+    while i < SUPPORTED_NATIVE_WIRE_PROTOCOLS.len() {
+        out[i] = SUPPORTED_NATIVE_WIRE_PROTOCOLS[i];
+        i += 1;
+    }
+    out[SUPPORTED_NATIVE_WIRE_PROTOCOLS.len()] = "local_cli";
+    out
+};
+const CHAT_PROTOCOLS: &[&str] = &CHAT_PROTOCOLS_BUF;
 
 fn ranked_index(depth: &str) -> Option<usize> {
     RANKED_DEPTHS.iter().position(|&d| d == depth)
@@ -974,5 +977,75 @@ mod tests {
             Some("embedding")
         );
         assert_eq!(infer_non_chat_capability("gpt-5.4"), None);
+    }
+
+    #[test]
+    fn chat_protocols_cover_supported_native_wire_protocols_and_local_cli() {
+        for &proto in crate::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS {
+            assert!(
+                CHAT_PROTOCOLS.contains(&proto),
+                "controls::CHAT_PROTOCOLS missing {proto}"
+            );
+        }
+        assert!(CHAT_PROTOCOLS.contains(&"local_cli"));
+
+        // Verify Gemini and local_serve connections actually project as available.
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "local", "name": "Local"}
+            ],
+            "models": [
+                {"creator_id": "google", "model_id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro", "capabilities": ["text"], "context_window": 1000000, "quality_rank": 1.0, "registration_state": "ready"},
+                {"creator_id": "local", "model_id": "qwen-local", "display_name": "Qwen Local", "capabilities": ["text"], "context_window": 32768, "quality_rank": 1.0, "registration_state": "ready"}
+            ],
+            "providers": [
+                {"provider_id": "vertex", "name": "Vertex", "scope": "owner"},
+                {"provider_id": "ollama", "name": "Ollama", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_v", "provider_id": "vertex", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_l", "provider_id": "ollama", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_v", "provider_access_id": "pa_v", "base_url": "https://generativelanguage.googleapis.com/v1beta", "protocol": "vertex_gemini", "enabled": true, "priority": 100, "extra_headers": {}},
+                {"connection_id": "c_l", "provider_access_id": "pa_l", "base_url": "http://127.0.0.1:11434/v1", "protocol": "local_serve", "enabled": true, "priority": 100, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "cr_v", "provider_access_id": "pa_v", "kind": "api_key", "secret_reference": "mrs_v", "enabled": true, "authorization": {"connection_ids": ["c_v"], "models": [{"creator_id": "google", "model_id": "gemini-2.5-pro"}]}, "quota_policy": {}},
+                {"credential_id": "cr_l", "provider_access_id": "pa_l", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c_l"], "models": [{"creator_id": "local", "model_id": "qwen-local"}]}, "quota_policy": {}}
+            ],
+            "offerings": [
+                {"offering_id": "o_v", "provider_access_id": "pa_v", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-2.5-pro"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 1000000, "priority": 100},
+                {"offering_id": "o_l", "provider_access_id": "pa_l", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "qwen-local"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 32768, "priority": 100}
+            ],
+            "deployments": [
+                {"deployment_id": "d_v", "offering_id": "o_v", "connection_id": "c_v", "wire_model_id": "gemini-2.5-pro", "identity_confidence": "high", "probe_status": "unprobed", "priority": 100},
+                {"deployment_id": "d_l", "offering_id": "o_l", "connection_id": "c_l", "wire_model_id": "qwen-local", "identity_confidence": "high", "probe_status": "unprobed", "priority": 100}
+            ]
+        });
+        let defaults = ModelDefaultsTable::default();
+        let (rows, _) = reasoning_controls_with_excluded(
+            &doc,
+            &defaults,
+            &[],
+            &BTreeSet::new(),
+            false,
+            1_700_000_000.0,
+            &BTreeSet::new(),
+        )
+        .expect("controls projection");
+        let vertex = rows
+            .iter()
+            .find(|r| r["provider_id"] == "vertex" && r["model_id"] == "gemini-2.5-pro")
+            .expect("vertex row");
+        assert_eq!(vertex["availability"], "available");
+        let local = rows
+            .iter()
+            .find(|r| r["provider_id"] == "ollama" && r["model_id"] == "qwen-local")
+            .expect("local_serve row");
+        assert_eq!(local["availability"], "available");
     }
 }

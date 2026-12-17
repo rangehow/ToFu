@@ -412,6 +412,26 @@
 }
 
 /* ── Sub-tabs (clean segmented bar, never wraps/squishes) ── */
+.pfr-assessment {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.pfr-assessment-row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; justify-content: space-between; }
+.pfr-assessment-row > :first-child { flex: 1 1 10rem; }
+.pfr-assessment-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(6rem, 100%), 1fr)); gap: var(--space-1); }
+.pfr-assessment-cell { background: var(--surface-control); padding: var(--space-2); border-radius: var(--radius-xs); font-variant-numeric: tabular-nums; }
+.pfr-assessment-cell span, .pfr-assessment-note { display: block; font-size: var(--font-size-xs); color: var(--text-secondary); }
+.pfr-assessment-cell small { margin-inline-start: var(--space-1); }
+.pfr-assessment-cell:first-child strong, .pfr-assessment-detail summary { color: var(--accent); }
+.pfr-assessment-detail summary { cursor: pointer; }
+.pfr-assessment-detail, .pfr-assessment-next { margin: 0; font-size: var(--font-size-sm); }
+.pfr-assessment-plan { white-space: pre-wrap; }
 .pfr-subtabs {
   display: flex;
   align-items: center;

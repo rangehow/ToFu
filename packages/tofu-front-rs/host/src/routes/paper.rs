@@ -105,17 +105,18 @@ use media_caches::{
     handle_podcast_audio, handle_podcast_script, handle_podcast_status, handle_report_cache,
     handle_report_export, handle_translate_cache, reopen_paper_report,
 };
-pub(super) use notes_review::is_safe_hash_dir;
 use notes_review::{
     handle_note_create, handle_note_delete, handle_note_update, handle_notes_list,
-    handle_review_venues, paper_text_hash,
+    handle_review_venues,
 };
+pub(super) use notes_review::{is_safe_hash_dir, paper_text_hash};
 pub(crate) use poll_lookup::handle_paper_poll_idle;
 use poll_lookup::{
     handle_paper_abort_idle, handle_paper_task_stop, handle_podcast_lookup, handle_recommend_abort,
     handle_report_lookup, handle_translate_lookup, handle_translate_pdf_status,
     handle_video_lookup,
 };
+pub(super) use project_overview::project_review_source;
 use project_overview::{
     handle_paper_project_asset, handle_paper_projects_list, handle_project_paper_overview,
 };

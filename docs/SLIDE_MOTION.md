@@ -107,7 +107,9 @@ PPTX import and export preserve blank paragraphs (`a:p`) and soft line breaks
 (`a:br`, stored as `<br/>`) in text boxes and table cells. Blank paragraphs
 count toward the paragraph index but add no reveal step. Two visible paragraphs
 separated by a blank one have reveal targets 0 and 2. A soft break stays
-within the same paragraph.
+within the same paragraph. HTML previews reserve one computed line height
+per blank paragraph. Layout QA includes leading and trailing blanks when
+fitting text boxes and keeps blank space out of the text collision check.
 
 ## Evidence
 

@@ -2,7 +2,7 @@
  * Branch, queue and concluded goal-run DOM projections. Report loading remains
  * an injected port; queue and execution state stay authoritative.
  * Entry points: renderAutopilotRunNoticeBlock, renderBranchLaneHeader,
- * renderQueueStatusBlock, renderNativeQueueItem.
+ * renderQueueStatusBlock, renderNativeQueueItem, disposeGoalRecoveryNotice.
  * Dependencies: conversation-view-model, surface-contracts, ports, stable-dom,
  * localized-copy, text-blocks.
  */
@@ -17,6 +17,7 @@ import { directClassChild, preserveDetailsOpen } from './stable-dom';
 import { textFor } from './localized-copy';
 import { renderBackgroundCompletion } from './text-blocks';
 import { renderGoalRecoveryNotice } from './goal-recovery-notice';
+export { disposeGoalRecoveryNotice } from './goal-recovery-notice';
 
 export function renderAutopilotRunNoticeBlock(
   node: HTMLElement,

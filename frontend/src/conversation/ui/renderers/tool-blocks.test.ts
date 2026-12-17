@@ -3,6 +3,7 @@
 import { expect, it, vi } from 'vitest';
 import type { ConversationBlockViewModel, ConversationTurnViewModel } from '../../presentation/conversation-view-model';
 import { createClassicConversationRenderers } from '../classic-conversation-renderers';
+import { createLazyClassicConversationRenderers } from '../classic-conversation-renderers-lazy';
 import { disposeToolBody, renderProgramBlock, renderToolBlock } from './tool-blocks';
 
 const { JSDOM } = await vi.importActual<{
@@ -81,6 +82,57 @@ it('prefers hydrated round.toolArgs over empty {} block.input for unified execut
   expect(node.querySelector('.ptc-card')).not.toBeNull();
   expect(node.querySelector('.ptc-status')?.textContent).toBe('Waiting to start');
   expect(node.querySelector('.ptc-code code')?.textContent).toContain('tools.read_files');
+});
+
+it.each(['output', 'inspection'] as const)('aborts the pending %s when a lazy tool block retires', async read => {
+  const node = document.createElement('div');
+  document.body.append(node);
+  const identity = { conversationId: 'conv', turnId: 'turn', ownerScope: 'main' };
+  const request = vi.fn((_reference: unknown, signal: AbortSignal) => new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  const renderers = createLazyClassicConversationRenderers({
+    renderSafeMarkdownHtml: text => text,
+    renderToolBlockHtml: () => read === 'output'
+      ? '<details data-lazy-tool-result><summary>Output</summary><div class="ptool-result-body"></div></details>'
+      : '<div>Write</div>',
+    loadToolResult: request,
+    inspectToolEffect: request,
+  });
+  const name = read === 'output' ? 'read_files' : 'write_file';
+  try {
+    renderers.renderBlock!(node, {
+      blockId: 'tool', identitySource: 'contract', source: {}, kind: 'tool', toolCallId: 'call',
+      name, input: {}, result: {},
+      round: read === 'output' ? {
+        toolName: name, status: 'done', _snapshotToolResult: {
+          ...identity, toolCallId: 'call', projectionRevision: 1, roundIndex: 0, preview: '', chars: 5000,
+        },
+      } : {
+        toolName: name, status: 'error', executionEffect: {
+          state: 'unknown', recovery: 'reconcile', scope: 'attempt', operationId: 'op',
+          inspection: { ...identity, operationId: 'op' },
+          reconciliation: {
+            kind: 'project_file_write', taskId: 'task', changeId: 'change',
+            basePath: '/project', path: 'file', rootIdentity: [1, 2], postDigest: 'digest', postBytes: 1,
+          },
+        },
+      },
+    }, { turn: { status: 'completed', source: identity } } as never);
+    await vi.dynamicImportSettled();
+    if (read === 'output') {
+      const details = node.querySelector('details')!;
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    } else {
+      node.querySelector<HTMLButtonElement>('[data-tool-effect-inspect]')!.click();
+    }
+    expect(request).toHaveBeenCalledTimes(1);
+    renderers.disposeBlock!(node);
+    expect(request.mock.calls[0][1].aborted).toBe(true);
+  } finally {
+    node.remove();
+  }
 });
 
 it('binds lazy tool-result hydration on program blocks and retains loaded output across classic repaints (B5)', async () => {

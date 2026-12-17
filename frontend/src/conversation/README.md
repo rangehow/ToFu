@@ -226,11 +226,15 @@ for existing consumers but never becomes another rendering-policy owner.
 The content graph is acyclic, enforced by `npm run check:renderer-boundaries`. Common glyphs, localized copy and stable HTML
 primitives have dedicated owners. Activity rows reuse the canonical compaction
 receipt subprojection, and queue and input surfaces share background-result
-markup. Thinking disclosure retains its explicit WeakMap cleanup; lazy tool
-results retain request cancellation through the existing lifecycle owner.
+markup. Thinking disclosure retains its explicit WeakMap cleanup.
 Unknown runtime block kinds render safely empty; a new typed kind must update
 dispatch before the module can compile. Each content owner writes only the
 Surface-owned node passed to it and never hydrates or mutates TurnStore.
+
+The browser's lazy renderer runs cleanup through the same modules that mounted
+the controls. Replacing or retiring a block aborts pending tool output, file
+inspection and usage checks. Submitted recovery commands keep running, but a
+late reply cannot overwrite a replayed Goal conclusion on the same block.
 
 Failure receipt copy uses its own document's clipboard capability, falls back
 to a temporary textarea, and releases that node in `finally` even if native or

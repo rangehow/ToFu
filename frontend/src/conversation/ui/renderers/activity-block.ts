@@ -1,7 +1,7 @@
 /**
  * Activity-event DOM projection and chronology-local failure evidence. Labels,
  * glyphs and receipt markup have explicit dependencies.
- * Entry points: renderActivityEventBlock, renderActivityEventGroupBlock.
+ * Entry points: renderActivityEventBlock, renderActivityEventGroupBlock, disposeUsageRecoveryNotice.
  * Dependencies: conversation-sync.generated, conversation-view-model, ports,
  * compaction-block, icons, localized-copy, failure-receipt, error-presentation.
  */
@@ -26,6 +26,7 @@ import { createErrorEnvelopePresentation } from '../../../error-presentation';
 import type { Translator } from '../../../i18n';
 
 import { renderUsageRecoveryNotice } from './usage-recovery-notice';
+export { disposeUsageRecoveryNotice } from './usage-recovery-notice';
 
 function activityInterpolationArgs(
   value: Readonly<Record<string, unknown>> | undefined,

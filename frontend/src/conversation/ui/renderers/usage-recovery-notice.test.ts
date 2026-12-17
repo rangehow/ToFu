@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationUsageRecovery, TurnCommandResponse } from '../../../api/conversation-sync.generated';
 import type { ConversationBlockViewModel, ConversationTurnViewModel } from '../../presentation/conversation-view-model';
 import { createClassicConversationRenderers } from '../classic-conversation-renderers';
+import { createLazyClassicConversationRenderers } from '../classic-conversation-renderers-lazy';
 import { renderActivityEventBlock } from './activity-block';
 import { disposeUsageRecoveryNotice, renderUsageRecoveryNotice } from './usage-recovery-notice';
 import type { ClassicConversationRendererPorts, UsageRecoveryPorts } from './ports';
@@ -290,12 +291,16 @@ describe('concrete terminal receipt integration', () => {
     expect(button(node, 'Continue generating')).toBeDefined();
   });
 
-  it('classic renderer disposal reaches the pending read and retires its controls', async () => {
+  it.each([
+    ['synchronous', createClassicConversationRenderers],
+    ['lazy', createLazyClassicConversationRenderers],
+  ] as const)('%s renderer aborts the usage check on disposal', async (_, createRenderers) => {
     const pending = deferred<ConversationUsageRecovery>();
     const inspect = vi.fn<UsageRecoveryPorts['inspect']>().mockReturnValue(pending.promise);
     const { node, api, ports } = setup({ inspect });
-    const renderers = createClassicConversationRenderers(ports);
+    const renderers = createRenderers(ports);
     renderers.renderBlock!(node, terminalBlock(), { turn: sourceTurn() } as never);
+    await vi.dynamicImportSettled();
     button(node, 'Continue generating').click();
     renderers.disposeBlock!(node);
     expect(inspect.mock.calls[0][2].aborted).toBe(true);

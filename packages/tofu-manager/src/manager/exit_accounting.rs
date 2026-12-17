@@ -14,10 +14,13 @@ use std::path::Path;
 impl LifecycleManager {
     // ── exit accounting ────────────────────────────────────────────────
 
-    fn remember_departed_data_directory(s: &mut Inner, worker: &Object) {
+    pub(super) fn remember_departed_storage_selection(s: &mut Inner, worker: &Object) {
         let directory = Path::new(worker.str_of("dataDirectory"));
         if directory.is_absolute() {
             Self::remember_replacement_data_directory(s, directory);
+        }
+        if let Some(selection) = worker.get("storageSelectionSha256").and_then(Value::as_str) {
+            Self::remember_replacement_storage_selection(s, selection);
         }
     }
 
@@ -197,7 +200,7 @@ impl LifecycleManager {
         // A manager-initiated restart may already have committed new settings.
         // Its automatic storage recovery callers pin their directory before stop.
         if !recovery.is_empty() && recovery != "manager-restart" {
-            Self::remember_departed_data_directory(s, &retired);
+            Self::remember_departed_storage_selection(s, &retired);
         }
         let planned = s.state.i64_of("plannedExitCount").unwrap_or(0) + 1;
         s.state.insert("plannedExitCount".into(), json!(planned));
@@ -256,7 +259,7 @@ impl LifecycleManager {
         }
         let prior_error = s.state.str_of("lastError").to_owned();
         let retired = Self::worker(s);
-        Self::remember_departed_data_directory(s, &retired);
+        Self::remember_departed_storage_selection(s, &retired);
         let observation = Self::worker_exit_observation(s, &retired);
         s.state.insert(
             "lastWorkerProcessExit".into(),

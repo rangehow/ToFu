@@ -103,6 +103,13 @@ impl LifecycleManager {
         }
         let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
         Self::remember_replacement_data_directory(s, &data_dir);
+        let storage_selection = match self
+            .prepare_storage_selection(&mut env, Self::storage_selection_for_recovery(s))
+        {
+            Ok(selection) => selection,
+            Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
+        };
+        Self::remember_replacement_storage_selection(s, &storage_selection);
         let _ = std::fs::create_dir_all(&self.logs_dir);
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -373,7 +380,7 @@ impl LifecycleManager {
             "worker".into(),
             json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now(),
-                   "dataDirectory": data_dir.to_string_lossy()}),
+                   "dataDirectory": data_dir.to_string_lossy(), "storageSelectionSha256": storage_selection}),
         );
         s.state.remove("frontDoor");
         s.state.insert("workerReadyLoggedAt".into(), json!(0.0));

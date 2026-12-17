@@ -19,6 +19,7 @@ mod recovery;
 mod services;
 mod spawn;
 mod state;
+mod storage_selection;
 
 use crate::datapaths;
 use crate::envpolicy::{self, Env};

@@ -187,6 +187,8 @@ impl LifecycleManager {
                     let drain = self.worker_drain(s);
                     let data_dir = self.worker_data_directory(s);
                     Self::remember_replacement_data_directory(s, &data_dir);
+                    let worker = Self::worker(s);
+                    Self::remember_departed_storage_selection(s, &worker);
                     self.stop_locked(s, "native-storage-recovery", true, drain);
                     return;
                 }

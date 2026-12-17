@@ -1,12 +1,13 @@
 //! Resident storage and execution service coordination.
 
+use super::storage_selection::configured_scope_id;
 use super::{Inner, LifecycleManager, Prepared, SpawnError, RETAINED_ENGINE_ENVIRONMENT};
 use crate::envpolicy::Env;
 use crate::json::ObjectExt;
 use crate::mlog;
 use crate::native_engine;
 use crate::resident::{ServiceError, NATIVE_SERVICE_STOP_SECONDS};
-use crate::resource_policy::configured_storage_connection;
+use crate::resource_policy::{configured_storage_connection, deployment_storage_backend};
 use serde_json::{json, Value};
 
 impl LifecycleManager {
@@ -44,6 +45,29 @@ impl LifecycleManager {
                 "the retained storage host is not bound to the selected data directory {}",
                 selected_dir.display()
             );
+        }
+        let backend = match deployment_storage_backend(&self.project, environment) {
+            Ok(backend) => backend,
+            Err(error) => return error,
+        };
+        if plan
+            .get("backend")
+            .and_then(Value::as_str)
+            .unwrap_or("tofudb")
+            != backend
+        {
+            return format!("the retained storage host uses a different backend than {backend}");
+        }
+        let scope_matches = |key, field| {
+            configured_scope_id(environment, key).is_ok_and(|expected| match plan.get(field) {
+                Some(value) => value.as_u64() == Some(expected),
+                None => expected == 1,
+            })
+        };
+        if !scope_matches("TOFUDB_OWNER_ID", "ownerId")
+            || (backend == "tofudb" && !scope_matches("TOFUDB_TENANT_ID", "tenantId"))
+        {
+            return "the retained storage host uses a different owner or tenant".into();
         }
         let source = native_engine::engine_source_root(&self.project, environment);
         native_engine::retention_refusal_for_source(&self.project, &source, plan)
@@ -278,6 +302,25 @@ mod tests {
     }
 
     #[test]
+    fn external_selection_allows_refreshing_the_connection_document() {
+        let fx = ScratchManager::new("connection-refresh");
+        let file = fx.dir.join("connection.json");
+        std::fs::write(&file, r#"{"token":"first-fixture-token"}"#).unwrap();
+        let mut env = Env::from([(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            "connection.json".into(),
+        )]);
+        let admitted = json!(fx.mgr.prepare_storage_selection(&mut env, None).unwrap());
+        std::fs::write(&file, r#"{"token":"next-fixture-token"}"#).unwrap();
+        env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into());
+        let refreshed = fx
+            .mgr
+            .prepare_storage_selection(&mut env, Some(&admitted))
+            .unwrap();
+        assert_eq!(admitted, json!(refreshed));
+    }
+
+    #[test]
     fn prepare_resident_services_refuses_missing_retained_host_and_unshared_execution() {
         let fx = ScratchManager::new("prepare-refuse");
         let runtime = dummy_runtime(&fx.dir);
@@ -434,6 +477,14 @@ exec -a "$0" /bin/bash -c '
             None,
         );
         assert!(replacement.unwrap_err().contains("selected data directory"));
+        let mut different_backend = effective_environment.clone();
+        different_backend.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into());
+        let refusal = fx.mgr.retained_engine_refusal(&plan, &different_backend);
+        assert!(refusal.contains("different backend"), "{refusal}");
+        let mut different_owner = effective_environment.clone();
+        different_owner.insert("TOFUDB_OWNER_ID".into(), "2".into());
+        let refusal = fx.mgr.retained_engine_refusal(&plan, &different_owner);
+        assert!(refusal.contains("different owner or tenant"), "{refusal}");
         let mut external_environment = effective_environment.clone();
         external_environment.insert(
             "TOFU_STORAGE_CONNECTION_FILE".into(),

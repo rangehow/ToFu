@@ -243,12 +243,13 @@ make test-server
 make test-contracts
 ```
 
-Focused case:
+The resident background command and handoff fixtures serve one SSE response
+per HTTP/1.1 connection. They send `Connection: close` so the next model round
+opens a fresh socket even if the previous peer's FIN has yet to arrive.
 
 ```sh
-cargo test --locked --offline \
-  --manifest-path packages/tofu-core-rs/Cargo.toml \
-  --test engine_resident_serve <test_name>
+cargo test --locked --offline -p tofu-engine-e2e --test engine_resident_serve \
+  -- --test-threads=1 background handoff hands_off handed_off
 ```
 
 `make test-chaos` exercises real engine and storage process recovery. The

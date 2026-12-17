@@ -2862,6 +2862,38 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn send_background_response(mut socket: TcpStream, payload: String) {
+    // Each handler serves one POST. The next round can start before the peer sees FIN.
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .unwrap();
+    sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+    socket.write_all(b"0\r\n\r\n").unwrap();
+}
+
+#[test]
+fn background_provider_declares_connection_close() {
+    let provider =
+        MockHttpServer::start(|socket| send_background_response(socket, sse_finish("stop")));
+    let mut response = String::new();
+    TcpStream::connect(provider.addr)
+        .unwrap()
+        .read_to_string(&mut response)
+        .unwrap();
+    let (headers, _) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Connection: close")),
+        "{headers}"
+    );
+}
+
 #[test]
 fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
     exercise_resident_local_background(false, false, false, BackgroundTrigger::Explicit);
@@ -2966,9 +2998,7 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
             sse_tool_call("handoff-command", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
         };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
-        socket.write_all(b"0\r\n\r\n").unwrap();
+        send_background_response(socket, payload);
     });
     let control = root.join("control.json");
     let child = ResidentChild::spawn(
@@ -3254,9 +3284,7 @@ fn exercise_resident_local_background(
             sse_tool_call("explicit-background", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
         };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
-        socket.write_all(b"0\r\n\r\n").unwrap();
+        send_background_response(socket, payload);
     });
     let mut child = ResidentChild::spawn(
         &storage,

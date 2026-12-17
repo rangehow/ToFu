@@ -585,6 +585,21 @@ pub(super) async fn handle_desktop_status(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let visitor_os = detect_visitor_os(ua);
+    let requested_os = query_param(query, "os").unwrap_or_default();
+    let target_os = match requested_os.as_str() {
+        "" => visitor_os,
+        "windows" => "windows",
+        "macos" => "macos",
+        "linux" => "linux",
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "os must be windows, macos or linux",
+                path,
+                request_id,
+            ))
+        }
+    };
     let arch_query = query_param(query, "arch").unwrap_or_default();
     let arch_hint = if arch_query.trim().is_empty() {
         headers
@@ -594,7 +609,12 @@ pub(super) async fn handle_desktop_status(
     } else {
         &arch_query
     };
-    let visitor_arch = distribution::visitor_arch(ua, arch_hint);
+    // When choosing another machine, the browser's CPU is not a filter.
+    let target_arch = if requested_os.is_empty() {
+        distribution::visitor_arch(ua, arch_hint)
+    } else {
+        distribution::visitor_arch("", &arch_query)
+    };
 
     let tenant_id = tenant_id_str(principal);
     if let Err(error) = read_device_policy(routes, owner).await {
@@ -633,8 +653,8 @@ pub(super) async fn handle_desktop_status(
     let inspection = crate::spawn_blocking(move || {
         distribution::inspect_downloads(
             &dist_dir,
-            visitor_os,
-            visitor_arch,
+            target_os,
+            target_arch,
             &download_base,
             &download_version,
         )

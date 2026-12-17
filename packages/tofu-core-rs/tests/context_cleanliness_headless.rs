@@ -240,6 +240,17 @@ fn tool_profile_minimal_and_coding_with_search_meet_pi_budgets_and_determinism()
         resource_brief_str.len()
     );
     let exec_str = serde_json::to_string(&execute_schema(true)).unwrap();
+    for term in [
+        "catalog.search",
+        "verified outcomes",
+        "tools.invoke",
+        "stops",
+        "tools.call(",
+        "status",
+        "tools.value",
+    ] {
+        assert!(exec_str.contains(term), "missing failure semantics: {term}");
+    }
     assert!(
         exec_str.len() <= 950 && !exec_str.contains("Promise.all"),
         "execute schema must not eagerly embed the 1,450B JS PTC manual, got {} B",
@@ -899,7 +910,20 @@ fn spawn_mock_openai_server(
 }
 
 fn openai_tool_call_sse(call_id: &str, name: &str, args: &Value) -> String {
-    let args_str = serde_json::to_string(args).unwrap();
+    openai_batch_sse(&[(call_id, name, args.clone())])
+}
+
+fn openai_batch_sse(calls: &[(&str, &str, Value)]) -> String {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args))| {
+            json!({
+                "index":index,"id":id,"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}
+            })
+        })
+        .collect();
     let chunk1 = json!({
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
@@ -908,12 +932,7 @@ fn openai_tool_call_sse(call_id: &str, name: &str, args: &Value) -> String {
             "index": 0,
             "delta": {
                 "role": "assistant",
-                "tool_calls": [{
-                    "index": 0,
-                    "id": call_id,
-                    "type": "function",
-                    "function": { "name": name, "arguments": args_str }
-                }]
+                "tool_calls": calls
             },
             "finish_reason": null
         }]
@@ -947,6 +966,132 @@ fn openai_text_sse(text: &str) -> String {
         "usage": { "prompt_tokens": 410, "completion_tokens": 25, "total_tokens": 435 }
     });
     format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+}
+
+#[test]
+fn lean_edit_and_check_share_a_reply_without_losing_either_receipt() {
+    let ws = unique_temp_dir("ordered-batch");
+    std::fs::write(ws.join("factor"), "old\n").unwrap();
+    let (url, captured, server) = spawn_mock_openai_server(vec![
+        openai_tool_call_sse("read", "read_file", &json!({"path":"factor"})),
+        openai_batch_sse(&[
+            (
+                "edit",
+                "edit_file",
+                json!({"path":"factor","target":"old","replacement":"fresh"}),
+            ),
+            ("check", "run_command", json!({"command":"cat factor"})),
+        ]),
+        openai_text_sse("Done."),
+    ]);
+    let mut cfg = StandaloneRunConfig::new(ws.clone(), "mock-coder".into(), url, "sk-test".into());
+    cfg.checkpoint_store_root = Some(ws.join("shadow-checkpoints"));
+    let result = AgentRunner::new(cfg)
+        .run_turn(
+            &[Message::text(
+                Role::User,
+                "Change the factor and verify it.",
+            )],
+            None,
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    server.join().unwrap();
+    assert_ne!(
+        result.pre_turn_checkpoint.unwrap().tree_oid,
+        result.workspace_checkpoint.unwrap().tree_oid
+    );
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let receipts: Vec<_> = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[1]["tool_call_id"], "edit");
+    assert_eq!(receipts[2]["tool_call_id"], "check");
+    assert_eq!(receipts[2]["content"], "fresh\n");
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("same response") && system.contains("both results"),
+        "guide ordered verification and require evidence from the edit as well as the check"
+    );
+    std::fs::remove_dir_all(ws).unwrap();
+}
+
+#[test]
+fn lean_batch_keeps_failed_edits_visible_and_honors_disabled_commands() {
+    for disabled in [false, true] {
+        let ws = unique_temp_dir("ordered-batch-refusal");
+        std::fs::write(ws.join("factor"), "old\n").unwrap();
+        let (url, captured, server) = spawn_mock_openai_server(vec![
+            openai_tool_call_sse("read", "read_file", &json!({"path":"factor"})),
+            openai_batch_sse(&[
+                (
+                    "bad-edit",
+                    "edit_file",
+                    json!({"path":"factor","target":"absent","replacement":"fresh"}),
+                ),
+                (
+                    "check",
+                    "run_command",
+                    json!({"command":"cat factor > observed && cat observed"}),
+                ),
+            ]),
+            openai_text_sse("Edit failed."),
+        ]);
+        let mut cfg =
+            StandaloneRunConfig::new(ws.clone(), "mock-coder".into(), url, "sk-test".into());
+        cfg.auto_checkpoint = false;
+        if disabled {
+            cfg.disabled_tools.insert("run_command".into());
+        }
+        AgentRunner::new(cfg)
+            .run_turn(
+                &[Message::text(
+                    Role::User,
+                    "Change the factor and verify it.",
+                )],
+                None,
+                None,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("factor")).unwrap(), "old\n");
+        assert_eq!(ws.join("observed").exists(), !disabled);
+        let requests = captured.lock().unwrap();
+        assert_eq!(
+            requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| tool_name(t) == "run_command"),
+            !disabled
+        );
+        let receipts = requests[2]["messages"].as_array().unwrap();
+        let receipt = |id: &str| {
+            receipts
+                .iter()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+                .and_then(|m| m["content"].as_str())
+                .expect("each call retains its own result")
+        };
+        let edit = receipt("bad-edit").to_lowercase();
+        assert!(
+            edit.contains("error") || edit.contains("not found"),
+            "{edit}"
+        );
+        if disabled {
+            assert!(receipt("check").to_lowercase().contains("disabled"));
+        } else {
+            assert_eq!(receipt("check"), "old\n");
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 }
 
 #[test]

@@ -902,6 +902,12 @@ Deployment, Credential}` (`contracts/model_routing_v2.schema.json`).
 
 - `GET /api/v4/resources` returns the owner-scoped graph and inventory summary
   without the administrator's edit configuration.
+- `GET /api/v4/resources/remote-access` supplies the administrator's browser
+  and Android connection codes. The SQL Sidecar admits a single
+  `record.get` on the schema's `remote_access_config` namespace when both
+  the key and user ID match its owner and the tenant is empty. It grants no
+  listing or mutation. Storage errors must remain visible because treating
+  unreadable tunnel settings as defaults would misrepresent the server.
 - `GET /api/v4/devices/fabric` keeps the existing snapshot shape for the browser.
   Callers with the capabilities scope may read the projection. Administrators
   also receive edit configuration.

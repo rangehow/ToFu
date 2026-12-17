@@ -20,7 +20,7 @@ const snapshot = {
 const pairing = {
   code: '123456',
   link: 'https://home/#tofu-pair=secret',
-  command: "python -m lib.desktop_agent --join 'https://home/#tofu-pair=secret'",
+  command: "tofu node --join 'https://home/#tofu-pair=secret'",
   expires_at: Math.floor(Date.now() / 1000) + 300,
 };
 
@@ -37,7 +37,8 @@ function setup() {
     refresh: async () => {},
     client: { pairCode },
   } as unknown as DevicesStore;
-  const ports = { pageBase: () => 'https://home/', openBrowserExtension: vi.fn() };
+  const ports = { pageBase: () => 'https://home/', openBrowserExtension: vi.fn(),
+    openDesktopDownloads: vi.fn(), openMobile: vi.fn() };
   return { store, ports, pairCode, close: openAddDeviceWizard(store, ports) };
 }
 
@@ -51,6 +52,17 @@ function button(label: string): HTMLButtonElement {
 }
 
 describe('add-device wizard', () => {
+  it('opens downloads and mobile access without minting a computer pairing', () => {
+    const desktop = setup();
+    button(t('devicesPage.wizard.downloadDesktop')).click();
+    expect(desktop.ports.openDesktopDownloads).toHaveBeenCalledOnce();
+    expect(desktop.pairCode).not.toHaveBeenCalled();
+    const mobile = setup();
+    button(t('devicesPage.hub.mobileConnectBtn')).click();
+    expect(mobile.ports.openMobile).toHaveBeenCalledOnce();
+    expect(mobile.pairCode).not.toHaveBeenCalled();
+  });
+
   it('offers one machine flow, not five device kinds, and installs the extension directly', () => {
     const { ports, pairCode, close } = setup();
     expect(wizard().querySelector('input[name="devicesWizardKind"]')).toBeNull();
@@ -69,7 +81,8 @@ describe('add-device wizard', () => {
   });
 
   it('mints one kind-free pairing and shows both the desktop link and the headless command', async () => {
-    const { pairCode, close } = setup();
+    const { store, pairCode, close } = setup();
+    const refresh = vi.spyOn(store, 'refresh');
     button(t('devicesPage.wizard.next')).click();
     await vi.waitFor(() => expect(pairCode).toHaveBeenCalledTimes(1));
     expect(pairCode).toHaveBeenCalledWith('https://home/');
@@ -78,6 +91,9 @@ describe('add-device wizard', () => {
     expect(wizard().textContent).toContain(t('devicesPage.wizard.kindServer'));
     expect(wizard().textContent).toContain(pairing.link);
     expect(wizard().textContent).toContain('123 456');
+    button(t('devicesPage.colab.refresh')).click();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(pairCode).toHaveBeenCalledTimes(1);
     close();
   });
 });

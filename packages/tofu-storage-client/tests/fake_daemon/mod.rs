@@ -27,6 +27,9 @@ pub enum Action {
     Ok(Value),
     /// A successful response streamed in chunks of this many bytes.
     Chunked(Value, usize),
+    /// A terminator arrives before the last chunk.
+    #[cfg(feature = "async")]
+    Unfinished,
     Error(&'static str, &'static str, bool),
     /// Close the connection without answering.
     Close,
@@ -127,6 +130,19 @@ fn serve(stream: TcpStream, connection: usize, script: Arc<Script>, seen: Arc<Mu
                 writer.shutdown(Shutdown::Write).unwrap();
                 closed.send(()).unwrap();
                 return;
+            }
+            #[cfg(feature = "async")]
+            Action::Unfinished => {
+                let chunk = Message::ResponseChunk(ResponseChunk {
+                    correlation_id: request.correlation_id,
+                    schema_id: request.schema_id,
+                    payload: vec![b'{'],
+                    stream_id: request.correlation_id,
+                    chunk_index: 0,
+                    final_chunk: false,
+                });
+                write_frame(&mut writer, &chunk).unwrap();
+                response(&request, 0, Vec::new(), None)
             }
             Action::Chunked(value, size) => {
                 let bytes = serde_json::to_vec(&value).unwrap();

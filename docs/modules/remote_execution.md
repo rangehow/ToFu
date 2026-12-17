@@ -63,6 +63,13 @@ is tool input, so keep sensitive windows closed and enter secrets yourself.
 There is no continuous screen stream. Ordinary speech input still follows
 the conversation transcription path.
 
+UI Lab exercises both the enabled state and an unconfirmed revocation with
+the production consent controller and an in-memory settings port. The
+`desktop-enabled` and `desktop-uncertain` scenes mount the mobile sheet,
+check both toggle states, then click the visible revoke control in Chromium.
+The check requires the notice to disappear and both toggles to read off.
+No device is paired and no input is delivered to an owner's desktop.
+
 ## Trust and identity
 
 The Home poll registers a negotiated v3 node in the command engine after
@@ -204,6 +211,9 @@ keeps a durable node registry in its selected storage authority
   `server` from `--join`, `computer` from the app) mints a credential tagged
   `origin: desktop_pairing` and records a *pending* node with a fingerprint
   (`XXXX-XXXX` over node ID and credential ID) that both ends show. A pending
+  join wakes the owner's wizard with `devices.changed` after redemption
+  commits. The owner comes from the committed record. A rejected redemption
+  emits nothing. Refreshing the waiting list keeps the current code. A pending
   node's polls get `node.state = pending_confirmation`, no commands, and it is
   never registered with the bridge, so nothing can address it; the poll is held
   until the owner confirms or rejects (`POST /api/v1/desktop/nodes/<id>/confirm`
@@ -544,12 +554,15 @@ the same button always remains available to retry.
 
 The Settings desktop card reads `/api/v4/desktop/status`. The Rust host uses
 the distribution manifest in `data/desktop_dist` (or `TOFU_DESKTOP_DIST_DIR`)
-to offer full installers for the visitor's platform. It selects the latest
-available version in each format and prefers a server build at the same
-version. Each row links to the authenticated `/api/v4/desktop/download/…`
-route, which serves exact manifest entries with byte-range support. The card
-warns when an installer version is older than the server and keeps the GitHub
-Releases link available as a fallback. The Rust status route
+to offer native packages for the visitor's platform. An explicit `os` query
+(`windows`, `macos` or `linux`) selects another machine independently of the
+browser's CPU. It lists all available architectures unless `arch` is supplied.
+The host selects the latest version per architecture and format, preferring
+a server build at the same version. Each row links to the authenticated
+`/api/v4/desktop/download/…` route, which rechecks the manifest entry, archive
+header and SHA-256 and supports byte ranges. The card warns on older versions.
+Only a validated ZIP is offered for Windows. Quarantined EXEs return 410.
+The release history is informational. The Rust status route
 reads only the local store. Automatic mirror refresh and on-demand installer
 builds from the status request are pending Rust integration.
 

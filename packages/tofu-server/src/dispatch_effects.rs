@@ -20,6 +20,7 @@ use crate::execution_host::{
     ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, SteerRequest, TaskIdentity,
 };
 use serde_json::{json, Map, Value};
+use tofu_core_rs::engine::tools::{FileEditGuard, FileEditMutex};
 use tofu_front_host::project_dispatch_service::{
     DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe, WorkerProgress,
 };
@@ -967,7 +968,7 @@ pub struct NativeDispatchEffects {
     resident_control: Option<PathBuf>,
     /// Per-branch lock serializing duplicate replays of the same DAG attempt
     /// without blocking sibling wave workers on other branches.
-    branch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    branch_locks: FileEditMutex,
 }
 
 impl NativeDispatchEffects {
@@ -980,7 +981,7 @@ impl NativeDispatchEffects {
             conversations,
             worktree_root: None,
             resident_control: None,
-            branch_locks: Mutex::new(HashMap::new()),
+            branch_locks: FileEditMutex::new(),
         }
     }
 
@@ -1000,13 +1001,11 @@ impl NativeDispatchEffects {
         tofu_project::git_lanes_engine::repo_admin_lock(std::path::Path::new(project))
     }
 
-    fn branch_lock(&self, project: &str, branch: &str) -> Arc<Mutex<()>> {
-        let mut guard = self.branch_locks.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            guard
-                .entry(format!("{project}\0{branch}"))
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+    fn lock_branch(&self, project: &str, branch: &str) -> FileEditGuard<'_> {
+        // Logical ref key in a dedicated lock table. The final guard evicts
+        // it on success, failed registration, replay and cleanup alike.
+        let key = PathBuf::from(project).join(format!("refs/heads/{branch}"));
+        self.branch_locks.lock_paths(&[key])
     }
 
     fn cleanup_worktree_branch(&self, owner: u64, project: &str, branch: &str) {
@@ -1017,27 +1016,18 @@ impl NativeDispatchEffects {
         let Some(root_str) = root.to_str() else {
             return;
         };
-        let branch_lock = self.branch_lock(project, branch);
-        {
-            let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let repo_lock = self.repo_lock(project);
-            let environment = HashMap::new();
-            let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
-                project,
-                branch,
-                root_str,
-                &[],
-                true,
-                &environment,
-                || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
-            );
-        }
-        drop(branch_lock);
-        let key = format!("{project}\0{branch}");
-        let mut map = self.branch_locks.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&key).is_some_and(|arc| Arc::strong_count(arc) == 1) {
-            map.remove(&key);
-        }
+        let _branch_guard = self.lock_branch(project, branch);
+        let repo_lock = self.repo_lock(project);
+        let environment = HashMap::new();
+        let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
+            project,
+            branch,
+            root_str,
+            &[],
+            true,
+            &environment,
+            || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
+        );
     }
 
     fn cleanup_worktree(&self, owner: u64, project: &str, attempt: &str) {
@@ -1110,11 +1100,9 @@ impl NativeDispatchEffects {
                             Some((path.to_owned(), head))
                         }))
                 };
-                let branch_lock = self.branch_lock(project, &branch);
-                let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((path, head)) = find()? {
-                    return Ok((path, Some(branch), head));
-                }
+                let _branch_guard = self.lock_branch(project, &branch);
+                // Creating a new branch is exclusive. Only a replay or
+                // competing creation needs the repository-wide inventory.
                 let repo_lock = self.repo_lock(project);
                 match tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
                     project,
@@ -2112,6 +2100,17 @@ mod tests {
         assert_ne!(ws_iso, project);
         assert!(std::path::Path::new(&ws_iso).is_dir());
         assert_eq!(branch_iso.as_deref(), Some("dag/7/custom-lane"));
+        assert_eq!(port.branch_locks.active_entry_count(), 0);
+        let (replay, replay_branch, replay_head) = port
+            .workspace_with_head(7, project, "attempt-iso", &iso_cmd)
+            .unwrap();
+        assert_eq!(replay, ws_iso);
+        assert_eq!(replay_branch, branch_iso);
+        assert_eq!(port.branch_locks.active_entry_count(), 0);
+        assert_eq!(
+            replay_head.unwrap(),
+            tofu_project::git_lanes_engine::lanes_head_commit(repo.path()).unwrap()
+        );
     }
 
     #[test]

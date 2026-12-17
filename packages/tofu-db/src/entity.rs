@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+#[path = "entity_checkpoint_tests.rs"]
+mod checkpoint_tests;
 #[path = "entity_query_view.rs"]
 mod query_view;
 #[cfg(test)]
@@ -7955,6 +7958,20 @@ impl EntityDatabase {
             self.overlay_drain.notify_drain_needed();
         }
         Ok(())
+    }
+
+    /// Drain committed overlay writes and durably checkpoint an embedded writer.
+    /// Returns the covered sequence, unchanged if there is no active WAL suffix.
+    /// The retained history also serves as the page store, so reopening needs
+    /// to replay only subsequent commits. Existing snapshots stay readable.
+    /// Online databases leave this work to their attached maintenance drivers.
+    pub fn checkpoint(&mut self) -> io::Result<u64> {
+        self.writer_engine()?.require_embedded_checkpoint()?;
+        if self.overlay_drain.driver_alive() {
+            return Err(crate::engine::checkpoint_busy());
+        }
+        self.merge_overlay_fully()?;
+        self.writer_engine_mut()?.checkpoint_indexed()
     }
 
     /// Drain all pending chunks for maintenance and structural publication.

@@ -8,6 +8,7 @@
   "required": ["home", "nodes"],
   "x-tofu-storage-records": {
     "config": "resource_fabric_config",
+    "remote_access_config": "resource_fabric.remote_access.config.v1",
     "native_manifest": "desktop.resource_manifest.v1",
     "ssh_observation": "resource_fabric.ssh_observation.v1",
     "workspace_write": "resource_fabric.workspace_write.v1"

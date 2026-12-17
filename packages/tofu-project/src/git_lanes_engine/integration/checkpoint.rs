@@ -1,6 +1,6 @@
 //! Private-index checkpoint capture and cross-process Git publication pin.
 
-use super::{integration_writer, lane_err, lanes_git, project_identity};
+use super::{lane_err, lanes_git, registered_writer};
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_lanes_engine::lanes_capture_working_tree;
 use fs2::FileExt;
@@ -139,13 +139,12 @@ pub fn prepare_integration_checkpoint(
             ))
         }
     };
-    let writer = integration_writer(project, Path::new(checkout))?;
+    let (writer, common) = registered_writer(project, Path::new(checkout))?;
     if row["project_root"] != writer.project.to_string_lossy().as_ref()
         || checkout != writer.checkout.to_string_lossy()
     {
         return Err(lane_err("The registered writer path changed"));
     }
-    let (_, common) = project_identity(&writer.project)?;
     let locks = common.join("tofu-integration");
     fs::create_dir_all(&locks)
         .map_err(|error| lane_err(format!("Cannot open integration lease directory: {error}")))?;

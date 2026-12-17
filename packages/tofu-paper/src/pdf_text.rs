@@ -6,6 +6,28 @@
 //! single owner of this extraction; callers needing layout-faithful text
 //! must use a full parser instead.
 
+/// Decode the visible text in page order with the same Poppler toolchain
+/// used for layout checks. Feed the already-authorized bytes, never a path
+/// that could have changed after authorization. Run on a blocking executor.
+/// A missing decoder, invalid PDF or image-only scan cannot support a review.
+pub fn extract_manuscript_text(bytes: &[u8]) -> Option<String> {
+    use std::io::{Seek, Write};
+    use std::process::Command;
+    let mut source = tempfile::tempfile().ok()?;
+    source.write_all(bytes).ok()?;
+    source.rewind().ok()?;
+    let output = Command::new("pdftotext")
+        .args(["-enc", "UTF-8", "-", "-"])
+        .stdin(source)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// Returns (page count, extracted text capped at 120,000 chars).
 pub fn extract_pdf_text(bytes: &[u8]) -> (usize, String) {
     let mut pages = 0usize;

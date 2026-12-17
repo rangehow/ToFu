@@ -20,7 +20,7 @@ use crate::cancel::{Cancellation, InterruptSocket};
 use serde_json::{Map, Value};
 use tofu_contracts::storage_protocol::{
     encode_request_frame_into, read_frame_or_eof_with_admission, write_blob_chunk_frame,
-    write_frame, write_request_frame, BlobChunkRef, Hello, Message, RequestRef, Response,
+    write_frame, write_request_frame, BlobChunkRef, Hello, Message, RequestRef,
     MAX_BLOB_CHUNK_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 
@@ -647,35 +647,7 @@ impl Session {
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
         let correlation_id = self.next_correlation();
-        let inline_payload: &[u8] = if payload_bytes.len() > MAX_PAYLOAD_BYTES {
-            let chunk_count = payload_bytes.len().div_ceil(MAX_BLOB_CHUNK_BYTES);
-            if chunk_count as u64 > 1 << 32 {
-                return Err(TransportError::Codec(
-                    "ValueError: storage.v2 chunk index exceeds its u32 representation".to_owned(),
-                ));
-            }
-            for (index, chunk) in payload_bytes.chunks(MAX_BLOB_CHUNK_BYTES).enumerate() {
-                let chunk_ref = BlobChunkRef {
-                    correlation_id,
-                    deadline_unix_ms,
-                    owner_id: self.owner_id,
-                    tenant_id: self.tenant_id,
-                    command_id,
-                    schema_id: self.schema_id,
-                    payload: chunk,
-                    stream_id: correlation_id,
-                    chunk_index: index as u32,
-                    final_chunk: index + 1 == chunk_count,
-                    total_payload_bytes: payload_bytes.len() as u64,
-                };
-                write_blob_chunk_frame(&mut self.stream, &chunk_ref, &mut self.write_scratch)
-                    .map_err(write_error)?;
-            }
-            &[]
-        } else {
-            payload_bytes
-        };
-        let request = RequestRef {
+        let mut request = RequestRef {
             correlation_id,
             deadline_unix_ms,
             owner_id: self.owner_id,
@@ -683,8 +655,12 @@ impl Session {
             command_id,
             schema_id: self.schema_id,
             operation,
-            payload: inline_payload,
+            payload: payload_bytes,
         };
+        for chunk in upload_chunks(&mut request)? {
+            write_blob_chunk_frame(&mut self.stream, &chunk, &mut self.write_scratch)
+                .map_err(write_error)?;
+        }
         write_request_frame(&mut self.stream, &request, &mut self.write_scratch)
             .map_err(write_error)?;
         self.receive_response(correlation_id)
@@ -814,90 +790,21 @@ impl Session {
         if segment.len() == 1 {
             return Ok(vec![self.receive_response(segment[0].0)?]);
         }
-        struct Pending {
-            index: usize,
-            streamed: Vec<u8>,
-            stream_id: Option<[u8; 16]>,
-            chunks: u32,
-            final_seen: bool,
-        }
-        let mut pending: HashMap<[u8; 16], Pending> = HashMap::with_capacity(segment.len());
-        for (index, &(correlation_id, _, _)) in segment.iter().enumerate() {
-            pending.insert(
-                correlation_id,
-                Pending {
-                    index,
-                    streamed: Vec::new(),
-                    stream_id: None,
-                    chunks: 0,
-                    final_seen: false,
-                },
-            );
-        }
+        let mut pending: HashMap<_, _> = segment
+            .iter()
+            .enumerate()
+            .map(|(index, &(id, _, _))| (id, (index, ResponseStream::default())))
+            .collect();
         let mut results: Vec<Option<WireResponse>> = (0..segment.len()).map(|_| None).collect();
         while !pending.is_empty() {
             let message = self.read_frame()?;
-            let (frame_correlation, frame_schema) = match &message {
-                Message::Response(response) => (response.correlation_id, response.schema_id),
-                Message::ResponseChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
-                Message::Hello(hello) => (hello.correlation_id, 0),
-                Message::Request(request) => (request.correlation_id, request.schema_id),
-                Message::BlobChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
-            };
-            if frame_schema != self.schema_id {
-                return Err(TransportError::Protocol(
-                    "storage.v2 response schema mismatch".to_owned(),
-                ));
-            }
-            match message {
-                Message::ResponseChunk(chunk) => {
-                    let Some(slot) = pending.get_mut(&frame_correlation) else {
-                        return Err(TransportError::Protocol(
-                            "storage.v2 response correlation mismatch".to_owned(),
-                        ));
-                    };
-                    if slot.final_seen
-                        || chunk.payload.is_empty()
-                        || chunk.payload.len() > MAX_BLOB_CHUNK_BYTES
-                        || chunk.stream_id.iter().all(|byte| *byte == 0)
-                        || chunk.chunk_index != slot.chunks
-                    {
-                        return Err(TransportError::Protocol(
-                            "invalid storage.v2 response chunk sequence".to_owned(),
-                        ));
-                    }
-                    match slot.stream_id {
-                        None => slot.stream_id = Some(chunk.stream_id),
-                        Some(identity) if identity != chunk.stream_id => {
-                            return Err(TransportError::Protocol(
-                                "storage.v2 response stream identity changed".to_owned(),
-                            ))
-                        }
-                        Some(_) => {}
-                    }
-                    slot.streamed.extend_from_slice(&chunk.payload);
-                    slot.chunks += 1;
-                    slot.final_seen = chunk.final_chunk;
-                }
-                Message::Response(response) => {
-                    let Some(slot) = pending.remove(&frame_correlation) else {
-                        return Err(TransportError::Protocol(
-                            "storage.v2 response correlation mismatch".to_owned(),
-                        ));
-                    };
-                    let finished = self.finish_response(
-                        response,
-                        slot.chunks,
-                        slot.final_seen,
-                        slot.streamed,
-                    )?;
-                    results[slot.index] = Some(finished);
-                }
-                _ => {
-                    return Err(TransportError::Protocol(
-                        "storage.v2 request answered by non-response".to_owned(),
-                    ))
-                }
+            let id = response_id(&message, self.schema_id).map_err(TransportError::Protocol)?;
+            let (index, stream) = pending.get_mut(&id).ok_or_else(|| {
+                TransportError::Protocol("storage.v2 response correlation mismatch".to_owned())
+            })?;
+            if let Some(wire) = stream.accept(message).map_err(TransportError::Protocol)? {
+                results[*index] = Some(wire);
+                pending.remove(&id);
             }
         }
         Ok(results
@@ -907,97 +814,139 @@ impl Session {
     }
 
     fn receive_response(&mut self, correlation_id: [u8; 16]) -> TransportResult<WireResponse> {
-        let mut streamed: Vec<u8> = Vec::new();
-        let mut stream_id: Option<[u8; 16]> = None;
-        let mut chunks: u32 = 0;
-        let mut final_seen = false;
+        let mut stream = ResponseStream::default();
         loop {
             let message = self.read_frame()?;
-            let (frame_correlation, frame_schema) = match &message {
-                Message::Response(response) => (response.correlation_id, response.schema_id),
-                Message::ResponseChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
-                Message::Hello(hello) => (hello.correlation_id, 0),
-                Message::Request(request) => (request.correlation_id, request.schema_id),
-                Message::BlobChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
-            };
-            if frame_correlation != correlation_id {
+            if response_id(&message, self.schema_id).map_err(TransportError::Protocol)?
+                != correlation_id
+            {
                 return Err(TransportError::Protocol(
                     "storage.v2 response correlation mismatch".to_owned(),
                 ));
             }
-            if frame_schema != self.schema_id {
-                return Err(TransportError::Protocol(
-                    "storage.v2 response schema mismatch".to_owned(),
-                ));
-            }
-            match message {
-                Message::ResponseChunk(chunk) => {
-                    if final_seen
-                        || chunk.payload.is_empty()
-                        || chunk.payload.len() > MAX_BLOB_CHUNK_BYTES
-                        || chunk.stream_id.iter().all(|byte| *byte == 0)
-                        || chunk.chunk_index != chunks
-                    {
-                        return Err(TransportError::Protocol(
-                            "invalid storage.v2 response chunk sequence".to_owned(),
-                        ));
-                    }
-                    match stream_id {
-                        None => stream_id = Some(chunk.stream_id),
-                        Some(identity) if identity != chunk.stream_id => {
-                            return Err(TransportError::Protocol(
-                                "storage.v2 response stream identity changed".to_owned(),
-                            ))
-                        }
-                        Some(_) => {}
-                    }
-                    streamed.extend_from_slice(&chunk.payload);
-                    chunks += 1;
-                    final_seen = chunk.final_chunk;
-                }
-                Message::Response(response) => {
-                    return self.finish_response(response, chunks, final_seen, streamed);
-                }
-                _ => {
-                    return Err(TransportError::Protocol(
-                        "storage.v2 request answered by non-response".to_owned(),
-                    ))
-                }
+            if let Some(wire) = stream.accept(message).map_err(TransportError::Protocol)? {
+                return Ok(wire);
             }
         }
     }
+}
 
-    fn finish_response(
-        &self,
-        response: Response,
-        chunks: u32,
-        final_seen: bool,
-        streamed: Vec<u8>,
-    ) -> TransportResult<WireResponse> {
-        let payload = if chunks > 0 {
-            if !final_seen
+/// For streamed uploads the original request becomes the empty terminator.
+/// Both transports borrow each chunk from the original encoded payload.
+pub(crate) fn upload_chunks<'a>(
+    request: &mut RequestRef<'a>,
+) -> TransportResult<impl ExactSizeIterator<Item = BlobChunkRef<'a>>> {
+    let payload = if request.payload.len() > MAX_PAYLOAD_BYTES {
+        std::mem::take(&mut request.payload)
+    } else {
+        &[]
+    };
+    let chunks = payload.chunks(MAX_BLOB_CHUNK_BYTES);
+    let count = chunks.len();
+    if count as u64 > u64::from(u32::MAX) + 1 {
+        return Err(TransportError::Codec(
+            "ValueError: storage.v2 chunk index exceeds its u32 representation".to_owned(),
+        ));
+    }
+    let request = *request;
+    Ok(chunks.enumerate().map(move |(index, chunk)| BlobChunkRef {
+        correlation_id: request.correlation_id,
+        deadline_unix_ms: request.deadline_unix_ms,
+        owner_id: request.owner_id,
+        tenant_id: request.tenant_id,
+        command_id: request.command_id,
+        schema_id: request.schema_id,
+        stream_id: request.correlation_id,
+        chunk_index: index as u32,
+        final_chunk: index + 1 == count,
+        total_payload_bytes: payload.len() as u64,
+        payload: chunk,
+    }))
+}
+
+pub(crate) fn response_id(message: &Message, expected_schema: u32) -> Result<[u8; 16], String> {
+    let (id, schema) = match message {
+        Message::Response(response) => (response.correlation_id, response.schema_id),
+        Message::ResponseChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
+        _ => return Err("storage.v2 request answered by non-response".to_owned()),
+    };
+    if schema != expected_schema {
+        return Err("storage.v2 response schema mismatch".to_owned());
+    }
+    Ok(id)
+}
+
+/// Per-correlation framing state for single, pipelined and multiplexed replies.
+#[derive(Default)]
+pub(crate) struct ResponseStream {
+    stream_id: Option<[u8; 16]>,
+    chunks: u64,
+    final_seen: bool,
+    payload: Vec<u8>,
+    #[cfg(feature = "async")]
+    discarded: bool,
+}
+
+impl ResponseStream {
+    /// Keep validating late frames without holding the cancelled call's bytes.
+    #[cfg(feature = "async")]
+    pub(crate) fn discard(&mut self) {
+        self.payload = Vec::new();
+        self.discarded = true;
+    }
+
+    pub(crate) fn accept(&mut self, message: Message) -> Result<Option<WireResponse>, String> {
+        let response = match message {
+            Message::Response(response) => response,
+            Message::ResponseChunk(chunk) => {
+                if self.final_seen
+                    || chunk.payload.is_empty()
+                    || chunk.payload.len() > MAX_BLOB_CHUNK_BYTES
+                    || chunk.stream_id == [0; 16]
+                    || u64::from(chunk.chunk_index) != self.chunks
+                {
+                    return Err("invalid storage.v2 response chunk sequence".to_owned());
+                }
+                if *self.stream_id.get_or_insert(chunk.stream_id) != chunk.stream_id {
+                    return Err("storage.v2 response stream identity changed".to_owned());
+                }
+                self.chunks += 1;
+                self.final_seen = chunk.final_chunk;
+                #[cfg(feature = "async")]
+                if self.discarded {
+                    return Ok(None);
+                }
+                if self.chunks == 1 {
+                    self.payload = chunk.payload;
+                } else {
+                    self.payload.extend_from_slice(&chunk.payload);
+                }
+                return Ok(None);
+            }
+            _ => return Err("storage.v2 request answered by non-response".to_owned()),
+        };
+        let payload = if self.chunks == 0 {
+            response.payload
+        } else {
+            if !self.final_seen
                 || response.status != 0
                 || !response.payload.is_empty()
                 || response.error_code.is_some()
                 || response.error_message.is_some()
                 || response.retryable
             {
-                return Err(TransportError::Protocol(
-                    "invalid storage.v2 streamed response terminator".to_owned(),
-                ));
+                return Err("invalid storage.v2 streamed response terminator".to_owned());
             }
-            streamed
-        } else {
-            response.payload
+            std::mem::take(&mut self.payload)
         };
-        Ok(WireResponse {
+        Ok(Some(WireResponse {
             status: response.status,
             payload,
             error_code: response.error_code,
             error_message: response.error_message,
             retryable: response.retryable,
             payload_value: None,
-        })
+        }))
     }
 }
 

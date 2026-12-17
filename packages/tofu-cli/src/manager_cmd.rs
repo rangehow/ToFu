@@ -494,15 +494,15 @@ mod tests {
 
     #[test]
     fn bind_listener_fails_closed_when_address_is_already_bound() {
-        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        // Exercise success and refusal while the kernel keeps this address
+        // reserved. Once released, another listener may acquire it immediately.
+        let held = bind_listener("127.0.0.1", 0).expect("bind ephemeral port");
         let port = held.local_addr().expect("local addr").port();
+        assert_ne!(port, 0);
         let err = bind_listener("127.0.0.1", port).unwrap_err();
         assert!(
             err.starts_with(&format!("cannot bind 127.0.0.1:{port}:")),
             "unexpected bind error: {err}"
         );
-        drop(held);
-        let rebound = bind_listener("127.0.0.1", port).expect("port bindable after release");
-        assert_eq!(rebound.local_addr().expect("rebound addr").port(), port);
     }
 }

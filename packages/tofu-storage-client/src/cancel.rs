@@ -9,7 +9,8 @@ use std::net::{Shutdown, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// Socket handle that [`Cancellation`] can shut down to wake a blocked read.
 pub enum InterruptSocket {
@@ -49,6 +50,7 @@ impl From<UnixStream> for InterruptSocket {
 pub struct Cancellation {
     cancelled: AtomicBool,
     bound: Mutex<Vec<(u64, InterruptSocket)>>,
+    backoff: Condvar,
     next: std::sync::atomic::AtomicU64,
     #[cfg(feature = "async")]
     notify: tokio::sync::Notify,
@@ -63,9 +65,20 @@ impl Cancellation {
         self.cancelled.store(true, Ordering::SeqCst);
         #[cfg(feature = "async")]
         self.notify.notify_waiters();
-        for (_, stream) in self.bound.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let bound = self.bound.lock().unwrap_or_else(|p| p.into_inner());
+        self.backoff.notify_all();
+        for (_, stream) in bound.iter() {
             stream.shutdown();
         }
+    }
+
+    /// Use the socket registration lock to close the check-to-park race.
+    pub(crate) fn wait_for_retry(&self, pause: Duration) {
+        let bound = self.bound.lock().unwrap_or_else(|p| p.into_inner());
+        drop(
+            self.backoff
+                .wait_timeout_while(bound, pause, |_| !self.is_cancelled()),
+        );
     }
 
     #[cfg(feature = "async")]

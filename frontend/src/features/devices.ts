@@ -19,7 +19,7 @@ import { openRemoteAccess } from './devices/remote_access';
 import { openResourceChange, prepareResourceChange } from './devices/resource_change';
 import { openDeviceDrawer } from './devices/drawer';
 import { openAddDeviceWizard } from './devices/wizard';
-import { closeDevicesOverlay, openDevicesOverlay, openBrowserAccessSettings } from './devices/navigation';
+import { closeDevicesOverlay, openDevicesOverlay, openBrowserAccessSettings, jumpToSettingsTab } from './devices/navigation';
 import { ensureRelay } from './devices/relay';
 import { getDevicesStore } from './devices/shell';
 import type { ResourceChange } from './devices/model';
@@ -47,12 +47,9 @@ function openBrowserExtension(): () => void {
   };
 }
 
-function jumpToSettingsTab(tab: string): void {
-  const modules = window.TofuModules;
-  const jump = modules?.resolveAction('jumpToSetting');
-  if (typeof jump === 'function' && modules?.invokeFeature) {
-    void modules.invokeFeature('jumpToSetting', [tab], jump);
-  }
+function openSettingsTab(tab: string): void {
+  void jumpToSettingsTab(tab).catch((error: unknown) =>
+    console.warn('[devices] Settings navigation unavailable', error));
 }
 
 let activeGlobalRemoteClose: (() => void) | null = null;
@@ -76,7 +73,7 @@ export function openGlobalRemoteAccess(): void {
     {
       openNetworkSettings: () => {
         closeHandle?.();
-        jumpToSettingsTab('network');
+        openSettingsTab('network');
       },
     },
   );
@@ -135,7 +132,14 @@ export function _mountDevicesPage(): void {
     current = entry;
     if (sub === 'add') {
       const confirm = rest.length ? safeDecodeURIComponent(rest.join('/')) : undefined;
-      entry.close = openAddDeviceWizard(store, { pageBase, openBrowserExtension: openBrowserExtension() }, confirm, closed);
+      entry.close = openAddDeviceWizard(store, {
+        pageBase, openBrowserExtension: openBrowserExtension(),
+        openDesktopDownloads: () => {
+          entry.restoreFocus = false;
+          openSettingsTab('desktop-downloads');
+        },
+        openMobile: () => openDevicesOverlay('resources/remote'),
+      }, confirm, closed);
     } else if (sub === 'colab' && (rest.length === 0 || (rest.length === 1 && rest[0] === 'authorization-failed'))) {
       entry.close = openColab(
         store.client,
@@ -191,7 +195,7 @@ export function _mountDevicesPage(): void {
           openNetworkSettings: () => {
             entry.restoreFocus = false;
             closed();
-            jumpToSettingsTab('network');
+            openSettingsTab('network');
           },
         },
       );
@@ -263,9 +267,7 @@ export function _mountDevicesPage(): void {
     },
     openDevice: key => openChild(`devices/${encodeURIComponent(key)}`, `open:${key}`),
     openWizard: (nodeId, focusKey) => openChild(nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add', focusKey),
-    openSettingsTab: (tab: string) => {
-      jumpToSettingsTab(tab);
-    },
+    openSettingsTab,
     ensureRelay: () => ensureRelay(),
   });
   mountWorkspacePage(() => {

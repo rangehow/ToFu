@@ -155,13 +155,21 @@ pub(super) async fn draft(
     };
     let tenant = tenant_id_str(principal);
     let messages = source.messages();
-    let billing = principal
+    let billing = if let Some(principal) = principal
         .filter(|principal| !principal.via_open_mode && !principal.account_user_id.is_empty())
-        .filter(|_| super::super::billing::billing_enabled(&routes.data_dir()))
-        .map(|principal| CompactionBilling {
-            wallet: principal.account_user_id.clone(),
-            margin: super::super::billing::read_default_margin(&routes.data_dir()),
-        });
+    {
+        let data_dir = routes.data_dir();
+        if super::super::billing::billing_enabled_async(data_dir.clone()).await {
+            Some(CompactionBilling {
+                wallet: principal.account_user_id.clone(),
+                margin: super::super::billing::read_default_margin_async(data_dir).await,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let scope = DraftScope {
         owner: owner as u64,
         tenant,

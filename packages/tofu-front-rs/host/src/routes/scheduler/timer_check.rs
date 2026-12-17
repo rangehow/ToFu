@@ -60,7 +60,7 @@ pub(super) async fn check_paid_model(
     }
     let paid_billing = !principal.via_open_mode
         && !principal.account_user_id.is_empty()
-        && crate::routes::billing::billing_enabled(&routes.data_dir());
+        && crate::routes::billing::billing_enabled_async(routes.data_dir()).await;
     if paid_billing {
         if let Some(result) = recover_paid_model(routes, principal, owner, timer_id, timer).await? {
             return Ok(Some(result));
@@ -89,7 +89,7 @@ pub(super) async fn check_model_background(
     if tofu_contracts::timer_management::model_check_instruction(timer).is_none() {
         return Ok(None);
     }
-    if crate::routes::billing::billing_enabled(&routes.data_dir()) {
+    if crate::routes::billing::billing_enabled_async(routes.data_dir()).await {
         let mut cred_query = Map::new();
         cred_query.insert("owner_user_id".into(), json!(owner));
         cred_query.insert("tenant_id".into(), json!(""));
@@ -174,7 +174,7 @@ async fn evaluate_model_timer(
     let margin = if wallet.is_empty() {
         0.0
     } else {
-        crate::routes::billing::read_default_margin(&routes.data_dir())
+        crate::routes::billing::read_default_margin_async(routes.data_dir()).await
     };
     let request = PaidTimerCheckRequest {
         owner,

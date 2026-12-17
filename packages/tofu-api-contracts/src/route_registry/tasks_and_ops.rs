@@ -1,8 +1,6 @@
 //! Tasks, scheduler, orchestrations, automations, agents, trading, database, logs, and operations routes.
 
-use super::{
-    route, v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration,
-};
+use super::{route, v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
 const PAGES: Owner = owner!("routes/pages", "routes/non_v4", "routes/meta");
 const UPLOADS: Owner = owner!("routes/uploads", "routes/media_document_upload");
@@ -79,12 +77,12 @@ const VIDEO_UPLOAD: Owner = owner!("routes/video_upload");
 const WEBHOOKS: Owner = owner!("routes/webhooks");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    route("POST", "/api/client-error", Authenticated)
+    route("POST", "/api/client-error", Require(&["conversations"]))
         .operation("common_client_error_post")
         .describe(&["legacy"], "common.client_error")
         .undocumented()
         .handler(PAGES, "client_error"),
-    route("POST", "/api/doc/parse", Authenticated)
+    route("POST", "/api/doc/parse", Require(&["conversations"]))
         .operation("upload_parse_document_post")
         .describe(&["legacy"], "upload.parse_document")
         .undocumented()
@@ -95,34 +93,34 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
     route("GET", "/api/openapi.json", Public)
         .undocumented()
         .handler(META_WITH_NON_V4, "openapi_json"),
-    route("POST", "/api/openapi.refresh", Authenticated)
+    route("POST", "/api/openapi.refresh", Require(&["admin"]))
         .raw_success()
         .handler(META_WITH_NON_V4, "openapi_refresh"),
     route("GET", "/api/openapi.yaml", Public)
         .raw_success()
         .handler(META_WITH_NON_V4, "openapi_yaml"),
-    route("POST", "/api/pdf/parse", Authenticated)
+    route("POST", "/api/pdf/parse", Require(&["conversations"]))
         .operation("upload_parse_pdf_post")
         .describe(&["legacy"], "upload.parse_pdf")
         .undocumented()
         .handler(UPLOADS, "parse_pdf"),
-    route("POST", "/api/pdf/vlm-parse", Authenticated)
+    route("POST", "/api/pdf/vlm-parse", Require(&["tasks"]))
         .operation("upload_pdf_vlm_parse_post")
         .describe(&["legacy"], "upload.pdf_vlm_parse")
         .undocumented()
         .handler(UPLOADS, "pdf_vlm_parse"),
-    route("GET", "/api/push", Authenticated)
+    route("GET", "/api/push", Require(&["conversations"]))
         .operation("push_push_ws_get")
         .describe(&["legacy"], "push.push_ws")
         .undocumented()
         .websocket()
         .handler(PUSH_HUB, "push_ws"),
-    route("POST", "/api/push/debug/presence", Authenticated)
+    route("POST", "/api/push/debug/presence", Require(&["admin"]))
         .operation("push_debug_presence_post")
         .describe(&["legacy"], "push.debug_presence")
         .undocumented()
         .handler(PUSH_HUB, "debug_presence"),
-    route("GET", "/api/push/front-door-bridge", Authenticated)
+    route("GET", "/api/push/front-door-bridge", Require(&["admin"]))
         .operation("push_push_front_door_bridge_get")
         .describe(&["legacy"], "push.push_front_door_bridge")
         .undocumented()
@@ -136,29 +134,29 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
     route("GET", "/api/redoc", Public)
         .raw_success()
         .handler(META_WITH_NON_V4, "redoc_ui"),
-    route("GET", "/api/response-assets/<asset_id>", Authenticated)
+    route("GET", "/api/response-assets/<asset_id>", Require(&["conversations"]))
         .operation("response_assets_response_asset_get")
         .openapi_path("/api/response-assets/{asset_id}")
         .describe(&["artifacts"], "Get an owned response image")
         .raw_success()
         .handler(RESPONSE_SURFACES, "response_asset"),
-    route("GET", "/api/response-assets/artifacts/<artifact_id>", Authenticated)
+    route("GET", "/api/response-assets/artifacts/<artifact_id>", Require(&["conversations"]))
         .operation("response_assets_response_artifact_get")
         .openapi_path("/api/response-assets/artifacts/{artifact_id}")
         .describe(&["artifacts"], "Resolve an owned same-conversation rich artifact action")
         .raw_success()
         .handler(RESPONSE_SURFACES, "response_artifact"),
-    route("GET", "/api/response-surfaces/providers", Authenticated)
+    route("GET", "/api/response-surfaces/providers", Require(&["conversations"]))
         .operation("response_assets_response_providers_get")
         .describe(&["artifacts"], "List configured resource providers in an owned response context")
         .raw_success()
         .handler(RESPONSE_SURFACES, "response_providers"),
-    route("GET", "/api/response-surfaces/resources", Authenticated)
+    route("GET", "/api/response-surfaces/resources", Require(&["conversations"]))
         .operation("response_assets_response_resources_get")
         .describe(&["artifacts"], "Read live compute resources in an owned response context")
         .raw_success()
         .handler(RESPONSE_SURFACES, "response_resources"),
-    v4("GET", "/api/v4/activity/background", Authenticated)
+    v4("GET", "/api/v4/activity/background", Require(&["tasks"]))
         .operation("api_v1_activity_v4_background_activity_0_get")
         .describe(&["activity"], "Live background activity (swarms + background commands)")
         .handler(ACTIVITY, "background_activity"),
@@ -317,12 +315,12 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_automations_v4_update_skill_source_1_put")
         .describe(&["automations"], "Configure owned skill provider credentials")
         .handler(AUTOMATIONS, "update_skill_source"),
-    route("GET", "/api/v4/boot", Authenticated)
+    route("GET", "/api/v4/boot", Require(&["capabilities"]))
         .operation("api_v4_boot_status_get")
         .describe(&["v4"], "api_v4.boot_status")
         .undocumented()
         .handler(META, "boot_status"),
-    route("POST", "/api/v4/boot/retry", Authenticated)
+    route("POST", "/api/v4/boot/retry", Require(&["admin"]))
         .operation("api_v4_boot_retry_post")
         .describe(&["v4"], "api_v4.boot_retry")
         .undocumented()
@@ -331,15 +329,15 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_capabilities_v4_capabilities_0_get")
         .describe(&["capabilities"], "Capabilities — runtime model/tool/agent registry")
         .handler(CAPABILITIES, "capabilities"),
-    v4("POST", "/api/v4/capabilities/environment/refresh", Authenticated)
+    v4("POST", "/api/v4/capabilities/environment/refresh", Require(&["admin"]))
         .operation("api_v1_capabilities_v4_refresh_environment_capabilities_1_post")
         .describe(&["capabilities"], "Re-scan this kernel's environment capabilities")
         .handler(CAPABILITIES, "refresh_environment_capabilities"),
-    v4("POST", "/api/v4/client/browser-reports", Authenticated)
+    v4("POST", "/api/v4/client/browser-reports", Require(&["conversations"]))
         .operation("api_v1_client_support_v4_client_browser_reports_post_v1_3_post")
         .describe(&["diagnostics"], "Receive same-origin Reporting API crash reports")
         .handler(CLIENT_SUPPORT, "client_browser_reports_post_v1"),
-    v4("POST", "/api/v4/client/crash-report", Authenticated)
+    v4("POST", "/api/v4/client/crash-report", Require(&["conversations"]))
         .operation("api_v1_client_support_v4_client_crash_report_post_v1_2_post")
         .describe(&["diagnostics"], "Record the unclean exit of a browser page instance")
         .handler(CLIENT_SUPPORT, "client_crash_report_post_v1"),
@@ -381,32 +379,32 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_database_panel_v4_database_status_0_get")
         .describe(&["system"], "Database engine status for the settings panel")
         .handler(DATABASE_PANEL, "database_status"),
-    v4("GET", "/api/v4/dispatch/endpoint-metrics", Authenticated)
+    v4("GET", "/api/v4/dispatch/endpoint-metrics", Require(&["admin"]))
         .operation("api_v1_common_v4_dispatch_endpoint_metrics_5_get")
         .describe(&["v4"], "api_v1_common_v4.dispatch_endpoint_metrics_5")
         .undocumented()
         .handler(PAGES, "dispatch_endpoint_metrics"),
-    v4("POST", "/api/v4/dispatch/key-override", Authenticated)
+    v4("POST", "/api/v4/dispatch/key-override", Require(&["admin"]))
         .operation("api_v1_common_v4_dispatch_key_override_8_post")
         .describe(&["v4"], "api_v1_common_v4.dispatch_key_override_8")
         .undocumented()
         .handler(PAGES, "dispatch_key_override"),
-    v4("GET", "/api/v4/dispatch/key-stats", Authenticated)
+    v4("GET", "/api/v4/dispatch/key-stats", Require(&["admin"]))
         .operation("api_v1_common_v4_dispatch_key_stats_7_get")
         .describe(&["v4"], "api_v1_common_v4.dispatch_key_stats_7")
         .undocumented()
         .handler(PAGES, "dispatch_key_stats"),
-    v4("GET", "/api/v4/dispatch/model-health", Authenticated)
+    v4("GET", "/api/v4/dispatch/model-health", Require(&["admin"]))
         .operation("api_v1_common_v4_dispatch_model_health_6_get")
         .describe(&["v4"], "api_v1_common_v4.dispatch_model_health_6")
         .undocumented()
         .handler(PAGES, "dispatch_model_health"),
-    v4("GET", "/api/v4/dispatch/quota", Authenticated)
+    v4("GET", "/api/v4/dispatch/quota", Require(&["admin"]))
         .operation("api_v1_common_v4_dispatch_quota_4_get")
         .describe(&["v4"], "api_v1_common_v4.dispatch_quota_4")
         .undocumented()
         .handler(PAGES, "dispatch_quota"),
-    v4("GET", "/api/v4/features", Authenticated)
+    v4("GET", "/api/v4/features", Require(&["capabilities"]))
         .operation("api_v1_common_v4_features_9_get")
         .describe(&["v4"], "api_v1_common_v4.features_9")
         .undocumented()
@@ -416,30 +414,30 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&["v4"], "api_v1_common_v4.save_features_10")
         .undocumented()
         .handler(PAGES, "save_features"),
-    v4("GET", "/api/v4/feishu/status", Authenticated)
+    v4("GET", "/api/v4/feishu/status", Require(&["conversations"]))
         .operation("api_v1_config_v4_feishu_status_3_get")
         .describe(&["v4"], "api_v1_config_v4.feishu_status_3")
         .undocumented()
         .handler(CONFIG_SURFACE, "feishu_status"),
-    v4("GET", "/api/v4/folders", Authenticated)
+    v4("GET", "/api/v4/folders", Require(&["conversations"]))
         .operation("api_v1_folders_v4_list_folders_0_get")
         .describe(&["conversations"], "List conversation folders")
         .handler(FOLDERS, "list_folders"),
-    v4("POST", "/api/v4/folders", Authenticated)
+    v4("POST", "/api/v4/folders", Require(&["conversations"]))
         .operation("api_v1_folders_v4_create_folder_1_post")
         .describe(&["conversations"], "Create a folder")
         .handler(FOLDERS, "create_folder"),
-    v4("DELETE", "/api/v4/folders/<folder_id>", Authenticated)
+    v4("DELETE", "/api/v4/folders/<folder_id>", Require(&["conversations"]))
         .operation("api_v1_folders_v4_delete_folder_3_delete")
         .openapi_path("/api/v4/folders/{folder_id}")
         .describe(&["conversations"], "Delete a folder")
         .handler(FOLDERS, "delete_folder"),
-    v4("PUT", "/api/v4/folders/<folder_id>", Authenticated)
+    v4("PUT", "/api/v4/folders/<folder_id>", Require(&["conversations"]))
         .operation("api_v1_folders_v4_update_folder_2_put")
         .openapi_path("/api/v4/folders/{folder_id}")
         .describe(&["conversations"], "Update project folder settings")
         .handler(FOLDERS, "update_folder"),
-    v4("POST", "/api/v4/folders/reorder", Authenticated)
+    v4("POST", "/api/v4/folders/reorder", Require(&["conversations"]))
         .operation("api_v1_folders_v4_reorder_folders_4_post")
         .describe(&["conversations"], "Reorder folders")
         .handler(FOLDERS, "reorder_folders"),
@@ -494,7 +492,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_logs_v4_client_logs_relay_6_post")
         .describe(&["logs"], "Relay browser console lines into logs/frontend.log")
         .handler(LOGS, "client_logs_relay"),
-    v4("POST", "/api/v4/logs/compress", Authenticated)
+    v4("POST", "/api/v4/logs/compress", Require(&["admin"]))
         .operation("api_v1_common_v4_log_compress_0_post")
         .describe(&["v4"], "api_v1_common_v4.log_compress_0")
         .undocumented()
@@ -553,184 +551,184 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&[], "Return this canonical OpenAPI document")
         .undocumented()
         .handler(META, "api_v4_openapi"),
-    v4("GET", "/api/v4/orchestrations", Authenticated)
+    v4("GET", "/api/v4/orchestrations", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_list_orchestrations_0_get")
         .describe(&["orchestrations"], "List orchestration definitions")
         .handler(ORCHESTRATIONS, "register_orchestration_definition_routes.<locals>.list_orchestrations"),
-    v4("POST", "/api/v4/orchestrations", Authenticated)
+    v4("POST", "/api/v4/orchestrations", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_create_orchestration_2_post")
         .describe(&["orchestrations"], "Create an orchestration definition")
         .handler(ORCHESTRATIONS, "register_orchestration_definition_routes.<locals>.create_orchestration"),
-    v4("DELETE", "/api/v4/orchestrations/<orch_id>", Authenticated)
+    v4("DELETE", "/api/v4/orchestrations/<orch_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_delete_orchestration_4_delete")
         .openapi_path("/api/v4/orchestrations/{orch_id}")
         .describe(&["orchestrations"], "Delete an orchestration definition")
         .handler(ORCHESTRATIONS, "register_orchestration_definition_routes.<locals>.delete_orchestration"),
-    v4("GET", "/api/v4/orchestrations/<orch_id>", Authenticated)
+    v4("GET", "/api/v4/orchestrations/<orch_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_get_orchestration_1_get")
         .openapi_path("/api/v4/orchestrations/{orch_id}")
         .describe(&["orchestrations"], "Get one orchestration definition")
         .handler(ORCHESTRATIONS, "register_orchestration_definition_routes.<locals>.get_orchestration"),
-    v4("PUT", "/api/v4/orchestrations/<orch_id>", Authenticated)
+    v4("PUT", "/api/v4/orchestrations/<orch_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_update_orchestration_3_put")
         .openapi_path("/api/v4/orchestrations/{orch_id}")
         .describe(&["orchestrations"], "Replace an orchestration definition")
         .handler(ORCHESTRATIONS, "register_orchestration_definition_routes.<locals>.update_orchestration"),
-    v4("GET", "/api/v4/orchestrations/authoring-contract", Authenticated)
+    v4("GET", "/api/v4/orchestrations/authoring-contract", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_authoring_contract_orchestration_8_get")
         .describe(&["orchestrations"], "Get the Orchestration Studio authoring contract")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_authoring_routes.<locals>.authoring_contract_orchestration"),
-    v4("GET", "/api/v4/orchestrations/builtin/<name>", Authenticated)
+    v4("GET", "/api/v4/orchestrations/builtin/<name>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_builtin_orchestration_7_get")
         .openapi_path("/api/v4/orchestrations/builtin/{name}")
         .describe(&["orchestrations"], "Get a built-in canonical flow definition")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_authoring_routes.<locals>.builtin_orchestration"),
-    v4("POST", "/api/v4/orchestrations/compose", Authenticated)
+    v4("POST", "/api/v4/orchestrations/compose", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_compose_orchestration_6_post")
         .describe(&["orchestrations"], "Compose / edit a definition from natural language")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_authoring_routes.<locals>.compose_orchestration"),
-    v4("POST", "/api/v4/orchestrations/layout", Authenticated)
+    v4("POST", "/api/v4/orchestrations/layout", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_layout_orchestration_9_post")
         .describe(&["orchestrations"], "Auto-layout a definition (tidy node positions)")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_authoring_routes.<locals>.layout_orchestration"),
-    v4("POST", "/api/v4/orchestrations/plan", Authenticated)
+    v4("POST", "/api/v4/orchestrations/plan", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_plan_orchestration_10_post")
         .describe(&["orchestrations"], "Dry-run a definition (no agents run)")
         .handler(ORCHESTRATIONS_EXT_LIVE_REPLAY, "register_orchestration_runtime_routes.<locals>.plan_orchestration"),
-    v4("POST", "/api/v4/orchestrations/run", Authenticated)
+    v4("POST", "/api/v4/orchestrations/run", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_run_orchestration_11_post")
         .describe(&["orchestrations"], "Execute an orchestration (background task)")
         .handler(ORCHESTRATIONS_EXT_LIVE_REPLAY, "register_orchestration_runtime_routes.<locals>.run_orchestration"),
-    v4("POST", "/api/v4/orchestrations/run/abort/<task_id>", Authenticated)
+    v4("POST", "/api/v4/orchestrations/run/abort/<task_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4__abort_22_post")
         .openapi_path("/api/v4/orchestrations/run/abort/{task_id}")
         .describe(&["orchestrations"], "Abort orchestration-run task")
         .handler(TASKS, "register_task_routes.<locals>._abort"),
-    v4("POST", "/api/v4/orchestrations/run/human-approve", Authenticated)
+    v4("POST", "/api/v4/orchestrations/run/human-approve", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_orchestration_human_approve_18_post")
         .describe(&["orchestrations"], "Resolve a human approval gate in a running flow")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_mutation_routes.<locals>.orchestration_human_approve"),
-    v4("POST", "/api/v4/orchestrations/run/human-input", Authenticated)
+    v4("POST", "/api/v4/orchestrations/run/human-input", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_orchestration_human_input_19_post")
         .describe(&["orchestrations"], "Resolve a human input gate in a running flow")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_mutation_routes.<locals>.orchestration_human_input"),
-    v4("GET", "/api/v4/orchestrations/run/poll/<task_id>", Authenticated)
+    v4("GET", "/api/v4/orchestrations/run/poll/<task_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4__poll_12_get")
         .openapi_path("/api/v4/orchestrations/run/poll/{task_id}")
         .describe(&["orchestrations"], "Poll orchestration-run task events")
         .handler(TASKS, "register_task_routes.<locals>._poll"),
-    v4("GET", "/api/v4/orchestrations/tasks", Authenticated)
+    v4("GET", "/api/v4/orchestrations/tasks", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_list_run_tasks_15_get")
         .describe(&["orchestrations"], "List durable run instances")
         .handler(ORCHESTRATIONS_EXT_WITH_CONTROL_START, "register_orchestration_task_routes.<locals>.list_run_tasks"),
-    v4("POST", "/api/v4/orchestrations/tasks", Authenticated)
+    v4("POST", "/api/v4/orchestrations/tasks", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_create_run_task_13_post")
         .describe(&["orchestrations"], "Create a durable orchestration run instance (Task Mode)")
         .handler(ORCHESTRATIONS_EXT_WITH_CONTROL_START, "register_orchestration_task_routes.<locals>.create_run_task"),
-    v4("DELETE", "/api/v4/orchestrations/tasks/<run_id>", Authenticated)
+    v4("DELETE", "/api/v4/orchestrations/tasks/<run_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_delete_run_task_21_delete")
         .openapi_path("/api/v4/orchestrations/tasks/{run_id}")
         .describe(&["orchestrations"], "Delete a durable run instance and its events")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_mutation_routes.<locals>.delete_run_task"),
-    v4("GET", "/api/v4/orchestrations/tasks/<run_id>", Authenticated)
+    v4("GET", "/api/v4/orchestrations/tasks/<run_id>", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_get_run_task_16_get")
         .openapi_path("/api/v4/orchestrations/tasks/{run_id}")
         .describe(&["orchestrations"], "Fetch one durable run instance (header + definition)")
         .handler(ORCHESTRATIONS_EXT_WITH_CONTROL_START, "register_orchestration_task_routes.<locals>.get_run_task"),
-    v4("POST", "/api/v4/orchestrations/tasks/<run_id>/abort", Authenticated)
+    v4("POST", "/api/v4/orchestrations/tasks/<run_id>/abort", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_abort_run_task_20_post")
         .openapi_path("/api/v4/orchestrations/tasks/{run_id}/abort")
         .describe(&["orchestrations"], "Abort a running durable run instance")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_mutation_routes.<locals>.abort_run_task"),
-    v4("GET", "/api/v4/orchestrations/tasks/<run_id>/events", Authenticated)
+    v4("GET", "/api/v4/orchestrations/tasks/<run_id>/events", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_get_run_task_events_17_get")
         .openapi_path("/api/v4/orchestrations/tasks/{run_id}/events")
         .describe(&["orchestrations"], "Durable cursor replay of a run's events")
         .handler(ORCHESTRATIONS_EXT_WITH_CONTROL_START, "register_orchestration_task_routes.<locals>.get_run_task_events"),
-    v4("POST", "/api/v4/orchestrations/tasks/<run_id>/resume", Authenticated)
+    v4("POST", "/api/v4/orchestrations/tasks/<run_id>/resume", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_resume_run_task_14_post")
         .openapi_path("/api/v4/orchestrations/tasks/{run_id}/resume")
         .describe(&["orchestrations"], "Resume a server-interrupted Flow or conversation Goal")
         .handler(ORCHESTRATIONS_EXT_WITH_CONTROL_START, "register_orchestration_task_routes.<locals>.resume_run_task"),
-    v4("POST", "/api/v4/orchestrations/validate", Authenticated)
+    v4("POST", "/api/v4/orchestrations/validate", Require(&["tasks"]))
         .operation("api_v1_orchestrations_v4_validate_orchestration_5_post")
         .describe(&["orchestrations"], "Validate a definition without saving")
         .handler(ORCHESTRATIONS_EXT, "register_orchestration_authoring_routes.<locals>.validate_orchestration"),
-    v4("GET", "/api/v4/owner-memory", Authenticated)
+    v4("GET", "/api/v4/owner-memory", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_search_owner_memory_v1_9_get")
         .describe(&["memory"], "Search what Tofu knows about the owner")
         .handler(MEMORY, "search_owner_memory_v1"),
-    v4("GET", "/api/v4/owner-memory/<item_id>", Authenticated)
+    v4("GET", "/api/v4/owner-memory/<item_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_explain_owner_memory_v1_10_get")
         .openapi_path("/api/v4/owner-memory/{item_id}")
         .describe(&["memory"], "Why Tofu believes one owner-memory item")
         .handler(MEMORY, "explain_owner_memory_v1"),
-    v4("GET", "/api/v4/paper-folders", Authenticated)
+    v4("GET", "/api/v4/paper-folders", Require(&["agents:paper"]))
         .operation("api_v1_paper_folders_v4_list_paper_folders_0_get")
         .describe(&["paper"], "List paper-library folders")
         .handler(PAPER_FOLDERS_LIBRARY, "list_paper_folders"),
-    v4("POST", "/api/v4/paper-folders", Authenticated)
+    v4("POST", "/api/v4/paper-folders", Require(&["agents:paper"]))
         .operation("api_v1_paper_folders_v4_create_paper_folder_1_post")
         .describe(&["paper"], "Create a paper folder")
         .handler(PAPER_FOLDERS_LIBRARY, "create_paper_folder"),
-    v4("DELETE", "/api/v4/paper-folders/<folder_id>", Authenticated)
+    v4("DELETE", "/api/v4/paper-folders/<folder_id>", Require(&["agents:paper"]))
         .operation("api_v1_paper_folders_v4_delete_paper_folder_3_delete")
         .openapi_path("/api/v4/paper-folders/{folder_id}")
         .describe(&["paper"], "Delete a paper folder")
         .handler(PAPER_FOLDERS_LIBRARY, "delete_paper_folder"),
-    v4("PUT", "/api/v4/paper-folders/<folder_id>", Authenticated)
+    v4("PUT", "/api/v4/paper-folders/<folder_id>", Require(&["agents:paper"]))
         .operation("api_v1_paper_folders_v4_update_paper_folder_2_put")
         .openapi_path("/api/v4/paper-folders/{folder_id}")
         .describe(&["paper"], "Update a paper folder")
         .handler(PAPER_FOLDERS_LIBRARY, "update_paper_folder"),
-    v4("POST", "/api/v4/paper-folders/reorder", Authenticated)
+    v4("POST", "/api/v4/paper-folders/reorder", Require(&["agents:paper"]))
         .operation("api_v1_paper_folders_v4_reorder_paper_folders_4_post")
         .describe(&["paper"], "Reorder paper folders")
         .handler(PAPER_FOLDERS_LIBRARY, "reorder_paper_folders"),
-    v4("DELETE", "/api/v4/pdf/vlm-parse/<task_id>", Authenticated)
+    v4("DELETE", "/api/v4/pdf/vlm-parse/<task_id>", Require(&["tasks"]))
         .operation("api_v1_uploads_v4_pdf_vlm_cancel_3_delete")
         .openapi_path("/api/v4/pdf/vlm-parse/{task_id}")
         .describe(&["v4"], "api_v1_uploads_v4.pdf_vlm_cancel_3")
         .undocumented()
         .handler(UPLOADS, "pdf_vlm_cancel"),
-    v4("GET", "/api/v4/pdf/vlm-parse/<task_id>", Authenticated)
+    v4("GET", "/api/v4/pdf/vlm-parse/<task_id>", Require(&["tasks"]))
         .operation("api_v1_uploads_v4_pdf_vlm_status_2_get")
         .openapi_path("/api/v4/pdf/vlm-parse/{task_id}")
         .describe(&["v4"], "api_v1_uploads_v4.pdf_vlm_status_2")
         .undocumented()
         .handler(UPLOADS, "pdf_vlm_status"),
-    v4("GET", "/api/v4/pdf/vlm-tasks", Authenticated)
+    v4("GET", "/api/v4/pdf/vlm-tasks", Require(&["tasks"]))
         .operation("api_v1_uploads_v4_pdf_vlm_find_tasks_4_get")
         .describe(&["v4"], "api_v1_uploads_v4.pdf_vlm_find_tasks_4")
         .undocumented()
         .handler(UPLOADS, "pdf_vlm_find_tasks"),
-    v4("GET", "/api/v4/private-hosts", Authenticated)
+    v4("GET", "/api/v4/private-hosts", Require(&["admin"]))
         .operation("api_v1_private_hosts_v4_list_private_hosts_0_get")
         .describe(&["capabilities"], "List internal-host allowlist entries")
         .handler(DEVICES_FABRIC, "list_private_hosts"),
-    v4("POST", "/api/v4/private-hosts", Authenticated)
+    v4("POST", "/api/v4/private-hosts", Require(&["admin"]))
         .operation("api_v1_private_hosts_v4_upsert_private_host_1_post")
         .describe(&["capabilities"], "Create or update an internal-host allowlist entry")
         .handler(DEVICES_FABRIC, "upsert_private_host"),
-    v4("DELETE", "/api/v4/private-hosts/<host>", Authenticated)
+    v4("DELETE", "/api/v4/private-hosts/<host>", Require(&["admin"]))
         .operation("api_v1_private_hosts_v4_delete_private_host_3_delete")
         .openapi_path("/api/v4/private-hosts/{host}")
         .describe(&["capabilities"], "Remove an internal-host allowlist entry")
         .handler(DEVICES_FABRIC, "delete_private_host"),
-    v4("POST", "/api/v4/private-hosts/<host>/toggle", Authenticated)
+    v4("POST", "/api/v4/private-hosts/<host>/toggle", Require(&["admin"]))
         .operation("api_v1_private_hosts_v4_toggle_private_host_2_post")
         .openapi_path("/api/v4/private-hosts/{host}/toggle")
         .describe(&["capabilities"], "Enable/disable an internal-host allowlist entry")
         .handler(DEVICES_FABRIC, "toggle_private_host"),
-    v4("GET", "/api/v4/profile", Authenticated)
+    v4("GET", "/api/v4/profile", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_get_user_profile_v1_17_get")
         .describe(&["memory"], "Get the legacy profile projection")
         .handler(MEMORY, "get_user_profile_v1"),
-    v4("PUT", "/api/v4/profile", Authenticated)
+    v4("PUT", "/api/v4/profile", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_put_user_profile_v1_18_put")
         .describe(&["memory"], "Edit My Context through the legacy profile shape")
         .handler(MEMORY, "put_user_profile_v1"),
-    v4("POST", "/api/v4/profile/pending/<pending_id>", Authenticated)
+    v4("POST", "/api/v4/profile/pending/<pending_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_resolve_profile_pending_v1_19_post")
         .openapi_path("/api/v4/profile/pending/{pending_id}")
         .describe(&["memory"], "Confirm or dismiss a staged preference proposal")
@@ -739,11 +737,11 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_proof_v4_proof_verify_1_post")
         .describe(&["proof"], "Proof bundle: verify a submitted bundle")
         .handler(PROOF, "proof_verify"),
-    v4("GET", "/api/v4/scheduler/proactive/status", Authenticated)
+    v4("GET", "/api/v4/scheduler/proactive/status", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_proactive_status_4_get")
         .describe(&["scheduler"], "Proactive-agent summary status")
         .handler(SCHEDULER, "proactive_status"),
-    v4("GET", "/api/v4/scheduler/tasks", Authenticated)
+    v4("GET", "/api/v4/scheduler/tasks", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_list_tasks_0_get")
         .describe(&["scheduler"], "List scheduled tasks")
         .handler(SCHEDULER, "list_tasks"),
@@ -752,12 +750,12 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/scheduler/tasks/{task_id}")
         .describe(&["scheduler"], "Delete a scheduled task")
         .handler(SCHEDULER, "delete_task"),
-    v4("GET", "/api/v4/scheduler/tasks/<task_id>", Authenticated)
+    v4("GET", "/api/v4/scheduler/tasks/<task_id>", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_get_task_1_get")
         .openapi_path("/api/v4/scheduler/tasks/{task_id}")
         .describe(&["scheduler"], "Get a scheduled task")
         .handler(SCHEDULER, "get_task"),
-    v4("GET", "/api/v4/scheduler/tasks/<task_id>/history", Authenticated)
+    v4("GET", "/api/v4/scheduler/tasks/<task_id>/history", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_task_history_2_get")
         .openapi_path("/api/v4/scheduler/tasks/{task_id}/history")
         .describe(&["scheduler"], "Task execution history")
@@ -767,7 +765,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/scheduler/tasks/{task_id}/pause")
         .describe(&["scheduler"], "Pause (disable) a scheduled task")
         .handler(SCHEDULER, "pause_task"),
-    v4("GET", "/api/v4/scheduler/tasks/<task_id>/poll-log", Authenticated)
+    v4("GET", "/api/v4/scheduler/tasks/<task_id>/poll-log", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_proactive_poll_log_3_get")
         .openapi_path("/api/v4/scheduler/tasks/{task_id}/poll-log")
         .describe(&["scheduler"], "Proactive-agent poll-decision log")
@@ -782,7 +780,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/scheduler/tasks/{task_id}/trigger")
         .describe(&["scheduler"], "Manually trigger a proactive agent task")
         .handler(SCHEDULER, "trigger_proactive_task"),
-    v4("GET", "/api/v4/site-packs", Authenticated)
+    v4("GET", "/api/v4/site-packs", Require(&["capabilities"]))
         .operation("api_v1_site_packs_v4_list_site_packs_0_get")
         .describe(&["capabilities"], "List registered site packs")
         .handler(SITE_PACKS, "list_site_packs"),
@@ -800,7 +798,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/swarm/abort/{task_id}")
         .describe(&["agents"], "Abort all sub-agents in a swarm")
         .handler(SWARM, "swarm_abort"),
-    v4("GET", "/api/v4/swarm/config", Authenticated)
+    v4("GET", "/api/v4/swarm/config", Require(&["agents:swarm"]))
         .operation("api_v1_swarm_v4_swarm_config_3_get")
         .describe(&["agents"], "Swarm role registry")
         .handler(SWARM, "swarm_config"),
@@ -809,16 +807,16 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/swarm/runs/{swarm_id}/agents/{agent_id}/stop")
         .describe(&["agents"], "Stop one running sub-agent of a live swarm run")
         .handler(SWARM, "swarm_agent_stop"),
-    v4("GET", "/api/v4/swarm/status/<task_id>", Authenticated)
+    v4("GET", "/api/v4/swarm/status/<task_id>", Require(&["agents:swarm"]))
         .operation("api_v1_swarm_v4_swarm_status_0_get")
         .openapi_path("/api/v4/swarm/status/{task_id}")
         .describe(&["agents"], "Get swarm status for a task (UI shape)")
         .handler(SWARM, "swarm_status"),
-    v4("GET", "/api/v4/system-prompt/blocks", Authenticated)
+    v4("GET", "/api/v4/system-prompt/blocks", Require(&["capabilities"]))
         .operation("api_v1_capabilities_v4_system_prompt_blocks_3_get")
         .describe(&["capabilities"], "Built-in system prompt, split into toggleable blocks")
         .handler(CAPABILITIES, "system_prompt_blocks"),
-    v4("GET", "/api/v4/system-prompt/default", Authenticated)
+    v4("GET", "/api/v4/system-prompt/default", Require(&["capabilities"]))
         .operation("api_v1_capabilities_v4_system_prompt_default_2_get")
         .describe(&["capabilities"], "Default (built-in) system prompt")
         .handler(CAPABILITIES, "system_prompt_default"),
@@ -909,7 +907,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/timer/{timer_id}/check")
         .describe(&["scheduler"], "Check a timer now; deliver its continuation only when ready")
         .handler(SCHEDULER, "timer_check"),
-    v4("GET", "/api/v4/timer/<timer_id>/status", Authenticated)
+    v4("GET", "/api/v4/timer/<timer_id>/status", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_timer_status_10_get")
         .openapi_path("/api/v4/timer/{timer_id}/status")
         .describe(&["scheduler"], "Timer details + recent poll log")
@@ -919,11 +917,11 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/timer/{timer_id}/trigger")
         .describe(&["scheduler"], "Force-trigger a timer (skip polling, execute now)")
         .handler(SCHEDULER, "timer_trigger"),
-    v4("GET", "/api/v4/timer/list", Authenticated)
+    v4("GET", "/api/v4/timer/list", Require(&["tasks"]))
         .operation("api_v1_scheduler_v4_timer_list_9_get")
         .describe(&["scheduler"], "List timer watchers")
         .handler(SCHEDULER, "timer_list"),
-    v4("GET", "/api/v4/tools", Authenticated)
+    v4("GET", "/api/v4/tools", Require(&["capabilities"]))
         .operation("api_v1_tools_v4_list_tools_v1_0_get")
         .describe(&["tools"], "Live tool-registry inventory")
         .handler(AGENTS_WITH_MCP, "list_tools_v1"),
@@ -1085,13 +1083,13 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_usage_v4_get_summary_1_get")
         .describe(&["usage"], "Aggregate usage summary across all keys (admin)")
         .handler(USAGE, "get_summary"),
-    v4("GET", "/api/v4/videos/<video_id>", Authenticated)
+    v4("GET", "/api/v4/videos/<video_id>", Require(&["conversations"]))
         .operation("api_v1_videos_v4_video_status_1_get")
         .openapi_path("/api/v4/videos/{video_id}")
         .describe(&["v4"], "api_v1_videos_v4.video_status_1")
         .undocumented()
         .handler(VIDEO_UPLOAD, "video_status"),
-    v4("POST", "/api/v4/videos/upload", Authenticated)
+    v4("POST", "/api/v4/videos/upload", Require(&["conversations"]))
         .operation("api_v1_videos_v4_upload_video_0_post")
         .describe(&["v4"], "api_v1_videos_v4.upload_video_0")
         .undocumented()
@@ -1124,7 +1122,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/webhooks/{sub_id}/deliveries")
         .describe(&["webhooks"], "List recorded webhook delivery attempts")
         .handler(WEBHOOKS, "list_deliveries"),
-    v4("GET", "/api/videos/<filename>", Authenticated)
+    v4("GET", "/api/videos/<filename>", Require(&["conversations"]))
         .operation("api_v1_videos_v4_serve_video_2_get")
         .openapi_path("/api/videos/{filename}")
         .describe(&["legacy"], "api_v1_videos_v4.serve_video_2")

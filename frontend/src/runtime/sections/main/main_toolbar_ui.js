@@ -268,7 +268,13 @@ function _modelRoutingDropdownModels(doc) {
   return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : [])
     .concat(projectExternalRuntimeCatalog(_extRuntimes, covered));
 }
+function _routingDeferredByWorld() {
+  if (typeof _worldHidesClassicChrome !== 'function' || !_worldHidesClassicChrome()) return false;
+  return !(typeof location === 'object' && typeof location.search === 'string'
+    && new URLSearchParams(location.search).get('setup') === '1');
+}
 function _refreshExtRouting() {
+  if (_routingDeferredByWorld() && !_modelPickerLastRouting) return;
   Api?.modelRouting?.get?.({ timeout: 15000 }).then(r => { if (r) _adoptModelRoutingResponse(r); }).catch(() => {});
 }
 function _setExtRuntime(entry) {
@@ -356,7 +362,13 @@ function _registeredFallbackRoute(conversationId) {
 }
 const _modelPickerStartup = createModelPickerStartup({
   loadConfig: signal => Api.serverConfig.get({ signal, timeout: 15000 }),
-  loadRouting: signal => Api.modelRouting.get({ signal, timeout: 15000 }),
+  loadRouting: signal => {
+    const pending = Api.modelRouting.get({ signal, timeout: 15000 });
+    if (!_modelPickerLastRouting) {
+      runtimeScope._initialModelRoutingPromise = Promise.resolve(pending).catch(() => {});
+    }
+    return pending;
+  },
   routingRevision: response => response?.revision ?? response?.model_routing?.revision,
   onBootReady: callback => {
     window.addEventListener('tofu:boot-ready', callback);
@@ -367,6 +379,43 @@ const _modelPickerStartup = createModelPickerStartup({
   onActivityChange: callback => {
     document.addEventListener('visibilitychange', callback);
     return () => document.removeEventListener('visibilitychange', callback);
+  },
+  isRoutingActive: () => !_routingDeferredByWorld(),
+  onRoutingActivityChange: callback => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+    let lastActive = !_routingDeferredByWorld();
+    const notify = () => {
+      const nextActive = !_routingDeferredByWorld();
+      if (nextActive === lastActive) return;
+      lastActive = nextActive;
+      callback();
+    };
+    window.addEventListener('hashchange', notify);
+    window.addEventListener('popstate', notify);
+    let observer = null;
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(notify);
+      if (document.body) {
+        observer.observe(document.body, {
+          attributes: true,
+          attributeFilter: ['data-workspace', 'data-conversation-dock'],
+        });
+      }
+      if (document.documentElement) {
+        observer.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-landing'],
+        });
+      }
+    }
+    return () => {
+      window.removeEventListener('hashchange', notify);
+      window.removeEventListener('popstate', notify);
+      if (observer) {
+        try { observer.disconnect(); } catch (_) { /* ignore */ }
+        observer = null;
+      }
+    };
   },
   probeBootReady: async () => {
     const boot = await Api.get('/api/v4/boot', { onError: 'throw', timeout: 5000 });
@@ -473,7 +522,9 @@ const _modelPickerStartup = createModelPickerStartup({
       retry.textContent = t('toolbar.retryLoadingModels');
       retry.addEventListener('click', () => {
         if (!_modelPickerLastRouting) _populateModelDropdown([], false);
-        void _modelPickerStartup.load();
+        void (_routingDeferredByWorld()
+          ? _modelPickerStartup.ensureRouting()
+          : _modelPickerStartup.load());
       }, { once: true });
       dropdown.appendChild(retry);
     }
@@ -532,7 +583,10 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   }
 }
 
-function togglePresetDropdown(event) { _getModelPickerUi().toggle(event); }
+function togglePresetDropdown(event) {
+  void _modelPickerStartup.ensureRouting();
+  _getModelPickerUi().toggle(event);
+}
 function _commitSelectedModel(modelId, logLine) {
   _applyModelUI(modelId);
   _refreshModelPickerSelection();

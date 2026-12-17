@@ -53,14 +53,12 @@ macro_rules! owner {
 
 enum Access {
     Public,
-    Authenticated,
     Require(&'static [&'static str]),
 }
 
 const fn route(method: &'static str, rule: &'static str, access: Access) -> RouteRegistration {
     let (public, required_scopes) = match access {
         Access::Public => (true, None),
-        Access::Authenticated => (false, None),
         Access::Require(scopes) => (false, Some(scopes)),
     };
     // The documentation label is never used to authorize a request.
@@ -209,6 +207,11 @@ const fn concat_domain_routes() -> [RouteRegistration; TOTAL_ROUTES] {
         while i < slice.len() {
             assert!(!slice[i].handler.is_empty(), "route missing handler");
             assert!(slice[i].path.is_some() == slice[i].operation_id.is_some());
+            assert!(
+                matches!(slice[i].public, Some(true))
+                    || matches!(slice[i].required_scopes, Some(scopes) if !scopes.is_empty()),
+                "non-public route must declare non-empty required_scopes"
+            );
             out[dst] = slice[i];
             dst += 1;
             i += 1;

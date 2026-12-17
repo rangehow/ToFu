@@ -12,12 +12,40 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    conversations, conversations_ext, folders, meta, model_routing, require_owner_id,
-    server_config, users, v4_conditional_read_response, v4_unauthorized, NativeRoutes,
+    conversations, conversations_ext, folders, meta, model_routing, parse_query_pairs,
+    require_owner_id, server_config, users, v4_bad_request, v4_conditional_read_response,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 
 const BOOTSTRAP_PATH: &str = "/api/v4/bootstrap";
+
+#[derive(Default)]
+struct BootstrapExclusions {
+    model_routing: bool,
+}
+
+fn parse_exclusions(query: Option<&str>) -> Result<BootstrapExclusions, String> {
+    let mut exclusions = BootstrapExclusions::default();
+    for (key, value) in parse_query_pairs(query) {
+        if key != "exclude" {
+            continue;
+        }
+        for raw in value.split(',') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            match token {
+                "modelRouting" => exclusions.model_routing = true,
+                unknown => {
+                    return Err(format!("unknown bootstrap exclude section: {unknown}"));
+                }
+            }
+        }
+    }
+    Ok(exclusions)
+}
 
 async fn unwrap_v4_data_with_headers(
     resp: Option<Response<BoxBody>>,
@@ -64,6 +92,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
@@ -77,6 +106,10 @@ pub(crate) async fn handle(
     };
     let Some(_owner_id) = require_owner_id(Some(ctx)) else {
         return Some(v4_unauthorized(method, path, request_id));
+    };
+    let exclusions = match parse_exclusions(query) {
+        Ok(exclusions) => exclusions,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
 
     // Pass empty headers to inner single-authority handlers so they skip gzip
@@ -134,15 +167,22 @@ pub(crate) async fn handle(
             Some(ctx),
             request_id,
         ),
-        model_routing::handle(
-            routes,
-            &Method::GET,
-            "/api/v4/model-routing",
-            None,
-            &inner_headers,
-            Some(ctx),
-            request_id,
-        ),
+        async {
+            if exclusions.model_routing {
+                None
+            } else {
+                model_routing::handle(
+                    routes,
+                    &Method::GET,
+                    "/api/v4/model-routing",
+                    None,
+                    &inner_headers,
+                    Some(ctx),
+                    request_id,
+                )
+                .await
+            }
+        },
         folders::handle(
             routes,
             &Method::GET,
@@ -212,7 +252,7 @@ pub(crate) async fn handle(
         unwrap_v4_data(pending_resume_resp),
     );
 
-    let storage_ready = identity.is_some() && routing_doc.is_some();
+    let storage_ready = identity.is_some() && (exclusions.model_routing || routing_doc.is_some());
     let payload = json!({
         "ready": {
             "ok": storage_ready,
@@ -238,9 +278,11 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::dispatcher::{dispatch, RouteRequest};
     use crate::routes::{ApiStoragePort, RouteStorageError};
     use serde_json::Map;
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     struct StubStore;
@@ -279,6 +321,7 @@ mod tests {
             &routes,
             &Method::GET,
             BOOTSTRAP_PATH,
+            None,
             &HeaderMap::new(),
             None,
             "req-anon",
@@ -303,6 +346,7 @@ mod tests {
             &routes,
             &Method::GET,
             BOOTSTRAP_PATH,
+            None,
             &HeaderMap::new(),
             Some(&owner),
             "req-ok",
@@ -336,6 +380,7 @@ mod tests {
             &routes,
             &Method::GET,
             BOOTSTRAP_PATH,
+            None,
             &cond_headers,
             Some(&owner),
             "req-304",
@@ -344,5 +389,200 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    struct CountingStore {
+        model_routing_gets: Arc<AtomicUsize>,
+        model_routing_tenant_gets: Arc<AtomicUsize>,
+    }
+
+    impl ApiStoragePort for CountingStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "model_routing.get" {
+                self.model_routing_gets.fetch_add(1, Ordering::SeqCst);
+                if payload.get("tenant_id").and_then(Value::as_str) == Some("t-bootstrap") {
+                    self.model_routing_tenant_gets
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            StubStore.query(operation, payload)
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            StubStore.command(operation, payload, command_id)
+        }
+    }
+
+    async fn dispatch_bootstrap(
+        routes: &NativeRoutes,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        let req = RouteRequest {
+            method: &Method::GET,
+            path: BOOTSTRAP_PATH,
+            query,
+            headers,
+            body: &[],
+            peer_ip: None,
+            principal,
+            request_id,
+            request_started_at_ms: 0,
+        };
+        dispatch(routes, &req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn bootstrap_exclude_model_routing_skips_handler_preserves_readiness_and_rejects_unknown()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let tenant_gets = Arc::new(AtomicUsize::new(0));
+        let routes = NativeRoutes::with_store(Arc::new(CountingStore {
+            model_routing_gets: Arc::clone(&gets),
+            model_routing_tenant_gets: Arc::clone(&tenant_gets),
+        }))
+        .with_data_dir(tmp.path());
+
+        // Unauthenticated requests fail closed with 401 even when exclude is invalid.
+        let anon_bad = dispatch_bootstrap(
+            &routes,
+            Some("exclude=bogus"),
+            &HeaderMap::new(),
+            None,
+            "req-anon-bad",
+        )
+        .await;
+        assert_eq!(anon_bad.status(), StatusCode::UNAUTHORIZED);
+
+        let owner = AuthContext {
+            key_id: "sess-excl".into(),
+            name: "owner".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(9001),
+            account_user_id: String::new(),
+            tenant_id: Some("t-bootstrap".into()),
+        };
+
+        // Measure baseline model_routing.get count issued by server_config alone.
+        let _ = server_config::handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/server-config",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner),
+            "req-cfg-baseline",
+        )
+        .await
+        .unwrap();
+        let baseline_gets = gets.swap(0, Ordering::SeqCst);
+        tenant_gets.store(0, Ordering::SeqCst);
+
+        // Excluded bootstrap omits modelRouting, keeps storageReady=true, and skips model_routing::handle.
+        let excl = dispatch_bootstrap(
+            &routes,
+            Some("exclude=modelRouting"),
+            &HeaderMap::new(),
+            Some(&owner),
+            "req-excl",
+        )
+        .await;
+        assert_eq!(excl.status(), StatusCode::OK);
+        let excl_etag = excl
+            .headers()
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        let excl_body: Value =
+            serde_json::from_slice(&excl.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let excl_data = &excl_body["data"];
+        assert_eq!(excl_data["ready"]["ok"], true);
+        assert_eq!(excl_data["ready"]["storageReady"], true);
+        assert_eq!(excl_data["ready"]["status"], 200);
+        assert!(excl_data["modelRouting"].is_null());
+        assert!(excl_data["serverConfig"].is_object());
+        assert_eq!(excl_data["identity"]["authenticated"], true);
+        assert_eq!(tenant_gets.load(Ordering::SeqCst), 0);
+        assert_eq!(gets.swap(0, Ordering::SeqCst), baseline_gets);
+
+        // Duplicate allowlisted entry is accepted; empty exclude stays full.
+        let dup = dispatch_bootstrap(
+            &routes,
+            Some("exclude=modelRouting,modelRouting"),
+            &HeaderMap::new(),
+            Some(&owner),
+            "req-dup",
+        )
+        .await;
+        assert_eq!(dup.status(), StatusCode::OK);
+        let dup_body: Value =
+            serde_json::from_slice(&dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(dup_body["data"]["modelRouting"].is_null());
+
+        let empty = dispatch_bootstrap(
+            &routes,
+            Some("exclude="),
+            &HeaderMap::new(),
+            Some(&owner),
+            "req-empty",
+        )
+        .await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        let empty_body: Value =
+            serde_json::from_slice(&empty.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(empty_body["data"]["modelRouting"].is_object());
+
+        // Unknown section names return 400 (single, comma-separated, or repeated param).
+        for bad_q in [
+            "exclude=bogus",
+            "exclude=modelRouting,bogus",
+            "exclude=modelRouting&exclude=bogus",
+        ] {
+            let bad = dispatch_bootstrap(
+                &routes,
+                Some(bad_q),
+                &HeaderMap::new(),
+                Some(&owner),
+                "req-bad",
+            )
+            .await;
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "query={bad_q}");
+        }
+
+        // Bare bootstrap still returns modelRouting, queries it, and carries a distinct ETag.
+        gets.store(0, Ordering::SeqCst);
+        tenant_gets.store(0, Ordering::SeqCst);
+        let full =
+            dispatch_bootstrap(&routes, None, &HeaderMap::new(), Some(&owner), "req-full").await;
+        assert_eq!(full.status(), StatusCode::OK);
+        let full_etag = full
+            .headers()
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(full_etag, excl_etag);
+        let full_body: Value =
+            serde_json::from_slice(&full.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(full_body["data"]["modelRouting"].is_object());
+        assert_eq!(full_body["data"]["ready"]["storageReady"], true);
+        assert!(tenant_gets.load(Ordering::SeqCst) >= 1);
     }
 }

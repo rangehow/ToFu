@@ -22,7 +22,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::licensing::crypto::verify_and_evaluate;
+use crate::licensing::crypto::{normalize_tenant, verify_and_evaluate_for_tenant};
 use crate::licensing::ledger::{CachedLedger, DeliverableLedgerSummary};
 use crate::licensing::model::{
     AccessDecision, CommercialFeature, EntitlementReport, LicenseStatus, LicenseSubject,
@@ -227,9 +227,25 @@ impl LicenseStore {
         self.root_dir.join("revoked.json")
     }
 
-    fn owner_file(&self, owner_user_id: &str) -> Result<PathBuf, StoreError> {
+    fn owner_file(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<PathBuf, StoreError> {
         let trimmed = validate_owner_id(owner_user_id)?;
-        Ok(self.owners_dir().join(format!("{trimmed}.json")))
+        let file_name = format!("{trimmed}.json");
+        match normalize_tenant(tenant_id) {
+            Some(tenant) => Ok(self
+                .root_dir
+                .join("tenants")
+                .join(tofu_bytes_util::sha256_hex_str(tenant))
+                .join(file_name)),
+            None => Ok(self.owners_dir().join(file_name)),
+        }
+    }
+
+    fn owner_cache_key(owner_user_id: &str, normalized_tenant: Option<&str>) -> String {
+        format!("{owner_user_id}::{}", normalized_tenant.unwrap_or(""))
     }
 
     pub(super) fn read_revocations(&self) -> Result<HashSet<String>, StoreError> {
@@ -322,10 +338,12 @@ impl LicenseStore {
         tenant_id: Option<&str>,
         now_unix: u64,
     ) -> Result<OwnerLicenseSnapshot, StoreError> {
-        let owner_path = self.owner_file(owner_user_id)?;
+        let owner = validate_owner_id(owner_user_id)?;
+        let normalized_tenant = normalize_tenant(tenant_id);
+        let owner_path = self.owner_file(owner, normalized_tenant)?;
         let owner_stamp = FileStamp::read(&owner_path);
         let cfg = self.checked_config()?;
-        let cache_key = format!("{}::{}", owner_user_id.trim(), tenant_id.unwrap_or(""));
+        let cache_key = Self::owner_cache_key(owner, normalized_tenant);
 
         if let Ok(guard) = self.owner_cache.read() {
             if let Some(entry) = guard.get(&cache_key) {
@@ -348,11 +366,8 @@ impl LicenseStore {
         }
 
         let fallback_subject = LicenseSubject {
-            owner_user_id: owner_user_id.trim().to_owned(),
-            tenant_id: tenant_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            owner_user_id: owner.to_owned(),
+            tenant_id: normalized_tenant.map(str::to_owned),
             display_name: None,
             billing_email: None,
         };
@@ -371,11 +386,12 @@ impl LicenseStore {
 
         let key_refs: Vec<&str> = cfg.public_keys.iter().map(String::as_str).collect();
         let report = match stored_token.as_deref() {
-            Some(token) => verify_and_evaluate(
+            Some(token) => verify_and_evaluate_for_tenant(
                 Some(token),
                 &key_refs,
                 &cfg.revoked,
                 now_unix,
+                normalized_tenant,
                 fallback_subject,
             ),
             None if has_stored_license => {
@@ -440,7 +456,9 @@ impl LicenseStore {
         raw_token: &str,
         now_unix: u64,
     ) -> Result<OwnerLicenseSnapshot, StoreError> {
-        let owner_path = self.owner_file(owner_user_id)?;
+        let owner = validate_owner_id(owner_user_id)?;
+        let normalized_tenant = normalize_tenant(tenant_id);
+        let owner_path = self.owner_file(owner, normalized_tenant)?;
         let cfg = self.checked_config()?;
         if cfg.public_keys.is_empty() {
             return Err(StoreError::NoTrustedKeys);
@@ -448,20 +466,18 @@ impl LicenseStore {
 
         let trimmed = raw_token.trim();
         let fallback_subject = LicenseSubject {
-            owner_user_id: owner_user_id.trim().to_owned(),
-            tenant_id: tenant_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            owner_user_id: owner.to_owned(),
+            tenant_id: normalized_tenant.map(str::to_owned),
             display_name: None,
             billing_email: None,
         };
         let key_refs: Vec<&str> = cfg.public_keys.iter().map(String::as_str).collect();
-        let report = verify_and_evaluate(
+        let report = verify_and_evaluate_for_tenant(
             Some(trimmed),
             &key_refs,
             &cfg.revoked,
             now_unix,
+            normalized_tenant,
             fallback_subject,
         );
 
@@ -489,21 +505,22 @@ impl LicenseStore {
             status => {
                 return Err(StoreError::Rejected {
                     status,
-                    detail: "License token format or payload is invalid".to_owned(),
+                    detail: "License token format, payload, or tenant binding is invalid"
+                        .to_owned(),
                 });
             }
         }
 
         let record = StoredOwnerLicense {
             schema: "tofu.stored-license/v1".to_owned(),
-            owner_user_id: owner_user_id.trim().to_owned(),
+            owner_user_id: owner.to_owned(),
             token: trimmed.to_owned(),
             activated_at: now_unix,
         };
         write_json_atomic(&owner_path, &record)?;
 
         let owner_stamp = FileStamp::read(&owner_path);
-        let cache_key = format!("{}::{}", owner_user_id.trim(), tenant_id.unwrap_or(""));
+        let cache_key = Self::owner_cache_key(owner, normalized_tenant);
         let valid_through_unix = Self::valid_through(&report);
         if let Ok(mut guard) = self.owner_cache.write() {
             guard.insert(
@@ -535,17 +552,19 @@ impl LicenseStore {
         owner_user_id: &str,
         tenant_id: Option<&str>,
     ) -> Result<OwnerLicenseSnapshot, StoreError> {
-        let owner_path = self.owner_file(owner_user_id)?;
+        let owner = validate_owner_id(owner_user_id)?;
+        let normalized_tenant = normalize_tenant(tenant_id);
+        let owner_path = self.owner_file(owner, normalized_tenant)?;
         match fs::remove_file(&owner_path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(StoreError::Io(err)),
         }
-        let cache_prefix = format!("{}::", owner_user_id.trim());
+        let cache_key = Self::owner_cache_key(owner, normalized_tenant);
         if let Ok(mut guard) = self.owner_cache.write() {
-            guard.retain(|k, _| !k.starts_with(&cache_prefix));
+            guard.remove(&cache_key);
         }
-        self.status(owner_user_id, tenant_id, 0)
+        self.status(owner, normalized_tenant, 0)
     }
 }
 
@@ -832,5 +851,205 @@ mod tests {
         assert!(!reset.has_stored_license);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_tenant_token(
+        kp: &SigningKeypair,
+        tier: CommercialTier,
+        owner: &str,
+        tenant_id: Option<&str>,
+    ) -> String {
+        kp.sign_license(&LicensePayload {
+            schema: LICENSE_PAYLOAD_SCHEMA.to_owned(),
+            license_id: format!("lic_{}_{}", owner, tenant_id.unwrap_or("personal")),
+            issuer: "tofu.studio".to_owned(),
+            subject: LicenseSubject {
+                owner_user_id: owner.to_owned(),
+                tenant_id: tenant_id.map(str::to_owned),
+                display_name: None,
+                billing_email: None,
+            },
+            tier,
+            seats: if tier == CommercialTier::Lab { 20 } else { 1 },
+            max_devices: None,
+            issued_at: 1_700_000_000,
+            expires_at: Some(1_800_000_000),
+            grace_until: None,
+            extra_features: vec![],
+            denied_features: vec![],
+            order_ref: Some("ord_tenant".to_owned()),
+        })
+        .expect("sign")
+    }
+
+    #[test]
+    fn store_enforces_tenant_binding_and_isolates_persistence_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        let now = 1_710_000_000;
+
+        let personal_tok = make_tenant_token(&kp, CommercialTier::Pro, "1", None);
+        let acme_tok = make_tenant_token(&kp, CommercialTier::Lab, "1", Some("acme"));
+        let globex_tok = make_tenant_token(&kp, CommercialTier::Enterprise, "1", Some("globex"));
+        let other_tok = make_tenant_token(&kp, CommercialTier::Pro, "1", Some("other"));
+
+        // Cross-tenant and personal/tenant mismatches fail closed without writing to disk.
+        assert!(matches!(
+            store.activate("1", Some("acme"), &other_tok, now),
+            Err(StoreError::Rejected {
+                status: LicenseStatus::Malformed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.activate("1", Some("acme"), &personal_tok, now),
+            Err(StoreError::Rejected {
+                status: LicenseStatus::Malformed,
+                ..
+            })
+        ));
+        for personal_caller in [None, Some(""), Some("   ")] {
+            assert!(matches!(
+                store.activate("1", personal_caller, &acme_tok, now),
+                Err(StoreError::Rejected {
+                    status: LicenseStatus::Malformed,
+                    ..
+                })
+            ));
+        }
+
+        let legacy_path = dir.path().join("licensing").join("owners").join("1.json");
+        let acme_path = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("acme"))
+            .join("1.json");
+        let globex_path = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("globex"))
+            .join("1.json");
+        assert!(!legacy_path.exists());
+        assert!(!acme_path.exists());
+        assert!(!globex_path.exists());
+
+        // Same owner_user_id across personal, acme, and globex persists to distinct files.
+        let p_act = store
+            .activate("1", Some(""), &personal_tok, now)
+            .expect("personal activate");
+        assert_eq!(p_act.report.tier, CommercialTier::Pro);
+        assert!(legacy_path.exists());
+
+        let a_act = store
+            .activate("1", Some("acme"), &acme_tok, now)
+            .expect("acme activate");
+        assert_eq!(a_act.report.tier, CommercialTier::Lab);
+        assert!(acme_path.exists());
+
+        let g_act = store
+            .activate("1", Some("globex"), &globex_tok, now)
+            .expect("globex activate");
+        assert_eq!(g_act.report.tier, CommercialTier::Enterprise);
+        assert!(globex_path.exists());
+
+        // Each caller reads only its own license; blank tenant maps to personal legacy file.
+        assert_eq!(
+            store.status("1", None, now + 1).expect("p").report.tier,
+            CommercialTier::Pro
+        );
+        assert_eq!(
+            store
+                .status("1", Some(""), now + 2)
+                .expect("p2")
+                .report
+                .tier,
+            CommercialTier::Pro
+        );
+        assert_eq!(
+            store
+                .status("1", Some(" acme "), now + 3)
+                .expect("a")
+                .report
+                .tier,
+            CommercialTier::Lab
+        );
+        let g_snap = store.status("1", Some("globex"), now + 4).expect("g");
+        assert_eq!(g_snap.report.tier, CommercialTier::Enterprise);
+        assert!(g_snap.cache_hit);
+
+        // Deactivating one tenant does not remove or evict the other tenant or personal license.
+        let a_reset = store
+            .deactivate("1", Some("acme"))
+            .expect("deactivate acme");
+        assert_eq!(a_reset.report.tier, CommercialTier::Community);
+        assert!(!acme_path.exists());
+        assert!(globex_path.exists());
+        assert!(legacy_path.exists());
+        let g_after = store.status("1", Some("globex"), now + 5).expect("g after");
+        assert_eq!(g_after.report.tier, CommercialTier::Enterprise);
+        assert!(g_after.cache_hit);
+        assert_eq!(
+            store
+                .status("1", None, now + 5)
+                .expect("p after")
+                .report
+                .tier,
+            CommercialTier::Pro
+        );
+
+        // Tampered on-disk file holding a wrong-tenant token fails closed in status().
+        let wrong_record = StoredOwnerLicense {
+            schema: "tofu.stored-license/v1".to_owned(),
+            owner_user_id: "1".to_owned(),
+            token: other_tok.clone(),
+            activated_at: now,
+        };
+        write_json_atomic(&acme_path, &wrong_record).expect("write tampered tenant file");
+        let a_bad = store.status("1", Some("acme"), now + 6).expect("acme bad");
+        assert_eq!(a_bad.report.tier, CommercialTier::Community);
+        assert_eq!(a_bad.report.status, LicenseStatus::Malformed);
+        assert_eq!(a_bad.report.subject.tenant_id.as_deref(), Some("acme"));
+        assert!(a_bad.report.license_id.is_none());
+
+        let tenant_in_personal = StoredOwnerLicense {
+            schema: "tofu.stored-license/v1".to_owned(),
+            owner_user_id: "1".to_owned(),
+            token: acme_tok,
+            activated_at: now,
+        };
+        write_json_atomic(&legacy_path, &tenant_in_personal).expect("write tenant token to legacy");
+        let p_bad = store.status("1", None, now + 7).expect("personal bad");
+        assert_eq!(p_bad.report.tier, CommercialTier::Community);
+        assert_eq!(p_bad.report.status, LicenseStatus::Malformed);
+        assert_eq!(p_bad.report.subject.tenant_id, None);
+    }
+
+    #[test]
+    fn store_hashes_traversal_like_tenant_id_inside_tenants_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        let raw_tenant = "../../escape/tenant";
+        let tok = make_tenant_token(&kp, CommercialTier::Pro, "1", Some(raw_tenant));
+        let act = store
+            .activate("1", Some(raw_tenant), &tok, 1_710_000_000)
+            .expect("activate");
+        assert_eq!(act.report.tier, CommercialTier::Pro);
+        let expected = dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str(raw_tenant))
+            .join("1.json");
+        assert!(expected.exists());
+        assert!(!dir
+            .path()
+            .join("licensing")
+            .join("owners")
+            .join("1.json")
+            .exists());
     }
 }

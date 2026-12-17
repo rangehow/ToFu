@@ -141,10 +141,16 @@ pub(super) fn channel_version() -> String {
         .to_owned()
 }
 
-fn random_uin() -> String {
+fn random_uin_with<E>(fill: impl FnOnce(&mut [u8; 4]) -> Result<(), E>) -> Result<String, String> {
     let mut bytes = [0u8; 4];
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
-    BASE64.encode(u32::from_be_bytes(bytes).to_string().as_bytes())
+    fill(&mut bytes).map_err(|_| "CSPRNG read failed".to_owned())?;
+    Ok(BASE64.encode(u32::from_be_bytes(bytes).to_string().as_bytes()))
+}
+
+fn random_uin() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    static RNG: OnceLock<SystemRandom> = OnceLock::new();
+    random_uin_with(|buf| RNG.get_or_init(SystemRandom::new).fill(buf))
 }
 
 fn app_headers() -> Vec<(String, String)> {
@@ -157,23 +163,47 @@ fn app_headers() -> Vec<(String, String)> {
     ]
 }
 
-fn bot_headers(token: &str) -> Vec<(String, String)> {
+fn base_bot_headers(token: &str, uin: Option<String>) -> Vec<(String, String)> {
     let mut headers = app_headers();
     headers.push(("AuthorizationType".to_owned(), "ilink_bot_token".to_owned()));
-    headers.push(("X-WECHAT-UIN".to_owned(), random_uin()));
+    if let Some(uin) = uin {
+        headers.push(("X-WECHAT-UIN".to_owned(), uin));
+    }
     if !token.is_empty() {
         headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
     }
     headers
 }
 
-pub(super) fn post_headers(token: &str) -> Vec<(String, String)> {
-    let mut headers = bot_headers(token);
+fn bot_headers(token: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(base_bot_headers(token, Some(random_uin()?)))
+}
+
+fn post_headers_from_uin(token: &str, uin: Result<String, String>) -> Vec<(String, String)> {
+    let mut headers = base_bot_headers(token, uin.ok());
     headers.push((
         CONTENT_TYPE.as_str().to_owned(),
         "application/json".to_owned(),
     ));
     headers
+}
+
+/// Build iLink POST headers, failing closed when the OS CSPRNG cannot produce
+/// `X-WECHAT-UIN`.
+pub(super) fn try_post_headers(token: &str) -> Result<Vec<(String, String)>, String> {
+    let mut headers = bot_headers(token)?;
+    headers.push((
+        CONTENT_TYPE.as_str().to_owned(),
+        "application/json".to_owned(),
+    ));
+    Ok(headers)
+}
+
+/// Compatibility wrapper for `wechat_bridge.rs` callers until migrated to
+/// [`try_post_headers`]. Omits `X-WECHAT-UIN` on CSPRNG failure rather than
+/// synthesizing an all-zero UIN (`MA==`) or panicking.
+pub(super) fn post_headers(token: &str) -> Vec<(String, String)> {
+    post_headers_from_uin(token, random_uin())
 }
 
 fn query_encode(value: &str) -> String {
@@ -213,11 +243,14 @@ struct PendingLogin {
 async fn request_qr(network: &dyn WeChatNetwork, base: &str) -> Result<PendingLogin, String> {
     let body = serde_json::to_vec(&json!({"local_token_list": []}))
         .map_err(|_| "could not encode the login request".to_owned())?;
+    let headers = try_post_headers("").map_err(|_| {
+        "Could not prepare the 微信 login request; retry fetching the QR code".to_owned()
+    })?;
     let reply = network
         .request(
             "POST",
             &qr_url(base),
-            &post_headers(""),
+            &headers,
             Some(&body),
             long_poll_secs(),
         )
@@ -887,5 +920,35 @@ mod tests {
         assert_eq!(account["status"]["state"], "needs_login");
         assert_eq!(account["status"]["connectedAtMs"], 7);
         assert_eq!(account["status"]["updatedAtMs"], 9);
+    }
+
+    #[test]
+    fn random_uin_propagates_csprng_error_instead_of_zero() {
+        let err = random_uin_with(|_| Err(())).unwrap_err();
+        assert_eq!(err, "CSPRNG read failed");
+
+        let encoded = random_uin_with(|buf| -> Result<(), ()> {
+            *buf = [0x01, 0x02, 0x03, 0x04];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(encoded, BASE64.encode(b"16909060"));
+
+        let live = random_uin().unwrap();
+        let decoded = String::from_utf8(BASE64.decode(live).unwrap()).unwrap();
+        assert!(decoded.parse::<u32>().is_ok(), "unexpected UIN: {decoded}");
+    }
+
+    #[test]
+    fn post_headers_from_uin_omits_uin_on_csprng_error() {
+        let headers = post_headers_from_uin("tok", Err("CSPRNG read failed".to_owned()));
+        assert!(headers.iter().all(|(k, _)| k != "X-WECHAT-UIN"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer tok"));
+        assert!(try_post_headers("tok")
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == "X-WECHAT-UIN"));
     }
 }

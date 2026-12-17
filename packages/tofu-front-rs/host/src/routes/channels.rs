@@ -1933,7 +1933,12 @@ async fn handle_feishu_inbound(
             path,
             request_id,
         ),
-        Err((_, msg)) => v4_internal_error(method, &msg, path, request_id),
+        Err((status, msg)) => {
+            eprintln!(
+                "[channels] inbound_event_failed channel=feishu status={status} request_id={request_id} owner_hint={owner_hint:?} detail={msg}"
+            );
+            v4_internal_error(method, "Inbound event processing failed", path, request_id)
+        }
     }
 }
 
@@ -1976,7 +1981,12 @@ async fn handle_webhook_inbound(
             path,
             request_id,
         ),
-        Err((_, msg)) => v4_internal_error(method, &msg, path, request_id),
+        Err((status, msg)) => {
+            eprintln!(
+                "[channels] inbound_event_failed channel=webhook status={status} request_id={request_id} owner_hint={owner_hint:?} detail={msg}"
+            );
+            v4_internal_error(method, "Inbound event processing failed", path, request_id)
+        }
     }
 }
 
@@ -3784,5 +3794,86 @@ mod tests {
         assert_eq!(wc.kind, "uid");
         assert!(parse_thread_key("wecom:uid:UPPER").is_err());
         assert!(parse_thread_key("wecom:uid:0189").is_err());
+    }
+
+    #[tokio::test]
+    async fn inbound_500_returns_generic_detail_without_leaking_internal_message() {
+        use crate::routes::ApiStoragePort;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        const LEAK_SENTINEL: &str = "internal-sqlite-dsn://admin:s3cr3t@127.0.0.1/channels";
+
+        struct FailingStore;
+        impl ApiStoragePort for FailingStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Err(RouteStorageError::new(
+                    "database_internal",
+                    LEAK_SENTINEL,
+                    false,
+                    None,
+                    None,
+                ))
+            }
+
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Err(RouteStorageError::new(
+                    "database_internal",
+                    LEAK_SENTINEL,
+                    false,
+                    None,
+                    None,
+                ))
+            }
+        }
+
+        let routes = NativeRoutes::with_store(Arc::new(FailingStore));
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        for (path, body, req_id) in [
+            (
+                "/api/v4/channels/feishu/inbound",
+                br#"{"type":"event_callback"}"#.as_slice(),
+                "req-feishu-500",
+            ),
+            (
+                "/api/v4/channels/webhook/inbound",
+                br#"{"text":"hello"}"#.as_slice(),
+                "req-webhook-500",
+            ),
+        ] {
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                path,
+                None,
+                &headers,
+                body,
+                None,
+                req_id,
+            )
+            .await
+            .expect("inbound route handled");
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            let raw_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            assert!(
+                !raw_text.contains(LEAK_SENTINEL) && !raw_text.contains("s3cr3t"),
+                "{path} leaked internal error in body: {raw_text}"
+            );
+            let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+            assert_eq!(parsed["code"], json!("internal_error"), "{path}");
+            assert_eq!(
+                parsed["detail"],
+                json!("Inbound event processing failed"),
+                "{path}"
+            );
+        }
     }
 }

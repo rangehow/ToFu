@@ -9,5 +9,16 @@ const Api = runtimeScope.Api;
 // folders, conversation catalog, pending resume) into one round-trip before
 // retained runtime sections fire their initial reads.
 if (typeof startWorkspaceBootstrap === 'function' && Api.bootstrap && typeof Api.bootstrap.get === 'function') {
-  runtimeScope._workspaceBootstrapPromise = startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
+  const _setupRequested = typeof location === 'object' && typeof location.search === 'string'
+    && new URLSearchParams(location.search).get('setup') === '1';
+  const _bootstrapExclude = !_setupRequested
+    && typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()
+    ? ['modelRouting']
+    : undefined;
+  runtimeScope._workspaceBootstrapPromise = startWorkspaceBootstrap(
+    () => Api.bootstrap.get(_bootstrapExclude
+      ? { onError: 'null', timeout: 15000, exclude: _bootstrapExclude }
+      : { onError: 'null', timeout: 15000 }),
+    _bootstrapExclude ? { exclude: _bootstrapExclude } : undefined,
+  );
 }

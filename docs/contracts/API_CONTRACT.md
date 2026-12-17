@@ -9,15 +9,18 @@
 
 ## 0. API v4 release boundary
 
-The licensing status, device, export ledger and certificate operations under
-`/api/v4/licensing` require an authenticated owner. The issuer operations
-under `/api/v4/licensing/admin` require the `admin` scope before entering
-the Rust licensing handlers. The OpenAPI operation records in
-`contracts/api_v1.yaml` supply this policy to the front host. Hosts with
-pinned verification keys deny issuer operations even for admins. The export
-gate derives the feature from the kind and rejects a conflicting feature.
+The read-only licensing status, check, device list, export ledger, certificate,
+workflows, and export-gate operations under `/api/v4/licensing` require the
+`capabilities` scope; activation and device mutations (`POST`/`DELETE` on
+`activate` and `devices`) and the issuer operations under
+`/api/v4/licensing/admin` require the `admin` scope before entering the Rust
+licensing handlers. The OpenAPI operation records in `contracts/api_v1.yaml`
+supply this policy to the front host. Hosts with pinned verification keys deny
+issuer operations even for admins. The export gate derives the feature from the
+kind and rejects a conflicting feature.
 
-`GET /api/v4/licensing/workflows` is the merchant's private, no-store catalog.
+`GET /api/v4/licensing/workflows` is the merchant's private, no-store catalog
+(requiring `capabilities` at the route gate, matching `GET /api/v4/licensing/status`).
 It accepts no client-supplied identity, payment proof, key or time. The
 handler verifies the authenticated owner, tenant and account against an
 operator binding, paid order, active issuer signature and revocations.
@@ -160,6 +163,14 @@ SSE, binary downloads, empty bodies and native protocols retain their wire.
 The always-on v4 surface carries `GET /api/v4/meta` and
 `GET /api/v4/openapi.json`.
 
+`GET /api/v4/bootstrap` aggregates authenticated cold-boot reads into one
+conditional-GET response. Callers on routes that defer the model-routing
+catalog (such as `#/world`) may pass the optional comma-separated query
+parameter `exclude=modelRouting`; the host skips invoking the model-routing
+route handler, returns `modelRouting: null`, keeps `ready.storageReady` green
+when identity is present, and rejects unknown section names with HTTP `400`.
+An absent or empty `exclude` parameter preserves the full payload.
+
 ### Native project-dispatch DAG operations
 
 `contracts/api_v4.yaml` declares the four owner operations of the
@@ -244,8 +255,8 @@ native registration against the index.
 
 The domain tables in `packages/tofu-api-contracts/src/route_registry/` use
 constant constructors to keep repeated metadata consistent. Every entry
-chooses public access, authentication, or required scopes. The displayed
-scope may differ from the enforced list. Unpublished paths and undocumented
+chooses `Public` access or explicit non-empty `Require(&[...])` scopes. The
+displayed scope may differ from the enforced list. Unpublished paths and undocumented
 operations remain independent. The native rule is also the default OpenAPI
 path for published operations. Capture paths are explicit because parameter
 names can differ between the handler and its clients. Compilation produces

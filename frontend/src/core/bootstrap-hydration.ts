@@ -40,10 +40,15 @@ export type BootstrapSectionKey =
   | 'conversations'
   | 'pendingResume';
 
+export interface StartWorkspaceBootstrapOptions {
+  exclude?: readonly BootstrapSectionKey[];
+}
+
 interface BootstrapState {
   inflight: Promise<WorkspaceBootstrapPayload | null>;
   settled: boolean;
   consumed: Set<BootstrapSectionKey>;
+  excluded: Set<BootstrapSectionKey>;
   pendingReads: Map<BootstrapSectionKey, Promise<unknown>>;
 }
 
@@ -76,12 +81,14 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 /** Start the single-flight bootstrap request once per page load. */
 export function startWorkspaceBootstrap(
   loader: () => Promise<WorkspaceBootstrapPayload | null>,
+  options?: StartWorkspaceBootstrapOptions,
 ): Promise<WorkspaceBootstrapPayload | null> {
   if (activeBootstrap) return activeBootstrap.inflight;
   const state: BootstrapState = {
     inflight: Promise.resolve(null),
     settled: false,
     consumed: new Set<BootstrapSectionKey>(),
+    excluded: new Set<BootstrapSectionKey>(options?.exclude ?? []),
     pendingReads: new Map<BootstrapSectionKey, Promise<unknown>>(),
   };
   let rawPromise: Promise<WorkspaceBootstrapPayload | null>;
@@ -113,6 +120,7 @@ export function consumeBootstrapSection<K extends BootstrapSectionKey>(
 ): Promise<NonNullable<WorkspaceBootstrapPayload[K]> | undefined> {
   const state = activeBootstrap;
   if (!state) return Promise.resolve(undefined);
+  if (state.excluded.has(key)) return Promise.resolve(undefined);
 
   const sharedPending = !state.settled ? state.pendingReads.get(key) : undefined;
   if (sharedPending) {
@@ -143,7 +151,9 @@ export function consumeBootstrapConversations(signal?: AbortSignal): Promise<{
 } | undefined> {
   const state = activeBootstrap;
   if (!state) return Promise.resolve(undefined);
-  if (state.consumed.has('conversations')) return Promise.resolve(undefined);
+  if (state.excluded.has('conversations') || state.consumed.has('conversations')) {
+    return Promise.resolve(undefined);
+  }
 
   state.consumed.add('conversations');
   const read = state.inflight.then((payload) => {

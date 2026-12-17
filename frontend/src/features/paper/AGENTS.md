@@ -13,7 +13,8 @@ sheets. Paper, chat preview and Research import these same component owners.
 multi-paper classification (real papers vs revisions vs auxiliary `.tex`),
 `#/world` / Project Coordinator showcase cards, bidirectional Project ↔ Paper
 Mode deep-link handoffs, the Paper Mode Fast-Read Guide rail, and inline LaTeX
-source inspection.
+source inspection. `guide-prose.ts` and `03-paper-guide-prose.css` own shared
+excerpt translation, original-text display, and lazy KaTeX typesetting.
 The style manifest names the direct importer of every deferred sheet.
 
 Keep optional CSS on this actual module graph; an outer Paper-only entry would

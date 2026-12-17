@@ -74,6 +74,7 @@ impl NativeRoutes {
     }
 
     pub(crate) fn notify_model_routing_changed(&self, owner_user_id: i64) {
+        super::model_routing::bump_model_routing_epoch(owner_user_id);
         if let Some(hub) = &self.push_hub {
             let rev = now_millis();
             let text = format!(

@@ -252,7 +252,7 @@ fn freeze_tombstones_before(
     active_groups: &[TurnGroupSummary],
     upper_exclusive_group: TurnGroupId,
 ) {
-    let mut newest_seen: BTreeMap<LineageKey, SeqNo> = BTreeMap::new();
+    let mut newest_seen: BTreeMap<&LineageKey, SeqNo> = BTreeMap::new();
     for group in active_groups.iter().rev() {
         for span in group.spans.iter().rev() {
             if span.lineage_key == LineageKey::None {
@@ -271,7 +271,7 @@ fn freeze_tombstones_before(
                         .or_insert(newer_seq);
                 }
             } else {
-                newest_seen.insert(span.lineage_key.clone(), span.seq_no);
+                newest_seen.insert(&span.lineage_key, span.seq_no);
             }
         }
     }
@@ -382,6 +382,12 @@ fn total_compiled_tokens(
     (c_arch, c_arch.saturating_add(c_l1).saturating_add(c_l0))
 }
 
+/// The ledger groups spans in sequence order. Advancing a seal removes only
+/// a prefix, even if some sequence numbers are absent.
+fn groups_after(groups: &[TurnGroupSummary], projected: SeqNo) -> &[TurnGroupSummary] {
+    &groups[groups.partition_point(|group| group.first_seq <= projected)..]
+}
+
 /// `turn.frame.fold(op="settle_cold_resume")` alignment.
 ///
 /// Called once before the first resumed round. It makes the subsequent
@@ -414,11 +420,7 @@ pub fn settle_cold_resume_meta(
     );
     gc_sealed_sets(meta);
 
-    let remaining: Vec<TurnGroupSummary> = all_unprojected_groups
-        .iter()
-        .filter(|group| group.first_seq > previously_projected)
-        .cloned()
-        .collect();
+    let remaining = groups_after(all_unprojected_groups, previously_projected);
     let next_group_id = remaining
         .last()
         .map(|group| TurnGroupId(group.group_id.0.saturating_add(1)))
@@ -426,7 +428,7 @@ pub fn settle_cold_resume_meta(
     if next_group_id > meta.saved_l0_start_group {
         meta.saved_l0_start_group = next_group_id;
     }
-    freeze_tombstones_before(meta, &remaining, meta.saved_l0_start_group);
+    freeze_tombstones_before(meta, remaining, meta.saved_l0_start_group);
 }
 
 /// Reconciles every write-time watermark after one committed append or seal.
@@ -506,7 +508,8 @@ pub fn reconcile_watermarks_on_commit(
     let has_staged = meta.latest_sealed_seq > meta.projected_sealed_seq
         || meta.latest_era_covered_ep > meta.projected_era_covered_ep;
 
-    if initial_l0 > b_l0_high || (initial_l1 > b_l1_cap && has_staged) {
+    let sweep = initial_l0 > b_l0_high || (initial_l1 > b_l1_cap && has_staged);
+    if sweep {
         meta.projected_sealed_seq = meta.latest_sealed_seq;
         meta.projected_era_id_upto = meta.latest_era_id;
         meta.projected_era_covered_ep = meta.latest_era_covered_ep;
@@ -519,31 +522,23 @@ pub fn reconcile_watermarks_on_commit(
             &mut era_end_seq_lookup,
         );
         gc_sealed_sets(meta);
-
-        let active_after: Vec<TurnGroupSummary> = all_unprojected_groups
-            .iter()
-            .filter(|group| group.first_seq > meta.projected_sealed_seq)
-            .cloned()
-            .collect();
-        if initial_l0 > b_l0_high {
-            sweep_l0_down(meta, &active_after, b_l0_low);
-        }
-        if policy.aggressive_file_tombstone {
-            freeze_tombstones_before(meta, &active_after, meta.saved_l0_start_group);
-        }
     }
 
-    let mut active_groups: Vec<TurnGroupSummary> = all_unprojected_groups
-        .iter()
-        .filter(|group| group.first_seq > meta.projected_sealed_seq)
-        .cloned()
-        .collect();
+    let mut active_groups = groups_after(all_unprojected_groups, meta.projected_sealed_seq);
+    if sweep {
+        if initial_l0 > b_l0_high {
+            sweep_l0_down(meta, active_groups, b_l0_low);
+        }
+        if policy.aggressive_file_tombstone {
+            freeze_tombstones_before(meta, active_groups, meta.saved_l0_start_group);
+        }
+    }
 
     // 3. The 85% hard watermark is a zero-wait emergency ladder.
     let mut pending_era_tokens: u32 = 0;
     let mut pending_ep_tokens: u32 = 0;
     let (_, mut compiled_tokens) =
-        total_compiled_tokens(meta, &active_groups, &mut archive_tokens_fn, 0);
+        total_compiled_tokens(meta, active_groups, &mut archive_tokens_fn, 0);
     let mut archive_tokens;
 
     if compiled_tokens > b_hard {
@@ -559,18 +554,18 @@ pub fn reconcile_watermarks_on_commit(
             &mut era_end_seq_lookup,
         );
         gc_sealed_sets(meta);
-        active_groups.retain(|group| group.first_seq > meta.projected_sealed_seq);
+        active_groups = groups_after(active_groups, meta.projected_sealed_seq);
 
-        sweep_l0_down(meta, &active_groups, b_l0_low);
-        freeze_tombstones_before(meta, &active_groups, latest_group_id);
+        sweep_l0_down(meta, active_groups, b_l0_low);
+        freeze_tombstones_before(meta, active_groups, latest_group_id);
 
         (archive_tokens, compiled_tokens) =
-            total_compiled_tokens(meta, &active_groups, &mut archive_tokens_fn, 0);
+            total_compiled_tokens(meta, active_groups, &mut archive_tokens_fn, 0);
 
         if compiled_tokens > b_hard {
             meta.saved_l0_start_group = latest_group_id;
             (archive_tokens, compiled_tokens) =
-                total_compiled_tokens(meta, &active_groups, &mut archive_tokens_fn, 0);
+                total_compiled_tokens(meta, active_groups, &mut archive_tokens_fn, 0);
         }
 
         while compiled_tokens > b_hard
@@ -597,7 +592,7 @@ pub fn reconcile_watermarks_on_commit(
             );
             (archive_tokens, compiled_tokens) = total_compiled_tokens(
                 meta,
-                &active_groups,
+                active_groups,
                 &mut archive_tokens_fn,
                 pending_era_tokens,
             );
@@ -633,13 +628,13 @@ pub fn reconcile_watermarks_on_commit(
                 pending_ep_tokens =
                     pending_ep_tokens.saturating_add(FALLBACK_EPISODE_ESTIMATE_TOKENS);
                 gc_sealed_sets(meta);
-                active_groups.drain(0..index);
+                active_groups = &active_groups[index..];
             }
         }
 
         let pending_total = pending_era_tokens.saturating_add(pending_ep_tokens);
         (_, compiled_tokens) =
-            total_compiled_tokens(meta, &active_groups, &mut archive_tokens_fn, pending_total);
+            total_compiled_tokens(meta, active_groups, &mut archive_tokens_fn, pending_total);
         if compiled_tokens > b_hist {
             if let Some(last_group) = active_groups.last() {
                 for span in &last_group.spans {
@@ -674,32 +669,29 @@ pub fn reconcile_watermarks_on_commit(
 
     // 4. Every append issues at most one soft seal ticket (group and token
     //    capped) plus a 16-episode era ticket when one is due.
-    let unsealed_l1: Vec<&TurnGroupSummary> = active_groups
+    let unsealed_l1 = groups_after(active_groups, meta.latest_sealed_seq)
         .iter()
-        .filter(|group| {
-            group.first_seq > meta.latest_sealed_seq && group.group_id < meta.saved_l0_start_group
-        })
-        .collect();
-    let unsealed_tokens: u32 = {
-        let mut total = 0u32;
-        for group in &unsealed_l1 {
-            for span in &group.spans {
-                total = total.saturating_add(effective_span_tokens(meta, group.group_id, span));
-            }
+        .filter(|group| group.group_id < meta.saved_l0_start_group);
+    let mut first_unsealed = None;
+    let mut unsealed_tokens = 0u32;
+    let mut unsealed_count = 0;
+    for group in unsealed_l1.clone() {
+        first_unsealed.get_or_insert(group);
+        unsealed_count += 1;
+        for span in &group.spans {
+            unsealed_tokens =
+                unsealed_tokens.saturating_add(effective_span_tokens(meta, group.group_id, span));
         }
-        total
-    };
+    }
     let soft_limit = ((b_l1_cap as f64) * (policy.soft_seal_trigger_ratio as f64)) as u32;
-
-    if !unsealed_l1.is_empty()
-        && (unsealed_tokens >= soft_limit
-            || (unsealed_l1.len() >= SOFT_SEAL_MIN_GROUPS
-                && unsealed_tokens >= FALLBACK_EPISODE_ESTIMATE_TOKENS))
-    {
-        let start_seq = unsealed_l1[0].first_seq;
-        let mut end_seq = unsealed_l1[0].last_seq;
+    let should_seal = unsealed_tokens >= soft_limit
+        || (unsealed_count >= SOFT_SEAL_MIN_GROUPS
+            && unsealed_tokens >= FALLBACK_EPISODE_ESTIMATE_TOKENS);
+    if let Some(first) = first_unsealed.filter(|_| should_seal) {
+        let start_seq = first.first_seq;
+        let mut end_seq = first.last_seq;
         let mut batch_tokens = 0u32;
-        for (index, group) in unsealed_l1.iter().enumerate() {
+        for (index, group) in unsealed_l1.enumerate() {
             let group_tokens: u32 = group
                 .spans
                 .iter()
@@ -733,4 +725,23 @@ pub fn reconcile_watermarks_on_commit(
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_borrows_the_exact_group_suffix_across_sequence_gaps() {
+        let groups = [1, 5, 9].map(|seq| TurnGroupSummary {
+            group_id: TurnGroupId(seq),
+            first_seq: seq,
+            last_seq: seq + 1,
+            spans: Vec::new(),
+        });
+        for (projected, first) in [(0, 0), (2, 1), (4, 1), (5, 2), (u64::MAX, 3)] {
+            let active = groups_after(&groups, projected);
+            assert!(std::ptr::eq(active, &groups[first..]));
+        }
+    }
 }

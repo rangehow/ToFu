@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// Python `http.client` limits on one header line and the header count.
 use tofu_resource_fabric::network::public_page::MAX_HEADER_LINE;
-const MAX_HEADERS: usize = 100;
+pub(crate) const MAX_HEADERS: usize = 100;
 
 /// A parsed URL with Python `urlparse` host semantics (userinfo stripped,
 /// host lowercased, brackets removed from IPv6 literals).

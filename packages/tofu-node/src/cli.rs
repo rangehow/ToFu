@@ -1052,12 +1052,25 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     })
 }
 
-fn read_stdin_json() -> Result<Value, String> {
+fn read_reader_bounded<R: std::io::Read>(reader: R, max_bytes: usize) -> Result<String, String> {
     use std::io::Read;
-    let mut raw = String::new();
-    std::io::stdin()
-        .read_to_string(&mut raw)
+    let mut bytes = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("stdin: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("stdin exceeds {max_bytes} byte limit"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("stdin: {e}"))
+}
+
+fn read_stdin_bounded() -> Result<String, String> {
+    read_reader_bounded(std::io::stdin(), crate::relay::MAX_BODY)
+}
+
+fn read_stdin_json() -> Result<Value, String> {
+    let raw = read_stdin_bounded()?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid JSON on stdin: {e}"))
 }
 
@@ -1767,18 +1780,15 @@ fn parse_attach_args(argv: &[String]) -> Result<AttachArgs, String> {
 }
 
 fn attach_main(argv: &[String]) -> ExitCode {
-    use std::io::Read;
-
     let mut args = match parse_attach_args(argv) {
         Ok(args) => args,
         Err(message) => return subcommand_usage_error("attach", ATTACH_USAGE, &message),
     };
     let mut renew_route = true;
     if args.stdin {
-        let mut raw = String::new();
-        if std::io::stdin().read_to_string(&mut raw).is_err() {
+        let Ok(raw) = read_stdin_bounded() else {
             return attach_error(args.json, "missing_parts");
-        }
+        };
         let Ok(spec) = serde_json::from_str::<Value>(&raw) else {
             return attach_error(args.json, "missing_parts");
         };
@@ -1930,11 +1940,9 @@ fn links_main(argv: &[String]) -> ExitCode {
     match action {
         "parse" => {
             let input = if stdin {
-                use std::io::Read;
-                let mut raw = String::new();
-                if std::io::stdin().read_to_string(&mut raw).is_err() {
+                let Ok(raw) = read_stdin_bounded() else {
                     return ExitCode::from(1);
-                }
+                };
                 raw
             } else if positional.len() >= 2 {
                 positional[1..].join(" ")
@@ -1990,11 +1998,9 @@ fn links_main(argv: &[String]) -> ExitCode {
                     "parse-status requires --stdin",
                 );
             }
-            use std::io::Read;
-            let mut raw = String::new();
-            if std::io::stdin().read_to_string(&mut raw).is_err() {
+            let Ok(raw) = read_stdin_bounded() else {
                 return ExitCode::from(1);
-            }
+            };
             let mut statuses = Map::new();
             let mut lines_out = Vec::new();
             for line in raw.lines() {
@@ -2240,13 +2246,10 @@ fn post_install_main(argv: &[String]) -> ExitCode {
 }
 
 fn relay_pair_main() -> ExitCode {
-    use std::io::Read;
-
-    let mut raw = String::new();
-    if std::io::stdin().read_to_string(&mut raw).is_err() {
+    let Ok(raw) = read_stdin_bounded() else {
         println!("{}", serde_json::json!({"error": "browser_unavailable"}));
         return ExitCode::from(1);
-    }
+    };
     let Ok(spec) = serde_json::from_str::<serde_json::Value>(&raw) else {
         println!("{}", serde_json::json!({"error": "browser_unavailable"}));
         return ExitCode::from(1);
@@ -2540,5 +2543,55 @@ mod tests {
         assert_eq!(pi.timeout_secs, 120);
         assert!(pi.json);
         assert!(parse_post_install_args(&svec(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn read_reader_bounded_enforces_limit_before_utf8_decoding() {
+        struct CountingReader<'a, R> {
+            inner: R,
+            read: &'a mut usize,
+        }
+        impl<R: std::io::Read> std::io::Read for CountingReader<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                *self.read += n;
+                Ok(n)
+            }
+        }
+
+        let limit = crate::relay::MAX_BODY;
+        let mut exact = vec![b'a'; limit - 4];
+        exact.extend_from_slice("🦀".as_bytes());
+        assert_eq!(exact.len(), limit);
+        let mut read_exact = 0usize;
+        let out = read_reader_bounded(
+            CountingReader {
+                inner: std::io::Cursor::new(&exact),
+                read: &mut read_exact,
+            },
+            limit,
+        )
+        .expect("exact limit valid UTF-8 succeeds");
+        assert_eq!(out.len(), limit);
+        assert!(out.ends_with('🦀'));
+        assert_eq!(read_exact, limit);
+
+        let mut split_utf8 = vec![b'a'; limit - 1];
+        split_utf8.extend_from_slice("🦀".as_bytes());
+        split_utf8.extend_from_slice(&vec![b'z'; 4096]);
+        let mut read_over = 0usize;
+        let Err(err) = read_reader_bounded(
+            CountingReader {
+                inner: std::io::Cursor::new(&split_utf8),
+                read: &mut read_over,
+            },
+            limit,
+        ) else {
+            panic!("oversized stdin must fail");
+        };
+        assert_eq!(read_over, limit + 1);
+        assert!(err.contains("exceeds"), "expected limit error, got: {err}");
+
+        assert!(read_reader_bounded(std::io::Cursor::new(&[0xffu8, 0xfe]), limit).is_err());
     }
 }

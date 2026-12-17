@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 pub const PORT_START: u16 = 15180;
 pub const PORT_END: u16 = 15189;
 /// Largest relayed body (the Python broker's `_MAX_BODY`).
-const MAX_BODY: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 2 * 1024 * 1024;
 /// A page that contacted the broker this recently is considered present.
 const BROWSER_FRESH: Duration = Duration::from_secs(22);
 /// How long one `/v1/take` is held open (the page's take deadline is 13 s).
@@ -298,17 +298,25 @@ fn read_line(reader: &mut impl BufRead) -> Option<String> {
 }
 
 fn read_request(stream: &TcpStream) -> Option<Request> {
-    let mut reader = BufReader::new(stream);
+    read_request_from(BufReader::new(stream))
+}
+
+fn read_request_from<R: BufRead>(mut reader: R) -> Option<Request> {
     let request_line = read_line(&mut reader)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut origin = String::new();
     let mut content_length = None;
+    let mut header_count = 0usize;
     loop {
         let line = read_line(&mut reader)?;
         if line.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > crate::commands::egress::wire::MAX_HEADERS {
+            return None;
         }
         if let Some((name, value)) = line.split_once(':') {
             match name.trim().to_ascii_lowercase().as_str() {
@@ -578,5 +586,70 @@ mod tests {
         assert!(relay.shared.lock().pending.is_empty());
         relay.close();
         assert!(!relay.browser_available());
+    }
+
+    #[test]
+    fn read_request_caps_header_count_and_stops_immediately() {
+        struct CountingReader<'a, R> {
+            inner: R,
+            read: &'a mut usize,
+        }
+        impl<R: Read> Read for CountingReader<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                *self.read += n;
+                Ok(n)
+            }
+        }
+
+        let max_headers = crate::commands::egress::wire::MAX_HEADERS;
+        let request_line = "GET /v1/status HTTP/1.1\r\n";
+        let header = "X-H: 1\r\n";
+
+        let mut ok_req = String::from(request_line);
+        ok_req.push_str("Origin: https://abc-vscode.example.com\r\n");
+        for _ in 1..max_headers {
+            ok_req.push_str(header);
+        }
+        ok_req.push_str("\r\n");
+        let parsed = read_request_from(std::io::Cursor::new(ok_req.as_bytes()))
+            .expect("exact MAX_HEADERS succeeds");
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.path, "/v1/status");
+        assert_eq!(parsed.origin, PAGE);
+
+        let expected_stop = request_line.len() + (max_headers + 1) * header.len();
+
+        let mut one_over = String::from(request_line);
+        for _ in 0..=max_headers {
+            one_over.push_str(header);
+        }
+        one_over.push_str("\r\n");
+        let mut read_one_over = 0usize;
+        let reader = BufReader::with_capacity(
+            1,
+            CountingReader {
+                inner: std::io::Cursor::new(one_over.as_bytes()),
+                read: &mut read_one_over,
+            },
+        );
+        assert!(read_request_from(reader).is_none());
+        assert_eq!(read_one_over, expected_stop);
+
+        let mut many = String::from(request_line);
+        for _ in 0..10_000 {
+            many.push_str(header);
+        }
+        many.push_str("\r\n");
+        let mut read_many = 0usize;
+        let reader = BufReader::with_capacity(
+            1,
+            CountingReader {
+                inner: std::io::Cursor::new(many.as_bytes()),
+                read: &mut read_many,
+            },
+        );
+        assert!(read_request_from(reader).is_none());
+        assert_eq!(read_many, expected_stop);
     }
 }

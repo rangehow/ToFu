@@ -57,7 +57,7 @@ pub fn build_system_context_with_authority(
     let mut has_mounted_storage = false;
     let is_worker = role == SessionRole::TaskWorkerL2;
 
-    let colab_needed = data_root.join("config").join("colab-oauth.json").is_file()
+    let colab_needed = tofu_resource_fabric::colab::has_client(&data_root.join("config"))
         && (!is_worker || charter.worker_grants.compute);
     let gdrive_needed = data_root.join("config").join("gdrive-oauth.json").is_file()
         && (!is_worker || charter.worker_grants.storage);
@@ -164,7 +164,8 @@ pub fn build_system_context_with_authority(
             .as_ref()
             .filter(|row| !row.is_null())
             .and_then(|row| serde_json::from_value::<Authorization>(row["value"].clone()).ok())
-            .and_then(|auth| auth.grant);
+            .and_then(|auth| auth.grant)
+            .filter(|grant| grant.resolve_client(&data_root.join("config")).is_some());
         if active_grant.is_some() && (colab_execution_available || role.is_coordination_role()) {
             // Keep Layer 1 system prompt KV-cache-stable: never embed volatile
             // runtime/allocation IDs here; `resource_execute` auto-reuses ready

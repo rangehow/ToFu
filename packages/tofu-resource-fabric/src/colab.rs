@@ -3,251 +3,16 @@
 //! The API host persists owner-bound credentials and approvals. The shared
 //! outbound network authority sends these fixed-origin requests.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-pub const AUTHORIZATION_NAMESPACE: &str = "resource_fabric.colab.authorization.v1";
-pub const SECRET_PURPOSE: &str = "colab.oauth";
-
-#[derive(Default, Deserialize, Serialize)]
-pub struct Authorization {
-    pub pending: Option<Pending>,
-    pub grant: Option<Grant>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Pending {
-    pub state_digest: String,
-    pub verifier: Option<String>,
-    pub client_id: String,
-    pub expires_at: i64,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Grant {
-    pub id: String,
-    pub client_id: String,
-    pub sealed_tokens: String,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct GrantTokens {
-    pub access: String,
-    pub refresh: String,
-    pub expires_at: i64,
-}
-
-const AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+mod oauth;
+mod service_usage;
+pub use oauth::*;
+pub use service_usage::*;
 const API_ORIGIN: &str = "https://colaboratory.googleapis.com";
-pub const SCOPE: &str = "https://www.googleapis.com/auth/colaboratory";
-pub const CALLBACK_PATH: &str = "/api/v4/resources/colab/oauth/callback";
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct OAuthClientConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_uri: String,
-}
-
-impl OAuthClientConfig {
-    /// Parse OAuth client config from either direct `{client_id, client_secret, redirect_uri?}`,
-    /// a raw Google Cloud Console JSON (`{"web": {...}}` / `{"installed": {...}}`), or a wrapper
-    /// `{"google_json": "...json...", "redirect_uri"?: "..."}`. Validates against `OAuthClient::from_json`.
-    pub fn from_input_value(
-        input: &Value,
-        fallback_redirect_uri: Option<&str>,
-    ) -> Result<Self, &'static str> {
-        let obj = input
-            .as_object()
-            .ok_or("Expected a JSON object for Colab OAuth client configuration.")?;
-        let explicit_redirect = obj
-            .get("redirect_uri")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let parsed_google: Option<Value> = match obj.get("google_json") {
-            Some(Value::String(raw)) if !raw.trim().is_empty() => {
-                Some(serde_json::from_str(raw.trim()).map_err(|_| {
-                    "Could not parse the pasted Google OAuth JSON. Download the Web application OAuth client JSON from Google Cloud Console."
-                })?)
-            }
-            Some(v @ Value::Object(_)) => Some(v.clone()),
-            _ => None,
-        };
-
-        let source = parsed_google.as_ref().unwrap_or(input);
-        let root = source
-            .as_object()
-            .ok_or("Invalid Google OAuth JSON structure.")?;
-        let section = root
-            .get("web")
-            .or_else(|| root.get("installed"))
-            .and_then(Value::as_object)
-            .unwrap_or(root);
-
-        let client_id = section
-            .get("client_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("Missing client_id in Colab OAuth configuration.")?
-            .to_owned();
-        let client_secret = section
-            .get("client_secret")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("Missing client_secret in Colab OAuth configuration.")?
-            .to_owned();
-
-        let from_google_uris = section
-            .get("redirect_uris")
-            .and_then(Value::as_array)
-            .and_then(|uris| {
-                uris.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .find(|u| u.ends_with(CALLBACK_PATH))
-            });
-        let section_redirect = section
-            .get("redirect_uri")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let redirect_uri = explicit_redirect
-            .or(section_redirect)
-            .or(from_google_uris)
-            .or(fallback_redirect_uri
-                .map(str::trim)
-                .filter(|s| !s.is_empty()))
-            .ok_or("Missing redirect_uri ending with /api/v4/resources/colab/oauth/callback.")?
-            .to_owned();
-
-        let candidate = Self {
-            client_id,
-            client_secret,
-            redirect_uri,
-        };
-        let encoded = serde_json::to_vec(&candidate)
-            .map_err(|_| "Invalid Colab OAuth client configuration.")?;
-        OAuthClient::from_json(&encoded)?;
-        Ok(candidate)
-    }
-}
-
-#[derive(Deserialize)]
-pub struct OAuthClient {
-    pub client_id: String,
-    client_secret: String,
-    redirect_uri: String,
-    #[serde(skip)]
-    app_prefix: String,
-}
-
-impl OAuthClient {
-    pub fn redirect_uri(&self) -> &str {
-        &self.redirect_uri
-    }
-
-    pub fn client_id_preview(&self) -> String {
-        let id = self.client_id.trim();
-        let chars: Vec<char> = id.chars().collect();
-        if chars.len() <= 20 {
-            return id.to_owned();
-        }
-        let head: String = chars[..10].iter().collect();
-        let tail: String = chars[chars.len() - 10..].iter().collect();
-        format!("{head}…{tail}")
-    }
-    pub fn from_json(bytes: &[u8]) -> Result<Self, &'static str> {
-        let mut client: Self = serde_json::from_slice(bytes)
-            .map_err(|_| "Invalid Colab OAuth client configuration.")?;
-        let redirect = Url::parse(&client.redirect_uri)
-            .map_err(|_| "Invalid Colab OAuth client configuration.")?;
-        let app_prefix = redirect
-            .path()
-            .strip_suffix(CALLBACK_PATH)
-            .filter(|prefix| !prefix.starts_with("//"))
-            .ok_or("Invalid Colab OAuth client configuration.")?;
-        let loopback = matches!(
-            redirect.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        );
-        if client.client_id.trim().is_empty()
-            || client.client_secret.trim().is_empty()
-            || redirect.host_str().is_none()
-            || (redirect.scheme() != "https" && !(loopback && redirect.scheme() == "http"))
-            || !redirect.username().is_empty()
-            || redirect.password().is_some()
-            || redirect.query().is_some()
-            || redirect.fragment().is_some()
-        {
-            return Err("Invalid Colab OAuth client configuration.");
-        }
-        client.app_prefix = app_prefix.to_owned();
-        Ok(client)
-    }
-
-    pub fn resources_path(&self) -> String {
-        format!("{}/#/devices/colab", self.app_prefix)
-    }
-
-    pub fn authorization_url(&self, state: &str, verifier: &str) -> Url {
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut url = Url::parse(AUTHORIZATION_ENDPOINT).expect("fixed Google endpoint");
-        url.query_pairs_mut().extend_pairs([
-            ("client_id", self.client_id.as_str()),
-            ("redirect_uri", self.redirect_uri.as_str()),
-            ("response_type", "code"),
-            ("scope", SCOPE),
-            ("state", state),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-            ("access_type", "offline"),
-            ("prompt", "consent"),
-        ]);
-        url
-    }
-
-    pub fn exchange(&self, code: &str, verifier: &str) -> Request {
-        self.token_request([
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", self.redirect_uri.as_str()),
-            ("code", code),
-            ("code_verifier", verifier),
-        ])
-    }
-
-    pub fn refresh(&self, refresh_token: &str) -> Request {
-        self.token_request([
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ])
-    }
-
-    fn token_request<'a>(
-        &'a self,
-        fields: impl IntoIterator<Item = (&'a str, &'a str)>,
-    ) -> Request {
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.extend_pairs([
-            ("client_id", self.client_id.as_str()),
-            ("client_secret", self.client_secret.as_str()),
-        ]);
-        form.extend_pairs(fields);
-        Request {
-            url: Url::parse(TOKEN_ENDPOINT).expect("fixed Google endpoint"),
-            body: Body::Form(form.finish()),
-        }
-    }
-}
 
 pub struct Request {
     pub url: Url,
@@ -566,6 +331,62 @@ mod tests {
             br#"{"client_id":"a","client_secret":"b","redirect_uri":"https://tofu.example/other"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn both_google_downloads_preserve_project_and_use_the_current_callback() {
+        let callback = format!("http://localhost:15000{CALLBACK_PATH}");
+        for (schema, kind) in [
+            ("web", ClientType::Web),
+            ("installed", ClientType::Installed),
+        ] {
+            let download = json!({(schema):{"client_id":"id","client_secret":"byo","project_id":"example-123","redirect_uris":[format!("https://other.example{CALLBACK_PATH}")]}});
+            for input in [
+                download.clone(),
+                json!({"google_json":download.to_string()}),
+            ] {
+                let cfg = OAuthClientConfig::from_input_value(&input, Some(&callback)).unwrap();
+                assert_eq!(cfg.project_id.as_deref(), Some("example-123"));
+                assert_eq!(cfg.client_type, kind);
+                assert_eq!(cfg.redirect_uri, callback);
+                let client = OAuthClient::from_json(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+                assert_eq!(client.source, CredentialSource::CustomByo);
+                assert_eq!(
+                    client.scopes(),
+                    format!("{SCOPE} {SERVICE_MANAGEMENT_SCOPE}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_never_requests_management_scopes_or_exposes_a_secret() {
+        for secret in [None, Some("official-secret".into())] {
+            let client = OAuthClient::builtin(
+                "official".into(),
+                secret,
+                ClientType::Installed,
+                format!("http://127.0.0.1:15000{CALLBACK_PATH}"),
+            )
+            .unwrap();
+            assert_eq!(client.source, CredentialSource::BuiltIn);
+            let url = client.authorization_url("state", "verifier");
+            let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["scope"], SCOPE);
+            assert!(!query["scope"].contains("service.management"));
+            assert!(!query["scope"].contains("cloud-platform"));
+            assert_eq!(query["code_challenge_method"], "S256");
+            assert!(!url.as_str().contains("official-secret"));
+            for request in [client.exchange("code", "verifier"), client.refresh("token")] {
+                let Body::Form(form) = request.body else {
+                    panic!()
+                };
+                assert_eq!(
+                    form.contains("client_secret="),
+                    client.client_secret.is_some()
+                );
+            }
+        }
     }
 
     #[test]

@@ -537,7 +537,7 @@ pub fn execute(
             .collect();
 
     let colab_connected = data_root
-        .is_some_and(|r| r.join("config").join("colab-oauth.json").is_file())
+        .is_some_and(|r| tofu_resource_fabric::colab::has_client(&r.join("config")))
         && record_get(
             ctx.client,
             ctx.owner_user_id,
@@ -546,6 +546,7 @@ pub fn execute(
         )
         .and_then(|v| serde_json::from_value::<ColabAuth>(v).ok())
         .and_then(|a| a.grant)
+        .and_then(|grant| grant.resolve_client(&data_root?.join("config")))
         .is_some();
 
     let gdrive_grant = data_root

@@ -19,19 +19,32 @@
 //!   conflicts occur.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const DEFAULT_RADAR_TTL_MS: u64 = 30 * 60 * 1000;
 const RADAR_JOURNAL_DIRNAME: &str = "tofu-radar";
+/// Reuses `topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS` (180 s) as the
+/// liveness deadline for local green-spine `git` subprocesses; `tofu-project`
+/// has no dedicated Git timeout constant or timeout-bounded Git runner
+/// (`git_landing_engine::cl_git` and `worktree_prune::run_git` both wait
+/// without a deadline).
+const GREEN_SPINE_GIT_TIMEOUT: Duration =
+    Duration::from_millis(crate::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS.unsigned_abs());
+/// Matches `SUBPROCESS_POLL_INTERVAL` in `tofu-paper` and `tofu-front-rs/host`.
+const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Matches the `AlreadyExists` retry bound in `git_landing_engine::TempDirGuard`.
+const PROBE_DIR_CREATE_ATTEMPTS: usize = 64;
 
 static RADAR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PROBE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn radar_key_hash(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
@@ -288,11 +301,7 @@ impl IntegrationRadar {
     /// Resolve a worktree or project directory to its common Git repository root
     /// (falling back to the canonicalized path when not inside a git worktree).
     pub fn canonical_repo_key(workspace: &Path) -> String {
-        if let Ok(out) = Command::new("git")
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(workspace)
-            .output()
-        {
+        if let Ok(out) = run_green_spine_git(workspace, &["rev-parse", "--git-common-dir"]) {
             if out.status.success() {
                 let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                 if !raw.is_empty() {
@@ -623,6 +632,236 @@ pub fn load_green_spine_config(repo_root: &Path) -> Option<GreenSpineConfig> {
         })
 }
 
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::io::Result<mpsc::Receiver<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    let Some(mut pipe) = pipe else {
+        let _ = tx.send(Vec::new());
+        return Ok(rx);
+    };
+    std::thread::Builder::new()
+        .name("tofu-gs-pipe".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })?;
+    Ok(rx)
+}
+
+fn run_green_spine_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
+    run_green_spine_git_with("git", cwd, args, GREEN_SPINE_GIT_TIMEOUT)
+}
+
+fn run_green_spine_git_with(
+    git_bin: &str,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    let mut cmd = Command::new(git_bin);
+    cmd.current_dir(cwd);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("LC_ALL", "C");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+    ]);
+    cmd.args(args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout_rx = match spawn_pipe_reader(child.stdout.take()) {
+        Ok(rx) => rx,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    let stderr_rx = match spawn_pipe_reader(child.stderr.take()) {
+        Ok(rx) => rx,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_rx.recv().unwrap_or_default();
+                let stderr = stderr_rx.recv().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("git command timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn random_probe_suffix() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if filled {
+        return hex::encode(bytes);
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut hasher = Sha256::new();
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PROBE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(now_ns.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    for _ in 0..2 {
+        let mut s = RandomState::new().build_hasher();
+        s.write_u64(seq);
+        hasher.update(s.finish().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+fn create_probe_parent_dir_in<F>(base: &Path, mut next_suffix: F) -> std::io::Result<PathBuf>
+where
+    F: FnMut() -> String,
+{
+    for _ in 0..PROBE_DIR_CREATE_ATTEMPTS {
+        let candidate = base.join(format!("tofu-green-spine-{}", next_suffix()));
+        match crate::fs_compat::create_dir_private(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique green-spine probe directory",
+    ))
+}
+
+/// RAII detached probe worktree hosted inside a newly created private (`0o700`
+/// on Unix) temporary parent directory. Cleans up on normal return, error, and
+/// panic.
+struct ProbeWorktreeGuard {
+    repo_root: PathBuf,
+    parent_dir: PathBuf,
+    probe_dir: PathBuf,
+    git_bin: String,
+    git_timeout: Duration,
+    worktree_attempted: bool,
+}
+
+impl ProbeWorktreeGuard {
+    fn create_in_with(
+        repo_root: &Path,
+        temp_base: &Path,
+        tip: &str,
+        git_bin: &str,
+        git_timeout: Duration,
+    ) -> Result<Self, String> {
+        let parent_dir = create_probe_parent_dir_in(temp_base, random_probe_suffix)
+            .map_err(|err| format!("failed to allocate probe temp dir: {err}"))?;
+        let parent_dir = if parent_dir.is_relative() {
+            std::fs::canonicalize(&parent_dir).unwrap_or(parent_dir)
+        } else {
+            parent_dir
+        };
+        let probe_dir = parent_dir.join("probe");
+        let mut guard = Self {
+            repo_root: repo_root.to_path_buf(),
+            parent_dir,
+            probe_dir,
+            git_bin: git_bin.to_owned(),
+            git_timeout,
+            worktree_attempted: false,
+        };
+        if tip.is_empty() || tip.starts_with('-') {
+            return Err(format!("invalid tip revision: {tip:?}"));
+        }
+        let probe_str = guard.probe_dir.to_string_lossy().into_owned();
+        guard.worktree_attempted = true;
+        let added = run_green_spine_git_with(
+            git_bin,
+            repo_root,
+            &["worktree", "add", "--detach", "--", &probe_str, tip],
+            git_timeout,
+        );
+        match added {
+            Ok(out) if out.status.success() => Ok(guard),
+            Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.probe_dir
+    }
+}
+
+impl Drop for ProbeWorktreeGuard {
+    fn drop(&mut self) {
+        if self.worktree_attempted {
+            self.worktree_attempted = false;
+            let probe_str = self.probe_dir.to_string_lossy().into_owned();
+            let _ = run_green_spine_git_with(
+                &self.git_bin,
+                &self.repo_root,
+                &["worktree", "remove", "--force", "--", &probe_str],
+                self.git_timeout,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&self.parent_dir);
+    }
+}
+
 fn run_shell_check(dir: &Path, check_command: &str) -> bool {
     Command::new("sh")
         .args(["-c", check_command])
@@ -639,6 +878,24 @@ pub fn verify_and_bisect_green_spine(
     repo_root: &Path,
     landed_commits: &[String],
     config: &GreenSpineConfig,
+) -> GreenSpineReport {
+    verify_and_bisect_green_spine_with(
+        repo_root,
+        landed_commits,
+        config,
+        &std::env::temp_dir(),
+        "git",
+        GREEN_SPINE_GIT_TIMEOUT,
+    )
+}
+
+fn verify_and_bisect_green_spine_with(
+    repo_root: &Path,
+    landed_commits: &[String],
+    config: &GreenSpineConfig,
+    temp_base: &Path,
+    git_bin: &str,
+    git_timeout: Duration,
 ) -> GreenSpineReport {
     let repo_str = repo_root.to_string_lossy().into_owned();
     let window: Vec<String> = landed_commits
@@ -669,54 +926,46 @@ pub fn verify_and_bisect_green_spine(
         };
     };
 
-    let probe_dir = std::env::temp_dir().join(format!(
-        "tofu-green-spine-{}-{}",
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let probe_str = probe_dir.to_string_lossy().into_owned();
-    let added = Command::new("git")
-        .args(["worktree", "add", "--detach", &probe_str, tip])
-        .current_dir(repo_root)
-        .output();
-    if !added.as_ref().is_ok_and(|o| o.status.success()) {
-        let detail = added
-            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-            .unwrap_or_else(|e| e.to_string());
-        return GreenSpineReport {
-            repo_root: repo_str,
-            check_command: config.check_command.clone(),
-            passed: false,
-            bisect: BisectOutcome {
-                culprit_commit: None,
-                culprit_index: None,
-                probes_executed: 0,
-                total_candidates: window.len(),
-                head_passed: false,
-            },
-            reverted_commit: None,
-            revert_commit_sha: None,
-            error: Some(format!("failed to create green-spine worktree: {detail}")),
+    let probe =
+        match ProbeWorktreeGuard::create_in_with(repo_root, temp_base, tip, git_bin, git_timeout) {
+            Ok(guard) => guard,
+            Err(detail) => {
+                return GreenSpineReport {
+                    repo_root: repo_str,
+                    check_command: config.check_command.clone(),
+                    passed: false,
+                    bisect: BisectOutcome {
+                        culprit_commit: None,
+                        culprit_index: None,
+                        probes_executed: 0,
+                        total_candidates: window.len(),
+                        head_passed: false,
+                    },
+                    reverted_commit: None,
+                    revert_commit_sha: None,
+                    error: Some(format!("failed to create green-spine worktree: {detail}")),
+                };
+            }
         };
-    }
 
     let bisect = bisect_first_bad_commit(&window, |sha| {
-        let co = Command::new("git")
-            .args(["checkout", "--quiet", "--detach", sha])
-            .current_dir(&probe_dir)
-            .status();
-        if !co.is_ok_and(|s| s.success()) {
+        if sha.is_empty() || sha.starts_with('-') {
             return false;
         }
-        run_shell_check(&probe_dir, &config.check_command)
+        let co = run_green_spine_git_with(
+            git_bin,
+            probe.path(),
+            &["checkout", "--quiet", "--detach", sha, "--"],
+            git_timeout,
+        );
+        if !co.is_ok_and(|o| o.status.success()) {
+            return false;
+        }
+        run_shell_check(probe.path(), &config.check_command)
     });
 
-    // Always clean up detached verification worktree.
-    let _ = Command::new("git")
-        .args(["worktree", "remove", "--force", &probe_str])
-        .current_dir(repo_root)
-        .output();
-    let _ = std::fs::remove_dir_all(&probe_dir);
+    // Clean up detached verification worktree before any auto-revert (also runs on panic).
+    drop(probe);
 
     let mut reverted_commit = None;
     let mut revert_commit_sha = None;
@@ -724,36 +973,55 @@ pub fn verify_and_bisect_green_spine(
 
     if !bisect.head_passed && config.auto_revert {
         if let Some(ref culprit) = bisect.culprit_commit {
-            let rev = Command::new("git")
-                .args(["revert", "--no-edit", culprit])
-                .current_dir(repo_root)
-                .output();
-            match rev {
-                Ok(out) if out.status.success() => {
-                    reverted_commit = Some(culprit.clone());
-                    if let Ok(head) = Command::new("git")
-                        .args(["rev-parse", "HEAD"])
-                        .current_dir(repo_root)
-                        .output()
-                    {
-                        if head.status.success() {
-                            revert_commit_sha =
-                                Some(String::from_utf8_lossy(&head.stdout).trim().to_owned());
+            if culprit.is_empty() || culprit.starts_with('-') {
+                error = Some(format!("invalid culprit commit revision: {culprit:?}"));
+            } else {
+                let rev = run_green_spine_git_with(
+                    git_bin,
+                    repo_root,
+                    &["revert", "--no-edit", "--", culprit],
+                    git_timeout,
+                );
+                match rev {
+                    Ok(out) if out.status.success() => {
+                        reverted_commit = Some(culprit.clone());
+                        if let Ok(head) = run_green_spine_git_with(
+                            git_bin,
+                            repo_root,
+                            &["rev-parse", "HEAD"],
+                            git_timeout,
+                        ) {
+                            if head.status.success() {
+                                revert_commit_sha =
+                                    Some(String::from_utf8_lossy(&head.stdout).trim().to_owned());
+                            }
                         }
                     }
-                }
-                Ok(out) => {
-                    let _ = Command::new("git")
-                        .args(["revert", "--abort"])
-                        .current_dir(repo_root)
-                        .output();
-                    error = Some(format!(
-                        "auto-revert of {culprit} failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-                Err(err) => {
-                    error = Some(format!("auto-revert spawn failed: {err}"));
+                    Ok(out) => {
+                        let _ = run_green_spine_git_with(
+                            git_bin,
+                            repo_root,
+                            &["revert", "--abort"],
+                            git_timeout,
+                        );
+                        error = Some(format!(
+                            "auto-revert of {culprit} failed: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                    Err(err) => {
+                        if err.kind() == std::io::ErrorKind::TimedOut {
+                            let _ = run_green_spine_git_with(
+                                git_bin,
+                                repo_root,
+                                &["revert", "--abort"],
+                                git_timeout,
+                            );
+                            error = Some(format!("auto-revert of {culprit} timed out: {err}"));
+                        } else {
+                            error = Some(format!("auto-revert spawn failed: {err}"));
+                        }
+                    }
                 }
             }
         }
@@ -1030,5 +1298,455 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_worktree_uses_private_0o700_dir_avoids_predictable_symlinks_and_cleans_up() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::Barrier;
+
+        struct DecoyCleanup(Vec<PathBuf>);
+        impl Drop for DecoyCleanup {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::fs::remove_file(path);
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+
+        let tmp = crate::tempdir_guard::TempDirGuard::new("tofu-gs-probe-test-").expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "ToFu")
+                .env("GIT_AUTHOR_EMAIL", "tofu@example.com")
+                .env("GIT_COMMITTER_NAME", "ToFu")
+                .env("GIT_COMMITTER_EMAIL", "tofu@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-qb", "main"]);
+        std::fs::write(repo.join("ok.txt"), "ok\n").expect("write ok");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        // Plant symlinks at predictable `tofu-green-spine-<pid>-<ms>` paths around now.
+        let canary = tmp.path().join("canary");
+        std::fs::create_dir_all(&canary).expect("mkdir canary");
+        let canary_file = canary.join("untouched");
+        std::fs::write(&canary_file, "safe").expect("write canary");
+        let pid = std::process::id();
+        let base_ms = now_unix_ms();
+        let mut decoys = DecoyCleanup(Vec::new());
+        for offset in 0..200u64 {
+            let decoy = std::env::temp_dir().join(format!(
+                "tofu-green-spine-{pid}-{}",
+                base_ms.saturating_add(offset)
+            ));
+            if symlink(&canary, &decoy).is_ok() {
+                decoys.0.push(decoy);
+            }
+        }
+
+        let record_a = tmp.path().join("probe-a.txt");
+        let record_b = tmp.path().join("probe-b.txt");
+        let check_for = |rec: &Path| {
+            format!(
+                "parent=$(dirname \"$(pwd)\"); \
+                 mode=$(stat -c '%a' \"$parent\" 2>/dev/null || stat -f '%Lp' \"$parent\"); \
+                 printf '%s\\n%s\\n' \"$parent\" \"$mode\" > '{}'",
+                rec.display()
+            )
+        };
+        let cfg_a = GreenSpineConfig {
+            check_command: check_for(&record_a),
+            auto_revert: false,
+            max_bisect_window: 4,
+        };
+        let cfg_b = GreenSpineConfig {
+            check_command: check_for(&record_b),
+            auto_revert: false,
+            max_bisect_window: 4,
+        };
+
+        let barrier = Barrier::new(2);
+        let (rep_a, rep_b) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                barrier.wait();
+                verify_and_bisect_green_spine(&repo, std::slice::from_ref(&head), &cfg_a)
+            });
+            let h2 = scope.spawn(|| {
+                barrier.wait();
+                verify_and_bisect_green_spine(&repo, std::slice::from_ref(&head), &cfg_b)
+            });
+            (h1.join().expect("thread a"), h2.join().expect("thread b"))
+        });
+
+        assert!(rep_a.passed, "probe a failed: {:?}", rep_a.error);
+        assert!(rep_b.passed, "probe b failed: {:?}", rep_b.error);
+
+        let parse_rec = |rec: &Path| -> (PathBuf, u32) {
+            let raw = std::fs::read_to_string(rec).expect("read probe record");
+            let mut lines = raw.lines();
+            let parent = PathBuf::from(lines.next().expect("parent line"));
+            let mode = u32::from_str_radix(lines.next().expect("mode line").trim(), 8)
+                .expect("octal mode");
+            (parent, mode)
+        };
+        let (parent_a, mode_a) = parse_rec(&record_a);
+        let (parent_b, mode_b) = parse_rec(&record_b);
+
+        assert_ne!(parent_a, parent_b, "concurrent probes must not collide");
+        for (parent, mode) in [(&parent_a, mode_a), (&parent_b, mode_b)] {
+            let name = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            assert!(
+                name.starts_with("tofu-green-spine-"),
+                "probe must sit inside its own private tofu-green-spine-* parent dir, got {}",
+                parent.display()
+            );
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "probe parent dir {} must be mode 0700, got {:o}",
+                parent.display(),
+                mode
+            );
+            assert!(
+                !parent.exists(),
+                "probe parent dir {} must be removed on completion",
+                parent.display()
+            );
+        }
+
+        // Decoy symlinks and canary target remain intact and unfollowed.
+        assert_eq!(
+            std::fs::read_to_string(&canary_file).expect("canary file"),
+            "safe"
+        );
+        assert!(
+            std::fs::symlink_metadata(&canary)
+                .expect("canary meta")
+                .permissions()
+                .mode()
+                != 0,
+            "canary metadata intact"
+        );
+        drop(decoys);
+
+        // Failed probe leaves no stray worktree behind.
+        let bad = verify_and_bisect_green_spine(
+            &repo,
+            &["0000000000000000000000000000000000000000".to_owned()],
+            &GreenSpineConfig {
+                check_command: "true".into(),
+                auto_revert: false,
+                max_bisect_window: 4,
+            },
+        );
+        assert!(!bad.passed);
+        assert!(bad.error.is_some());
+        let wt_list = git(&["worktree", "list", "--porcelain"]);
+        let wt_count = wt_list
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count();
+        assert_eq!(wt_count, 1, "no stray worktrees should remain:\n{wt_list}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_probe_parent_dir_retries_past_existing_dir_and_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = crate::tempdir_guard::TempDirGuard::new("tofu-gs-retry-").expect("tempdir");
+        let base = tmp.path();
+        let existing_dir = base.join("tofu-green-spine-slot-0");
+        std::fs::create_dir(&existing_dir).expect("mkdir existing");
+        std::fs::set_permissions(&existing_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod existing");
+        let canary = base.join("canary-target");
+        std::fs::create_dir(&canary).expect("mkdir canary");
+        std::fs::write(canary.join("keep"), "v1").expect("write keep");
+        symlink(&canary, base.join("tofu-green-spine-slot-1")).expect("live symlink");
+        symlink(
+            base.join("does-not-exist"),
+            base.join("tofu-green-spine-slot-2"),
+        )
+        .expect("dangling symlink");
+
+        let mut idx = 0usize;
+        let created = create_probe_parent_dir_in(base, || {
+            let s = format!("slot-{idx}");
+            idx += 1;
+            s
+        })
+        .expect("must retry past colliding dir and symlinks");
+
+        assert_eq!(created, base.join("tofu-green-spine-slot-3"));
+        let mode = std::fs::symlink_metadata(&created)
+            .expect("created meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(
+            std::fs::symlink_metadata(&existing_dir)
+                .expect("existing meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(!base.join("does-not-exist").exists());
+        assert_eq!(
+            std::fs::read_to_string(canary.join("keep")).expect("canary keep"),
+            "v1"
+        );
+    }
+
+    /// Materialize an executable script in a short-lived `/bin/sh` child so the
+    /// multi-threaded test process never holds a writable fd to the inode
+    /// (preventing Linux `ETXTBSY` races under concurrent `Command::spawn`).
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::io::Write as _;
+
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                path.to_str().expect("utf8 script path"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh to write fixture script");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(body.as_bytes())
+                .expect("write fixture script bytes");
+        }
+        let output = child.wait_with_output().expect("wait for script writer");
+        assert!(
+            output.status.success(),
+            "script writer failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_worktree_guard_passes_double_dash_and_cleans_up_on_error_and_panic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = crate::tempdir_guard::TempDirGuard::new("tofu-gs-guard-").expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let temp_base = tmp.path().join("probes");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&temp_base).expect("mkdir probes");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "ToFu")
+                .env("GIT_AUTHOR_EMAIL", "tofu@example.com")
+                .env("GIT_COMMITTER_NAME", "ToFu")
+                .env("GIT_COMMITTER_EMAIL", "tofu@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-qb", "main"]);
+        git(&["config", "user.name", "ToFu"]);
+        git(&["config", "user.email", "tofu@example.com"]);
+        std::fs::write(repo.join("h.txt"), "ok\n").expect("write ok");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let good = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("h.txt"), "bad\n").expect("write bad");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "bad"]);
+        let bad = git(&["rev-parse", "HEAD"]);
+
+        let argv_log = tmp.path().join("git-argv.log");
+        let wrapper = tmp.path().join("git-wrap.sh");
+        write_exec_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                argv_log.display()
+            ),
+        );
+
+        let report = verify_and_bisect_green_spine_with(
+            &repo,
+            &[good, bad.clone()],
+            &GreenSpineConfig {
+                check_command: "grep -qx ok h.txt".into(),
+                auto_revert: true,
+                max_bisect_window: 4,
+            },
+            &temp_base,
+            wrapper.to_str().expect("utf8 wrapper"),
+            GREEN_SPINE_GIT_TIMEOUT,
+        );
+        assert!(!report.passed);
+        assert_eq!(report.reverted_commit.as_deref(), Some(bad.as_str()));
+
+        let logged = std::fs::read_to_string(&argv_log).expect("read argv log");
+        assert!(
+            logged
+                .lines()
+                .any(|l| l.contains("worktree add --detach -- ")),
+            "expected `--` in worktree add:\n{logged}"
+        );
+        assert!(
+            logged
+                .lines()
+                .any(|l| l.contains("checkout --quiet --detach ") && l.ends_with(" --")),
+            "expected trailing `--` in detached checkout:\n{logged}"
+        );
+        assert!(
+            logged
+                .lines()
+                .any(|l| l.contains("worktree remove --force -- ")),
+            "expected `--` in worktree remove:\n{logged}"
+        );
+        assert!(
+            logged
+                .lines()
+                .any(|l| l.contains(&format!("revert --no-edit -- {bad}"))),
+            "expected `--` in git revert:\n{logged}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&temp_base).expect("read probes").count(),
+            0,
+            "temp_base must be empty after normal completion"
+        );
+
+        // Two simultaneously live guards get distinct 0o700 parent directories.
+        let head = git(&["rev-parse", "HEAD"]);
+        let g1 = ProbeWorktreeGuard::create_in_with(
+            &repo,
+            &temp_base,
+            &head,
+            "git",
+            GREEN_SPINE_GIT_TIMEOUT,
+        )
+        .expect("guard 1");
+        let g2 = ProbeWorktreeGuard::create_in_with(
+            &repo,
+            &temp_base,
+            &head,
+            "git",
+            GREEN_SPINE_GIT_TIMEOUT,
+        )
+        .expect("guard 2");
+        assert_ne!(g1.parent_dir, g2.parent_dir);
+        for parent in [&g1.parent_dir, &g2.parent_dir] {
+            let mode = std::fs::symlink_metadata(parent)
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        drop(g2);
+
+        // Panic while holding a guard still removes both directory and worktree.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = g1;
+            panic!("simulated probe panic");
+        }));
+        assert!(panicked.is_err());
+
+        // Error during create (option-like tip and missing ref) leaves no directory behind.
+        assert!(ProbeWorktreeGuard::create_in_with(
+            &repo,
+            &temp_base,
+            "--orphan",
+            "git",
+            GREEN_SPINE_GIT_TIMEOUT,
+        )
+        .is_err());
+        assert!(ProbeWorktreeGuard::create_in_with(
+            &repo,
+            &temp_base,
+            "0000000000000000000000000000000000000000",
+            "git",
+            GREEN_SPINE_GIT_TIMEOUT,
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_dir(&temp_base).expect("read probes").count(),
+            0,
+            "temp_base must be empty after panic and error paths"
+        );
+        let wt_list = git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            wt_list
+                .lines()
+                .filter(|l| l.starts_with("worktree "))
+                .count(),
+            1,
+            "only main worktree may remain:\n{wt_list}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_green_spine_git_sets_stdin_null_and_enforces_timeout() {
+        let tmp = crate::tempdir_guard::TempDirGuard::new("tofu-gs-bound-").expect("tempdir");
+        let stdin_script = tmp.path().join("read-stdin.sh");
+        write_exec_script(
+            &stdin_script,
+            "#!/bin/sh\nset -eu\ndata=$(cat)\nprintf 'len=%s prompt=%s' \"${#data}\" \"${GIT_TERMINAL_PROMPT:-}\"\n",
+        );
+        let out = run_green_spine_git_with(
+            stdin_script.to_str().expect("utf8"),
+            tmp.path(),
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect("stdin script exits cleanly");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "len=0 prompt=0");
+
+        let slow_script = tmp.path().join("slow-git.sh");
+        write_exec_script(&slow_script, "#!/bin/sh\nexec sleep 10\n");
+        let started = Instant::now();
+        let err = run_green_spine_git_with(
+            slow_script.to_str().expect("utf8"),
+            tmp.path(),
+            &[],
+            Duration::from_millis(50),
+        )
+        .expect_err("hung git subprocess must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout must return promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

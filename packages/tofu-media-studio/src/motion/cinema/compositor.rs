@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 use super::anchor_lock::{
     screen_arc_y, solve_framing, AnchorMode, DetectedAnchor, FramingSolution, PlateLockRecord,
 };
-use super::cadence::{decode_video_frames, load_frame_sequence};
+use super::cadence::{
+    decode_selected_video_frames, decode_video_frames, load_frame_sequence, VideoFrames,
+};
 use super::cutlist::{
     validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, LowerThirdSpec,
     ShotModality, ShotTransition,
@@ -334,8 +336,8 @@ fn load_shot_source(
     shot: &CutShot,
     base_dir: &Path,
     ffmpeg: Option<&Path>,
-    canvas_w: usize,
-    canvas_h: usize,
+    cutlist: &CinemaCutList,
+    video_frames: VideoFrames,
 ) -> io::Result<LoadedShotSource> {
     let raw = Path::new(&shot.source_path);
     let resolved = if raw.is_absolute() {
@@ -363,14 +365,15 @@ fn load_shot_source(
                     )
                 })?;
                 let target_size = if shot.is_locked_first_frame {
-                    Some((canvas_w, canvas_h))
+                    Some((cutlist.width, cutlist.height))
                 } else {
                     None
                 };
-                Ok(LoadedShotSource::Sequence(decode_video_frames(
+                Ok(LoadedShotSource::Sequence(decode_selected_video_frames(
                     ff,
                     &resolved,
                     target_size,
+                    video_frames,
                 )?))
             }
         }
@@ -727,7 +730,10 @@ fn render_single_shot_frame<'a>(
             if seq.is_empty() {
                 RgbF32::zeros(w, h)
             } else {
-                let src_idx = (shot.source_start_frame + local_idx).min(seq.len() - 1);
+                let src_idx = shot
+                    .source_start_frame
+                    .saturating_add(local_idx)
+                    .min(seq.len() - 1);
                 let src = &seq[src_idx];
                 let framed = if !shot.is_locked_first_frame && has_lock {
                     warp_scale_offset(
@@ -950,18 +956,20 @@ pub(super) fn render_cutlist_preview(
             .and_then(|name| locks.get(name))
             .or_else(|| locks.get(&shot.id));
         let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
-        // Load shot source once and drop at cut boundary (strict memory eviction).
-        let source = load_shot_source(shot, base_dir, ffmpeg, cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
-        let requested = if output_frames.is_some() {
-            0..shot.frames
+        let (requested, video_frames) = if output_frames.is_some() {
+            (0..shot.frames, VideoFrames::All)
         } else if sheet_out.is_some() {
             // apply_shot_transition ends before the midpoint, so this frame
             // never needs the previous shot's tail, even for a one-frame shot.
-            mid_local..mid_local + 1
+            (
+                mid_local..mid_local + 1,
+                VideoFrames::One(shot.source_start_frame.saturating_add(mid_local)),
+            )
         } else {
-            0..0
+            (0..0, VideoFrames::ValidateOnly)
         };
+        let source = load_shot_source(shot, base_dir, ffmpeg, cutlist, video_frames)?;
         for local_idx in requested {
             let global_idx = shot_start + local_idx;
             let frame = render_single_shot_frame(
@@ -1339,7 +1347,7 @@ pub fn render_cutlist_video_with_rasterizer(
             .and_then(|name| locks.get(name))
             .or_else(|| locks.get(&shot.id));
         let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
-        let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
+        let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist, VideoFrames::All)?;
         let mid_local = shot.frames / 2;
         for local_idx in 0..shot.frames {
             let frame = render_single_shot_frame(

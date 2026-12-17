@@ -242,9 +242,37 @@ pub(crate) fn symlink_auto(original: &Path, link: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+fn ensure_regular_file(file: fs::File) -> io::Result<(fs::File, fs::Metadata)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+#[cfg(not(unix))]
+fn reject_existing_non_regular(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow symbolic link",
+        )),
+        Ok(meta) if !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_regular_nofollow_with_meta(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     #[cfg(unix)]
-    {
+    let file = {
         use rustix::fs::{open, Mode, OFlags};
         let fd = open(
             path,
@@ -252,17 +280,205 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
-        Ok(fs::File::from(fd))
-    }
+        fs::File::from(fd)
+    };
     #[cfg(not(unix))]
-    {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to follow symbolic link",
-            ));
-        }
-        fs::File::open(path)
+    let file = {
+        reject_existing_non_regular(path)?;
+        fs::File::open(path)?
+    };
+    ensure_regular_file(file)
+}
+
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+}
+
+pub(crate) fn read_regular_nofollow_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let (file, meta) = open_regular_nofollow_with_meta(path)?;
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn open_lockfile_nofollow(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        reject_existing_non_regular(path)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?
+    };
+    ensure_regular_file(file).map(|(file, _)| file)
+}
+
+pub(crate) fn open_append_nofollow(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        )
+        .map_err(io::Error::from)?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        reject_existing_non_regular(path)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+    };
+    ensure_regular_file(file).map(|(file, _)| file)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed for {}", path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn open_regular_nofollow_accepts_regular_file() {
+        let dir = TempDirGuard::new("tofu-fsc-reg-").expect("tempdir");
+        let file_path = dir.path().join("plain.txt");
+        fs::write(&file_path, b"hello").expect("write file");
+        let file = open_regular_nofollow(&file_path).expect("open regular file");
+        assert!(file.metadata().expect("metadata").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_dir_symlink_and_fifo() {
+        let dir = TempDirGuard::new("tofu-fsc-rej-").expect("tempdir");
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).expect("mkdir");
+        assert!(
+            open_regular_nofollow(&sub).is_err(),
+            "directory must be rejected"
+        );
+
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"secret").expect("write target");
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(
+            open_regular_nofollow(&link).is_err(),
+            "symlink must be rejected"
+        );
+
+        let dangling = dir.path().join("dangling.txt");
+        std::os::unix::fs::symlink(dir.path().join("missing.txt"), &dangling)
+            .expect("dangling symlink");
+        let dangling_err =
+            open_regular_nofollow(&dangling).expect_err("dangling symlink must be rejected");
+        assert_ne!(dangling_err.kind(), io::ErrorKind::NotFound);
+
+        let fifo = dir.path().join("pipe.fifo");
+        make_fifo(&fifo);
+        assert!(
+            open_regular_nofollow(&fifo).is_err(),
+            "FIFO must be rejected without blocking"
+        );
+    }
+
+    #[test]
+    fn read_regular_nofollow_bounded_enforces_exact_limit() {
+        let dir = TempDirGuard::new("tofu-fsc-bnd-").expect("tempdir");
+        let empty = dir.path().join("empty.bin");
+        fs::write(&empty, b"").expect("write empty");
+        assert_eq!(
+            read_regular_nofollow_bounded(&empty, 0).expect("empty at 0"),
+            b""
+        );
+
+        let data = b"abcdef";
+        let file = dir.path().join("data.bin");
+        fs::write(&file, data).expect("write data");
+        assert_eq!(
+            read_regular_nofollow_bounded(&file, data.len() as u64).expect("exact limit"),
+            data
+        );
+
+        let err = read_regular_nofollow_bounded(&file, (data.len() - 1) as u64)
+            .expect_err("max_bytes + 1 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_append_and_lockfile_nofollow_reject_symlink_and_fifo() {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let dir = TempDirGuard::new("tofu-fsc-wr-").expect("tempdir");
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"orig").expect("write target");
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(open_lockfile_nofollow(&link).is_err());
+        assert!(open_append_nofollow(&link).is_err());
+
+        let fifo = dir.path().join("wr.fifo");
+        make_fifo(&fifo);
+        assert!(open_lockfile_nofollow(&fifo).is_err());
+        // No reader: O_WRONLY | O_NONBLOCK returns ENXIO without blocking.
+        assert!(open_append_nofollow(&fifo).is_err());
+        // With an open reader: open succeeds, post-open is_file() rejects it.
+        let _reader = open(
+            &fifo,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open nonblocking fifo reader");
+        assert_eq!(
+            open_append_nofollow(&fifo)
+                .expect_err("fifo with reader must still be rejected")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

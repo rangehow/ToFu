@@ -3923,6 +3923,15 @@ These DOM tests do not establish real-browser layout or actual-device behavior.
 
 **Alternatives rejected:** Keeping client-side fallback regex parsers alongside Rust projections would mask contract drift and retain duplicate logic; deleting `/api/v4/motion/cinema/slides/*` server routes outright would break external callers instead of converging frontend traffic onto canonical `/api/v4/slides/*`.
 
+## Office layout search
+
+During resize, `fitOffice` reuses its first height measurement. When testing
+narrower team rooms, the row pass identifies breaks that closing one pod
+column could remove. Only a team on the preceding row or the first team
+after such a break can change the packing. Other candidates keep the same
+rows and can only maintain or increase the floor height. Recompute those
+breaks after each accepted move and retain team order when two moves tie.
+
 ## Frontend Freeze, OOM & Responsiveness Hardening + Permanent Gates (2026-12-16)
 
 **Problem:**

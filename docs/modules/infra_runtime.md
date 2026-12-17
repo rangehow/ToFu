@@ -1412,6 +1412,17 @@ but no Python application process runs from this repository.
   accounting, and OpenAI streaming calls
   (`packages/tofu-front-rs/host/src/routes/llm_live.rs`) always request
   `stream_options.include_usage`.
+- **Push socket teardown** (`packages/tofu-front-rs/host/src/push/socket.rs`).
+  A peer that stops reading can leave a write pending even after shutdown or
+  backlog overflow. One task polls reads, batched writes, the existing receive
+  deadline and disconnect notifications together. Accepted frames stay with
+  the WebSocket transport, so a resumed flush cannot duplicate an event.
+  The registration guard releases subscriptions and RPC work before the close
+  handshake, including on task cancellation. A writable peer receives the
+  protocol close reply or the established 1001 or 1009 server code. A blocked
+  writer gets a best-effort close and the client reconciles from durable
+  state on reconnect. Waiting for a stalled flush would hold the connection
+  open past the deadline.
 - **Exact-invalidation caches & zero-clone wire encoding**: shell HTML/manifest
   parsing (`packages/tofu-front-rs/host/src/routes/pages.rs`, still verifying live
   asset existence on disk), static ETag validators (`packages/tofu-front-rs/host/src/static_http.rs`,

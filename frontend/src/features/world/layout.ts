@@ -208,7 +208,7 @@ export function fitOffice(viewportWidth: number, viewportHeight: number, teams: 
     return fitting;
   };
   let best = low;
-  const lowHeight = safeHeight > 0 ? screenHeightAt(low) : Infinity;
+  const lowHeight = safeHeight > 0 ? screenHeightAt(low) : Number.POSITIVE_INFINITY;
   if (lowHeight <= safeHeight) {
     if (high > low) best = fits(high) ? high : search(low, high);
   } else if (safeHeight > 0 && minScale < low) {
@@ -309,7 +309,8 @@ interface ZoneRow { start: number; y: number; height: number; items: Array<{ key
 
 /** Measure and render with the same greedy row breaks. Only the final pass collects rows. */
 function placeRows(teams: ReadonlyArray<TeamShape>, shapes: readonly ZoneShape[], width: number,
-  floorTop: number, rows?: ZoneRow[]): number {
+  floorTop: number, rows?: ZoneRow[], movable?: boolean[]): number {
+  let rowStart = 0;
   let x = MARGIN + OFFICE_W + ZONE_GAP;
   let y = floorTop;
   let height = OFFICE_H;
@@ -317,6 +318,12 @@ function placeRows(teams: ReadonlyArray<TeamShape>, shapes: readonly ZoneShape[]
   for (let i = 0; i < shapes.length; i += 1) {
     const shape = shapes[i];
     if (x > MARGIN && x + shape.w > width - MARGIN) {
+      // Narrowing can only lower the bottom if it removes a break. Either
+      // side of this break can save one pod pitch, including the next team.
+      if (movable && x + shape.w - (POD_W + POD_GAP) <= width - MARGIN) {
+        movable.fill(true, rowStart, i + 1);
+      }
+      rowStart = i;
       x = MARGIN;
       y += height + CORRIDOR;
       height = 0;
@@ -344,12 +351,14 @@ function compactRows(teams: ReadonlyArray<TeamShape>, width: number, floorTop: n
   });
   const narrower = ({ pods, columns }: ZoneShape) => columns > 1 ? zoneShape(pods, columns - 1, bands) : null;
   const next = shapes.map(narrower);
-  let bottom = placeRows(teams, shapes, width, floorTop);
+  const movable = new Array<boolean>(shapes.length);
   for (;;) {
+    movable.fill(false);
+    let bottom = placeRows(teams, shapes, width, floorTop, undefined, movable);
     let winner = -1;
     for (let i = 0; i < shapes.length; i += 1) {
       const candidate = next[i];
-      if (!candidate) continue;
+      if (!movable[i] || !candidate) continue;
       const current = shapes[i];
       shapes[i] = candidate;
       const trial = placeRows(teams, shapes, width, floorTop);
@@ -359,11 +368,10 @@ function compactRows(teams: ReadonlyArray<TeamShape>, width: number, floorTop: n
         winner = i;
       }
     }
-    if (winner < 0) break;
+    if (winner < 0) return rows ? placeRows(teams, shapes, width, floorTop, rows) : bottom;
     shapes[winner] = next[winner]!;
     next[winner] = narrower(shapes[winner]);
   }
-  return rows ? placeRows(teams, shapes, width, floorTop, rows) : bottom;
 }
 
 /** `w` and `h` may exceed the shape's own size (a row's height, a row whose spare width is too narrow for a

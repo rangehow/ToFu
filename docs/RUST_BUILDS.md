@@ -47,6 +47,18 @@ rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
 track concurrently across available cores.
 
+For crate source changes the default plan tests the owner and its direct
+normal, build, and development dependents. `--direct-only` selects the
+owner alone. With `--include-dependents`, or by default for changes to the
+`tofu-contracts` crate, the planner follows normal and build dependencies
+transitively and adds the direct test consumers of each affected crate.
+Development dependencies end a path because Cargo does not export them to
+downstream crates. For example, a `tofu-db` source change selects the
+`tofu-server` and `tofu-engine-e2e` tests while the ship planner follows
+only normal and build edges. Changes under a crate's `tests/` stay within
+the owning crate. A known integration test target runs individually, and
+shared fixtures select the owner's suite.
+
 For automated agent live verification and zero-friction local shipping, use
 `make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship/`):
 

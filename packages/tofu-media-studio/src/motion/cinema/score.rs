@@ -335,28 +335,31 @@ fn hann_window(n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn stft_magnitudes(mono: &[f32], n_fft: usize, hop: usize) -> Vec<Vec<f32>> {
+/// Visit the nonnegative frequencies of each complete Hann window. The slice
+/// borrows the transform buffer so spectra cannot accumulate across the track.
+fn for_each_spectrum(
+    mono: &[f32],
+    n_fft: usize,
+    hop: usize,
+    mut visit: impl FnMut(&[Complex<f32>]),
+) {
     if mono.len() < n_fft {
-        return Vec::new();
+        return;
     }
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(n_fft);
     let win = hann_window(n_fft);
     let bins = n_fft / 2 + 1;
-    let mut frames = Vec::new();
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+    let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
 
-    let mut pos = 0usize;
-    while pos + n_fft <= mono.len() {
+    for samples in mono.windows(n_fft).step_by(hop) {
         for i in 0..n_fft {
-            buf[i] = Complex::new(mono[pos + i] * win[i], 0.0);
+            buf[i] = Complex::new(samples[i] * win[i], 0.0);
         }
-        fft.process(&mut buf);
-        let mags = (0..bins).map(|k| buf[k].norm()).collect();
-        frames.push(mags);
-        pos += hop;
+        fft.process_with_scratch(&mut buf, &mut scratch);
+        visit(&buf[..bins]);
     }
-    frames
 }
 
 #[cfg(test)]
@@ -371,21 +374,25 @@ pub fn detect_onsets_s(mono: &[f32], sample_rate: u32) -> Vec<f64> {
 
     let n_fft = 1024usize;
     let hop = 256usize;
-    let specs = stft_magnitudes(mono, n_fft, hop);
-    if specs.len() < 3 {
+    let frame_count = mono.windows(n_fft).step_by(hop).len();
+    if frame_count < 3 {
         return Vec::new();
     }
-    let mut flux = vec![0.0f32; specs.len()];
-    for i in 1..specs.len() {
+    let mut previous_log = vec![0.0f32; n_fft / 2 + 1];
+    let mut flux = Vec::with_capacity(frame_count);
+    for_each_spectrum(mono, n_fft, hop, |bins| {
         let mut s = 0.0f32;
-        for k in 0..specs[i].len() {
-            let diff = (1.0 + 10.0 * specs[i][k]).ln() - (1.0 + 10.0 * specs[i - 1][k]).ln();
+        for (bin, previous) in bins.iter().zip(&mut previous_log) {
+            let current = (1.0 + 10.0 * bin.norm()).ln();
+            let diff = current - *previous;
+            *previous = current;
             if diff > 0.0 {
                 s += diff;
             }
         }
-        flux[i] = s;
-    }
+        // The first window establishes the baseline for the first difference.
+        flux.push(if flux.is_empty() { 0.0 } else { s });
+    });
 
     let max_flux = flux.iter().copied().fold(0.0f32, f32::max);
     if max_flux < 1e-4 {
@@ -600,20 +607,18 @@ fn rms_db(samples: &[f32]) -> f64 {
 
 fn spectral_centroid_and_flatness(mono: &[f32], sr: u32) -> (f64, f64, f64) {
     let n_fft = 2048usize;
-    if mono.len() < n_fft {
-        return (0.0, 0.0, 0.0);
-    }
-    let specs = stft_magnitudes(mono, n_fft, n_fft / 2);
-    if specs.is_empty() {
+    let hop = n_fft / 2;
+    let frame_count = mono.windows(n_fft).step_by(hop).len();
+    if frame_count == 0 {
         return (0.0, 0.0, 0.0);
     }
     let bins = n_fft / 2 + 1;
     let mut avg_mag = vec![0.0f64; bins];
-    for frame in &specs {
-        for (k, &m) in frame.iter().enumerate() {
-            avg_mag[k] += m as f64 / specs.len() as f64;
+    for_each_spectrum(mono, n_fft, hop, |frame| {
+        for (avg, bin) in avg_mag.iter_mut().zip(frame) {
+            *avg += bin.norm() as f64 / frame_count as f64;
         }
-    }
+    });
     let bin_hz = sr as f64 / n_fft as f64;
     let mut num = 0.0;
     let mut den = 0.0;
@@ -667,18 +672,18 @@ pub fn analyze_audio_buffer(
             let mut per_sec = Vec::with_capacity(n_secs);
             let mut chroma = [0.0f64; 12];
             let n_fft = 4096usize;
-            let specs = stft_magnitudes(&mono, n_fft, n_fft / 2);
             let bin_hz = sr as f64 / n_fft as f64;
-            for frame in &specs {
-                for (k, &m) in frame.iter().enumerate().skip(1) {
+            for_each_spectrum(&mono, n_fft, n_fft / 2, |frame| {
+                for (k, bin) in frame.iter().enumerate().skip(1) {
                     let hz = k as f64 * bin_hz;
                     if (65.0..=2200.0).contains(&hz) {
                         let midi = 69.0 + 12.0 * (hz / 440.0).log2();
                         let pc = (midi.round() as i32).rem_euclid(12) as usize;
-                        chroma[pc] += (m as f64) * (m as f64);
+                        let m = bin.norm() as f64;
+                        chroma[pc] += m * m;
                     }
                 }
-            }
+            });
             let (key_name, key_corr) = estimate_key_ks(&chroma);
             let bpm = estimate_bpm_from_onsets(&onsets);
 
@@ -2594,6 +2599,40 @@ fn resolve_path(base_dir: &Path, raw: &str) -> std::path::PathBuf {
     } else {
         base_dir.join(p)
     }
+}
+
+#[test]
+fn stft_reuses_one_buffer_across_complete_windows() {
+    let mut samples = [0.0; 17];
+    samples[4] = 1.0;
+    samples[12] = 0.5;
+    let mut storage = None;
+    let mut dc = Vec::new();
+    for_each_spectrum(&samples, 8, 4, |bins| {
+        assert_eq!(bins.len(), 5);
+        assert_eq!(bins.as_ptr(), *storage.get_or_insert(bins.as_ptr()));
+        dc.push(bins[0].norm());
+    });
+    assert_eq!(dc, [1.0, 0.0, 0.5]);
+}
+
+#[test]
+fn impulse_analysis_preserves_onset_times_and_flat_spectrum() {
+    let mut audio = AudioBuffer::new(16000, 1, 8192);
+    audio.samples[2048] = 1.0;
+    audio.samples[6144] = 0.5;
+    // Each impulse first enters the Hann window 768 samples before its peak.
+    assert_eq!(
+        detect_onsets_s(&audio.samples, audio.sample_rate),
+        [0.08, 0.336]
+    );
+    let pick = analyze_audio_buffer(&audio, AudioAnalyzeMode::Pick, None, 24.0, None);
+    let profile = &pick["per_second"][0];
+    assert_eq!(profile["onsets"], 2);
+    // Equal energy across all 1024 non-DC bins, from 7.8125 Hz to 8 kHz.
+    assert_eq!(profile["centroid_hz"], 4004.0);
+    assert_eq!(profile["flatness"], 1.0);
+    assert_eq!(profile["hf_gt_6khz_ratio"], 0.251);
 }
 
 #[test]

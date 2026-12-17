@@ -923,16 +923,13 @@ fn to_responses(
                                 | "clock_call"
                                 | "clock_call_output"
                                 | "reasoning",
-                            ) => (),
-                            Some("message") if item["role"] == "assistant" => (),
+                            ) => {}
+                            Some("message") if item["role"] == "assistant" => {}
                             Some("function_call")
                                 if expected.next().is_some_and(|c| {
                                     c["id"] == item["call_id"]
                                         && c["function"]["name"] == item["name"]
-                                }) =>
-                            {
-                                ()
-                            }
+                                }) => {}
                             _ => return conversion_error("invalid_persistent_output"),
                         }
                     }

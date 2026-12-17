@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ToFu · 从论文到组会</title>
-  <meta name="description" content="核对引文和实验数据，把论文做成可编辑的组会幻灯片。ToFu 支持免费源码自建、个人商业授权和课题组内网试用。">
+  <title>ToFu · 从资料到客户汇报</title>
+  <meta name="description" content="用 ToFu 核对资料和数据，制作有出处、能编辑的客户汇报。免费自建，或选择个人 Pro 的安装和首次交付协助。">
   <style>
     :root {
       --paper: #f7f2e8;
@@ -305,7 +305,7 @@
 
     /* Pricing */
     .pricing-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
-    .pricing-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; align-items: stretch; }
+    .pricing-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: stretch; }
     .price-card {
       background: var(--paper-card); border: 1px solid var(--border); border-radius: var(--radius);
       padding: 25px; display: flex; flex-direction: column; justify-content: space-between; gap: 18px;
@@ -395,7 +395,7 @@
       <nav class="nav-links">
         <a href="#scenarios"><span class="en">Scenarios</span><span class="zh">使用场景</span></a>
         <a href="#proof"><span class="en">Check a result</span><span class="zh">核验示例</span></a>
-        <a href="#pricing"><span class="en">Pricing</span><span class="zh">个人与机构方案</span></a>
+        <a href="#pricing"><span class="en">Pricing</span><span class="zh">方案与价格</span></a>
         <a href="#quickstart"><span class="en">Quickstart</span><span class="zh">快速开始</span></a>
         <a href="#faq">FAQ</a>
       </nav>
@@ -416,13 +416,13 @@
       <div class="container">
         <div class="hero-grid">
           <div>
-            <div class="eyebrow"><span class="zh">本地 AI 工作台 · 研究与汇报</span><span class="en">LOCAL AI WORKSPACE · RESEARCH &amp; PRESENTATIONS</span></div>
-            <h1><span class="zh">从一篇论文，到一场有据可查的组会。</span><span class="en">From paper to a presentation you can defend.</span></h1>
-            <p class="hero-sub"><span class="zh">在自己的电脑上对照原文阅读，核对参考文献和实验数据，再把结论做成可编辑的 PPT。用已有模型，在桌面或微信里安排下一项任务。</span><span class="en">Read a bilingual PDF, check references against sources and trace results to experiment logs. Turn the findings into editable slides using your own models.</span></p>
+            <div class="eyebrow"><span class="zh">本地 AI 工作台 · 方案与汇报</span><span class="en">LOCAL AI WORKSPACE · CLIENT PRESENTATIONS</span></div>
+            <h1><span class="zh">把散落的资料，做成能交付的客户汇报。</span><span class="en">Turn scattered notes into a client-ready deck.</span></h1>
+            <p class="hero-sub"><span class="zh">把 PDF、表格和草稿放在一起，核对关键数字，标明出处，再导出可编辑的 PPT。下次客户追问「这个结论怎么算的」，你能直接找到原始数据。</span><span class="en">Cross-check claims in your draft against PDFs and spreadsheets. Build editable slides with the sources you need to answer a client’s next question.</span></p>
             <div class="hero-cta">
-              <a class="btn btn-primary" href="#quickstart"><span class="zh">免费自建</span><span class="en">Self-host free</span></a>
-              <a class="btn btn-dark" href="#labCalc" id="heroTobJump"><span class="zh">课题组试用 14 天</span><span class="en">Explore a 14-day lab pilot</span></a>
-              <a class="btn btn-ghost" href="#pricing"><span class="zh">查看个人方案</span><span class="en">Personal plans</span></a>
+              <a class="btn btn-primary" href="#proof"><span class="zh">试算并下载任务书</span><span class="en">Try a sample</span></a>
+              <button class="btn btn-dark" data-offer="early"><span class="zh">个人 Pro</span><span class="en">Personal Pro</span>&nbsp;<span data-price="early"></span><span class="zh"> / 年</span><span class="en"> / year</span></button>
+              <a class="btn btn-ghost" href="#quickstart"><span class="zh">免费自建</span><span class="en">Self-host free</span></a>
             </div>
             <div class="hero-proof">
               <span>✓ <span class="zh">MIT 源码开放全部本地功能</span><span class="en">All local features in MIT source</span></span>
@@ -448,7 +448,7 @@
             <div class="preview-body">
               <div class="preview-pane active" data-pane="office">
                 <div class="im-bubble">
-                  <span><strong><span class="en">Lab meeting →</span><span class="zh">组会任务 →</span></strong> <span class="en">Check the reported improvement against results.csv and prepare an editable slide.</span><span class="zh">「用 results.csv 核对论文里的准确率提升，再做一页可编辑的汇报。」</span></span>
+                  <span><strong><span class="en">Client review →</span><span class="zh">客户汇报 →</span></strong> <span class="en">Check the reported improvement against results.csv and prepare an editable slide.</span><span class="zh">「用 results.csv 核对客户报告里的准确率提升，再做一页可编辑的汇报。」</span></span>
                   <span class="route-badge">DEMO</span>
                 </div>
                 <div class="office-floor">
@@ -538,19 +538,19 @@
     </section>
     <section id="scenarios" class="section-alt">
       <div class="container">
-        <div class="section-head"><h2><span class="zh">下次组会，可以从这里开始</span><span class="en">Start with your next lab meeting</span></h2></div>
+        <div class="section-head"><h2><span class="zh">从客户问题到汇报结论</span><span class="en">From client questions to evidence</span></h2></div>
         <div class="track-bar" role="group" aria-label="Workflow">
-          <button class="track-btn active" data-track-btn="toc"><span class="zh">个人研究</span><span class="en">Individual research</span></button>
+          <button class="track-btn active" data-track-btn="toc"><span class="zh">个人汇报</span><span class="en">Individual projects</span></button>
           <button class="track-btn" data-track-btn="tob"><span class="zh">课题组评估</span><span class="en">Lab evaluation</span></button>
         </div>
         <div class="grid-3 track-toc">
           <article class="card">
             <span class="card-tag"><span class="zh">阅读</span><span class="en">Read</span></span><h3><span class="zh">带着问题读长文</span><span class="en">Read with a question</span></h3>
-            <p><span class="zh">导入论文，整理方法、结论和限制，保留原文位置供复查。</span><span class="en">Map the methods, results and limitations back to the original PDF.</span></p>
+            <p><span class="zh">从需求文档和调研报告提取目标、约束与争议点，保留原文位置。</span><span class="en">Extract goals and constraints from the brief and trace them to the source PDF.</span></p>
           </article>
           <article class="card">
             <span class="card-tag"><span class="zh">核验</span><span class="en">Check</span></span><h3><span class="zh">给关键数字找出处</span><span class="en">Trace the numbers</span></h3>
-            <p><span class="zh">把表格和正文对照实验记录，列出缺少证据的结论。</span><span class="en">Compare tables and claims with the underlying experiment logs.</span></p>
+            <p><span class="zh">把汇报草稿里的数字与原始表格逐项对照，列出需要确认的结论。</span><span class="en">Check draft claims against source tables and flag missing evidence.</span></p>
           </article>
           <article class="card">
             <span class="card-tag"><span class="zh">汇报</span><span class="en">Present</span></span><h3><span class="zh">把结果讲给同事听</span><span class="en">Share your findings</span></h3>
@@ -577,7 +577,7 @@
     <section id="proof">
       <div class="container">
         <div class="section-head">
-          <h2><span class="zh">试着复核一条实验结论</span><span class="en">Check a result against the experiment</span></h2>
+          <h2><span class="zh">客户问，准确率到底提高了多少？</span><span class="en">How much did accuracy improve?</span></h2>
           <p><span class="zh">修改下方示例数字，看看报告里的结论该怎么写。这个演示只在浏览器里做算术。</span><span class="en">Edit the sample data to see which claim the results support. This demo uses local arithmetic.</span></p>
         </div>
         <div class="proof-shell">
@@ -595,7 +595,20 @@
               <span class="proof-label good"><span class="zh">依据原始数据重算</span><span class="en">Recomputed from the data</span></span>
               <p id="evidence"></p>
               <code id="calculation"></code>
+              <div class="sample-actions">
+                <a class="btn btn-dark btn-sm" id="downloadBrief" download="ToFu-client-review.md"><span class="zh">下载单页汇报任务书</span><span class="en">Download slide brief</span> ↓</a>
+                <small><span class="zh">用 ToFu 打开任务书，生成可编辑的 PPT。</span><span class="en">Use the brief in ToFu to create an editable slide.</span></small>
+              </div>
             </div>
+          </div>
+        </div>
+        <div class="sample-files">
+          <img loading="lazy" width="1280" height="720" src="./example/client-review.png" alt="ToFu · 84.7% − 81.2% = 3.5 pp">
+          <div>
+            <h3><span class="zh">打开成品，亲手改一页</span><span class="en">Open the finished slide and edit it</span></h3>
+            <p><span class="zh">这页 PPT 由 ToFu 导出，包含 14 个可编辑文本框和讲者备注。示例文件使用初始模拟数据，不随上方输入变化。</span><span class="en">ToFu exported this Chinese slide with 14 editable text boxes and speaker notes. Both files use the original simulated data, independent of your edits.</span></p>
+            <a class="btn btn-dark btn-sm" href="./example/client-review.pptx" download><span class="zh">下载可编辑 PPT</span><span class="en">Download PPTX</span> ↓</a>
+            <a class="btn btn-ghost btn-sm" href="./example/results.csv" download><span class="zh">原始 CSV</span><span class="en">Source CSV</span> ↓</a>
           </div>
         </div>
       </div>
@@ -632,7 +645,7 @@
             <div>
               <div class="price-tier">Studio Pro</div>
               <div class="price-amount"><span data-price="early"></span><small><span class="zh">/ 365 天</span><span class="en">/ 365 days</span></small></div>
-              <p class="price-note"><span class="zh">适合使用官方商业发行版、希望有人协助安装和激活的个人用户。</span><span class="en">An individual commercial license with setup and activation assistance.</span></p>
+              <p class="price-note"><span class="zh">为反复做方案和汇报的个人提供商业发行版、安装协助和首次导出指导。</span><span class="en">A commercial build with setup help and guidance through your first export.</span></p>
               <ul class="price-list">
                 <li><span class="zh">离线激活，最多 5 台设备</span><span class="en">Offline activation and up to 5 devices</span></li>
                 <li><span class="zh">完整导出与 SHA-256 凭证</span><span class="en">Clean exports and SHA-256 receipts</span></li>
@@ -642,22 +655,10 @@
             </div>
             <button class="btn btn-primary" data-offer="early"><span class="zh">选择 Pro 方案</span><span class="en">Choose a Pro plan</span> →</button>
           </div>
-          <div class="price-card">
-            <div>
-              <div class="price-tier">Research Lab</div>
-              <div class="price-amount"><span data-price="base"></span><small><span class="zh">/ 年 · 25 席</span><span class="en">/ year · 25 seats</span></small></div>
-              <p class="price-note"><span class="zh">适合需要评估内网部署、离线授权和实验室模型接入的团队。</span><span class="en">Evaluate on-premises deployment, offline activation and integration with lab models.</span></p>
-              <ul class="price-list">
-                <li><span class="zh">先选公开样本，按结果验收</span><span class="en">Pilot with a public dataset</span></li>
-                <li><span class="zh">试用 14 天，无自动续费</span><span class="en">14 days with no automatic renewal</span></li>
-                <li><span class="zh">院系 100 席年包</span><span class="en">Department · 100 seats/year</span> <b data-price="dept"></b></li>
-              </ul>
-            </div>
-            <button class="btn btn-dark" data-offer="pilot"><span class="zh">申请 14 天试用</span><span class="en">Request a 14-day pilot</span> →</button>
-          </div>
         </div>
-
-        <div class="lab-calc" id="labCalc">
+        <details id="teams">
+          <summary><span class="zh">需要多人使用或内网部署？查看团队试用和课题组预算</span><span class="en">Need a team pilot, lab quote or on-premises deployment?</span></summary>
+          <div class="lab-calc" id="labCalc">
           <div>
             <span class="card-tag gold">RESEARCH LAB</span>
             <h3><span class="zh">估算课题组预算</span><span class="en">Estimate your lab budget</span></h3>
@@ -682,6 +683,7 @@
             <div id="calcDetail"></div>
             <div class="lab-calc-meta" id="calcMeta"></div>
             <div class="lab-calc-actions">
+              <button class="btn btn-dark btn-sm" data-offer="pilot"><span class="zh">申请 25 席试用 14 天</span><span class="en">Request a 14-day pilot for 25</span></button>
               <button class="btn btn-primary btn-sm" data-offer="lab"><span class="zh">索取正式报价</span><span class="en">Request quote</span></button>
               <a class="btn btn-ghost btn-sm" id="brief" href="./lab-brief.html" data-brief-link><span class="zh">打印预算说明</span><span class="en">Printable brief</span> →</a>
             </div>
@@ -694,6 +696,7 @@
           </div>
           <button class="btn btn-primary btn-sm" data-offer="team"><span class="zh">咨询部署</span><span class="en">Discuss deployment</span></button>
         </div>
+        </details>
       </div>
     </section>
 
@@ -746,7 +749,7 @@
 
   <footer>
     <div class="container footer-inner">
-      <div><strong>ToFu</strong> · <span class="en">A local workspace for research and presentations</span><span class="zh">研究与汇报的本地 AI 工作台</span></div>
+      <div><strong>ToFu</strong> · <span class="en">A local workspace for research and presentations</span><span class="zh">客户汇报与研究的本地 AI 工作台</span></div>
       <div>
         <a href="https://github.com/rangehow/ToFu" target="_blank" rel="noopener">GitHub</a> ·
         <a data-brief-link href="./lab-brief.html"><span class="en">Lab Procurement Brief</span><span class="zh">课题组采购说明书</span></a> ·
@@ -769,7 +772,7 @@
       });
     }
     document.querySelectorAll('[data-track-btn]').forEach(btn => btn.onclick = () => switchTrack(btn.dataset.trackBtn));
-    document.getElementById('heroTobJump').onclick = () => switchTrack('tob');
+    if (location.hash === '#labCalc') document.getElementById('teams').open = true;
     document.querySelectorAll('.preview-tab').forEach(btn => btn.onclick = () => {
       document.querySelectorAll('[data-pane]').forEach(el => {
         el.classList.toggle('active', el.dataset.pane === btn.dataset.pane);
@@ -782,6 +785,25 @@
       const valid = fields.every(el => el.validity.valid && el.value !== '');
       const [a, b] = fields.map(el => Math.round(el.valueAsNumber * 10));
       const delta = ((b - a) / 10).toFixed(1);
+      const brief = document.getElementById('downloadBrief');
+      brief.hidden = !valid;
+      brief.removeAttribute('href');
+      if (valid) {
+        const text = zh ? [
+          '# 客户汇报 · 模型验收', '根据以下模拟数据制作一页可编辑的 PPT，并提供演讲者备注。',
+          '原始数据 results.csv · 基线 ' + a/10 + '%，候选模型 ' + b/10 + '%。',
+          '准确率变化为 ' + delta + ' 个百分点。核对草稿所称的「提高 6.8 个百分点」，只使用复算后的结果。',
+          '左右放置等比例对比条和结论。标明数据为模拟值。页脚列出公式、来源及待确认的样本量和测试口径。',
+          '备注中解释百分点和相对变化的区别。没有样本量和置信区间时，不宣称显著提升或建议上线。'
+        ] : [
+          '# Client review · Model acceptance', 'Make one editable PPT slide with speaker notes.',
+          'Sample results.csv · Baseline ' + a/10 + '%, candidate ' + b/10 + '%.',
+          'Accuracy changed by ' + delta + ' percentage points. Check the draft claim of +6.8 points and use only the recalculated result.',
+          'Compare on the same scale. Label the data as simulated and cite the source, formula, missing sample size and test conditions.',
+          'Explain relative versus percentage-point change in the notes. Avoid significance or launch claims.'
+        ];
+        brief.href = 'data:text/markdown;charset=utf-8,' + encodeURIComponent(text.join('\n\n'));
+      }
       document.getElementById('calculation').textContent = valid ? `${b / 10} − ${a / 10} = ${delta}` : '';
       document.getElementById('evidence').textContent = !valid
         ? (zh ? '请输入 0 至 100 之间的数值，保留一位小数。' : 'Enter 0 to 100 with at most one decimal.')

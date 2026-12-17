@@ -42,7 +42,7 @@ use tofu_core_utils::network_auth::route_specs::{
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEAL_COOLDOWN: Duration = Duration::from_secs(60);
 /// Evict-only retention bound for pooled egress HTTP clients, matching
-/// `crate::routes::http_client::shared_reqwest_client_for_url`.
+/// `crate::routes::http_client::SHARED_HTTP_CLIENT_POOL_CAPACITY`.
 const HTTP_CLIENT_CACHE_CAPACITY: usize = 32;
 const MAX_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -215,7 +215,7 @@ pub fn is_loopback_url(parsed: &Url) -> bool {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
 fn normalize_proxy_url(raw: &str) -> Option<String> {
@@ -2053,5 +2053,27 @@ pub(super) mod tests {
             matches!(err, WsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut),
             "expected TimedOut IO error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn is_loopback_url_handles_ipv4_mapped_ipv6() {
+        for raw in [
+            "http://localhost:8080/hook",
+            "http://127.0.0.1:8080/hook",
+            "http://[::1]:8080/hook",
+            "http://[::ffff:127.0.0.1]:8080/hook",
+            "http://[::ffff:127.0.0.2]:8080/hook",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert!(is_loopback_url(&parsed), "expected loopback: {raw}");
+        }
+        for raw in [
+            "http://[::ffff:1.1.1.1]:8080/hook",
+            "http://[::ffff:10.0.0.1]:8080/hook",
+            "http://[::127.0.0.1]:8080/hook",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert!(!is_loopback_url(&parsed), "expected non-loopback: {raw}");
+        }
     }
 }

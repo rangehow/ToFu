@@ -229,10 +229,14 @@ pub(super) fn direct_lan_candidate(headers: &HeaderMap) -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
+    if is_loopback_or_unspecified_ip(ip) {
         return None;
     }
     Some(format!("http://{ip}:{port}"))
+}
+
+fn is_loopback_or_unspecified_ip(ip: std::net::IpAddr) -> bool {
+    tofu_contracts::net::is_loopback_or_mapped(ip) || ip.is_unspecified()
 }
 
 pub(super) fn random_six_digit_code() -> Result<String, String> {
@@ -757,4 +761,25 @@ pub(super) async fn handle_desktop_token_revoke(
             Err(response) => response,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_loopback_or_unspecified_ip_rejects_ipv4_mapped_loopback() {
+        for blocked in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::"] {
+            assert!(
+                is_loopback_or_unspecified_ip(blocked.parse().unwrap()),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in ["192.168.1.5", "::ffff:1.1.1.1", "::ffff:10.0.0.1"] {
+            assert!(
+                !is_loopback_or_unspecified_ip(allowed.parse().unwrap()),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
 }

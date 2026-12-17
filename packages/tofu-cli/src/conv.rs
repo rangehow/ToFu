@@ -87,7 +87,7 @@ impl ConvCliConfig {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
             .or_else(|| {
-                if is_loopback_host(host) {
+                if login_url::is_loopback_host(host) {
                     login_url::read_first_run_token(data_dir)
                         .ok()
                         .map(|(tok, _)| tok)
@@ -103,14 +103,6 @@ impl ConvCliConfig {
         }
         headers
     }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host == "[::1]"
-        || host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn parse_http_origin(raw: &str) -> Result<(String, u16), String> {
@@ -1129,5 +1121,44 @@ mod tests {
         let err = write_watch_event(&mut writer, true, "ready", r#"{"ok":true}"#)
             .expect_err("broken pipe must return Err");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_headers_attaches_first_run_token_for_ipv4_mapped_loopback_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-conv-lb-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cfg_dir = dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let tok_path = cfg_dir.join(".first_run_token");
+        std::fs::write(&tok_path, "tok_test_123\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg = ConvCliConfig {
+            project: dir.clone(),
+            api_url: None,
+            api_token_env: Some("__TOFU_TEST_UNSET_CONV_TOKEN__".to_owned()),
+            caller_conv_id: None,
+            timeout_secs: 5.0,
+            json: false,
+        };
+        let has_auth = |host: &str| {
+            cfg.build_headers(host, &dir)
+                .iter()
+                .any(|(k, v)| *k == "Authorization" && v == "Bearer tok_test_123")
+        };
+        assert!(has_auth("127.0.0.1"));
+        assert!(has_auth("[::1]"));
+        assert!(has_auth("[::ffff:127.0.0.1]"));
+        assert!(!has_auth("[::ffff:1.1.1.1]"));
+        assert!(!has_auth("[::ffff:10.0.0.1]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

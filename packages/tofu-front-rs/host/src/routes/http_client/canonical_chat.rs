@@ -173,8 +173,12 @@ pub(super) async fn resolve(
                     host.as_ref()
                         .and_then(url::Url::host)
                         .is_some_and(|host| match host {
-                            url::Host::Ipv4(ip) => ip.is_loopback(),
-                            url::Host::Ipv6(ip) => ip.is_loopback(),
+                            url::Host::Ipv4(ip) => {
+                                tofu_contracts::net::is_loopback_or_mapped(std::net::IpAddr::V4(ip))
+                            }
+                            url::Host::Ipv6(ip) => {
+                                tofu_contracts::net::is_loopback_or_mapped(std::net::IpAddr::V6(ip))
+                            }
                             url::Host::Domain(host) => host == "localhost",
                         });
                 let local_protocol =
@@ -474,5 +478,111 @@ mod tests {
         .await
         .expect("owner 2 keeps prov_a");
         assert_eq!(owner2.provider_id, "prov_a");
+    }
+
+    #[tokio::test]
+    async fn resolve_free_local_handles_ipv4_mapped_loopback() {
+        let routes = NativeRoutes::with_store(Arc::new(Store {
+            records: Mutex::new(HashMap::new()),
+        }));
+        let authority_for = |base_url: &str| {
+            json!({
+                "revision": 1,
+                "document": {
+                    "contract_version": "tofu.model-routing/v2",
+                    "creators": [{ "creator_id": "local", "name": "Local" }],
+                    "models": [{
+                        "creator_id": "local",
+                        "model_id": "local-test",
+                        "capabilities": ["text"],
+                        "context_window": 8192,
+                        "quality_rank": 50
+                    }],
+                    "providers": [{ "provider_id": "prov_local", "name": "Local", "scope": "local" }],
+                    "provider_accesses": [{ "provider_access_id": "acc_local", "provider_id": "prov_local", "enabled": true }],
+                    "connections": [{
+                        "connection_id": "conn_local",
+                        "provider_access_id": "acc_local",
+                        "base_url": base_url,
+                        "protocol": "openai",
+                        "enabled": true,
+                        "priority": 1
+                    }],
+                    "credentials": [{
+                        "credential_id": "cred_local",
+                        "provider_access_id": "acc_local",
+                        "kind": "local_identity",
+                        "enabled": true,
+                        "authorization": {
+                            "connection_ids": ["conn_local"],
+                            "models": [{ "creator_id": "local", "model_id": "local-test" }]
+                        }
+                    }],
+                    "offerings": [{
+                        "offering_id": "off_local",
+                        "provider_access_id": "acc_local",
+                        "identity_state": "confirmed",
+                        "model": { "creator_id": "local", "model_id": "local-test" },
+                        "capabilities": ["text"],
+                        "context_window": 8192,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 1,
+                        "actual_pricing": {
+                            "currency": "USD",
+                            "unit": "per_million_tokens",
+                            "input": 0,
+                            "output": 0,
+                            "cache_read": 0,
+                            "cache_write": 0
+                        }
+                    }],
+                    "deployments": [{
+                        "deployment_id": "dep_local",
+                        "offering_id": "off_local",
+                        "connection_id": "conn_local",
+                        "wire_model_id": "local-test",
+                        "priority": 1
+                    }],
+                    "revocation_history": []
+                }
+            })
+        };
+
+        let mapped_ok = resolve(
+            &routes,
+            &authority_for("http://[::ffff:127.0.0.1]:19981/v1"),
+            1,
+            "",
+            Some("local-test"),
+            None,
+            None,
+            RoutePolicy::FreeLocal,
+            "text",
+        )
+        .await;
+        assert!(
+            mapped_ok.is_ok(),
+            "expected ::ffff:127.0.0.1 accepted, got {mapped_ok:?}"
+        );
+
+        for rejected in [
+            "http://[::ffff:1.1.1.1]:19981/v1",
+            "http://[::ffff:10.0.0.1]:19981/v1",
+        ] {
+            let res = resolve(
+                &routes,
+                &authority_for(rejected),
+                1,
+                "",
+                Some("local-test"),
+                None,
+                None,
+                RoutePolicy::FreeLocal,
+                "text",
+            )
+            .await;
+            assert!(res.is_err(), "expected {rejected} rejected");
+        }
     }
 }

@@ -64,12 +64,7 @@ impl KeysConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                let loopback = host == "[::1]"
-                    || host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<std::net::Ipv4Addr>()
-                        .is_ok_and(|ip| ip.is_loopback());
-                if loopback {
+                if login_url::is_loopback_host(&host) {
                     login_url::read_first_run_token(&data_dir)
                         .ok()
                         .map(|(tok, _)| tok)

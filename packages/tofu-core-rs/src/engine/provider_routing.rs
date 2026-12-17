@@ -304,7 +304,7 @@ impl ResolvedProviderRoute {
             && endpoint
                 .host
                 .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
+                .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
             && output_tokens > 0
             && output_tokens <= max_output
             && output_tokens < window)
@@ -3270,6 +3270,25 @@ mod tests {
                 .local_zero_price_context(2048),
             Some(16_384),
         );
+        assert_eq!(
+            resolve(
+                "http://[::ffff:127.0.0.1]:1234/v1",
+                price.clone(),
+                json!(16384)
+            )
+            .local_zero_price_context(2048),
+            Some(16_384),
+        );
+        for non_loopback in [
+            "http://[::ffff:1.1.1.1]:1234/v1",
+            "http://[::ffff:10.0.0.1]:1234/v1",
+        ] {
+            assert_eq!(
+                resolve(non_loopback, price.clone(), json!(16384)).local_zero_price_context(2048),
+                None,
+                "{non_loopback}"
+            );
+        }
         assert_eq!(
             resolve("http://localhost:1234/v1", price.clone(), json!(16384))
                 .local_zero_price_context(2048),

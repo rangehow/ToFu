@@ -5374,35 +5374,67 @@ impl<'a> Tree<'a> {
                     if mount_start >= mount_end {
                         continue;
                     }
-                    for (key, value) in self.scan_root(
-                        mount.root,
-                        mount_start,
-                        mount_end,
-                        limit,
-                        leaves,
-                        dead_leaves,
-                        directory_depth + 1,
-                        reverse,
-                    )? {
-                        let base_overrides = if let Some(base_root) = directory.base_root {
-                            self.get_root(base_root, &key, directory_depth + 1)?
-                                .is_some()
-                        } else {
-                            false
-                        };
-                        if !base_overrides {
-                            visible.insert(key, value);
+                    // A base tombstone masks a mounted row without filling a
+                    // result slot. Continue past masked windows until we have
+                    // crossed the visible cut or exhausted this mount.
+                    let mut low = mount_start.to_vec();
+                    let mut high = mount_end.to_vec();
+                    let mut window = limit;
+                    while low < high {
+                        let rows = self.scan_root(
+                            mount.root,
+                            &low,
+                            &high,
+                            window,
+                            leaves,
+                            dead_leaves,
+                            directory_depth + 1,
+                            reverse,
+                        )?;
+                        let next = rows
+                            .last()
+                            .filter(|_| rows.len() == window)
+                            .map(|(key, _)| key.clone());
+                        for (key, value) in rows {
+                            let base_overrides = if let Some(base_root) = directory.base_root {
+                                self.get_root(base_root, &key, directory_depth + 1)?
+                                    .is_some()
+                            } else {
+                                false
+                            };
+                            if !base_overrides {
+                                visible.insert(key, value);
+                            }
                         }
-                    }
-                    // Keep the merge window tight: rows outside the best
-                    // `limit` can never reach the caller, and a tight cut is
-                    // what unlocks the early exit above.
-                    while visible.len() > limit {
+                        while visible.len() > limit {
+                            if reverse {
+                                visible.pop_first();
+                            } else {
+                                visible.pop_last();
+                            }
+                        }
+                        let Some(mut next) = next else { break };
+                        if visible.len() == limit {
+                            let crossed = if reverse {
+                                visible
+                                    .first_key_value()
+                                    .is_some_and(|(cut, _)| &next <= cut)
+                            } else {
+                                visible
+                                    .last_key_value()
+                                    .is_some_and(|(cut, _)| &next >= cut)
+                            };
+                            if crossed {
+                                break;
+                            }
+                        }
                         if reverse {
-                            visible.pop_first();
+                            high = next;
                         } else {
-                            visible.pop_last();
+                            next.push(0);
+                            low = next;
                         }
+                        window = MAX_ENTITY_RANGE_ROWS;
                     }
                 }
                 let iterator: Box<dyn Iterator<Item = (Vec<u8>, EntityValue)>> = if reverse {

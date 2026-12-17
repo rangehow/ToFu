@@ -330,3 +330,70 @@ fn source_io_failure_repays_window_ownership_without_changing_prior_reads() {
         0
     );
 }
+
+#[test]
+fn base_tombstones_do_not_end_a_mounted_scan_before_its_first_visible_row() {
+    let db = database();
+    let tree = db.cow_tree();
+    let store_leaf = |entries| {
+        tree.store(
+            &Page::Leaf(LeafPage::from_entries(entries)),
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .block_id
+    };
+    let mounted = store_leaf(
+        (0..5)
+            .map(|i| {
+                (
+                    key(i).0,
+                    EntityValue {
+                        version: 1,
+                        value: Some(vec![i as u8]),
+                    },
+                )
+            })
+            .collect(),
+    );
+    let base = store_leaf(
+        [0, 1, 3, 4]
+            .into_iter()
+            .map(|i| {
+                (
+                    key(i).0,
+                    EntityValue {
+                        version: 2,
+                        value: None,
+                    },
+                )
+            })
+            .collect(),
+    );
+    let root = tree
+        .store_directory(
+            &RootDirectory {
+                base_root: Some(base),
+                materialized: None,
+                mounts: vec![RangeMount {
+                    start: key(0).0,
+                    end: key(5).0,
+                    root: mounted,
+                }],
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+    for reverse in [false, true] {
+        let (rows, leaves) = if reverse {
+            tree.scan_reverse(Some(root), key(0).encoded(), key(5).encoded(), 1, &mut 0)
+        } else {
+            tree.scan(Some(root), key(0).encoded(), key(5).encoded(), 1, &mut 0)
+        }
+        .unwrap();
+        assert_eq!(rows.len(), 1, "reverse={reverse}");
+        assert_eq!(rows[0].0, key(2).0);
+        assert_eq!(rows[0].1.value.as_deref(), Some(&[2][..]));
+        assert!(leaves.contains(&base) && leaves.contains(&mounted));
+    }
+}

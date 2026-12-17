@@ -60,6 +60,16 @@ overhead (replacing the earlier 4x decoded-expansion overestimate).
 Zero-capacity eviction still releases roots. No resident worker, queue,
 background sampler or durable namespace is added.
 
+## Mounted ranges with deleted rows
+
+A restored range may still contain rows hidden by newer base tombstones.
+Taking only the first physical page of a mount can return an empty result
+while later rows are live. Both scan directions advance past masked windows
+until the mount is exhausted or no remaining key can enter the result.
+Validation repeats the same windows. A larger fixed first page would still
+fail for a longer run of deletions. The regression in
+`entity_range_demand_tests.rs` requests one row between two runs of masks.
+
 ## Durability, compatibility and lifecycle
 
 New page bytes are content-addressed and published through ordinary fresh-page

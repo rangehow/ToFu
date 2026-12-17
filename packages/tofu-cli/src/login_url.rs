@@ -7,7 +7,6 @@
 use crate::ctl::CtlConfig;
 use crate::http_client::percent_encode;
 use serde_json::{json, Value};
-use std::fs;
 use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -181,11 +180,16 @@ pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
         }
     }
     let auth_path = worker_data_dir.join("config/auth.json");
-    if let Ok(text) = fs::read_to_string(auth_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            if let Some(raw) = val.get("mode").and_then(Value::as_str) {
-                if let Some(mode) = normalize_auth_mode(raw) {
-                    return mode.to_owned();
+    if let Ok(bytes) = crate::companion::read_bounded_file_nofollow(
+        &auth_path,
+        tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES,
+    ) {
+        if let Ok(text) = String::from_utf8(bytes) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(raw) = val.get("mode").and_then(Value::as_str) {
+                    if let Some(mode) = normalize_auth_mode(raw) {
+                        return mode.to_owned();
+                    }
                 }
             }
         }
@@ -252,33 +256,48 @@ impl std::fmt::Display for TokenReadError {
 /// Read and strictly validate `<worker_data_dir>/config/.first_run_token`.
 pub fn read_first_run_token(worker_data_dir: &Path) -> Result<(String, PathBuf), TokenReadError> {
     let path = worker_data_dir.join("config/.first_run_token");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
+    let file = match crate::companion::open_regular_nofollow(&path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(TokenReadError::NotFound(path));
         }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(TokenReadError::Invalid(format!(
+                "bootstrap token path is not a regular file: {}",
+                path.display()
+            )));
+        }
         Err(err) => return Err(TokenReadError::Invalid(err.to_string())),
     };
-    if !meta.file_type().is_file() {
-        return Err(TokenReadError::Invalid(format!(
-            "bootstrap token path is not a regular file: {}",
-            path.display()
-        )));
-    }
     #[cfg(unix)]
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(TokenReadError::Permission(format!(
-            "bootstrap token permissions are too broad: {}; run chmod 600",
-            path.display()
-        )));
+    {
+        let meta = file
+            .metadata()
+            .map_err(|err| TokenReadError::Invalid(err.to_string()))?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(TokenReadError::Permission(format!(
+                "bootstrap token permissions are too broad: {}; run chmod 600",
+                path.display()
+            )));
+        }
     }
-    if meta.len() == 0 || meta.len() > MAX_TOKEN_BYTES {
+    let bytes = match crate::companion::read_open_file_bounded(file, MAX_TOKEN_BYTES as usize) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(TokenReadError::Invalid(format!(
+                "bootstrap token file has an invalid size: {}",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(TokenReadError::Invalid(err.to_string())),
+    };
+    if bytes.is_empty() {
         return Err(TokenReadError::Invalid(format!(
             "bootstrap token file has an invalid size: {}",
             path.display()
         )));
     }
-    let text = fs::read_to_string(&path).map_err(|err| TokenReadError::Invalid(err.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|err| TokenReadError::Invalid(err.to_string()))?;
     let token = text.trim().to_owned();
     if token.is_empty() || token.chars().any(char::is_whitespace) {
         return Err(TokenReadError::Invalid(format!(
@@ -442,6 +461,8 @@ pub fn cmd_login_url(config: &CtlConfig, args: &[String]) -> i32 {
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[cfg(unix)]
@@ -551,6 +572,88 @@ mod tests {
         fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
         let (val, _) = read_first_run_token(&dir).unwrap();
         assert_eq!(val, "tofu_admin_secret123");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_login_url_reads_reject_symlink_fifo_and_oversized() {
+        let dir = scratch("w30-bounds");
+        let cfg = dir.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        let env = Env::new();
+
+        let real_auth = dir.join("auth.json");
+        fs::write(&real_auth, r#"{"mode":"private"}"#).unwrap();
+        let auth_path = cfg.join("auth.json");
+        std::os::unix::fs::symlink(&real_auth, &auth_path).unwrap();
+        assert_eq!(resolve_auth_mode(&dir, &env), "open");
+        fs::remove_file(&auth_path).unwrap();
+
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&auth_path)
+            .status()
+            .unwrap()
+            .success());
+        let dir_clone = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(resolve_auth_mode(&dir_clone, &Env::new()));
+        });
+        let mode = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(m) => m,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&auth_path);
+                let _ = handle.join();
+                panic!("resolve_auth_mode blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(mode, "open");
+        fs::remove_file(&auth_path).unwrap();
+
+        let mut oversized_auth =
+            vec![b' '; tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES];
+        oversized_auth.extend_from_slice(br#"{"mode":"private"}"#);
+        fs::write(&auth_path, &oversized_auth).unwrap();
+        assert_eq!(resolve_auth_mode(&dir, &env), "open");
+
+        let real_tok = dir.join("real_tok");
+        fs::write(&real_tok, "secret\n").unwrap();
+        fs::set_permissions(&real_tok, fs::Permissions::from_mode(0o600)).unwrap();
+        let tok_path = cfg.join(".first_run_token");
+        std::os::unix::fs::symlink(&real_tok, &tok_path).unwrap();
+        assert!(matches!(
+            read_first_run_token(&dir),
+            Err(TokenReadError::Invalid(_))
+        ));
+        fs::remove_file(&tok_path).unwrap();
+
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&tok_path)
+            .status()
+            .unwrap()
+            .success());
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_first_run_token(&dir),
+            Err(TokenReadError::Invalid(_))
+        ));
+        fs::remove_file(&tok_path).unwrap();
+
+        fs::write(&tok_path, vec![b'a'; MAX_TOKEN_BYTES as usize + 1]).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_first_run_token(&dir),
+            Err(TokenReadError::Invalid(_))
+        ));
+
+        fs::write(&tok_path, vec![b'a'; MAX_TOKEN_BYTES as usize]).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_first_run_token(&dir).unwrap().0.len(),
+            MAX_TOKEN_BYTES as usize
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

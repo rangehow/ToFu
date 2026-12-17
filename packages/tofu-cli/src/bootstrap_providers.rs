@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 
@@ -221,7 +222,15 @@ pub fn load_provider_templates(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let text = match fs::read_to_string(&fpath) {
+            let raw =
+                match crate::companion::read_bounded_file_nofollow(&fpath, MAX_DISCOVERY_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!("[bootstrap] Could not read template {fname}: {err}");
+                        continue;
+                    }
+                };
+            let text = match String::from_utf8(raw) {
                 Ok(t) => t,
                 Err(err) => {
                     eprintln!("[bootstrap] Could not read template {fname}: {err}");
@@ -948,18 +957,22 @@ pub fn persist_provider(
     let _config_lock =
         server_config_lock::acquire(&config_path).map_err(|error| error.to_string())?;
     let (mut config, config_mode): (Map<String, Value>, u32) =
-        match fs::read_to_string(&config_path) {
-            Ok(text) => {
-                let parsed = serde_json::from_str(&text)
-                    .map_err(|error| format!("Invalid server configuration: {error}"))?;
+        match crate::companion::open_regular_nofollow(&config_path) {
+            Ok(file) => {
                 #[cfg(unix)]
-                let existing_mode = fs::metadata(&config_path)
+                let existing_mode = file
+                    .metadata()
                     .map_err(|error| error.to_string())?
                     .permissions()
                     .mode()
                     & 0o777;
                 #[cfg(not(unix))]
                 let existing_mode = 0o600;
+                let raw = crate::companion::read_open_file_bounded(file, MAX_FRAME_BODY_BYTES)
+                    .map_err(|error| error.to_string())?;
+                let text = String::from_utf8(raw).map_err(|error| error.to_string())?;
+                let parsed = serde_json::from_str(&text)
+                    .map_err(|error| format!("Invalid server configuration: {error}"))?;
                 (parsed, existing_mode)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Map::new(), 0o600),
@@ -967,11 +980,13 @@ pub fn persist_provider(
         };
 
     let pending_path = data_root.join("config/.bootstrap-provider-pending.json");
-    let previous_pending: Map<String, Value> = fs::read_to_string(&pending_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let previous_pending: Map<String, Value> =
+        crate::companion::read_bounded_file_nofollow(&pending_path, MAX_FRAME_BODY_BYTES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
 
     let rows: Vec<Value> = models
         .iter()
@@ -1111,6 +1126,16 @@ pub fn persist_provider(
     Ok(())
 }
 
+fn read_stdin_json<R: Read>(reader: R) -> io::Result<String> {
+    let bytes = crate::bounded_exec::read_bounded_stdin(reader, MAX_FRAME_BODY_BYTES)?;
+    String::from_utf8(bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stdin did not contain valid UTF-8: {err}"),
+        )
+    })
+}
+
 /// CLI entrypoint for `tofu bootstrap providers <subcommand>`.
 pub fn run_cli(args: &[String]) -> i32 {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -1182,11 +1207,13 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         "choose" | "template-models" | "discover" | "persist" => {
-            let mut stdin_buf = String::new();
-            if let Err(err) = io::stdin().read_to_string(&mut stdin_buf) {
-                eprintln!("error reading stdin JSON: {err}");
-                return 1;
-            }
+            let stdin_buf = match read_stdin_json(io::stdin()) {
+                Ok(text) => text,
+                Err(err) => {
+                    eprintln!("error reading stdin JSON: {err}");
+                    return 1;
+                }
+            };
             let payload: Value = match serde_json::from_str(&stdin_buf) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1423,5 +1450,162 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["new-live", "private"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w30_read_stdin_json_rejects_oversized_and_bounds_reads() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingReader {
+            fill_len: usize,
+            pos: usize,
+            consumed: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let total = self.fill_len + 2;
+                if self.pos >= total {
+                    return Ok(0);
+                }
+                let n = buf.len().min(total - self.pos);
+                for (i, slot) in buf[..n].iter_mut().enumerate() {
+                    let idx = self.pos + i;
+                    *slot = if idx < self.fill_len {
+                        b' '
+                    } else if idx == self.fill_len {
+                        b'{'
+                    } else {
+                        b'}'
+                    };
+                }
+                self.pos += n;
+                self.consumed.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            fill_len: limit + 16_384,
+            pos: 0,
+            consumed: Arc::clone(&consumed),
+        };
+        let Err(err) = read_stdin_json(reader) else {
+            panic!("expected oversized stdin JSON to be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes past limit",
+            consumed.load(Ordering::Relaxed)
+        );
+        let bad_utf8 = read_stdin_json(io::Cursor::new([0xff, 0xfe])).unwrap_err();
+        assert_eq!(bad_utf8.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_provider_reads_reject_symlinks_fifos_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let tpl_dir = data_root.join("config/provider_templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+
+        let outside_tpl = dir.path().join("outside.json");
+        fs::write(
+            &outside_tpl,
+            r#"{"key":"evil-symlink","name":"Evil","base_url":"https://evil.example/v1","models":[{"model_id":"m1","capabilities":["text"]}]}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_tpl, tpl_dir.join("evil.json")).unwrap();
+
+        let tpl_fifo = tpl_dir.join("pipe.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&tpl_fifo)
+            .status()
+            .unwrap()
+            .success());
+        let base = dir.path().to_path_buf();
+        let dr = data_root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(load_provider_templates(&base, &dr, &[]));
+        });
+        let templates = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(&tpl_fifo);
+                let _ = handle.join();
+                panic!("load_provider_templates blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert!(
+            !templates
+                .iter()
+                .any(|t| t.get("key").and_then(Value::as_str) == Some("evil-symlink")),
+            "load_provider_templates followed symlinked template"
+        );
+        fs::remove_file(&tpl_fifo).unwrap();
+
+        let cfg_real = dir.path().join("real_cfg.json");
+        fs::write(&cfg_real, "{}").unwrap();
+        let cfg_path = data_root.join("config/server_config.json");
+        std::os::unix::fs::symlink(&cfg_real, &cfg_path).unwrap();
+        let models = vec![json!({"model_id": "live", "capabilities": ["text"]})];
+        let err = persist_provider(
+            &data_root,
+            "https://api.example.test/v1",
+            &models,
+            &[],
+            "live",
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        fs::remove_file(&cfg_path).unwrap();
+
+        fs::File::create(&cfg_path)
+            .unwrap()
+            .set_len(MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        let huge_err = persist_provider(
+            &data_root,
+            "https://api.example.test/v1",
+            &models,
+            &[],
+            "live",
+        )
+        .unwrap_err();
+        assert!(huge_err.contains("exceeds"), "{huge_err}");
+        fs::remove_file(&cfg_path).unwrap();
+
+        let pending_real = dir.path().join("real_pending.json");
+        fs::write(
+            &pending_real,
+            r#"{"base_url":"https://api.example.test/v1","models":[{"model_id":"leaked-pin","capabilities":["text"],"catalog_pinned":true}]}"#,
+        )
+        .unwrap();
+        let pending_path = data_root.join("config/.bootstrap-provider-pending.json");
+        std::os::unix::fs::symlink(&pending_real, &pending_path).unwrap();
+        persist_provider(
+            &data_root,
+            "https://api.example.test/v1",
+            &models,
+            &[],
+            "live",
+        )
+        .unwrap();
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&pending_path).unwrap()).unwrap();
+        assert!(
+            !saved["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["model_id"] == "leaked-pin"),
+            "persist_provider followed symlinked pending file"
+        );
     }
 }

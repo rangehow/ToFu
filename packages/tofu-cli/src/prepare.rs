@@ -96,15 +96,33 @@ fn scratch_dir(label: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no private scratch directory"))
 }
 
-fn read_range(path: &Path, from: u64) -> Vec<u8> {
-    let Ok(mut file) = File::open(path) else {
+fn read_range_bounded(path: &Path, from: u64, limit: u64) -> Vec<u8> {
+    let Ok(mut file) = crate::companion::open_regular_nofollow(path) else {
         return Vec::new();
     };
     if file.seek(SeekFrom::Start(from)).is_err() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let _ = file.read_to_end(&mut out);
+    let _ = file.take(limit).read_to_end(&mut out);
+    out
+}
+
+fn read_range(path: &Path, from: u64) -> Vec<u8> {
+    read_range_bounded(path, from, MAX_LOG_BYTES.saturating_add(1))
+}
+
+fn read_tail_bytes(path: &Path) -> Vec<u8> {
+    let Ok(mut file) = crate::companion::open_regular_nofollow(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_LOG_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let _ = file.take(MAX_LOG_BYTES).read_to_end(&mut out);
     out
 }
 
@@ -257,8 +275,8 @@ fn run_bounded(
     }
 
     if timed_out {
-        let stderr = String::from_utf8_lossy(&read_range(&stderr_path, 0)).into_owned();
-        let stdout = String::from_utf8_lossy(&read_range(&stdout_path, 0)).into_owned();
+        let stderr = String::from_utf8_lossy(&read_tail_bytes(&stderr_path)).into_owned();
+        let stdout = String::from_utf8_lossy(&read_tail_bytes(&stdout_path)).into_owned();
         let output = ChildOutput {
             stdout,
             stderr,
@@ -278,9 +296,9 @@ fn run_bounded(
         relay_output(&stdout_path, &mut offsets.0, &mut partial.0);
         relay_output(&stderr_path, &mut offsets.1, &mut partial.1);
     }
-    let stdout = String::from_utf8_lossy(&read_range(&stdout_path, 0)).into_owned();
-    let stderr = String::from_utf8_lossy(&read_range(&stderr_path, 0)).into_owned();
-    let size = stdout.len() as u64 + stderr.len() as u64;
+    let stdout_bytes = read_range(&stdout_path, 0);
+    let stderr_bytes = read_range(&stderr_path, 0);
+    let size = (stdout_bytes.len() as u64).saturating_add(stderr_bytes.len() as u64);
     let code = status.code().unwrap_or_else(|| {
         #[cfg(unix)]
         {
@@ -297,6 +315,8 @@ fn run_bounded(
             "{failure_subject} exceeded the {MAX_LOG_BYTES}-byte log budget"
         ));
     }
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     Ok(ChildOutput {
         stdout,
         stderr,
@@ -305,7 +325,11 @@ fn run_bounded(
 }
 
 fn relay_output(path: &Path, offset: &mut u64, partial: &mut String) {
-    let fresh = read_range(path, *offset);
+    let budget = MAX_LOG_BYTES.saturating_add(1).saturating_sub(*offset);
+    if budget == 0 {
+        return;
+    }
+    let fresh = read_range_bounded(path, *offset, budget);
     *offset += fresh.len() as u64;
     if fresh.is_empty() {
         return;
@@ -928,5 +952,70 @@ printf '%s' "$rustc_out" > "$target/release/tofu-db"
         assert_eq!(fs::read_to_string(&candidate).unwrap(), "rustc-ok");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn w30_read_range_rejects_symlink_fifo_and_caps_at_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.log");
+        fs::write(&real, b"secret-log").unwrap();
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            read_range(&link, 0).is_empty(),
+            "read_range followed symlink"
+        );
+        assert!(
+            read_tail_bytes(&link).is_empty(),
+            "read_tail_bytes followed symlink"
+        );
+
+        let fifo = dir.path().join("pipe.log");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_range(&fifo_clone, 0));
+        });
+        let data = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("read_range blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert!(data.is_empty());
+
+        let large = dir.path().join("large.log");
+        let total = MAX_LOG_BYTES + 4096;
+        let marker = b"TAIL-MARKER-END";
+        let mut f = File::create(&large).unwrap();
+        f.set_len(total).unwrap();
+        f.seek(SeekFrom::Start(total - marker.len() as u64))
+            .unwrap();
+        f.write_all(marker).unwrap();
+        drop(f);
+
+        let slice = read_range(&large, 0);
+        assert_eq!(slice.len() as u64, MAX_LOG_BYTES + 1);
+
+        let tail_bytes = read_tail_bytes(&large);
+        assert_eq!(tail_bytes.len() as u64, MAX_LOG_BYTES);
+        assert!(tail_bytes.ends_with(marker));
+
+        let mut offset = MAX_LOG_BYTES - 16;
+        let mut partial = String::new();
+        relay_output(&large, &mut offset, &mut partial);
+        assert_eq!(offset, MAX_LOG_BYTES + 1);
+        partial.clear();
+        relay_output(&large, &mut offset, &mut partial);
+        assert_eq!(offset, MAX_LOG_BYTES + 1);
+        assert!(partial.is_empty());
     }
 }

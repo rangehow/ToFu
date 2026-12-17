@@ -510,7 +510,7 @@ pub fn run_command_output(
     })
 }
 
-fn read_bounded_stdin<R: Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded_stdin<R: Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     reader
         .take((limit as u64).saturating_add(1))

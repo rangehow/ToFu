@@ -616,6 +616,57 @@ it.each([
   } finally { helper.destroy(); }
 });
 
+it.each([
+  { exhausted: false, replacesNote: false }, { exhausted: true, replacesNote: false },
+  { exhausted: false, replacesNote: true }, { exhausted: true, replacesNote: true },
+])('finds an older report linked behind an unchanged first page: %j', async ({ exhausted, replacesNote }) => {
+  const task = { key: KEY_A, title: 'Resume' };
+  const count = exhausted ? 3 : 4;
+  const initialCount = replacesNote ? count : count - 1;
+  const summary = { tasks: [{ ...task, count: initialCount, latestAt: NOW, hasDeliveryReport: false }], otherCount: 1 };
+  const { helper, reads, boardChanges, store } = setup(summary);
+  try {
+    const older = item('r1', task, { createdAt: NOW - 2 });
+    const note = item('note', task, {
+      id: `completion:${KEY_A}`, kind: 'completion', reportKind: undefined,
+      createdAt: NOW - 3, source: null,
+    });
+    store[`${KEY_A}:c1`] = {
+      ...store[KEY_A], items: replacesNote ? [older, note] : [older],
+      nextCursor: exhausted ? null : 'c2',
+    };
+    await flush();
+    toggle(KEY_A)!.click();
+    await flush();
+    const region = helper.region(KEY_A);
+    const more = () => [...region.querySelectorAll('button')].find(button => button.textContent === 'leadDeliverables.more');
+    more()!.click();
+    await flush();
+    const retained = region.querySelector<HTMLButtonElement>('[data-deliverable-id="report:r1"] .lead-deliverable__open')!;
+    retained.focus();
+
+    // Linking an existing report preserves its publication time, between r2 and r1.
+    const fresh = { tasks: [{ ...summary.tasks[0], count, hasDeliveryReport: replacesNote }], otherCount: 0 };
+    const linked = item('linked', task, { createdAt: NOW - 1, reportKind: replacesNote ? 'delivery' : 'progress' });
+    store[OTHER_TASKS] = { ...store[OTHER_TASKS], ...fresh, items: [] };
+    store[KEY_A] = { ...store[KEY_A], ...fresh };
+    store[`${KEY_A}:c1`] = { ...store[KEY_A], items: [linked, older], nextCursor: exhausted ? null : 'after-r1' };
+    boardChanges.forEach(changed => changed());
+    await flush();
+    expect(helper.count(KEY_A)).toBe(count);
+    expect(reads).toEqual([OTHER_TASKS, KEY_A, `${KEY_A}:c1`, OTHER_TASKS, KEY_A]);
+    expect(document.activeElement).toBe(retained);
+    expect(more()).toBeDefined();
+    more()!.click();
+    await flush();
+    expect(reads.at(-1)).toBe(`${KEY_A}:c1`);
+    expect([...region.querySelectorAll<HTMLElement>('.lead-deliverable')].map(row => row.dataset.deliverableId))
+      .toEqual(['report:r2', 'report:linked', 'report:r1']);
+    expect(region.contains(retained)).toBe(true);
+    expect(more() === undefined).toBe(exhausted);
+  } finally { helper.destroy(); }
+});
+
 it.each([false, true])('keeps the advanced continuation on an unchanged first page (exhausted=%s)', async exhausted => {
   const { helper, reads, boardChanges, store } = setup();
   try {

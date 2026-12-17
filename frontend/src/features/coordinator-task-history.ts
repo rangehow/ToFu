@@ -79,20 +79,24 @@ function timeFormatter() {
 
 const groupLabel = (filter: HistoryFilter) => t(`coordinatorHistory.group.${filter}`);
 
-export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts): CoordinatorTaskHistoryView {
-  const now = () => ports.now?.() ?? Date.now();
-  const when = timeFormatter();
-  const state = {
-    filter: 'all' as HistoryFilter, query: '', tasks: [] as CoordinatorProgressHistoryTask[],
+function historyState(filter: HistoryFilter, query: string) {
+  return {
+    filter, query, loaded: false, tasks: [] as CoordinatorProgressHistoryTask[],
     counts: EMPTY_COUNTS, nextCursor: null as string | null, recorded: true,
     translation: undefined as CoordinatorProgressTranslation | undefined,
   };
+}
+
+export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts): CoordinatorTaskHistoryView {
+  const now = () => ports.now?.() ?? Date.now();
+  const when = timeFormatter();
+  let state = historyState('all', '');
   // A task on the board shows its board text, so the board's display translation covers it;
   // a task off the board carries its own.
   const displayed = (text: string, own?: CoordinatorProgressTranslation) =>
     own?.texts.find(entry => entry.source === text)?.text ?? coordinatorProgressText(state.translation, text);
   let generation = 0, loading = false, loadingMore = false, failed = false, moreFailed = false, refreshQueued = false;
-  let loaded = false, alive = true;
+  let alive = true;
   let details: ReturnType<typeof createDialog> | null = null;
   let reading: AbortController | null = null, readingMore: AbortController | null = null;
   let rows: HistoryRow[] = [], offsets = rowOffsets([], ROW_HEIGHTS), taskPositions: number[] = [];
@@ -239,7 +243,6 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     let position = 0;
     for (const row of rows) taskPositions.push(row.kind === 'task' ? ++position : 0);
     content.style.height = `${offsets[rows.length]}px`;
-    content.setAttribute('aria-busy', String(loading || loadingMore));
     paintWindow(true);
   }
 
@@ -255,7 +258,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
       mountedFirst = first;
       mountedEnd = end;
     }
-    if (end === rows.length && state.nextCursor && !loading && !loadingMore && !moreFailed) void loadMore();
+    if (end === rows.length && state.nextCursor && !loading && !loadingMore && !failed && !moreFailed) void loadMore();
   }
 
   function hasRowSelection() {
@@ -326,22 +329,24 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   }
 
   function showStatus() {
+    content.setAttribute('aria-busy', String(loading || loadingMore));
     for (const [filter, chip] of chips) {
-      chip.textContent = t('coordinatorHistory.chip', { label: groupLabel(filter), n: historyTotal(state.counts, filter) });
+      const label = groupLabel(filter);
+      chip.textContent = state.loaded ? t('coordinatorHistory.chip', { label, n: historyTotal(state.counts, filter) }) : label;
       chip.setAttribute('aria-pressed', String(filter === state.filter));
     }
     const parts: Node[] = [];
     const retry = (action: () => void) => createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: action });
-    if (failed) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.error')), retry(() => { void load('reset'); }));
-    else if (loading && !loaded) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.loading')));
+    if (failed) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.error')), retry(() => { void load(); }));
+    else if (loading && !state.loaded) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.loading')));
     else if (moreFailed) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.error')),
       retry(() => { moreFailed = false; void loadMore(); }));
     else if (loadingMore) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.loadingMore')));
-    else if (loaded && !state.tasks.length) {
+    else if (state.loaded && !state.tasks.length) {
       parts.push(node('span', 'coordinator-history-status-text',
         t(state.query || state.filter !== 'all' ? 'coordinatorHistory.noMatch' : 'coordinatorHistory.empty')));
     }
-    if (loaded && !state.recorded && !failed) parts.push(node('span', 'coordinator-history-status-note', t('coordinatorHistory.unrecorded')));
+    if (state.loaded && !state.recorded && !failed) parts.push(node('span', 'coordinator-history-status-note', t('coordinatorHistory.unrecorded')));
     status.replaceChildren(...parts);
     status.hidden = parts.length === 0;
   }
@@ -353,6 +358,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   });
 
   function settle(page: CoordinatorProgressHistoryPage, tasks: CoordinatorProgressHistoryTask[]) {
+    state.loaded = true;
     state.tasks = tasks;
     state.counts = page.counts;
     state.nextCursor = page.nextCursor;
@@ -360,13 +366,18 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     state.translation = page.translation;
   }
 
-  /** reset: the first page of a new query. refresh: re-read as many tasks as are loaded. */
-  async function load(kind: 'reset' | 'refresh') {
+  /** Read the first page and refresh any further pages already shown for this query. */
+  async function load() {
+    if (!alive) return;
     reading?.abort(); readingMore?.abort();
-    const own = ++generation, controller = new AbortController(), wanted = Math.max(state.tasks.length, 1);
+    const own = ++generation, controller = new AbortController(), wanted = state.tasks.length;
     reading = controller;
-    loading = true; loadingMore = false; moreFailed = false;
+    loading = true; loadingMore = false; failed = false; moreFailed = false;
     showStatus();
+    if (!state.loaded) {
+      viewport.scrollTop = 0;
+      layout();
+    }
     try {
       let tasks: CoordinatorProgressHistoryTask[] = [], cursor: string | undefined, page: CoordinatorProgressHistoryPage;
       do {
@@ -374,10 +385,8 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
         if (own !== generation) return;
         tasks = appendPage(tasks, page.tasks);
         cursor = page.nextCursor ?? undefined;
-      } while (kind === 'refresh' && cursor && tasks.length < wanted);
+      } while (cursor && tasks.length < wanted);
       settle(page, tasks);
-      failed = false; loaded = true;
-      if (kind === 'reset') viewport.scrollTop = 0;
     } catch {
       if (own !== generation) return;
       failed = true;
@@ -385,14 +394,14 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
       if (own === generation) {
         reading = null; loading = false;
         showStatus(); layout();
-        if (refreshQueued && alive) { refreshQueued = false; void load('refresh'); }
+        if (refreshQueued && alive) { refreshQueued = false; void load(); }
       }
     }
   }
 
   async function loadMore() {
     const cursor = state.nextCursor;
-    if (!cursor || loading || loadingMore) return;
+    if (!alive || !cursor || loading || loadingMore || failed) return;
     const own = generation, controller = new AbortController();
     readingMore = controller; loadingMore = true;
     showStatus();
@@ -409,18 +418,18 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     }
   }
 
-  function choose(filter: HistoryFilter) {
-    if (filter === state.filter) return;
-    state.filter = filter;
-    void load('reset');
+  function choose(filter: HistoryFilter, query = state.query) {
+    if (!alive || (filter === state.filter && query === state.query)) return;
+    // The server binds each cursor to both the search text and the group.
+    // Retire the whole result before a new first page can fail or be superseded.
+    state = historyState(filter, query);
+    refreshQueued = false;
+    void load();
   }
 
   input.addEventListener('input', event => {
     if ((event as InputEvent).isComposing) return;
-    const next = input.value.trim();
-    if (next === state.query) return;
-    state.query = next;
-    void load('reset');
+    choose(state.filter, input.value.trim());
   });
   input.addEventListener('compositionend', () => input.dispatchEvent(new Event('input')));
   viewport.addEventListener('scroll', paint, { passive: true });
@@ -428,9 +437,9 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   resize.observe(viewport);
   const unsubscribe = ports.subscribe(() => {
     if (!alive) return;
-    if (loading) refreshQueued = true; else void load('refresh');
+    if (loading) refreshQueued = true; else void load();
   });
-  void load('reset');
+  void load();
 
   return {
     el: root,

@@ -158,6 +158,67 @@ it('filters and searches through the server, from the first page', async () => {
   m.view.destroy();
 });
 
+it('never pages a failed search with a cursor from the previous query', async () => {
+  const tasks = Array.from({ length: PAGE + 1 }, (_, index) => task(index));
+  const m = mount(() => tasks);
+  await vi.waitFor(() => expect(m.rows().length).toBeGreaterThan(0));
+  const input = m.view.el.querySelector<HTMLInputElement>('input[type="search"]')!;
+  m.api.read.mockRejectedValueOnce(new Error('Unavailable'));
+  input.value = 'Task 64';
+  input.dispatchEvent(new Event('input'));
+  const retry = await vi.waitUntil(() => m.view.el.querySelector<HTMLButtonElement>('.coordinator-history-status button'));
+  m.scroll(ROW.group + PAGE * ROW.task - 600);
+  expect(m.api.read.mock.calls.map(([query]) => query)).toEqual([{}, { q: 'Task 64' }]);
+  expect(m.rows()).toHaveLength(0);
+  expect(m.view.el.querySelector('[data-history-filter="all"]')?.textContent).toBe('coordinatorHistory.group.all');
+  retry.click();
+  await vi.waitFor(() => expect(m.titles()).toEqual(['Task 64']));
+  expect(m.api.reads.at(-1)).toEqual({ q: 'Task 64' });
+  m.view.destroy();
+});
+
+it('retires a pending page on a group change and keeps focus on the selected filter', async () => {
+  const tasks = [...Array.from({ length: PAGE }, (_, index) => task(index)), task(PAGE, { status: 'cancelled' })];
+  const m = mount(() => tasks);
+  await vi.waitFor(() => expect(m.rows().length).toBeGreaterThan(0));
+  m.scroll(ROW.group + PAGE * ROW.task - 600);
+  const pending = m.api.read.mock.calls[1][1];
+  const filter = m.view.el.querySelector<HTMLButtonElement>('[data-history-filter="cancelled"]')!;
+  filter.focus();
+  filter.click();
+  expect(pending.aborted).toBe(true);
+  expect(m.rows()).toHaveLength(0);
+  expect(m.viewport.querySelector('[role="feed"]')?.getAttribute('aria-busy')).toBe('true');
+  await vi.waitFor(() => expect(m.titles()).toEqual(['Task 64']));
+  expect(document.activeElement).toBe(filter);
+  expect(filter.getAttribute('aria-pressed')).toBe('true');
+  expect(m.api.reads).toEqual([{}, { cursor: '64' }, { group: 'cancelled' }]);
+  m.view.destroy();
+});
+
+it('keeps the loaded pages and reading position through a failed refresh and retry', async () => {
+  const tasks = Array.from({ length: PAGE + 1 }, (_, index) => task(index));
+  const m = mount(() => tasks);
+  await vi.waitFor(() => expect(m.rows().length).toBeGreaterThan(0));
+  m.scroll(ROW.group + PAGE * ROW.task - 600);
+  const feed = m.viewport.querySelector('[role="feed"]')!;
+  await vi.waitFor(() => expect(feed.getAttribute('aria-busy')).toBe('false'));
+  const top = ROW.group + tasks.length * ROW.task - 600;
+  m.scroll(top);
+  const last = m.rows().at(-1);
+  expect(m.titles().at(-1)).toBe('Task 64');
+  m.api.read.mockRejectedValueOnce(new Error('Unavailable'));
+  m.changed();
+  const retry = await vi.waitUntil(() => m.view.el.querySelector<HTMLButtonElement>('.coordinator-history-status button'));
+  expect(m.rows().at(-1)).toBe(last);
+  retry.click();
+  await vi.waitFor(() => expect(feed.getAttribute('aria-busy')).toBe('false'));
+  expect(m.api.reads.slice(2)).toEqual([{}, { cursor: '64' }]);
+  expect(m.viewport.scrollTop).toBe(top);
+  expect(m.rows().at(-1)).toBe(last);
+  m.view.destroy();
+});
+
 it('re-reads the loaded pages in place on a newer board, rebuilding only rows whose content changed', async () => {
   let tasks = Array.from({ length: 100 }, (_, index) => task(index, index === 1 ? { onBoard: true } : {}));
   const m = mount(() => tasks);

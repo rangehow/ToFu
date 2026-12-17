@@ -142,15 +142,16 @@ pub(super) fn check_unbilled_personal_timer(
         "timer-personal-check:{}:{}:{}",
         request.owner, request.poll_count, request.timer
     );
-    let (outcome, entered) = crate::metered_text::invoke(
+    let (outcome, entered) = crate::metered_text::invoke(crate::metered_text::InvokeRequest {
+        owner_user_id: request.owner,
         route,
-        output,
+        output_tokens: output,
         transport,
-        "timer_check",
-        request_id,
+        lineage: "timer_check",
+        trace_id: request_id,
         messages,
-        &cancel,
-    );
+        cancel: &cancel,
+    });
     if let Some(handle) = timeout {
         handle.abort();
     }

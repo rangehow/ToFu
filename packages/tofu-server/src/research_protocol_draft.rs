@@ -326,15 +326,17 @@ pub(crate) fn execute(
     } else {
         None
     };
-    let (outcome, entered) = metered_text::invoke(
+    let cancel = CancelToken::new();
+    let (outcome, entered) = metered_text::invoke(metered_text::InvokeRequest {
+        owner_user_id: owner,
         route,
-        output,
+        output_tokens: output,
         transport,
-        "research_protocol_draft",
-        identity.clone(),
-        prompt,
-        &CancelToken::new(),
-    );
+        lineage: "research_protocol_draft",
+        trace_id: identity.clone(),
+        messages: prompt,
+        cancel: &cancel,
+    });
     let unknown_usage = || {
         if billing.is_some() {
             pending(&identity, true)

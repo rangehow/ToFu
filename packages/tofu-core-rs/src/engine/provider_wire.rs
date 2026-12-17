@@ -654,7 +654,11 @@ pub fn prepare_with_extras(
                     continue;
                 };
                 if omit_encrypted_reasoning
-                    || account != responses_account_hint.as_deref().unwrap_or("responses")
+                    || account
+                        != responses_account_hint
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("responses")
                 {
                     return Err(canonical::Error::Unsupported("Cannot continue Persistent on a different account or without its encrypted history".into()));
                 }
@@ -1141,7 +1145,9 @@ fn reasoning_from_finished(
     responses_account_hint: Option<&str>,
 ) -> Vec<ReasoningBlock> {
     if let Some(output) = &done.responses_persistent_output {
-        let account = responses_account_hint.unwrap_or("responses");
+        let account = responses_account_hint
+            .filter(|s| !s.is_empty())
+            .unwrap_or("responses");
         return vec![ReasoningBlock {
             provider_hint: Some(format!("{PERSISTENT_OUTPUT}{account}")),
             redacted_data: Some(output.to_string()),
@@ -2726,11 +2732,9 @@ fn target_is_loopback(host: &str) -> bool {
         .trim_matches(&['[', ']'][..])
         .to_ascii_lowercase();
     normalized == "localhost"
-        || match normalized.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => ip.is_loopback(),
-            Ok(IpAddr::V6(ip)) => ip.is_loopback(),
-            Err(_) => false,
-        }
+        || normalized
+            .parse::<IpAddr>()
+            .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
 struct EngineProxyVault(CredentialFiles);
@@ -5696,7 +5700,7 @@ pub type QuotaExhaustedObserver = Arc<dyn Fn(u64, &WireEndpointTarget, u64, &str
 pub struct ProviderCircuitBreaker {
     failure_threshold: u32,
     cooldown_ms: u64,
-    endpoints: Mutex<HashMap<String, EndpointCircuit>>,
+    endpoints: Mutex<HashMap<(u64, String), EndpointCircuit>>,
     lineage_affinity: Mutex<HashMap<String, String>>,
     codex_turn_states: Mutex<HashMap<(String, String), String>>,
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -5748,10 +5752,16 @@ impl ProviderCircuitBreaker {
         }
     }
 
+    /// Legacy unattributed delegate (`owner_user_id = 0`).
+    /// Prefer [`Self::state_for_owner`] so distinct owners stay isolated.
     pub fn state(&self, endpoint_key: &str) -> CircuitState {
+        self.state_for_owner(0, endpoint_key)
+    }
+
+    pub fn state_for_owner(&self, owner_user_id: u64, endpoint_key: &str) -> CircuitState {
         let now = self.now_ms();
         let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get(endpoint_key) else {
+        let Some(entry) = map.get(&(owner_user_id, endpoint_key.to_owned())) else {
             return CircuitState::Closed;
         };
         if let Some(reset_until) = entry.exact_reset_until_ms {
@@ -5772,15 +5782,26 @@ impl ProviderCircuitBreaker {
     }
 
     /// Combined circuit state for one target checking both its model-endpoint key
-    /// and its shared credential/account scope key.
+    /// and its shared credential/account scope key (legacy unattributed delegate,
+    /// `owner_user_id = 0`).
     pub fn state_for_target(&self, target: &WireEndpointTarget) -> CircuitState {
-        let ep_state = self.state(&target.endpoint_key());
+        self.state_for_target_for_owner(0, target)
+    }
+
+    /// Combined circuit state for one owner's target checking both its
+    /// model-endpoint key and its shared credential/account scope key.
+    pub fn state_for_target_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+    ) -> CircuitState {
+        let ep_state = self.state_for_owner(owner_user_id, &target.endpoint_key());
         if ep_state == CircuitState::Open {
             return CircuitState::Open;
         }
         let cred_key = target.credential_scope_key();
         if !cred_key.is_empty() {
-            let cred_state = self.state(&cred_key);
+            let cred_state = self.state_for_owner(owner_user_id, &cred_key);
             if cred_state == CircuitState::Open {
                 return CircuitState::Open;
             }
@@ -5792,17 +5813,39 @@ impl ProviderCircuitBreaker {
     }
 
     /// Returns `true` when at least one target in `targets` is currently
-    /// `Closed` or `HalfOpen` (not cooling down).
+    /// `Closed` or `HalfOpen` (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn has_available_target(&self, targets: &[WireEndpointTarget]) -> bool {
+        self.has_available_target_for_owner(0, targets)
+    }
+
+    /// Returns `true` when at least one target in `targets` is currently
+    /// `Closed` or `HalfOpen` (not cooling down) for `owner_user_id`.
+    pub fn has_available_target_for_owner(
+        &self,
+        owner_user_id: u64,
+        targets: &[WireEndpointTarget],
+    ) -> bool {
         targets
             .iter()
-            .any(|t| self.state_for_target(t) != CircuitState::Open)
+            .any(|t| self.state_for_target_for_owner(owner_user_id, t) != CircuitState::Open)
     }
 
     /// If `target` (or its shared credential/account scope) is currently `Open`,
-    /// returns `(reset_until_ms, is_exact_upstream_reset, is_quota_exhausted, detail)`.
+    /// returns `(reset_until_ms, is_exact_upstream_reset, is_quota_exhausted, detail)`
+    /// (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn target_open_until(
         &self,
+        target: &WireEndpointTarget,
+    ) -> Option<(u64, bool, bool, Option<String>)> {
+        self.target_open_until_for_owner(0, target)
+    }
+
+    /// If `target` (or its shared credential/account scope) is currently `Open`
+    /// for `owner_user_id`, returns
+    /// `(reset_until_ms, is_exact_upstream_reset, is_quota_exhausted, detail)`.
+    pub fn target_open_until_for_owner(
+        &self,
+        owner_user_id: u64,
         target: &WireEndpointTarget,
     ) -> Option<(u64, bool, bool, Option<String>)> {
         let now = self.now_ms();
@@ -5813,7 +5856,7 @@ impl ProviderCircuitBreaker {
             if key.is_empty() {
                 continue;
             }
-            let Some(entry) = map.get(&key) else {
+            let Some(entry) = map.get(&(owner_user_id, key)) else {
                 continue;
             };
             let candidate = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
@@ -5846,13 +5889,24 @@ impl ProviderCircuitBreaker {
     }
 
     /// Return all currently active credential/account-scoped (`cred:...`)
-    /// `Open` entries as `(supply_id, reset_until_ms, is_quota_exhausted, detail)`.
+    /// `Open` entries as `(supply_id, reset_until_ms, is_quota_exhausted, detail)`
+    /// (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn active_credential_cooldowns(&self) -> Vec<(String, u64, bool, String)> {
+        self.active_credential_cooldowns_for_owner(0)
+    }
+
+    /// Return all currently active credential/account-scoped (`cred:...`)
+    /// `Open` entries for `owner_user_id` as
+    /// `(supply_id, reset_until_ms, is_quota_exhausted, detail)`.
+    pub fn active_credential_cooldowns_for_owner(
+        &self,
+        owner_user_id: u64,
+    ) -> Vec<(String, u64, bool, String)> {
         let now = self.now_ms();
         let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for (key, entry) in map.iter() {
-            if !key.starts_with("cred:") {
+        for ((entry_owner, key), entry) in map.iter() {
+            if *entry_owner != owner_user_id || !key.starts_with("cred:") {
                 continue;
             }
             let until = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
@@ -5876,9 +5930,21 @@ impl ProviderCircuitBreaker {
     }
 
     /// If the target (or its credential/account scope) is currently open due to
-    /// exact-reset quota exhaustion, returns `(reset_until_ms, detail)`.
+    /// exact-reset quota exhaustion, returns `(reset_until_ms, detail)`
+    /// (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn target_quota_exhausted_until(
         &self,
+        target: &WireEndpointTarget,
+    ) -> Option<(u64, Option<String>)> {
+        self.target_quota_exhausted_until_for_owner(0, target)
+    }
+
+    /// If the target (or its credential/account scope) is currently open for
+    /// `owner_user_id` due to exact-reset quota exhaustion, returns
+    /// `(reset_until_ms, detail)`.
+    pub fn target_quota_exhausted_until_for_owner(
+        &self,
+        owner_user_id: u64,
         target: &WireEndpointTarget,
     ) -> Option<(u64, Option<String>)> {
         let now = self.now_ms();
@@ -5889,7 +5955,7 @@ impl ProviderCircuitBreaker {
             if key.is_empty() {
                 continue;
             }
-            if let Some(entry) = map.get(&key) {
+            if let Some(entry) = map.get(&(owner_user_id, key)) {
                 if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
                     if entry.quota_exhausted && best.as_ref().is_none_or(|(prev, _)| reset > *prev)
                     {
@@ -5902,9 +5968,22 @@ impl ProviderCircuitBreaker {
     }
 
     /// Hydrate an active exact-reset quota exhaustion from durable storage
-    /// (`SupplyHealthLedger`) so process restarts preserve multi-day resets.
+    /// (`SupplyHealthLedger`) so process restarts preserve multi-day resets
+    /// (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn hydrate_quota_exhausted(
         &self,
+        credential_scope_key: &str,
+        reset_until_ms: u64,
+        detail: &str,
+    ) {
+        self.hydrate_quota_exhausted_for_owner(0, credential_scope_key, reset_until_ms, detail);
+    }
+
+    /// Hydrate an active exact-reset quota exhaustion for `owner_user_id` from
+    /// durable storage (`SupplyHealthLedger`) so restarts preserve multi-day resets.
+    pub fn hydrate_quota_exhausted_for_owner(
+        &self,
+        owner_user_id: u64,
         credential_scope_key: &str,
         reset_until_ms: u64,
         detail: &str,
@@ -5915,7 +5994,7 @@ impl ProviderCircuitBreaker {
         }
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map
-            .entry(credential_scope_key.to_owned())
+            .entry((owner_user_id, credential_scope_key.to_owned()))
             .or_insert(EndpointCircuit {
                 consecutive_failures: 1,
                 opened_at_ms: Some(now),
@@ -5965,7 +6044,7 @@ impl ProviderCircuitBreaker {
                 if key.is_empty() {
                     continue;
                 }
-                let entry = map.entry(key).or_insert(EndpointCircuit {
+                let entry = map.entry((owner_user_id, key)).or_insert(EndpointCircuit {
                     consecutive_failures: 0,
                     opened_at_ms: Some(now),
                     last_failure_ms: now,
@@ -6002,27 +6081,63 @@ impl ProviderCircuitBreaker {
         reset_until
     }
 
+    /// Legacy unattributed delegate (`owner_user_id = 0`).
     pub fn record_success(&self, endpoint_key: &str) {
-        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(endpoint_key);
+        self.record_success_for_owner(0, endpoint_key);
     }
 
-    pub fn record_success_for_target(&self, target: &WireEndpointTarget) {
+    pub fn record_success_for_owner(&self, owner_user_id: u64, endpoint_key: &str) {
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&target.endpoint_key());
+        map.remove(&(owner_user_id, endpoint_key.to_owned()));
+    }
+
+    /// Legacy unattributed delegate (`owner_user_id = 0`).
+    pub fn record_success_for_target(&self, target: &WireEndpointTarget) {
+        self.record_success_for_target_for_owner(0, target);
+    }
+
+    pub fn record_success_for_target_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+    ) {
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&(owner_user_id, target.endpoint_key()));
         let cred_key = target.credential_scope_key();
         if !cred_key.is_empty() {
-            map.remove(&cred_key);
+            map.remove(&(owner_user_id, cred_key));
         }
     }
 
     /// Record a successful response along with sticky lineage affinity (for
     /// multi-account subscription pools), latest `x-codex-turn-state`, and exact
-    /// upstream quota telemetry. Returns a formatted `_subscription_quota` JSON
-    /// snapshot (including exact observed delta against this account's previous
-    /// reading) when upstream reported quota windows.
+    /// upstream quota telemetry (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn record_success_with_telemetry(
         &self,
+        endpoint_key: &str,
+        lineage: &str,
+        lineage_model_key: &str,
+        bind_sticky_affinity: bool,
+        meta: &UpstreamResponseMeta,
+    ) -> Option<Value> {
+        self.record_success_with_telemetry_for_owner(
+            0,
+            endpoint_key,
+            lineage,
+            lineage_model_key,
+            bind_sticky_affinity,
+            meta,
+        )
+    }
+
+    /// Record a successful response for `owner_user_id` along with sticky lineage
+    /// affinity (for multi-account subscription pools), latest `x-codex-turn-state`,
+    /// and exact upstream quota telemetry. Returns a formatted `_subscription_quota`
+    /// JSON snapshot (including exact observed delta against this account's previous
+    /// reading) when upstream reported quota windows.
+    pub fn record_success_with_telemetry_for_owner(
+        &self,
+        owner_user_id: u64,
         endpoint_key: &str,
         lineage: &str,
         lineage_model_key: &str,
@@ -6046,8 +6161,9 @@ impl ProviderCircuitBreaker {
                 }
             }
         }
+        let key = (owner_user_id, endpoint_key.to_owned());
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_quota = map.get(endpoint_key).and_then(|e| e.quota.clone());
+        let prev_quota = map.get(&key).and_then(|e| e.quota.clone());
         let mut projected_quota: Option<Value> = None;
         if let Some(ref quota) = meta.quota {
             projected_quota = project_subscription_quota_json(quota, prev_quota.as_ref());
@@ -6055,7 +6171,7 @@ impl ProviderCircuitBreaker {
                 .exhausted_reset_at_ms
                 .filter(|&ms| !quota.has_credits_override && ms > now);
             map.insert(
-                endpoint_key.to_owned(),
+                key,
                 EndpointCircuit {
                     consecutive_failures: 0,
                     opened_at_ms: None,
@@ -6067,7 +6183,7 @@ impl ProviderCircuitBreaker {
                 },
             );
         } else {
-            map.remove(endpoint_key);
+            map.remove(&key);
         }
         projected_quota
     }
@@ -6084,11 +6200,23 @@ impl ProviderCircuitBreaker {
             .cloned()
     }
 
-    /// Record an upstream HTTP 429 / quota exhaustion for one account/endpoint.
-    /// When the upstream protocol supplies an exact reset timestamp (`exact_reset_at_ms`),
-    /// cools down ONLY this account until that exact timestamp (zero magic constants).
+    /// Record an upstream HTTP 429 / quota exhaustion for one account/endpoint
+    /// (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn record_rate_limit(
         &self,
+        endpoint_key: &str,
+        exact_reset_at_ms: Option<u64>,
+        quota: Option<UpstreamQuotaSnapshot>,
+    ) -> CircuitState {
+        self.record_rate_limit_for_owner(0, endpoint_key, exact_reset_at_ms, quota)
+    }
+
+    /// Record an upstream HTTP 429 / quota exhaustion for one owner's account/endpoint.
+    /// When the upstream protocol supplies an exact reset timestamp (`exact_reset_at_ms`),
+    /// cools down ONLY this owner's account until that exact timestamp (zero magic constants).
+    pub fn record_rate_limit_for_owner(
+        &self,
+        owner_user_id: u64,
         endpoint_key: &str,
         exact_reset_at_ms: Option<u64>,
         quota: Option<UpstreamQuotaSnapshot>,
@@ -6098,7 +6226,7 @@ impl ProviderCircuitBreaker {
         if let Some(reset_ms) = exact_reset {
             let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
-                .entry(endpoint_key.to_owned())
+                .entry((owner_user_id, endpoint_key.to_owned()))
                 .or_insert(EndpointCircuit {
                     consecutive_failures: 0,
                     opened_at_ms: None,
@@ -6122,7 +6250,7 @@ impl ProviderCircuitBreaker {
         } else {
             let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
-                .entry(endpoint_key.to_owned())
+                .entry((owner_user_id, endpoint_key.to_owned()))
                 .or_insert(EndpointCircuit {
                     consecutive_failures: 0,
                     opened_at_ms: None,
@@ -6149,11 +6277,20 @@ impl ProviderCircuitBreaker {
         }
     }
 
+    /// Legacy unattributed delegate (`owner_user_id = 0`).
     pub fn record_transient_failure(&self, endpoint_key: &str) -> CircuitState {
+        self.record_transient_failure_for_owner(0, endpoint_key)
+    }
+
+    pub fn record_transient_failure_for_owner(
+        &self,
+        owner_user_id: u64,
+        endpoint_key: &str,
+    ) -> CircuitState {
         let now = self.now_ms();
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map
-            .entry(endpoint_key.to_owned())
+            .entry((owner_user_id, endpoint_key.to_owned()))
             .or_insert(EndpointCircuit {
                 consecutive_failures: 0,
                 opened_at_ms: None,
@@ -6175,19 +6312,42 @@ impl ProviderCircuitBreaker {
 
     /// Return endpoints that are `Closed` or `HalfOpen`; if EVERY endpoint is
     /// `Open`, fall back to probing the earliest-resetting (or oldest-failed)
-    /// endpoint so recovery never stalls.
+    /// endpoint so recovery never stalls (legacy unattributed delegate,
+    /// `owner_user_id = 0`).
     pub fn select_available<'a>(
         &self,
         targets: &'a [WireEndpointTarget],
     ) -> Vec<&'a WireEndpointTarget> {
-        self.select_available_for_lineage(targets, "")
+        self.select_available_for_owner(0, targets)
     }
 
-    /// Lineage-aware selection: keeps each conversation sticky to its healthy
-    /// account to maximize KV Prompt Cache hits, while instantaneously failing
-    /// over to the healthiest sibling account when the sticky account is cooled.
+    /// Return endpoints that are `Closed` or `HalfOpen` for `owner_user_id`; if
+    /// EVERY endpoint is `Open`, fall back to probing the earliest-resetting
+    /// (or oldest-failed) non-exhausted endpoint so recovery never stalls.
+    pub fn select_available_for_owner<'a>(
+        &self,
+        owner_user_id: u64,
+        targets: &'a [WireEndpointTarget],
+    ) -> Vec<&'a WireEndpointTarget> {
+        self.select_available_for_lineage_for_owner(owner_user_id, targets, "")
+    }
+
+    /// Lineage-aware selection (legacy unattributed delegate, `owner_user_id = 0`).
     pub fn select_available_for_lineage<'a>(
         &self,
+        targets: &'a [WireEndpointTarget],
+        lineage_model_key: &str,
+    ) -> Vec<&'a WireEndpointTarget> {
+        self.select_available_for_lineage_for_owner(0, targets, lineage_model_key)
+    }
+
+    /// Lineage-aware selection scoped to `owner_user_id`: keeps each conversation
+    /// sticky to its healthy account to maximize KV Prompt Cache hits, while
+    /// instantaneously failing over to the healthiest sibling account when the
+    /// sticky account is cooled.
+    pub fn select_available_for_lineage_for_owner<'a>(
+        &self,
+        owner_user_id: u64,
         targets: &'a [WireEndpointTarget],
         lineage_model_key: &str,
     ) -> Vec<&'a WireEndpointTarget> {
@@ -6197,7 +6357,9 @@ impl ProviderCircuitBreaker {
         let mut available: Vec<(usize, &'a WireEndpointTarget)> = targets
             .iter()
             .enumerate()
-            .filter(|(_, t)| self.state_for_target(t) != CircuitState::Open)
+            .filter(|(_, t)| {
+                self.state_for_target_for_owner(owner_user_id, t) != CircuitState::Open
+            })
             .collect();
         if available.is_empty() {
             let now = self.now_ms();
@@ -6206,7 +6368,7 @@ impl ProviderCircuitBreaker {
                 let cred_key = t.credential_scope_key();
                 [t.endpoint_key(), cred_key].into_iter().any(|k| {
                     !k.is_empty()
-                        && map.get(&k).is_some_and(|e| {
+                        && map.get(&(owner_user_id, k)).is_some_and(|e| {
                             e.quota_exhausted
                                 && e.exact_reset_until_ms.is_some_and(|reset| reset > now)
                         })
@@ -6215,23 +6377,19 @@ impl ProviderCircuitBreaker {
             // Never dispatch into endpoints whose upstream explicitly declared
             // quota exhaustion with a future reset timestamp: fail fast so
             // cross-model failover engages immediately with zero wasted wire calls.
-            let non_exhausted: Vec<&WireEndpointTarget> =
-                targets.iter().filter(|t| !is_hard_exhausted(t)).collect();
-            if non_exhausted.is_empty() {
-                return Vec::new();
-            }
-            let soonest = non_exhausted
-                .into_iter()
+            return targets
+                .iter()
+                .filter(|t| !is_hard_exhausted(t))
                 .min_by_key(|t| {
-                    let entry = map.get(&t.endpoint_key());
+                    let entry = map.get(&(owner_user_id, t.endpoint_key()));
                     let reset = entry
                         .and_then(|c| c.exact_reset_until_ms)
                         .unwrap_or(u64::MAX);
                     let last = entry.map(|c| c.last_failure_ms).unwrap_or(0);
                     (reset, last)
                 })
-                .expect("non_exhausted non-empty");
-            return vec![soonest];
+                .into_iter()
+                .collect();
         }
         if available.len() > 1 {
             let sticky_key = if !lineage_model_key.is_empty() {
@@ -6257,11 +6415,11 @@ impl ProviderCircuitBreaker {
                     };
                 }
                 let used_a = map
-                    .get(&key_a)
+                    .get(&(owner_user_id, key_a))
                     .and_then(|e| e.quota.as_ref())
                     .and_then(|q| q.max_used_percent);
                 let used_b = map
-                    .get(&key_b)
+                    .get(&(owner_user_id, key_b))
                     .and_then(|e| e.quota.as_ref())
                     .and_then(|q| q.max_used_percent);
                 match (used_a, used_b) {
@@ -6605,7 +6763,8 @@ pub struct ResilientStreamingProvider<T> {
     /// Optional OAuth token manager enabling singleflight HTTP 401 forced refresh
     /// and 1x seamless retry before any stream delta is emitted.
     pub oauth_manager: Option<Arc<OAuthTokenManager>>,
-    /// Owner user ID attributed to durable quota-exhaustion callbacks (`0` when unattributed).
+    /// Owner user ID attributed to circuit-breaker isolation and durable
+    /// quota-exhaustion callbacks (`0` when unattributed).
     pub owner_user_id: u64,
 }
 
@@ -6618,7 +6777,7 @@ impl<T> ResilientStreamingProvider<T> {
                 return false;
             }
             match &self.circuit_breaker {
-                Some(cb) => cb.has_available_target(targets),
+                Some(cb) => cb.has_available_target_for_owner(self.owner_user_id, targets),
                 None => true,
             }
         })
@@ -6632,11 +6791,9 @@ impl<T> ResilientStreamingProvider<T> {
         };
         let mut out = Vec::new();
         for target in targets {
-            if self
-                .circuit_breaker
-                .as_ref()
-                .is_some_and(|cb| cb.state_for_target(target) == CircuitState::Open)
-            {
+            if self.circuit_breaker.as_ref().is_some_and(|cb| {
+                cb.state_for_target_for_owner(self.owner_user_id, target) == CircuitState::Open
+            }) {
                 continue;
             }
             let id = if target.provider_id.is_empty() {
@@ -6748,6 +6905,7 @@ fn build_all_open_error_detail(
     model: &str,
     targets: &[WireEndpointTarget],
     cb: &ProviderCircuitBreaker,
+    owner_user_id: u64,
     now_ms: u64,
 ) -> Option<String> {
     let mut sources = Vec::new();
@@ -6755,7 +6913,8 @@ fn build_all_open_error_detail(
     let mut all_quota = true;
     let mut first_prev_detail: Option<String> = None;
     for target in targets {
-        let (reset_ms, _exact, is_quota, prev_detail) = cb.target_open_until(target)?;
+        let (reset_ms, _exact, is_quota, prev_detail) =
+            cb.target_open_until_for_owner(owner_user_id, target)?;
         all_quota &= is_quota;
         earliest_ms = Some(earliest_ms.map_or(reset_ms, |prev| prev.min(reset_ms)));
         if first_prev_detail.is_none() {
@@ -7370,19 +7529,23 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let max_backoff_ms = u64::try_from(self.retry.max_backoff.as_millis()).unwrap_or(u64::MAX);
 
         if let Some(ref cb) = self.circuit_breaker {
-            if !cb.has_available_target(targets) {
+            if !cb.has_available_target_for_owner(self.owner_user_id, targets) {
                 let now_ms = cb.now_ms();
                 let all_exceed_exact_backoff = targets.iter().all(|t| {
-                    cb.target_open_until(t)
+                    cb.target_open_until_for_owner(self.owner_user_id, t)
                         .is_some_and(|(reset_ms, is_exact, is_quota, _)| {
                             is_quota
                                 || (is_exact && reset_ms.saturating_sub(now_ms) > max_backoff_ms)
                         })
                 });
                 if self.has_healthy_alternate_model(&request.model) || all_exceed_exact_backoff {
-                    if let Some(detail_json) =
-                        build_all_open_error_detail(&request.model, targets, cb, now_ms)
-                    {
+                    if let Some(detail_json) = build_all_open_error_detail(
+                        &request.model,
+                        targets,
+                        cb,
+                        self.owner_user_id,
+                        now_ms,
+                    ) {
                         return (
                             ProviderOutcome::HttpError {
                                 status: 429,
@@ -7403,7 +7566,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             let mut pass_all_have_long_reset = true;
             let mut pass_saw_transient = false;
             let candidate_targets: Vec<&WireEndpointTarget> = match &self.circuit_breaker {
-                Some(cb) => cb.select_available_for_lineage(targets, &lineage_model_key),
+                Some(cb) => cb.select_available_for_lineage_for_owner(
+                    self.owner_user_id,
+                    targets,
+                    &lineage_model_key,
+                ),
                 None => targets.iter().collect(),
             }
             .into_iter()
@@ -7412,9 +7579,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             if candidate_targets.is_empty() {
                 if let Some(ref cb) = self.circuit_breaker {
                     let now_ms = cb.now_ms();
-                    if let Some(detail_json) =
-                        build_all_open_error_detail(&request.model, targets, cb, now_ms)
-                    {
+                    if let Some(detail_json) = build_all_open_error_detail(
+                        &request.model,
+                        targets,
+                        cb,
+                        self.owner_user_id,
+                        now_ms,
+                    ) {
                         return (
                             ProviderOutcome::HttpError {
                                 status: 429,
@@ -7594,7 +7765,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             // Connection setup failed before dispatch. Post-write
                             // failures are terminal even if no headers arrived.
                             if let Some(ref cb) = self.circuit_breaker {
-                                cb.record_transient_failure(&ep_key);
+                                cb.record_transient_failure_for_owner(self.owner_user_id, &ep_key);
                             }
                             had_transient = true;
                             pass_saw_transient = true;
@@ -7719,7 +7890,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         }
                                         Err(err) => {
                                             if let Some(ref cb) = self.circuit_breaker {
-                                                cb.record_transient_failure(&ep_key);
+                                                cb.record_transient_failure_for_owner(
+                                                    self.owner_user_id,
+                                                    &ep_key,
+                                                );
                                             }
                                             let revoked_outcome = ProviderOutcome::HttpError {
                                                 status: 401,
@@ -7960,7 +8134,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             now_ms,
                                         );
                                         if let Some(ref cb) = self.circuit_breaker {
-                                            cb.record_rate_limit(
+                                            cb.record_rate_limit_for_owner(
+                                                self.owner_user_id,
                                                 &ep_key,
                                                 exact_reset_ms,
                                                 response_meta.quota.clone(),
@@ -7998,7 +8173,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     } else {
                                         pass_all_have_long_reset = false;
                                         if let Some(ref cb) = self.circuit_breaker {
-                                            cb.record_transient_failure(&ep_key);
+                                            cb.record_transient_failure_for_owner(
+                                                self.owner_user_id,
+                                                &ep_key,
+                                            );
                                         }
                                         if let Some(secs) = header_retry_after {
                                             pass_retry_after = Some(
@@ -8022,9 +8200,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         if let Some(ref cb) = self.circuit_breaker {
                                             let cred_key = target.credential_scope_key();
                                             if !cred_key.is_empty() {
-                                                cb.record_success(&cred_key);
+                                                cb.record_success_for_owner(
+                                                    self.owner_user_id,
+                                                    &cred_key,
+                                                );
                                             }
-                                            cb.record_success_with_telemetry(
+                                            cb.record_success_with_telemetry_for_owner(
+                                                self.owner_user_id,
                                                 &ep_key,
                                                 &self.lineage,
                                                 &lineage_model_key,
@@ -9061,32 +9243,47 @@ mod context_overflow_classification_tests {
         assert_eq!(observed.lock().unwrap()[0].0, 11);
         assert_eq!(observed.lock().unwrap()[0].2, reset_ms);
 
-        // Model A and Model B sharing the exhausted credential are both immediately Open.
-        assert_eq!(cb.state_for_target(&model_a), CircuitState::Open);
-        assert_eq!(cb.state_for_target(&model_b_same_cred), CircuitState::Open);
-        assert_eq!(cb.state_for_target(&healthy_sibling), CircuitState::Closed);
+        // Model A and Model B sharing the exhausted credential are both immediately Open for owner 11,
+        // while distinct owners (0 and 22) remain unaffected.
+        assert_eq!(
+            cb.state_for_target_for_owner(11, &model_a),
+            CircuitState::Open
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(11, &model_b_same_cred),
+            CircuitState::Open
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(11, &healthy_sibling),
+            CircuitState::Closed
+        );
+        assert_eq!(cb.state_for_target(&model_a), CircuitState::Closed);
+        assert_eq!(
+            cb.state_for_target_for_owner(22, &model_a),
+            CircuitState::Closed
+        );
 
-        // When only exhausted endpoints exist, select_available returns EMPTY (never hammers dead account).
+        // When only exhausted endpoints exist, select_available_for_owner returns EMPTY (never hammers dead account).
         assert!(cb
-            .select_available(std::slice::from_ref(&model_a))
+            .select_available_for_owner(11, std::slice::from_ref(&model_a))
             .is_empty());
         assert!(cb
-            .select_available(std::slice::from_ref(&model_b_same_cred))
+            .select_available_for_owner(11, std::slice::from_ref(&model_b_same_cred))
             .is_empty());
 
-        // When a healthy sibling exists, select_available selects ONLY the healthy sibling.
+        // When a healthy sibling exists, select_available_for_owner selects ONLY the healthy sibling.
         let pair = [model_a.clone(), healthy_sibling.clone()];
-        let picked = cb.select_available(&pair);
+        let picked = cb.select_available_for_owner(11, &pair);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].provider_id, "opencode_go");
 
         // 8 days later: still closed off; at exact reset time: recovers to HalfOpen.
         clock.store(reset_ms - 1, Ordering::SeqCst);
         assert!(cb
-            .select_available(std::slice::from_ref(&model_a))
+            .select_available_for_owner(11, std::slice::from_ref(&model_a))
             .is_empty());
         clock.store(reset_ms, Ordering::SeqCst);
-        assert_eq!(cb.select_available(&[model_a]).len(), 1);
+        assert_eq!(cb.select_available_for_owner(11, &[model_a]).len(), 1);
     }
 
     #[test]
@@ -10040,7 +10237,7 @@ mod context_overflow_classification_tests {
         );
         cb.record_quota_exhausted(0, &target, Some(reset_ms), double_encoded, None);
         let detail =
-            build_all_open_error_detail("qwen4-max", std::slice::from_ref(&target), &cb, now_ms)
+            build_all_open_error_detail("qwen4-max", std::slice::from_ref(&target), &cb, 0, now_ms)
                 .expect("all-open detail");
         let parsed: Value = serde_json::from_str(&detail).unwrap();
         let msg = parsed["error"]["message"].as_str().unwrap();
@@ -10062,6 +10259,7 @@ mod context_overflow_classification_tests {
             "qwen4-max",
             std::slice::from_ref(&target),
             &cb_arr,
+            0,
             now_ms,
         )
         .expect("all-open arr detail");
@@ -10268,6 +10466,318 @@ mod context_overflow_classification_tests {
         assert!(msg.contains("prov_primary (400 geo_blocked)"), "{msg}");
         assert!(msg.contains("prov_secondary (404 not_found)"), "{msg}");
         assert!(!msg.contains("{\"error\""), "{msg}");
+    }
+
+    #[test]
+    fn circuit_breaker_isolates_owners_for_failures_and_quota_exhaustion() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicUsize;
+
+        struct StatusTransport {
+            status: u16,
+            body: String,
+            hits: Arc<AtomicUsize>,
+        }
+        impl StreamingTransportPort for StatusTransport {
+            fn open_stream(
+                &self,
+                _request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                Ok(StreamingHttpBody {
+                    status: self.status,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(Cursor::new(self.body.clone().into_bytes())),
+                })
+            }
+        }
+
+        let now_ms = 1_800_000_000_000u64;
+        let reset_ms = now_ms + 3_600_000;
+        let cb = ProviderCircuitBreaker::with_clock(
+            1,
+            Duration::from_secs(60),
+            Arc::new(move || now_ms),
+        );
+        let model_a = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://provider.example/v1".into(),
+            wire_model_id: "model-a".into(),
+            provider_id: "shared_prov".into(),
+            credential_id: "cred-1".into(),
+            account_id: "acct-1".into(),
+            ..WireEndpointTarget::default()
+        };
+        let model_b_same_cred = WireEndpointTarget {
+            wire_model_id: "model-b".into(),
+            ..model_a.clone()
+        };
+        let make_provider =
+            |owner_user_id: u64, status: u16, body: &str, hits: Arc<AtomicUsize>| {
+                ResilientStreamingProvider {
+                    routes: HashMap::from([
+                        ("model-a".to_owned(), vec![model_a.clone()]),
+                        ("model-b".to_owned(), vec![model_b_same_cred.clone()]),
+                    ]),
+                    transport: StatusTransport {
+                        status,
+                        body: body.to_owned(),
+                        hits,
+                    },
+                    retry: RetryBackoffConfig {
+                        max_retries_per_endpoint: 0,
+                        max_total_attempts: 1,
+                        initial_backoff: Duration::from_millis(1),
+                        max_backoff: Duration::from_millis(5),
+                    },
+                    temperature: None,
+                    tools: None,
+                    reasoning: None,
+                    lineage: format!("lin-owner-{owner_user_id}"),
+                    working_dir: String::new(),
+                    trace_id: format!("trace-owner-{owner_user_id}"),
+                    sleep_fn: Some(Arc::new(|_, _| true)),
+                    circuit_breaker: Some(Arc::clone(&cb)),
+                    wire_extras: None,
+                    oauth_manager: None,
+                    owner_user_id,
+                }
+            };
+        let req_a = ProviderRequest::new(
+            "model-a".into(),
+            vec![Message::text(super::super::types::Role::User, "hi")],
+            1,
+            false,
+        );
+        let cancel = CancelToken::new();
+        let cache = GeminiExplicitCacheRegistry::for_test();
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+        // 1. Transient failure for owner 1 opens owner 1's endpoint without affecting owner 2.
+        let hits_1_fail = Arc::new(AtomicUsize::new(0));
+        let p1_fail = make_provider(
+            1,
+            503,
+            r#"{"error":{"message":"down"}}"#,
+            Arc::clone(&hits_1_fail),
+        );
+        let hits_2_ok = Arc::new(AtomicUsize::new(0));
+        let p2_ok = make_provider(2, 200, ok_sse, Arc::clone(&hits_2_ok));
+        let (out_1, _) = p1_fail.stream_with_policy(
+            &req_a,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &cache,
+        );
+        assert!(matches!(
+            out_1,
+            ProviderOutcome::HttpError { status: 503, .. }
+        ));
+        assert!(p1_fail.healthy_providers_for_model("model-a").is_empty());
+        assert_eq!(
+            p2_ok.healthy_providers_for_model("model-a"),
+            vec!["shared_prov"]
+        );
+
+        // 2. Owner 2 succeeding must not clear owner 1's open circuit.
+        let (out_2, attempts_2) = p2_ok.stream_with_policy(
+            &req_a,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &cache,
+        );
+        assert!(matches!(out_2, ProviderOutcome::Completed { .. }));
+        assert_eq!(attempts_2, 1);
+        assert!(p1_fail.healthy_providers_for_model("model-a").is_empty());
+
+        // 3. Quota exhaustion for owner 1 blocks owner 1's shared-credential models
+        //    with 0 wire calls, while owner 2 remains open/unaffected on both models.
+        cb.record_quota_exhausted(1, &model_a, Some(reset_ms), "insufficient_quota", None);
+        assert!(p1_fail.healthy_providers_for_model("model-a").is_empty());
+        assert!(p1_fail.healthy_providers_for_model("model-b").is_empty());
+        assert!(!p1_fail.has_healthy_alternate_model("other"));
+        let hits_1_after = Arc::new(AtomicUsize::new(0));
+        let p1_after = make_provider(1, 200, ok_sse, Arc::clone(&hits_1_after));
+        let (out_1_blocked, attempts_1_blocked) = p1_after.stream_with_policy(
+            &req_a,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &cache,
+        );
+        assert!(matches!(
+            out_1_blocked,
+            ProviderOutcome::HttpError { status: 429, .. }
+        ));
+        assert_eq!(attempts_1_blocked, 0);
+        assert_eq!(hits_1_after.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            p2_ok.healthy_providers_for_model("model-a"),
+            vec!["shared_prov"]
+        );
+        assert_eq!(
+            p2_ok.healthy_providers_for_model("model-b"),
+            vec!["shared_prov"]
+        );
+        assert!(p2_ok.has_healthy_alternate_model("other"));
+        let (out_2_after, attempts_2_after) = p2_ok.stream_with_policy(
+            &req_a,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &cache,
+        );
+        assert!(matches!(out_2_after, ProviderOutcome::Completed { .. }));
+        assert_eq!(attempts_2_after, 1);
+        assert_eq!(hits_2_ok.load(Ordering::SeqCst), 2);
+        assert!(p1_after.healthy_providers_for_model("model-a").is_empty());
+
+        // 4. Direct `*_for_owner` API keeps state, cooldown lists, hydration, rate limits,
+        //    and success clearing strictly partitioned by owner_user_id.
+        let ep_key = model_a.endpoint_key();
+        let cred_key = model_a.credential_scope_key();
+        assert_eq!(cb.state_for_owner(1, &ep_key), CircuitState::Open);
+        assert_eq!(cb.state_for_owner(2, &ep_key), CircuitState::Closed);
+        assert_eq!(cb.state(&ep_key), CircuitState::Closed);
+        assert!(cb
+            .target_quota_exhausted_until_for_owner(1, &model_b_same_cred)
+            .is_some());
+        assert!(cb
+            .target_quota_exhausted_until_for_owner(2, &model_b_same_cred)
+            .is_none());
+        assert_eq!(cb.active_credential_cooldowns_for_owner(1).len(), 1);
+        assert!(cb.active_credential_cooldowns_for_owner(2).is_empty());
+        assert!(cb.active_credential_cooldowns().is_empty());
+        assert!(cb
+            .select_available_for_owner(1, std::slice::from_ref(&model_a))
+            .is_empty());
+        assert_eq!(
+            cb.select_available_for_owner(2, std::slice::from_ref(&model_a))
+                .len(),
+            1
+        );
+
+        cb.record_rate_limit_for_owner(3, &ep_key, Some(now_ms + 120_000), None);
+        assert_eq!(cb.state_for_owner(3, &ep_key), CircuitState::Open);
+        assert_eq!(cb.state_for_owner(2, &ep_key), CircuitState::Closed);
+        cb.record_success_for_owner(2, &ep_key);
+        assert_eq!(cb.state_for_owner(3, &ep_key), CircuitState::Open);
+
+        cb.hydrate_quota_exhausted_for_owner(4, &cred_key, reset_ms, "hydrated for 4");
+        assert_eq!(
+            cb.state_for_target_for_owner(4, &model_b_same_cred),
+            CircuitState::Open
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(5, &model_b_same_cred),
+            CircuitState::Closed
+        );
+        assert_eq!(
+            cb.state_for_target(&model_b_same_cred),
+            CircuitState::Closed
+        );
+
+        cb.record_success_for_target_for_owner(1, &model_a);
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &model_a),
+            CircuitState::Closed
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(4, &model_b_same_cred),
+            CircuitState::Open
+        );
+        assert_eq!(cb.state_for_owner(3, &ep_key), CircuitState::Open);
+    }
+
+    #[test]
+    fn empty_responses_account_hint_falls_back_to_responses() {
+        let persistent_output = json!([
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"}
+        ]);
+        let done = stream::Finished {
+            message: serde_json::Map::new(),
+            provider_finish_reason: Some("stop".into()),
+            saw_done: true,
+            saw_finish_reason: true,
+            malformed_frame_count: 0,
+            state: "provider_finished",
+            model_refusal: None,
+            usage: serde_json::Map::new(),
+            normalized: crate::stream::Normalized::default(),
+            convention: "responses",
+            split_input: (0, 0),
+            responses_reasoning_items: Vec::new(),
+            responses_persistent_output: Some(persistent_output.clone()),
+        };
+        let from_empty = reasoning_from_finished(&done, Some(""));
+        let from_none = reasoning_from_finished(&done, None);
+        assert_eq!(from_empty.len(), 1);
+        assert_eq!(
+            from_empty[0].provider_hint.as_deref(),
+            Some("persistent-output:responses")
+        );
+        assert_eq!(from_empty[0].provider_hint, from_none[0].provider_hint);
+
+        let mut done_reasoning = done;
+        done_reasoning.responses_persistent_output = None;
+        done_reasoning.responses_reasoning_items = persistent_output.as_array().unwrap().clone();
+        let reasoning_blocks = reasoning_from_finished(&done_reasoning, Some(""));
+        assert_eq!(reasoning_blocks.len(), 1);
+        assert_eq!(
+            reasoning_blocks[0].provider_hint.as_deref(),
+            Some("responses")
+        );
+    }
+
+    #[test]
+    fn target_is_loopback_matches_ipv4_mapped_loopback() {
+        for loopback in [
+            "localhost",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "::ffff:127.0.0.2",
+        ] {
+            assert!(
+                target_is_loopback(loopback),
+                "expected loopback for {loopback}"
+            );
+        }
+        assert_eq!(
+            target_is_loopback("::ffff:127.0.0.1"),
+            target_is_loopback("127.0.0.1")
+        );
+        for non_loopback in ["1.1.1.1", "10.0.0.1", "::ffff:1.1.1.1", "example.com"] {
+            assert!(
+                !target_is_loopback(non_loopback),
+                "expected non-loopback for {non_loopback}"
+            );
+        }
     }
 }
 

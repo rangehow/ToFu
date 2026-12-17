@@ -103,6 +103,8 @@ struct Faults {
     cas_conflict_permille: u64,
     /// Lose acknowledgments on arrival writes in the seeded scenarios.
     lost_ack_permille: u64,
+    /// Reject the first arrival writes before they commit.
+    busy_arrival_writes: usize,
     /// Drop the response to every committed write, including tickets and locators.
     lose_all_commit_acks: bool,
     /// Every compare-and-set loses: the retry budget must run out cleanly.
@@ -193,10 +195,14 @@ impl MailboxStore for ChaosStore {
             self.note(format!("cas_conflict:{key}"));
             return Ok(None);
         }
-        // The hit is decided before the write so the injected loss is
-        // deterministic per (seed, key), not dependent on retry order.
+        // Decide arrival faults before writing so each seed is reproducible.
         let lose_ack = key.contains(":arrival:") && {
             let mut ledger = self.ledger();
+            if ledger.faults.busy_arrival_writes > 0 {
+                ledger.faults.busy_arrival_writes -= 1;
+                ledger.notes.push(format!("busy:{key}"));
+                return Err(StoreError::new("database_busy", "arrival not written"));
+            }
             let permille = ledger.faults.lost_ack_permille;
             ledger.rng.permille(permille)
         };
@@ -630,6 +636,69 @@ fn seeded_replay_chaos_lands_every_message_exactly_once() {
         hex_lower(&again.finalize()),
         aggregate,
         "the mailbox soak is not deterministic across two runs of the same seeds"
+    );
+}
+
+#[test]
+fn transient_arrival_failure_fills_the_claimed_ticket_without_redelivery() {
+    let failures = project_mailbox_write::limit("casAttempts") - 1;
+    let store = ChaosStore::new(
+        0,
+        Faults {
+            busy_arrival_writes: failures,
+            ..Faults::default()
+        },
+    );
+    let message = prepared("worker result", "result-key");
+    let receipt = project_mailbox_write::append(&store, "mbx", &binding(), &message)
+        .expect("a transient failure should not strand the claimed ticket");
+    assert_eq!(receipt, message["message"]);
+    assert_eq!(store.ledger().notes, vec!["busy:mbx:arrival:1"; failures]);
+    let ns = project_mailbox_write::mailbox_namespace();
+    assert_eq!(store.get(ns, "mbx:tickets").unwrap()["version"], 1);
+    assert_eq!(store.get(ns, "mbx:arrival:1").unwrap()["value"], receipt);
+}
+
+#[test]
+fn arrival_retries_share_the_append_budget_and_preserve_the_claim_on_exhaustion() {
+    let attempts = project_mailbox_write::limit("casAttempts");
+    let store = ChaosStore::new(
+        0,
+        Faults {
+            lose_all_commit_acks: true,
+            busy_arrival_writes: attempts,
+            ..Faults::default()
+        },
+    );
+    let first = prepared("first", "first-key");
+    let error = project_mailbox_write::append(&store, "mbx", &binding(), &first).unwrap_err();
+    assert_eq!(
+        error,
+        StoreError::new("database_busy", "arrival not written")
+    );
+    // The lost ticket and locator acknowledgments have already spent two attempts.
+    assert_eq!(store.ledger().notes.len(), attempts);
+    let ns = project_mailbox_write::mailbox_namespace();
+    let key = format!("mbx:message:{}", message_id(&first));
+    let claim = store.get(ns, &key).unwrap();
+    assert_eq!(claim["value"], json!({"ticket": 1}));
+    assert!(store.get(ns, "mbx:arrival:1").unwrap().is_null());
+
+    store.ledger().faults = Faults::default();
+    let second = prepared("second", "second-key");
+    for message in [&second, &first] {
+        let receipt = project_mailbox_write::append(&store, "mbx", &binding(), message).unwrap();
+        assert_eq!(receipt, message["message"]);
+    }
+    assert_eq!(store.get(ns, &key).unwrap(), claim);
+    assert_eq!(store.get(ns, "mbx:tickets").unwrap()["version"], 2);
+    assert_eq!(
+        store.get(ns, "mbx:arrival:1").unwrap()["value"],
+        first["message"]
+    );
+    assert_eq!(
+        store.get(ns, "mbx:arrival:2").unwrap()["value"],
+        second["message"]
     );
 }
 

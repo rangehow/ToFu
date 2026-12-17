@@ -53,6 +53,13 @@ pub fn append<M: MailboxStore>(
     let mut past_void = 0;
     let attempts = limit("casAttempts");
     for attempt in 1..=attempts {
+        // A claimed ticket can still be empty after a transient write failure.
+        // Recheck the locator on the next attempt in case the reader voided it
+        // or already moved the original into a segment.
+        let try_fill_claim = |ticket| match fill(store, mailbox, ticket, &prepared["message"]) {
+            Err(error) if attempt < attempts && M::retryable(&error) => Ok(None),
+            result => result.map(Some),
+        };
         let locator = store.get(namespace, &key)?;
         let version = locator["version"].as_u64().unwrap_or_default();
         if !locator.is_null() {
@@ -66,7 +73,9 @@ pub fn append<M: MailboxStore>(
                 return observed_in_segment(store, mailbox, binding, ticket, id, prepared);
             }
             if ticket != past_void {
-                let value = fill(store, mailbox, ticket, &prepared["message"])?;
+                let Some(value) = try_fill_claim(ticket)? else {
+                    continue;
+                };
                 if value != void {
                     return validate_receipt(store, prepared, value);
                 }
@@ -106,7 +115,9 @@ pub fn append<M: MailboxStore>(
             fill(store, mailbox, ticket, &void)?;
             continue;
         }
-        let value = fill(store, mailbox, ticket, &prepared["message"])?;
+        let Some(value) = try_fill_claim(ticket)? else {
+            continue;
+        };
         if value != void {
             return validate_receipt(store, prepared, value);
         }

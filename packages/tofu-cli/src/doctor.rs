@@ -2,8 +2,8 @@
 //! replacing `healthcheck` and `tofu ctl doctor`.
 //!
 //! Probes the lifecycle supervisor (`/health`, `/status`), live server
-//! (`/healthz`, `/api/health`, `/api/ready`), storage authority (`tofu-sql-authority status`
-//! and TofuDB/SQLite data roots), `.server.lock` and `.storage-sidecar-lease.json`
+//! (`/healthz`, `/api/health`, `/api/ready`), storage authority files and live health,
+//! `.server.lock` and `.storage-sidecar-lease.json`
 //! via `tofu_manager::lockstatus`, TCP listener occupancy, cgroup memory & disk
 //! snapshots, SQLite backup freshness, cron recovery state, and the compiled Rust
 //! binary inventory.
@@ -970,49 +970,6 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
     let sql_auth_bin =
         sql_auth_spec.and_then(|spec| dispatch::resolve_binary(spec, Some(project)).ok());
 
-    let mut sql_authority_status: Option<Value> = None;
-    let mut sql_authority_error: Option<String> = None;
-    if let Some(resolved) = &sql_auth_bin {
-        let mut cmd = Command::new(&resolved.path);
-        cmd.args(["status", "--root"]).arg(project).arg("--json");
-        match bounded_exec::run_command_output(
-            cmd,
-            Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
-            None,
-            bounded_exec::STREAM_LIMIT,
-            bounded_exec::OUTPUT_LIMIT,
-        ) {
-            Ok(out) if out.timed_out => {
-                sql_authority_error = Some(format!(
-                    "sql-authority status timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
-                ));
-            }
-            Ok(out) if out.stdout_truncated => {
-                sql_authority_error = Some(format!(
-                    "sql-authority status output exceeded {} bytes",
-                    bounded_exec::STREAM_LIMIT
-                ));
-            }
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
-                    sql_authority_status = Some(parsed);
-                } else if !out.success() {
-                    sql_authority_error = Some(
-                        String::from_utf8_lossy(&out.stderr)
-                            .trim()
-                            .chars()
-                            .take(300)
-                            .collect(),
-                    );
-                }
-            }
-            Err(err) => {
-                sql_authority_error = Some(err.to_string());
-            }
-        }
-    }
-
     let detected_backend = if tofudb_present {
         "tofudb"
     } else if sqlite_present {
@@ -1029,8 +986,8 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
         "sqliteDbPath": sqlite_path.to_string_lossy(),
         "sqlitePresent": sqlite_present,
         "sqlAuthorityBinary": sql_auth_bin.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
-        "sqlAuthorityStatus": sql_authority_status,
-        "sqlAuthorityError": sql_authority_error,
+        "sqlAuthorityStatus": null,
+        "sqlAuthorityError": null,
     })
 }
 
@@ -1939,8 +1896,18 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let (legacy_cron, manager_cron) = read_recovery_cron();
     let memory = cgroup_memory_snapshot(lock.i64_of("pid"));
     let disk = disk_snapshot(&project);
-    let storage_authority = storage_authority_probe(&project, storage_data_dir);
+    let mut storage_authority = storage_authority_probe(&project, storage_data_dir);
     let storage_reported_for_backup = api_health.get("storage").and_then(Value::as_object);
+    // The maintenance CLI's `status` starts a backend to probe it. Read the
+    // serving instance's observation so diagnostics cannot open a second one.
+    if let Some(storage) = storage_reported_for_backup.filter(|storage| {
+        matches!(
+            storage.get("backend").and_then(Value::as_str),
+            Some("sqlite" | "postgres" | "postgresql")
+        )
+    }) {
+        storage_authority["sqlAuthorityStatus"] = json!(storage);
+    }
     let active_storage_backend = resolve_active_storage_backend(
         storage_reported_for_backup,
         &ambient,
@@ -2645,6 +2612,23 @@ pub fn run_doctor(opts: &DoctorOptions) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_paths_require_a_matching_local_project() {
+        let project = Path::new("checkout");
+        let mut response = http_client::HttpResponse {
+            status: 200,
+            json: json!({"ok": true, "projectPath": project}),
+            raw_body: String::new(),
+            peer_addr: "192.0.2.1:15001".parse().unwrap(),
+        };
+        assert!(local_project_status(project, &response).is_none());
+        response.peer_addr = "127.0.0.1:15001".parse().unwrap();
+        assert!(local_project_status(Path::new("other"), &response).is_none());
+        assert!(local_project_status(project, &response).is_some());
+        response.status = 403;
+        assert!(local_project_status(project, &response).is_none());
+    }
 
     #[test]
     fn cron_classification_recognizes_both_serverctl_and_tofu_ctl() {

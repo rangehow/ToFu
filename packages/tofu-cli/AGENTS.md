@@ -21,7 +21,7 @@ owner (`docs/RUST_REWRITE_EVIDENCE.md`).
 - **Native diagnostics (`src/doctor.rs`, `src/healthcheck.rs`)**:
   `tofu doctor` and `tofu healthcheck [--runtime]` probe `/healthz`,
   `/api/health`, `/api/ready`, `/` HTML, supervisor `/health` and `/status`,
-  `tofu-sql-authority status`, TofuDB/SQLite storage roots, `.server.lock`,
+  live authority health, TofuDB/SQLite storage roots, `.server.lock`,
   `.storage-sidecar-lease.json`, cgroup memory, disk usage, listener PIDs,
   Chromium launch & glyph rendering, static HTML/CDN/ESM asset integrity, and
   the compiled Rust binary inventory.

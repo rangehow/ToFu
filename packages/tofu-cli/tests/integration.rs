@@ -1194,6 +1194,13 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     fs::create_dir_all(managed_data.join("tofudb-authority")).unwrap();
     fs::write(managed_data.join("tofudb-authority/CONTROL"), b"fixture").unwrap();
     fs::write(canonical.join("data/tofu.db"), b"unrelated SQLite").unwrap();
+    let sql_bin = canonical.join("target/release/tofu-sql-authority");
+    fs::create_dir_all(sql_bin.parent().unwrap()).unwrap();
+    write_executable_fixture(
+        &sql_bin,
+        "#!/bin/sh\nprintf 'started' > \"$3/data/sql-authority-status-started\"\n",
+        0o700,
+    );
     let managed_data_for_status = managed_data.clone();
     let managed_project = canonical.clone();
     let supervisor = MockHttpServer::start(move |req| match req.path.as_str() {
@@ -1266,6 +1273,12 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     assert_eq!(report["workerDataDir"], json!(managed_data));
     assert_eq!(report["storageAuthority"]["detectedBackend"], "tofudb");
     assert_eq!(report["storageAuthority"]["sqlitePresent"], false);
+    assert_eq!(
+        report["storageAuthority"]["sqlAuthorityBinary"],
+        json!(sql_bin)
+    );
+    assert!(report["storageAuthority"]["sqlAuthorityStatus"].is_null());
+    assert!(!canonical.join("data/sql-authority-status-started").exists());
     assert_eq!(report["managerGeneration"]["current"], json!(true));
     assert_eq!(report["server"]["apiHealth"]["ok"], json!(true));
     assert_eq!(report["server"]["apiReady"]["ready"], json!(true));
@@ -1338,7 +1351,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
             200,
             json!({
                 "ok": true,
-                "storage": {"ready": false, "state": "fenced", "last_error": "lease held"}
+                "storage": {"backend": "sqlite", "ready": false, "state": "fenced", "last_error": "lease held"}
             }),
         )
     });
@@ -1363,6 +1376,15 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     assert_eq!(out.status.code(), Some(1));
     let bad: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(bad["healthy"], json!(false));
+    assert_eq!(
+        bad["storageAuthority"]["sqlAuthorityStatus"]["backend"],
+        "sqlite"
+    );
+    assert_eq!(
+        bad["storageAuthority"]["sqlAuthorityStatus"]["ready"],
+        false
+    );
+    assert!(!canonical.join("data/sql-authority-status-started").exists());
     assert!(bad["findings"]
         .as_array()
         .unwrap()

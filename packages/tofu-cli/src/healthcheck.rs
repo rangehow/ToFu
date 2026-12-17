@@ -6,8 +6,7 @@
 //!   serving, `/healthz`, LLM credentials, optional browser availability).
 //! - Default (no `--runtime`):
 //!   Native Rust checkout & installation diagnostics: storage authority probe
-//!   (`tofu-sql-authority status` + TofuDB/SQLite data roots — zero Python
-//!   `lib.storage_authority_sql` import), compiled Rust binary inventory,
+//!   (live health and TofuDB/SQLite files), compiled Rust binary inventory,
 //!   static HTML asset reference checks, CDN leak detection, frontend ESM
 //!   owner checks, lock/lease inspection, and disk/memory snapshots.
 
@@ -974,14 +973,8 @@ fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. Storage authority (via tofu-sql-authority status & TofuDB/SQLite files, NO Python import)
+    // 1. Storage authority from live health and the selected data directory
     let storage_auth = &doc_report["storageAuthority"];
-    if let Some(err) = storage_auth["sqlAuthorityError"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    {
-        warnings.push(format!("tofu-sql-authority status warning: {err}"));
-    }
 
     // 2. HTML references
     let (html_ok, html_ref_count, html_broken) = check_index_html_refs(&project);

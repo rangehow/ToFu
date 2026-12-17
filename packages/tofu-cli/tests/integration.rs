@@ -1662,6 +1662,78 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
 }
 
 #[test]
+fn ctl_start_wait_distinguishes_queued_maintenance_from_readiness() {
+    let project = TempDir::new("start-maintenance");
+    init_fake_project(project.path());
+    let polls = Arc::new(AtomicU64::new(0));
+    let release_lease = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::start({
+        let polls = Arc::clone(&polls);
+        let release_lease = Arc::clone(&release_lease);
+        move |req| {
+            let pending = json!({
+                "ok": true, "desired": "running", "observed": "maintenance",
+                "running": false, "storageLease": {"held": true, "kind": "offline_maintenance"}
+            });
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/start") => {
+                    let mut admitted = pending;
+                    admitted["waitingForMaintenance"] = json!(true);
+                    (200, admitted)
+                }
+                ("GET", "/status") => {
+                    let n = polls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 || !release_lease.load(Ordering::SeqCst) {
+                        return (200, pending);
+                    }
+                    (
+                        200,
+                        json!({
+                            "ok": true, "observed": "running", "running": true,
+                            "liveness": true, "ready": true, "storageReady": n >= 2
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false})),
+            }
+        }
+    });
+    let start = |wait: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["ctl", "start", "--json", "--project"])
+            .arg(project.path())
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(wait)
+            .output()
+            .unwrap()
+    };
+
+    let queued = start(&["--no-wait"]);
+    assert!(queued.status.success());
+    let payload: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    assert_eq!(payload["waitingForMaintenance"], true);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    let timed_out = start(&["--wait", "0.5"]);
+    let payload: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(timed_out.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["observed"], "maintenance");
+    assert_eq!(payload["waitingForMaintenance"], true);
+    assert_eq!(payload["storageLease"]["kind"], "offline_maintenance");
+    assert!(polls.load(Ordering::SeqCst) > 0);
+
+    polls.store(0, Ordering::SeqCst);
+    release_lease.store(true, Ordering::SeqCst);
+    let resumed = start(&["--wait", "5"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let payload: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(payload["ready"], true);
+    assert_eq!(payload["storageReady"], true);
+    assert!(polls.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
 fn help_and_human_output_and_invalid_cli_arguments() {
     let help = Command::new(tofu_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());

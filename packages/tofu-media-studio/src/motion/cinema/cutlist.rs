@@ -305,6 +305,14 @@ pub fn validate_cutlist(cutlist: &CinemaCutList) -> Vec<String> {
     if cutlist.shots.is_empty() {
         findings.push("cutlist has zero shots".to_string());
     }
+    if cutlist
+        .shots
+        .iter()
+        .try_fold(0usize, |n, shot| n.checked_add(shot.frames))
+        .is_none()
+    {
+        findings.push("cutlist frame count overflow".to_string());
+    }
     let mut seen_ids = BTreeSet::new();
     for (idx, shot) in cutlist.shots.iter().enumerate() {
         if shot.id.trim().is_empty() {

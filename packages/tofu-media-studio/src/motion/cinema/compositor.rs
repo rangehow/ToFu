@@ -894,6 +894,28 @@ pub fn render_cutlist_frames(
     ffmpeg: Option<&Path>,
     sheet_out: Option<&Path>,
 ) -> io::Result<(Vec<RgbF32>, Value)> {
+    let mut frames = Vec::new();
+    let receipt = render_cutlist_preview(
+        cutlist,
+        locks,
+        base_dir,
+        ffmpeg,
+        sheet_out,
+        Some(&mut frames),
+    )?;
+    Ok((frames, receipt))
+}
+
+/// Render only the requested preview outputs, validating every shot source even
+/// when the caller needs just the timeline receipt.
+pub(super) fn render_cutlist_preview(
+    cutlist: &CinemaCutList,
+    locks: &BTreeMap<String, PlateLockRecord>,
+    base_dir: &Path,
+    ffmpeg: Option<&Path>,
+    sheet_out: Option<&Path>,
+    mut output_frames: Option<&mut Vec<RgbF32>>,
+) -> io::Result<Value> {
     let findings = validate_cutlist(cutlist);
     if !findings.is_empty() {
         return Err(io::Error::new(
@@ -911,9 +933,14 @@ pub fn render_cutlist_frames(
     let overlays =
         prebuild_typography_overlays(cutlist, rate, locks, resolved_sub.as_deref(), None);
 
-    let mut all_frames = Vec::with_capacity(cutlist.total_frames());
+    let total_frames = cutlist.total_frames();
+    if let Some(frames) = &mut output_frames {
+        frames
+            .try_reserve_exact(total_frames)
+            .map_err(io::Error::other)?;
+    }
     let mut sheet_tiles = Vec::with_capacity(cutlist.shots.len());
-    let mut global_idx = 0usize;
+    let mut shot_start = 0usize;
     let mut prev_tail_frame: Option<RgbF32> = None;
 
     for (shot_idx, shot) in cutlist.shots.iter().enumerate() {
@@ -926,7 +953,17 @@ pub fn render_cutlist_frames(
         // Load shot source once and drop at cut boundary (strict memory eviction).
         let source = load_shot_source(shot, base_dir, ffmpeg, cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
-        for local_idx in 0..shot.frames {
+        let requested = if output_frames.is_some() {
+            0..shot.frames
+        } else if sheet_out.is_some() {
+            // apply_shot_transition ends before the midpoint, so this frame
+            // never needs the previous shot's tail, even for a one-frame shot.
+            mid_local..mid_local + 1
+        } else {
+            0..0
+        };
+        for local_idx in requested {
+            let global_idx = shot_start + local_idx;
             let frame = render_single_shot_frame(
                 &source,
                 shot,
@@ -949,9 +986,11 @@ pub fn render_cutlist_frames(
                     lock_rec.is_some(),
                 ));
             }
-            all_frames.push(frame.into_owned());
-            global_idx += 1;
+            if let Some(frames) = &mut output_frames {
+                frames.push(frame.into_owned());
+            }
         }
+        shot_start += shot.frames;
         drop(source);
     }
 
@@ -964,15 +1003,15 @@ pub fn render_cutlist_frames(
         "ok": true,
         "version": cutlist.version,
         "shots": cutlist.shots.len(),
-        "total_frames": all_frames.len(),
+        "total_frames": total_frames,
         "fps": cutlist.fps,
-        "duration_s": (all_frames.len() as f64 / cutlist.fps.max(1.0) * 1000.0).round() / 1000.0,
+        "duration_s": (total_frames as f64 / cutlist.fps.max(1.0) * 1000.0).round() / 1000.0,
         "cut_frames": cutlist.cut_frames(),
         "cut_timestamps_s": cutlist.cut_timestamps_s(),
         "typography_engine": overlays.engine,
         "sheet_path": sheet_out.map(|p| p.to_string_lossy().into_owned()),
     });
-    Ok((all_frames, receipt))
+    Ok(receipt)
 }
 
 fn resolve_rel(base_dir: &Path, raw: &str) -> std::path::PathBuf {

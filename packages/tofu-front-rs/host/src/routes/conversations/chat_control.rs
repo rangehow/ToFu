@@ -1676,10 +1676,7 @@ pub(super) async fn handle_usage_recovery_get_v3(
     let preview = tofu_conversation_sync::usage_recovery::build_recovery_preview(
         conv_id, turn_id, proj_rev, reason, &budget,
     );
-    let mut resp = raw_v3_ok(method, &preview);
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    Some(resp)
+    Some(raw_v3_ok(method, &preview))
 }
 
 fn raw_v3_lifecycle_conflict(

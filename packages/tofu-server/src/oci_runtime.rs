@@ -6,14 +6,44 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
+    process::Stdio,
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
-use tofu_front_host::routes::resource_oci_runtime::{
-    valid_change_id, OciRuntime, OciRuntimeFailure, OciService, OciServiceSpec,
+use tofu_core_rs::engine::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
+use tofu_front_host::routes::{
+    execution::{AUXILIARY_TIMEOUT_SECS, MAX_AUXILIARY_RESPONSE_BYTES},
+    resource_oci_runtime::{
+        valid_change_id, OciRuntime, OciRuntimeFailure, OciService, OciServiceSpec,
+    },
 };
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 // Docker's localhost publication isolation starts with this engine release.
 const LOOPBACK_PRIVATE_ENGINE: u32 = 28;
+const DOCKER_COMMAND_TIMEOUT: Duration = DEFAULT_DOMAIN_CLI_TIMEOUT;
+const DOCKER_PULL_TIMEOUT: Duration = Duration::from_secs(AUXILIARY_TIMEOUT_SECS);
+const DOCKER_MAX_OUTPUT_BYTES: usize = MAX_AUXILIARY_RESPONSE_BYTES;
+// Matches `tofu_core_rs::engine::tools::command::REAP_GRACE_MS` (200 ms, crate-private).
+const DOCKER_REAP_GRACE: Duration = Duration::from_millis(200);
+
+async fn read_pipe_bounded_and_drain<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&buf[..n.min(remaining)]);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct DockerRuntime {
@@ -71,12 +101,31 @@ impl Docker {
     }
 
     async fn run(&self, arguments: &[&str]) -> Result<std::process::Output, OciRuntimeFailure> {
+        self.run_with_timeout(arguments, DOCKER_COMMAND_TIMEOUT)
+            .await
+    }
+
+    async fn run_with_timeout(
+        &self,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<std::process::Output, OciRuntimeFailure> {
+        self.run_with_limits(arguments, timeout, DOCKER_MAX_OUTPUT_BYTES)
+            .await
+    }
+
+    async fn run_with_limits(
+        &self,
+        arguments: &[&str],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<std::process::Output, OciRuntimeFailure> {
         let socket = format!("unix://{}", self.socket.display());
         #[cfg(all(test, unix))]
         let executable = self.executable.as_os_str();
         #[cfg(not(all(test, unix)))]
         let executable = std::ffi::OsStr::new("docker");
-        tokio::process::Command::new(executable)
+        let mut child = tokio::process::Command::new(executable)
             .args(["--host", &socket])
             .args(arguments)
             .env_remove("DOCKER_CONTEXT")
@@ -84,10 +133,35 @@ impl Docker {
             .env_remove("DOCKER_TLS")
             .env_remove("DOCKER_TLS_VERIFY")
             .env_remove("DOCKER_CERT_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|_| OciRuntimeFailure::Unavailable)
+            .spawn()
+            .map_err(|_| OciRuntimeFailure::Unavailable)?;
+        let stdout = child.stdout.take().ok_or(OciRuntimeFailure::Unavailable)?;
+        let stderr = child.stderr.take().ok_or(OciRuntimeFailure::Unavailable)?;
+        let outcome = tokio::time::timeout(timeout, async {
+            let (stdout, stderr) = tokio::try_join!(
+                read_pipe_bounded_and_drain(stdout, max_output_bytes),
+                read_pipe_bounded_and_drain(stderr, max_output_bytes),
+            )?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        })
+        .await;
+        match outcome {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(_)) | Err(_) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(DOCKER_REAP_GRACE, child.wait()).await;
+                Err(OciRuntimeFailure::Unavailable)
+            }
+        }
     }
 
     async fn check_server(&self) -> Result<(), OciRuntimeFailure> {
@@ -148,7 +222,9 @@ impl Docker {
         let output = if local.status.success() {
             local
         } else {
-            let pull = self.run(&["image", "pull", "--quiet", image]).await?;
+            let pull = self
+                .run_with_timeout(&["image", "pull", "--quiet", image], DOCKER_PULL_TIMEOUT)
+                .await?;
             if !pull.status.success() {
                 return Err(OciRuntimeFailure::ImageUnavailable);
             }
@@ -404,5 +480,83 @@ esac
             docker.ensure(8, change, &spec).await,
             Err(OciRuntimeFailure::ContainerConflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn docker_run_times_out_and_kills_hung_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("docker-hang");
+        let pidfile = directory.path().join("docker.pid");
+        fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let docker = Docker {
+            executable: binary,
+            socket: PathBuf::from("/tofu-fixture.sock"),
+        };
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            docker.run_with_limits(&["version"], std::time::Duration::from_millis(80), 1024),
+        )
+        .await;
+        let recorded_pid = fs::read_to_string(&pidfile).ok();
+        let result = match timed {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(pid) = recorded_pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", pid])
+                        .status();
+                }
+                panic!("run_with_limits did not time out hung docker child promptly");
+            }
+        };
+        assert!(matches!(result, Err(OciRuntimeFailure::Unavailable)));
+        if let Some(pid) = recorded_pid
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(!alive, "hung docker pid {pid} survived timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_run_caps_oversized_output_without_deadlocking() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("docker-chatty");
+        fs::write(
+            &binary,
+            "#!/bin/sh\n(dd if=/dev/zero bs=4096 count=32 2>/dev/null) &\n(dd if=/dev/zero bs=4096 count=32 2>/dev/null) >&2 &\nwait\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let docker = Docker {
+            executable: binary,
+            socket: PathBuf::from("/tofu-fixture.sock"),
+        };
+        let output = docker
+            .run_with_limits(&["version"], std::time::Duration::from_secs(5), 64)
+            .await
+            .expect("chatty docker child should exit cleanly");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 64);
+        assert_eq!(output.stderr.len(), 64);
     }
 }

@@ -33,9 +33,12 @@ pub mod vfx;
 mod cinema_tests;
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -54,6 +57,206 @@ use retime::{retime_clip_to_dir, RetimeConfig, RetimeMode};
 use score::{
     analyze_audio_buffer, load_audio_file, render_score_to_file, AudioAnalyzeMode, ScoreSpec,
 };
+
+/// Matches `tofu_server::motion_subtitles::FRAME_DEADLINE` (120 s) and
+/// `tofu_core_rs`'s `AUTO_BACKGROUND_AFTER_S` for `ffprobe` / frame-decode runs.
+pub const MEDIA_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Matches `tofu_server::motion_subtitles::BURN_DEADLINE` (1800 s) for
+/// `ffmpeg` / `hyperframes` / `blender` render runs.
+pub const MEDIA_RENDER_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Matches `tofu_core_rs::engine::tools::command::MAX_CAPTURE_BYTES` (512 KiB).
+pub(super) const PIPE_CAPTURE_MAX_BYTES: usize = 512 * 1024;
+/// Matches `crate::slides::pptx_qa::MAX_UNPACKED_BYTES` (512 MiB, private in
+/// `slides/pptx_qa.rs`) so raw RGB24 frame decodes stay bounded without clipping
+/// ordinary cinema clips.
+pub(super) const RAW_VIDEO_CAPTURE_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Matches `tofu_core_rs::engine::tools::command::REAP_GRACE_MS` (200 ms).
+const REAP_GRACE: Duration = Duration::from_millis(200);
+/// Matches `tofu_core_rs::engine::tools::command::COMMAND_POLL_MS` (10 ms).
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+pub(super) struct BoundedCommandOutput {
+    pub(super) status: ExitStatus,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) stdout_truncated: bool,
+    pub(super) stderr_truncated: bool,
+}
+
+fn read_pipe_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                let take = n.min(remaining);
+                if take > 0 {
+                    out.extend_from_slice(&buf[..take]);
+                }
+                if take < n {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+struct PipeReader {
+    handle: JoinHandle<()>,
+    rx: Receiver<(Vec<u8>, bool)>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(reader: R, max_bytes: usize) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new().spawn(move || {
+            let _ = tx.send(read_pipe_bounded_and_drain(reader, max_bytes));
+        })?;
+        Ok(Self { handle, rx })
+    }
+
+    fn join_until(self, deadline: Instant, context: &str, label: &str) -> (Vec<u8>, bool) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let received = if remaining.is_zero() {
+            self.rx.try_recv().map_err(|err| match err {
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            })
+        } else {
+            self.rx.recv_timeout(remaining)
+        };
+        match received {
+            Ok(value) => {
+                let _ = self.handle.join();
+                value
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = self.handle.join();
+                (Vec::new(), false)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "tofu-media-studio {context}: detached blocked {label} reader after reap grace elapsed"
+                );
+                drop(self.handle);
+                (Vec::new(), false)
+            }
+        }
+    }
+}
+
+fn reap_child_bounded(child: &mut Child, context: &str) {
+    let deadline = Instant::now() + REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    eprintln!(
+                        "tofu-media-studio {context}: child pid={} did not exit within {}ms after kill; leaving unreaped",
+                        child.id(),
+                        REAP_GRACE.as_millis()
+                    );
+                    return;
+                }
+                thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+        }
+    }
+}
+
+pub(super) fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    context: &str,
+) -> io::Result<BoundedCommandOutput> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing piped stdout"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing piped stderr"))?;
+    let stdout_reader = match PipeReader::spawn(stdout_pipe, max_stdout_bytes) {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = child.kill();
+            reap_child_bounded(&mut child, context);
+            return Err(err);
+        }
+    };
+    let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes) {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = child.kill();
+            reap_child_bounded(&mut child, context);
+            let _ = stdout_reader.join_until(Instant::now() + REAP_GRACE, context, "stdout");
+            return Err(err);
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status_res = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    reap_child_bounded(&mut child, context);
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{context} timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                reap_child_bounded(&mut child, context);
+                break Err(err);
+            }
+        }
+    };
+
+    match status_res {
+        Ok(status) => {
+            let join_deadline = deadline.max(Instant::now() + REAP_GRACE);
+            let (stdout, stdout_truncated) =
+                stdout_reader.join_until(join_deadline, context, "stdout");
+            let (stderr, stderr_truncated) =
+                stderr_reader.join_until(join_deadline, context, "stderr");
+            Ok(BoundedCommandOutput {
+                status,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+            })
+        }
+        Err(err) => {
+            let join_deadline = Instant::now() + REAP_GRACE;
+            let _ = stdout_reader.join_until(join_deadline, context, "stdout");
+            let _ = stderr_reader.join_until(join_deadline, context, "stderr");
+            Err(err)
+        }
+    }
+}
 
 /// Resolve a host binary from explicit override, env var, or `PATH`.
 pub fn resolve_binary(explicit: Option<&str>, env_var: &str, name: &str) -> Option<PathBuf> {
@@ -125,10 +328,21 @@ pub fn cinema_blender_render(
         .arg(output_dir)
         .args(extra_args);
 
-    let out = cmd.output()?;
+    let out = run_command_bounded(
+        &mut cmd,
+        MEDIA_RENDER_TIMEOUT,
+        PIPE_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema_blender_render",
+    )?;
     if !out.status.success() {
+        let suffix = if out.stderr_truncated {
+            " [truncated]"
+        } else {
+            ""
+        };
         return Err(io::Error::other(format!(
-            "blender headless render failed (status {:?}): {}",
+            "blender headless render failed (status {:?}): {}{suffix}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         )));
@@ -715,5 +929,107 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
         }
 
         other => Err(format!("unknown cinema op '{other}'")),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bounded_command_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tofu-cinema-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod script");
+    }
+
+    #[test]
+    fn run_command_bounded_kills_hung_child_on_timeout() {
+        let dir = make_temp_dir("bounded-timeout");
+        let script = dir.join("hang.sh");
+        let pidfile = dir.join("child.pid");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
+                pidfile.display()
+            ),
+        );
+        let script_clone = script.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let mut cmd = Command::new(&script_clone);
+            let _ = tx.send(run_command_bounded(
+                &mut cmd,
+                Duration::from_millis(80),
+                1024,
+                1024,
+                "test_hang",
+            ));
+        });
+        let received = rx.recv_timeout(Duration::from_millis(1500));
+        let recorded_pid = std::fs::read_to_string(&pidfile).ok();
+        let res = match received {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                if let Some(pid) = recorded_pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    let _ = Command::new("kill").args(["-9", pid]).status();
+                }
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("run_command_bounded did not time out hung child promptly");
+            }
+        };
+        let err = match res {
+            Ok(_) => panic!("hung child must time out"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
+        if let Some(pid) = recorded_pid
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(!alive, "hung child pid {pid} survived timeout");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_bounded_caps_oversized_stdout_and_stderr_without_deadlocking() {
+        let dir = make_temp_dir("bounded-output");
+        let script = dir.join("chatty.sh");
+        write_script(
+            &script,
+            "#!/bin/sh\n(dd if=/dev/zero bs=4096 count=32 2>/dev/null) &\n(dd if=/dev/zero bs=4096 count=32 2>/dev/null) >&2 &\nwait\n",
+        );
+        let mut cmd = Command::new(&script);
+        let out = run_command_bounded(&mut cmd, Duration::from_secs(5), 64, 32, "test_chatty")
+            .expect("chatty child should exit cleanly");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 64);
+        assert_eq!(out.stderr.len(), 32);
+        assert!(out.stdout_truncated);
+        assert!(out.stderr_truncated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

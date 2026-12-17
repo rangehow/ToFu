@@ -2635,6 +2635,7 @@ impl AgentRunner {
             circuit_breaker: None,
             wire_extras: None,
             oauth_manager: None,
+            owner_user_id: self.config.owner_user_id,
         };
 
         let req = ProviderRequest::new(self.config.model.clone(), prompt, 1, false);
@@ -2995,6 +2996,7 @@ impl AgentRunner {
             circuit_breaker: None,
             wire_extras: (!wire_extras.is_empty()).then_some(wire_extras),
             oauth_manager: None,
+            owner_user_id: self.config.owner_user_id,
         };
 
         let active_mcp_client = self

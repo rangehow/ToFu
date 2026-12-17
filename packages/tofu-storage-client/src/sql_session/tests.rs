@@ -421,6 +421,35 @@ fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
 }
 
 #[test]
+fn remote_access_config_is_read_only_for_the_exact_sql_sidecar_owner() {
+    use super::desktop_and_knowledge::resource_record_kind;
+
+    let request = json!({
+        "namespace": crate::contract::resource_fabric_records()["remote_access_config"],
+        "user_id": 7,
+        "key": "7",
+    });
+    let scope = |operation: &str, value: &Value| {
+        resource_record_kind(7, operation, value.as_object().unwrap())
+    };
+    assert_eq!(scope("record.get", &request), Some("query"));
+    for operation in ["record.list", "record.put", "record.delete"] {
+        assert_eq!(scope(operation, &request), None);
+    }
+    for (field, value) in [
+        ("key", json!("8")),
+        ("key", json!("7:other")),
+        ("user_id", json!(8)),
+        ("user_id", Value::Null),
+        ("tenant_id", json!("other")),
+    ] {
+        let mut other = request.clone();
+        other[field] = value;
+        assert_eq!(scope("record.get", &other), None);
+    }
+}
+
+#[test]
 fn public_pages_records_enforce_owner_and_hex_key_scope_on_sql_sidecar() {
     use super::desktop_and_knowledge::resource_record_kind;
 

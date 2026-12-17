@@ -2296,6 +2296,29 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     assert_eq!(downloads[0]["server_commit"], "deadbeef1234");
     assert_eq!(body["data"]["distribution_status"], "ready");
 
+    // A phone can fetch for another machine without changing the detected browser or bypassing validation.
+    let phone = [headers[0], ("User-Agent", "Android arm64")];
+    let selected = send(srv.addr, "GET", "/api/v4/desktop/status?os=windows", &phone).await;
+    assert_eq!(selected.status, 200);
+    let selected = selected.json();
+    assert_eq!(selected["data"]["visitor_os"], "");
+    assert_eq!(selected["data"]["downloads"], body["data"]["downloads"]);
+    assert_eq!(
+        selected["data"]["rejected_downloads"],
+        body["data"]["rejected_downloads"]
+    );
+    let mac = send(srv.addr, "GET", "/api/v4/desktop/status?os=macos", &headers).await;
+    assert_eq!(mac.json()["data"]["downloads"], json!([]));
+    assert_eq!(mac.json()["data"]["rejected_downloads"], json!([]));
+    let bad = send(
+        srv.addr,
+        "GET",
+        "/api/v4/desktop/status?os=unknown",
+        &headers,
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+
     let download = send(srv.addr, "GET", &path, &headers).await;
     assert_eq!(download.status, 200);
     assert_eq!(download.body, built_bytes);

@@ -196,6 +196,11 @@ pub(crate) async fn handle(
         }
     };
     *attempts = Value::Null;
+    // The public caller has no owner identity. Only a committed redemption
+    // can identify the Home whose wizard must display the pending fingerprint.
+    if let Some(owner) = committed["owner_id"].as_i64() {
+        routes.notify_devices_changed(owner);
+    }
     v4_json_response(
         method,
         StatusCode::CREATED,
@@ -206,4 +211,80 @@ pub(crate) async fn handle(
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::push::{
+        client::{Outgoing, PushClient},
+        hub::PushHub,
+    };
+
+    struct OnePairing(std::sync::atomic::AtomicBool);
+
+    impl crate::routes::ApiStoragePort for OnePairing {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            unreachable!()
+        }
+        fn command(
+            &self,
+            op: &str,
+            body: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(op, "record.put");
+            assert!(body.contains_key(REDEEM));
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(RouteStorageError::new(
+                    "database_conflict",
+                    "already used",
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            Ok(json!({"owner_id": 7, "fingerprint": "AAAA-BBBB"}))
+        }
+    }
+
+    #[tokio::test]
+    async fn redemption_wakes_only_the_committed_owner_once() {
+        let hub = Arc::new(PushHub::new());
+        let listen = |owner: &str| {
+            let client = Arc::new(PushClient::new(owner.into(), String::new(), 4));
+            let id = hub.register(client.clone(), hub.generation()).unwrap();
+            hub.subscribe(id, "notify", "*");
+            client
+        };
+        let owner = listen("7");
+        let other = listen("8");
+        let routes =
+            NativeRoutes::with_store(Arc::new(OnePairing(false.into()))).with_push_hub(hub);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        for expected in [StatusCode::CREATED, StatusCode::CONFLICT] {
+            let response = handle(
+                &routes,
+                &Method::POST,
+                &headers,
+                br#"{"code":"123456","node_id":"computer-1"}"#,
+                None,
+                "pair-test",
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+        }
+        let Some(Outgoing::Text(frame)) = owner.try_next() else {
+            panic!("missing devices.changed")
+        };
+        let event: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(event["type"], "devices.changed");
+        assert_eq!(event["userId"], 7);
+        assert!(owner.try_next().is_none());
+        assert!(other.try_next().is_none());
+    }
 }

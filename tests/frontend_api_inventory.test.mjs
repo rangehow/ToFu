@@ -67,7 +67,8 @@ test('real source inventory has no undocumented deferred HTTP calls', () => {
   // probes are the only accepted categories today.
   const allowed = new Set([
     'frontend/src/api/paper-build.ts|url',
-    'frontend/src/features/settings/client-downloads.ts|url.slice(i)',
+    // Operator-hosted mobile packages and release pages can be arbitrary local asset paths.
+    'frontend/src/features/devices/client-links.ts|value',
     'frontend/src/features/paper/media-artifact.ts|value',
     'frontend/src/features/devices/relay.ts|route',
     'frontend/src/runtime/sections/_prelude.js|url',

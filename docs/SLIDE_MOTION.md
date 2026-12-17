@@ -117,6 +117,13 @@ from `a:bodyPr`. A shared paragraph alignment becomes editable through
 keeps the fit mode (`none`, `shrink` or `resize`). For `shrink`, the writer
 uses 100% font scale even if the source specified a different percentage.
 
+For text placeholders without a slide-level transform, PPTX import and
+single-page previews follow the slide’s internal layout relationship and
+match `p:ph` by `idx` (default 0). If the layout also omits the transform,
+the slide master supplies bounds by placeholder role. Re-export writes
+the resolved bounds on the editable text box. Template text stays out of
+the slide.
+
 PPTX import and single-page previews preserve each slide’s explicit solid
 sRGB background (`p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr`), including
 an optional `a:alpha`. This keeps light text readable on dark slides.

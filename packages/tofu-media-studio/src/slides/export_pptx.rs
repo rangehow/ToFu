@@ -2713,6 +2713,159 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_bounds_survive_import_and_page_preview() {
+        use super::super::{
+            import_pptx::{import_pptx, import_pptx_preview},
+            pptx_qa::inspect_pptx_package,
+            render_html::render_page_html,
+        };
+
+        let dir = temp_dir("placeholder");
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/golden_documents/inputs/synthetic/pptx_200_slides.pptx"
+        );
+        let root = dir.to_str().unwrap();
+        let preview = import_pptx_preview(source, root, 200).unwrap();
+        let page = &preview["pages"][0]["data"];
+        // Both the slide and its title-only layout defer the title bounds to the master.
+        let expected = json!([36.0, 21.63, 648.0, 90.0]);
+        assert_eq!(page["elements"][0]["bounds"], expected);
+        let imported = import_pptx(source, root, "", None).unwrap();
+        let pages = imported["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 200);
+        for slide in pages {
+            let elements = slide["data"]["elements"].as_array().unwrap();
+            assert_eq!(elements.len(), 1);
+            assert_eq!(elements[0]["bounds"], expected);
+        }
+        assert_eq!(page, &pages[199]["data"]);
+        let rendered = render_page_html(
+            720,
+            540,
+            root,
+            &preview["theme"],
+            page,
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        let html = rendered["html"].as_str().unwrap();
+        assert!(html.contains("left:36.0px;top:21.63px;width:648.0px;height:90.0px"));
+        assert!(html.contains("Slide 199"));
+        assert!(!html.contains("Click to edit Master"));
+
+        // Re-export uses a blank layout, so this box now needs its own transform.
+        let out = dir.join("roundtrip.pptx");
+        write_pptx_package(&json!({
+            "out_path": out, "deck": {"width": 720, "height": 540, "pages": [page]}
+        }))
+        .unwrap();
+        let path = out.to_str().unwrap();
+        let qa = inspect_pptx_package(path, Some(1));
+        let roundtrip = import_pptx_preview(path, root, 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(qa["ok"], true, "{qa}");
+        assert_eq!(qa["editableTextBoxes"], 1);
+        assert_eq!(
+            roundtrip["pages"][0]["data"]["elements"][0]["bounds"],
+            expected
+        );
+    }
+
+    #[test]
+    fn placeholder_bounds_follow_internal_links_and_respect_slide_overrides() {
+        use super::super::{
+            import_pptx::import_pptx,
+            ooxml::{NS_A, NS_P, NS_R, NS_REL},
+        };
+
+        let shape = |idx: u32, x: Option<i32>| {
+            let transform = x.map(|x| format!(
+                r#"<a:xfrm><a:off x="{x}" y="0"/><a:ext cx="1270000" cy="254000"/></a:xfrm>"#
+            )).unwrap_or_default();
+            format!(
+                r#"<p:sp><p:nvSpPr><p:nvPr><p:ph idx="{idx}"/></p:nvPr></p:nvSpPr>
+                <p:spPr>{transform}</p:spPr>
+                <p:txBody><a:p><a:r><a:t>Label {idx}</a:t></a:r></a:p></p:txBody></p:sp>"#
+            )
+        };
+        let part = |tag: &str, shapes: String| {
+            format!(
+                r#"<p:{tag} xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:{tag}>"#
+            )
+        };
+        let mut zip = ZipWriter::new();
+        let mut add = |name: &str, xml: String| zip.add_file(name, xml.as_bytes()).unwrap();
+        add(
+            "ppt/presentation.xml",
+            format!(
+                r#"<p:presentation xmlns:p="{NS_P}" xmlns:r="{NS_R}">
+            <p:sldIdLst><p:sldId r:id="a"/><p:sldId r:id="b"/></p:sldIdLst></p:presentation>"#
+            ),
+        );
+        add(
+            "ppt/_rels/presentation.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{NS_REL}">
+            <Relationship Id="a" Type="{NS_R}/slide" Target="a.xml"/>
+            <Relationship Id="b" Type="{NS_R}/slide" Target="b.xml"/></Relationships>"#
+            ),
+        );
+        add(
+            "ppt/layout.xml",
+            part(
+                "sldLayout",
+                shape(4, Some(12700)) + &shape(7, Some(25400)) + &shape(9, None),
+            ),
+        );
+        add(
+            "ppt/_rels/layout.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{NS_REL}">
+            <Relationship Id="m" Type="{NS_R}/slideMaster" Target="master.xml"/></Relationships>"#
+            ),
+        );
+        add(
+            "ppt/master.xml",
+            part(
+                "sldMaster",
+                shape(1, Some(38100)).replace("<p:ph ", r#"<p:ph type="body" "#),
+            ),
+        );
+        // Both targets resolve to the same ZIP entry if the importer ignores TargetMode.
+        for (slide, mode, target) in [
+            ("a", "Internal", "layout.xml"),
+            ("b", "External", "ppt/layout.xml"),
+        ] {
+            add(
+                &format!("ppt/{slide}.xml"),
+                part("sld", shape(7, None) + &shape(4, Some(0)) + &shape(9, None)),
+            );
+            add(
+                &format!("ppt/_rels/{slide}.xml.rels"),
+                format!(
+                    r#"<Relationships xmlns="{NS_REL}">
+                <Relationship Id="l" Type="{NS_R}/slideLayout" Target="{target}" TargetMode="{mode}"/></Relationships>"#
+                ),
+            );
+        }
+        let dir = temp_dir("placeholder-links");
+        let path = dir.join("source.pptx");
+        std::fs::write(&path, zip.finish().unwrap()).unwrap();
+        let deck = import_pptx(path.to_str().unwrap(), dir.to_str().unwrap(), "", None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let bounds = |page: usize, i: usize| &deck["pages"][page]["data"]["elements"][i]["bounds"];
+        assert_eq!(bounds(0, 0), &json!([2.0, 0.0, 100.0, 20.0]));
+        assert_eq!(bounds(0, 1), &json!([0.0, 0.0, 100.0, 20.0]));
+        assert_eq!(bounds(0, 2), &json!([3.0, 0.0, 100.0, 20.0]));
+        let unresolved = json!([0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bounds(1, 0), &unresolved);
+        assert_eq!(bounds(1, 1), bounds(0, 1));
+        assert_eq!(bounds(1, 2), &unresolved);
+    }
+
+    #[test]
     fn text_box_layout_survives_import_and_page_preview() {
         use super::super::{
             import_pptx::{import_pptx, import_pptx_preview},

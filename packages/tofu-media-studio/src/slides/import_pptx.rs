@@ -7,6 +7,7 @@
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -56,6 +57,16 @@ struct PptxPackage {
     ordered_names: Vec<String>,
 }
 
+#[derive(Default)]
+struct PartRelationships {
+    by_id: HashMap<String, (String, bool)>,
+    slide_layout: Option<String>,
+    slide_master: Option<String>,
+}
+
+type MasterBounds = HashMap<String, [f64; 4]>;
+type LayoutBounds = HashMap<u32, [f64; 4]>;
+
 impl PptxPackage {
     fn open(path: &str) -> Result<Self, String> {
         let archive_bytes = super::pptx_qa::read_package_bytes(path)
@@ -87,14 +98,14 @@ impl PptxPackage {
         parse_xml_strict(&raw)
     }
 
-    fn read_rels(&self, part: &str) -> HashMap<String, (String, bool)> {
+    fn read_rels(&self, part: &str) -> PartRelationships {
         let rels_name = rels_part_for(part);
         let Ok(doc) = self.read_xml(&rels_name) else {
-            return HashMap::new();
+            return PartRelationships::default();
         };
         let (base_dir, _) = posix_split(part);
         let rel_tag = clark(NS_REL, "Relationship");
-        let mut out = HashMap::new();
+        let mut out = PartRelationships::default();
         for rel in doc.findall_direct(&rel_tag) {
             let Some(id) = rel.get_attr("Id") else {
                 continue;
@@ -108,14 +119,72 @@ impl PptxPackage {
             } else {
                 resolve_rel_target(base_dir, target)
             };
-            out.insert(id.to_string(), (resolved, external));
+            // Layout and master links are implicit: shapes do not carry their r:id.
+            if matches!(rel.get_attr("TargetMode"), None | Some("Internal")) {
+                match rel.get_attr("Type").and_then(|t| t.strip_prefix(NS_R)) {
+                    Some("/slideLayout") => out.slide_layout = Some(resolved.clone()),
+                    Some("/slideMaster") => out.slide_master = Some(resolved.clone()),
+                    _ => {}
+                }
+            }
+            out.by_id.insert(id.to_string(), (resolved, external));
         }
         out
     }
 
+    fn master_bounds(&self, part: &str) -> MasterBounds {
+        let Ok(doc) = self.read_xml(part) else {
+            return MasterBounds::new();
+        };
+        if doc.tag != clark(NS_P, "sldMaster") {
+            return MasterBounds::new();
+        }
+        placeholder_shapes(&doc)
+            .filter_map(|(ph, bounds)| Some((ph.get_attr("type")?.to_owned(), bounds?)))
+            .collect()
+    }
+
+    fn layout_bounds(
+        &self,
+        part: &str,
+        masters: &mut HashMap<String, MasterBounds>,
+    ) -> LayoutBounds {
+        let Ok(doc) = self.read_xml(part) else {
+            return LayoutBounds::new();
+        };
+        if doc.tag != clark(NS_P, "sldLayout") {
+            return LayoutBounds::new();
+        }
+        let master = LazyCell::new(|| {
+            let target = self.read_rels(part).slide_master?;
+            Some(
+                masters
+                    .entry(target)
+                    .or_insert_with_key(|p| self.master_bounds(p)),
+            )
+        });
+        // A slide matches its layout by idx. A layout matches the master by
+        // placeholder role, even when their indices differ.
+        placeholder_shapes(&doc)
+            .filter_map(|(ph, bounds)| {
+                let idx = placeholder_index(ph)?;
+                let bounds = bounds.or_else(|| {
+                    let kind = match ph.get_attr("type").unwrap_or("obj") {
+                        "ctrTitle" => "title",
+                        "obj" | "subTitle" => "body",
+                        kind => kind,
+                    };
+                    master.as_ref()?.get(kind).copied()
+                })?;
+                (bounds.iter().all(|value| value.is_finite()) && bounds[2] > 0.0 && bounds[3] > 0.0)
+                    .then_some((idx, bounds))
+            })
+            .collect()
+    }
+
     fn slide_parts_and_size(&self, strict_order: bool) -> Result<(Vec<String>, [f64; 2]), String> {
         let pres = self.read_xml("ppt/presentation.xml")?;
-        let pres_rels = self.read_rels("ppt/presentation.xml");
+        let pres_rels = self.read_rels("ppt/presentation.xml").by_id;
         let sld_sz_tag = clark(NS_P, "sldSz");
         let (cx, cy) = if let Some(sz) = pres.find_direct(&sld_sz_tag) {
             let w = sz
@@ -214,10 +283,29 @@ pub fn pptx_geometry(pptx_path: &str) -> RpcResult<Value> {
     }))
 }
 
-fn read_xfrm_bounds(xfrm: Option<&XmlNode>) -> [f64; 4] {
-    let Some(xfrm) = xfrm else {
-        return [0.0, 0.0, 0.0, 0.0];
-    };
+fn placeholder_index(ph: &XmlNode) -> Option<u32> {
+    ph.get_attr("idx").unwrap_or("0").parse().ok()
+}
+
+fn placeholder_shapes(doc: &XmlNode) -> impl Iterator<Item = (&XmlNode, Option<[f64; 4]>)> {
+    doc.findall_path(&[
+        &clark(NS_P, "cSld"),
+        &clark(NS_P, "spTree"),
+        &clark(NS_P, "sp"),
+    ])
+    .into_iter()
+    .filter_map(|sp| {
+        let ph = sp.find_path(&[
+            &clark(NS_P, "nvSpPr"),
+            &clark(NS_P, "nvPr"),
+            &clark(NS_P, "ph"),
+        ])?;
+        let xfrm = sp.find_path(&[&clark(NS_P, "spPr"), &clark(NS_A, "xfrm")]);
+        Some((ph, xfrm.map(read_xfrm_bounds)))
+    })
+}
+
+fn read_xfrm_bounds(xfrm: &XmlNode) -> [f64; 4] {
     let off_tag = clark(NS_A, "off");
     let ext_tag = clark(NS_A, "ext");
     let (x, y) = xfrm
@@ -1061,6 +1149,9 @@ fn import_pptx_into(
     let mut pages_out: Vec<Value> = Vec::new();
     let mut page_files: Vec<String> = Vec::new();
     let mut preview_media_remaining = MAX_IMPORT_PART_BYTES;
+    // Cache only geometry for this import. Many slides can share one layout and master.
+    let mut layouts = HashMap::new();
+    let mut masters = HashMap::new();
 
     for (idx0, slide_part) in slide_parts.iter().enumerate() {
         let si = idx0 + 1;
@@ -1070,7 +1161,19 @@ fn import_pptx_into(
             }
         }
         let slide_doc = pkg.read_xml(slide_part).map_err(RpcError::value_error)?;
-        let slide_rels = pkg.read_rels(slide_part);
+        let PartRelationships {
+            by_id: slide_rels,
+            slide_layout,
+            ..
+        } = pkg.read_rels(slide_part);
+        let layout = LazyCell::new(|| {
+            let target = slide_layout?;
+            Some(
+                layouts
+                    .entry(target)
+                    .or_insert_with_key(|p| pkg.layout_bounds(p, &mut masters)),
+            )
+        });
         let mut elements: Vec<Value> = Vec::new();
         let mut dropped: Vec<String> = Vec::new();
 
@@ -1095,11 +1198,10 @@ fn import_pptx_into(
                         dropped.push(format!("{name}(MEDIA)"));
                         continue;
                     }
-                    let bounds = read_xfrm_bounds(
-                        child
-                            .find_direct(&p_sp_pr)
-                            .and_then(|pr| pr.find_direct(&a_xfrm)),
-                    );
+                    let bounds = child
+                        .find_path(&[&p_sp_pr, &a_xfrm])
+                        .map(read_xfrm_bounds)
+                        .unwrap_or_default();
                     let fill = child.find_direct(&blip_fill);
                     let embed_rid = fill
                         .and_then(|bf| bf.find_direct(&a_blip))
@@ -1152,7 +1254,10 @@ fn import_pptx_into(
                         .and_then(|nv| nv.find_direct(&c_nv_pr))
                         .and_then(|c| c.get_attr("name"))
                         .unwrap_or("");
-                    let bounds = read_xfrm_bounds(child.find_direct(&p_xfrm));
+                    let bounds = child
+                        .find_direct(&p_xfrm)
+                        .map(read_xfrm_bounds)
+                        .unwrap_or_default();
                     if let Some(tbl) = child.find_descendant(&a_tbl) {
                         elements.push(table_element_from_tbl(tbl, name, bounds, &slide_rels));
                     } else if let Some(ch_ref) = child.find_descendant(&c_chart) {
@@ -1199,19 +1304,21 @@ fn import_pptx_into(
                         .and_then(|n| n.find_direct(&c_nv_sp_pr))
                         .and_then(|c| c.get_attr("txBox"))
                         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                    let is_placeholder = nv
+                    let placeholder = nv
                         .and_then(|n| n.find_direct(&nv_pr))
-                        .and_then(|n| n.find_direct(&clark(NS_P, "ph")))
-                        .is_some();
-                    let bounds = read_xfrm_bounds(
-                        child
-                            .find_direct(&p_sp_pr)
-                            .and_then(|pr| pr.find_direct(&a_xfrm)),
-                    );
+                        .and_then(|n| n.find_direct(&clark(NS_P, "ph")));
+                    let bounds = child
+                        .find_path(&[&p_sp_pr, &a_xfrm])
+                        .map(read_xfrm_bounds)
+                        .or_else(|| {
+                            let idx = placeholder_index(placeholder?)?;
+                            layout.as_ref()?.get(&idx).copied()
+                        })
+                        .unwrap_or_default();
                     // Use parsed runs for visibility. Stripping <p> markup can erase a label like "p".
                     if let Some(el) = text_element_from_sp(child, name, bounds, &slide_rels) {
                         elements.push(el);
-                    } else if !is_txbox && !is_placeholder {
+                    } else if !is_txbox && placeholder.is_none() {
                         elements.push(shape_element_from_sp(child, name, bounds));
                     }
                 }

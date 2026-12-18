@@ -146,6 +146,181 @@ pub(in crate::routes) async fn apply(
     }
 }
 
+/// Replay the current task-scoped receipt without opening a mutation journal.
+pub(in crate::routes) async fn replay_project_command(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation: &str,
+    turn_id: &str,
+    turn: &Value,
+    operation: &str,
+) -> Result<Option<Value>, UndoError> {
+    let block = &turn["projection"]["fileChanges"];
+    let command = block["commandId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(UndoError::Changed)?;
+    let adjacent = turn["projectionRevision"]
+        .as_u64()
+        .and_then(|revision| revision.checked_sub(2))
+        .ok_or(UndoError::Stale)?;
+    let prefix = if operation == "undo" {
+        "project-file-undo:"
+    } else {
+        "project-file-redo:"
+    };
+    let hint = command
+        .strip_prefix(prefix)
+        .and_then(|revision| revision.parse::<u64>().ok())
+        .filter(|revision| *revision < adjacent);
+    let redo_of = match operation {
+        "undo" if block["state"] == "undone" => None,
+        "redo" if block["state"] == "applied" => Some(
+            block["effect"]["undoReceipt"]
+                .as_str()
+                .ok_or(UndoError::Changed)?,
+        ),
+        _ => return Err(UndoError::Changed),
+    };
+    let Some(files) = block["files"].as_array().filter(|files| !files.is_empty()) else {
+        return Ok(None);
+    };
+    let data_root = routes.data_dir();
+    let effect = block["effect"].clone();
+    let read = if uses_single_replacement_journal(files) {
+        let Some((quote, reference)) = prove_quote(
+            routes,
+            principal,
+            owner,
+            conversation,
+            turn_id,
+            turn,
+            command,
+            adjacent,
+            redo_of,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        crate::spawn_blocking(move || {
+            read_project_command_receipt(
+                &data_root,
+                &quote.workspace,
+                &quote,
+                hint,
+                &effect,
+                |revision| {
+                    let mut exact = quote.clone();
+                    exact.revision = revision;
+                    exact.read_settled_receipt(&data_root, &reference)
+                },
+            )
+        })
+        .await
+    } else {
+        let Some((quote, references)) = prove_multi_quote(
+            routes,
+            principal,
+            owner,
+            conversation,
+            turn_id,
+            turn,
+            command,
+            adjacent,
+            redo_of,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        crate::spawn_blocking(move || {
+            read_project_command_receipt(
+                &data_root,
+                &quote.workspace,
+                &quote,
+                hint,
+                &effect,
+                |revision| {
+                    let mut exact = quote.clone();
+                    exact.revision = revision;
+                    exact.read_settled_receipt(&data_root, &references)
+                },
+            )
+        })
+        .await
+    };
+    let receipt = read
+        .map_err(|error| UndoError::Journal(io::Error::other(error)))?
+        .map_err(UndoError::Journal)?
+        .ok_or(UndoError::Changed)?;
+    reply(routes, owner, conversation, turn.clone(), receipt, true)
+        .await
+        .map(Some)
+}
+
+fn read_project_command_receipt(
+    data_root: &Path,
+    workspace: &str,
+    quote: &impl Serialize,
+    hint: Option<u64>,
+    effect: &Value,
+    read_exact: impl Fn(u64) -> io::Result<Option<Value>>,
+) -> io::Result<Option<Value>> {
+    let expected_quote = serde_json::to_value(quote)?;
+    let adjacent = expected_quote["revision"]
+        .as_u64()
+        .ok_or_else(invalid_journal)?;
+    for revision in hint.into_iter().chain([adjacent]) {
+        if let Some(receipt) = read_exact(revision)?.filter(|receipt| receipt == effect) {
+            return Ok(Some(receipt));
+        }
+    }
+
+    // A later projection update can leave an opaque command ID and its effect
+    // current while losing the adjacent revision. Search the immutable applied
+    // records only for the full admitted quote and re-read any candidate by
+    // its exact revision, which also requires the matching reservation.
+    let commands = match open_history_session(data_root, workspace, false)
+        .and_then(|session| open_history_dir(&session, "undo-commands-v1", false))
+    {
+        Ok(commands) => commands,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut latest = None;
+    let mut rows = Dir::read_from(&commands)?;
+    while let Some(entry) = rows.read() {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().ok().filter(|name| {
+            name.strip_suffix(".applied.json")
+                .is_some_and(is_operation_id)
+        }) else {
+            continue;
+        };
+        let Ok(Some(mut record)) = read_dir_json(&commands, name) else {
+            continue;
+        };
+        let Some(revision) = record["quote"]["revision"].as_u64().filter(|revision| {
+            *revision < adjacent
+                && Some(*revision) != hint
+                && latest
+                    .as_ref()
+                    .is_none_or(|(previous, _)| revision > previous)
+        }) else {
+            continue;
+        };
+        record["quote"]["revision"] = json!(adjacent);
+        if record["quote"] == expected_quote && record["effect"] == *effect {
+            if let Some(receipt) = read_exact(revision)?.filter(|receipt| receipt == effect) {
+                latest = Some((revision, receipt));
+            }
+        }
+    }
+    Ok(latest.map(|(_, receipt)| receipt))
+}
+
 async fn apply_single(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -3457,7 +3632,7 @@ mod tests {
             ),
         ] {
             turn["projectionRevision"] = json!(revision + 1);
-            let command = format!("project-file-{operation}:{revision}");
+            let command = format!("conversation-ui-{operation}-opaque-command");
             let block = turn["projection"]["fileChanges"].as_object_mut().unwrap();
             block.insert("state".into(), json!(pending_state));
             block.insert("commandId".into(), json!(command));
@@ -3507,7 +3682,7 @@ mod tests {
             let response = request().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "legacy {operation}");
             assert_eq!(std::fs::read(workspace.join(file)).unwrap(), expected);
-            let settled = store.turn.lock().unwrap();
+            let settled = store.turn.lock().unwrap().clone();
             let settled_block = &settled["projection"]["fileChanges"];
             assert_eq!(settled_block["state"], target_state);
             assert_eq!(settled_block["commandId"], command);
@@ -3518,6 +3693,21 @@ mod tests {
                     .unwrap()
                     .to_owned(),
             );
+
+            // A delayed retry can arrive after another projection update or edit.
+            let mut newer_projection = settled.clone();
+            newer_projection["projectionRevision"] = json!(revision + 3);
+            *store.turn.lock().unwrap() = newer_projection;
+            let edited = b"an unrelated edit after the command";
+            std::fs::write(workspace.join(file), edited).unwrap();
+            let retry = request().await.unwrap();
+            assert_eq!(
+                retry.status(),
+                StatusCode::OK,
+                "lost response to {operation}"
+            );
+            assert_eq!(std::fs::read(workspace.join(file)).unwrap(), edited);
+            std::fs::write(workspace.join(file), expected).unwrap();
         }
     }
 }

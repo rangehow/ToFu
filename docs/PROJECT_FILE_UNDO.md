@@ -117,7 +117,11 @@ the Project undo and redo routes resolve the owner's completed Attempt and
 use the same managed file operation as the Turn route. A supplied `projectPath`
 must equal the recorded managed root. A supplied `convId` must identify the
 same conversation. Project requests replay a settled command while its effect
-remains current and can resume its pending reservation. Conversation-wide and
+remains current and can resume its pending reservation. These replays also work
+for an opaque command ID from the Turn API. They read the exact immutable
+receipt, including after an unrelated projection update, and preserve any
+later file edit. The project adapter checks the current Turn and original
+journal quote before returning the receipt. Conversation-wide and
 project-wide requests still require a journal that can settle all selected
 changes. Wider Turn mutations return `file_history_mutation_unsupported`.
 Wider redo needs a

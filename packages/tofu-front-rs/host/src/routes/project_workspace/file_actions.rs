@@ -1,7 +1,8 @@
 //! Resolve legacy project file commands to the exact managed Turn operation.
 
 use super::super::conversations_ext::{
-    apply_managed_file_history, attach_legacy_file_history_resume, ManagedFileHistoryError,
+    apply_managed_file_history, attach_legacy_file_history_resume, replay_managed_file_history,
+    ManagedFileHistoryError,
 };
 use super::*;
 
@@ -103,7 +104,7 @@ pub(super) async fn handle(
     } else {
         select_command(&turn, operation)
     };
-    let (command, revision) = match selected {
+    let command = match selected {
         Ok(Some(command)) => command,
         Ok(None) => return file_history_mutation_unsupported(method, path, request_id),
         Err(error) => return error.into_problem(method, path, request_id),
@@ -116,19 +117,35 @@ pub(super) async fn handle(
             request_id,
         );
     };
-    match apply_managed_file_history(
-        routes,
-        principal,
-        owner,
-        &conversation,
-        turn_id,
-        &turn,
-        operation,
-        &command,
-        revision,
-    )
-    .await
-    {
+    let result = match command {
+        Command::Apply { id, revision } => {
+            apply_managed_file_history(
+                routes,
+                principal,
+                owner,
+                &conversation,
+                turn_id,
+                &turn,
+                operation,
+                &id,
+                revision,
+            )
+            .await
+        }
+        Command::Replay => {
+            replay_managed_file_history(
+                routes,
+                principal,
+                owner,
+                &conversation,
+                turn_id,
+                &turn,
+                operation,
+            )
+            .await
+        }
+    };
+    match result {
         Ok(Some(result)) => {
             let Some(effect) = result["effect"].as_object() else {
                 return v4_internal_error(
@@ -199,10 +216,15 @@ async fn resolve_turn(
         .then(|| (conversation.to_owned(), turn)))
 }
 
+enum Command {
+    Apply { id: String, revision: u64 },
+    Replay,
+}
+
 fn select_command(
     turn: &Value,
     operation: &str,
-) -> Result<Option<(String, u64)>, ManagedFileHistoryError> {
+) -> Result<Option<Command>, ManagedFileHistoryError> {
     let block = &turn["projection"]["fileChanges"];
     let Some(revision) = turn["projectionRevision"].as_u64() else {
         return Ok(None);
@@ -213,9 +235,11 @@ fn select_command(
         ("undone", "redoing", "applied")
     };
     let state = block["state"].as_str().unwrap_or("applied");
-    let prefix = format!("project-file-{operation}:");
     if state == starting {
-        return Ok(Some((format!("{prefix}{revision}"), revision)));
+        return Ok(Some(Command::Apply {
+            id: format!("project-file-{operation}:{revision}"),
+            revision,
+        }));
     }
     if state == pending {
         let request = &block["effect"]["resumeRequest"];
@@ -226,22 +250,16 @@ fn select_command(
                 block["commandId"] == *command
                     && revision.checked_add(1) == turn["projectionRevision"].as_u64()
             })
-            .map(|(command, revision)| Some((command.to_owned(), revision)))
+            .map(|(command, revision)| {
+                Some(Command::Apply {
+                    id: command.to_owned(),
+                    revision,
+                })
+            })
             .ok_or(ManagedFileHistoryError::Changed);
     }
-    if state == complete {
-        let prior = block["commandId"]
-            .as_str()
-            .and_then(|command| command.strip_prefix(&prefix))
-            .and_then(|revision| revision.parse::<u64>().ok())
-            .filter(|prior| {
-                prior
-                    .checked_add(2)
-                    .is_some_and(|settled| settled <= revision)
-            });
-        if let Some(prior) = prior {
-            return Ok(Some((format!("{prefix}{prior}"), prior)));
-        }
+    if state == complete && block["commandId"].as_str().is_some_and(|id| !id.is_empty()) {
+        return Ok(Some(Command::Replay));
     }
     Err(ManagedFileHistoryError::Changed)
 }

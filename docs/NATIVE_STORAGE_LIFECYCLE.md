@@ -26,6 +26,16 @@ No migration, fastpath activation or weaker durability is implicit.
 
 ## Identity and readiness
 
+The native manager includes the current restart receipt in the direct restart
+response and in subsequent status probes. A spawned receipt carries the
+worker PID and its process start time when available. The CLI uses that
+receipt to confirm that `tofu ctl restart --wait` reached the requested
+worker, that the application and storage are ready, and that any explicit
+listener port and data directory match. The wait includes time queued
+behind offline maintenance. A superseding restart, a different worker
+incarnation, or a missing receipt leaves readiness unconfirmed and returns a
+nonzero exit. Deferred and nonwaiting requests report admission.
+
 The Rust lifecycle owner is `packages/tofu-manager/src/resident.rs`. The
 candidate smoke probe and managed startup consume the same top-level
 `storage.ready` JSON record and require protocol 2, backend `tofudb`, and

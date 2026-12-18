@@ -293,7 +293,7 @@ pub(super) fn poll_until_ready(
     config: &CtlConfig,
     project_text: &str,
     wait_secs: f64,
-    is_complete: fn(&Value) -> bool,
+    is_complete: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
     let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
     let query = format!(
@@ -318,7 +318,7 @@ pub(super) fn poll_until_ready(
             return last;
         }
         if let Ok(resp) = response {
-            if resp.status == 200 {
+            if resp.status == 200 && resp.json.is_object() {
                 let observed = resp
                     .json
                     .get("observed")

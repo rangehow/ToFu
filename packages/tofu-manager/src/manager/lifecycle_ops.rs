@@ -1328,6 +1328,10 @@ impl LifecycleManager {
         if !engine_decision.is_empty() {
             result.insert("engineDecision".into(), Value::Object(engine_decision));
         }
+        // Spawn and retry replies can be assembled before the restart is settled.
+        if let Some(record) = s.state.get("lastRestart") {
+            result.insert("lastRestart".into(), record.clone());
+        }
         result
     }
 
@@ -1343,7 +1347,16 @@ impl LifecycleManager {
             }
             .to_owned();
             let message = result.str_of("message").to_owned();
-            self.settle_restart(s, &outcome, &message, obj(json!({"stage": "start"})));
+            let worker = Self::worker(s);
+            let mut fields = obj(json!({"stage": "start"}));
+            if outcome == "spawned" {
+                fields.insert("workerPid".into(), json!(worker.get("pid")));
+                fields.insert(
+                    "workerProcessStartTime".into(),
+                    json!(worker.get("processStartTime")),
+                );
+            }
+            self.settle_restart(s, &outcome, &message, fields);
             self.save_logged(s);
         }
         // `retire_storage_slots` retains the digest recorded in the active
@@ -1646,6 +1659,10 @@ mod restart_identity_tests {
         {
             let mut s = mgr.lock();
             s.state.insert(
+                "worker".into(),
+                json!({"pid": 2002, "processStartTime": 120}),
+            );
+            s.state.insert(
                 "lastRestart".into(),
                 json!({"source": "deploy", "outcome": "started"}),
             );
@@ -1655,6 +1672,8 @@ mod restart_identity_tests {
             );
             assert_eq!(outcome, "spawned");
             assert_eq!(s.state.obj_of("lastRestart").str_of("outcome"), "spawned");
+            assert_eq!(s.state["lastRestart"]["workerPid"], 2002);
+            assert_eq!(s.state["lastRestart"]["workerProcessStartTime"], 120);
         }
         assert!(old_slot.exists(), "active serving slot must be preserved");
         assert!(

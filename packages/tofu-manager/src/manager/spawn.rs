@@ -409,9 +409,10 @@ impl LifecycleManager {
             };
             mlog!(Warning, "worker pid={} ({returncode}) was replaced by generation pid={pid} before its exit was recorded", previous.id());
         }
+        let process_start_time = procfs::start_ticks(pid);
         s.state.insert(
             "worker".into(),
-            json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
+            json!({"pid": pid, "host": hostname(), "processStartTime": process_start_time,
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now(),
                    "dataDirectory": data_dir.to_string_lossy(), "storageSelectionSha256": storage_selection.fingerprint,
                    "localStorageLease": storage_selection.local_lease}),
@@ -427,7 +428,7 @@ impl LifecycleManager {
             s,
             "spawned",
             &format!("worker pid={pid} spawned (source={source})"),
-            obj(json!({"workerPid": pid})),
+            obj(json!({"workerPid": pid, "workerProcessStartTime": process_start_time})),
         );
         Self::set_observed(s, "starting", "");
         self.save_logged(s);

@@ -473,6 +473,12 @@ and a strictly decreasing remainder are required; a failure is retryable and
 explicit. Recovery settles interruptions and never starts paid model work.
 New live tasks stay outside the sweep.
 
+Each recovery transaction carries a positive owner ID. SQL Sidecar advertises
+`ownerScopedTurnRecovery` for writable authorities. The storage client
+requires that capability and binds the command to its configured owner, and
+the SQL transaction filters the attempt selection by that owner. The boot
+sweep preserves queued or running conversation worker jobs.
+
 The manager drains the native engine by closing its recorded stdin pipe, then
 joins the exact child incarnation. A nonzero exit remains a failed close on
 retry. The storage connection document is removed under the service lease only

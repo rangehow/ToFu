@@ -18,10 +18,14 @@ struct Sidecar {
 
 impl Sidecar {
     fn start() -> Self {
+        Self::start_with_preview(false)
+    }
+
+    fn start_with_preview(read_only_preview: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let backend =
             Arc::new(Backend::start(Config::for_data_dir(directory.path().into())).unwrap());
-        let server = Server::new(backend.clone(), TOKEN.into(), false);
+        let server = Server::new(backend.clone(), TOKEN.into(), read_only_preview);
         let listener = Server::bind().unwrap();
         let port = listener.local_addr().unwrap().port();
         let worker = server.clone();
@@ -374,6 +378,117 @@ fn refuses_wrong_sidecar_credentials_or_backend() {
         .unwrap_err();
     assert_eq!(backend.code, "database_protocol_error");
     assert!(backend.message.contains("backend does not match"));
+}
+
+#[test]
+fn sqlite_turn_recovery_settles_older_orphans_for_one_owner_only() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let neighbor = sidecar.client("sqlite", TOKEN, 12);
+    let birth = |client: &StorageV2Client, conversation: &str| {
+        command(
+            client,
+            "conversation.create",
+            conversation,
+            json!({"conv_id":conversation}),
+        );
+        let id = format!("birth:{conversation}");
+        command(
+            client,
+            "turn.create_pair",
+            &id,
+            json!({
+                "conversation_id":conversation, "command_id":id,
+                "expected_conversation_revision":0, "input_projection":{"content":"Run"},
+            }),
+        )
+    };
+    let old = birth(&owner, "owned-orphan");
+    let other = birth(&neighbor, "neighbor-orphan");
+    let worker = birth(&owner, "queued-worker");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let queued = command(
+        &owner,
+        "turn.attempt.dispatch_worker",
+        "queue-active-worker",
+        json!({
+            "attempt_id":worker["attempt"]["attemptId"], "now_ms":now,
+            "principal":{"kind":"user","subject_id":"fixture","owner_user_id":11,"tenant_id":null,"scopes":[]},
+        }),
+    );
+    let task_id = &queued["attempt"]["taskId"];
+    assert!(task_id
+        .as_str()
+        .unwrap()
+        .starts_with("conversation-attempt:"));
+    let status = |client: &StorageV2Client, conversation: &str, turn: &Value| {
+        query(
+            client,
+            "turn.get",
+            json!({"conversation_id":conversation,"turn_id":turn["turn"]["turnId"]}),
+        )["status"]
+            .clone()
+    };
+    assert_eq!(status(&owner, "owned-orphan", &old), "pending");
+
+    let early = command(
+        &owner,
+        "turn.recover",
+        "recover-before-fixtures",
+        json!({"user_id":11,"created_before_ms":1}),
+    );
+    assert_eq!(early["recovered"], 0);
+    let recovered = command(
+        &owner,
+        "turn.recover",
+        "recover-owned-orphan",
+        json!({"user_id":11,"created_before_ms":now + 1,"exclude_task_ids":[]}),
+    );
+    assert_eq!(recovered["recovered"], 1);
+    assert_eq!(recovered["remaining"], 0);
+    assert_eq!(status(&owner, "owned-orphan", &old), "interrupted");
+    assert_eq!(status(&neighbor, "neighbor-orphan", &other), "pending");
+    assert_eq!(status(&owner, "queued-worker", &worker), "pending");
+    assert_eq!(
+        query(&owner, "worker_job.get", json!({"task_id":task_id}))["status"],
+        "queued"
+    );
+
+    let default_owner = command(&owner, "turn.recover", "recover-again", json!({}));
+    assert_eq!(default_owner["recovered"], 0);
+    assert_eq!(status(&neighbor, "neighbor-orphan", &other), "pending");
+    let wrong_owner = owner
+        .command(
+            "turn.recover",
+            json!({"user_id":12}).as_object(),
+            Some("invalid-recovery-scope"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(wrong_owner.code, "database_forbidden");
+}
+
+#[test]
+fn sqlite_turn_recovery_requires_a_writable_sidecar_capability() {
+    let sidecar = Sidecar::start_with_preview(true);
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    assert!(owner.health(None)
+        [tofu_contracts::conversation_dispatch::OWNER_SCOPED_TURN_RECOVERY_CAPABILITY]
+        .is_null());
+    let error = owner
+        .command(
+            "turn.recover",
+            json!({"user_id":11}).as_object(),
+            Some("preview-recovery"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "database_unsupported");
 }
 
 #[test]

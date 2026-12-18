@@ -15,6 +15,46 @@ use tofu_core_rs::engine::storage_v2::{
 use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
 use tofu_storage_client::StorageV2Client;
 
+#[test]
+fn sqlite_api_boot_recovers_a_pending_turn_from_the_previous_process() {
+    let root = scratch("sqlite-api-boot-turn-recovery");
+    let sql = Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1", "port":sql.authority.port, "token":TOKEN,
+        "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+    });
+    let client = connect_authority(&root, &connection);
+    let conversation = "boot-orphan";
+    sql.seed(
+        "conversation.create",
+        json!({"user_id":1,"conv_id":conversation}),
+        "create-boot-orphan",
+    );
+    let turn = sql.seed(
+        "turn.create_pair",
+        json!({
+            "user_id":1, "conversation_id":conversation, "command_id":"create-orphan-turn",
+            "expected_conversation_revision":0, "input_projection":{"content":"Resume later."},
+        }),
+        "create-orphan-turn",
+    );
+    let read_turn = || {
+        client
+            .query(
+                "turn.get",
+                json!({"conversation_id":conversation,"turn_id":turn["turn"]["turnId"]})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(read_turn()["status"], "pending");
+    let _server = launch_server(&root, &connection, false);
+    let recovered = read_turn();
+    assert_eq!(recovered["status"], "interrupted", "{recovered}");
+}
+
 pub(super) fn wait_for_resident_ready(
     resident: &mut RunningServer,
     state_path: &Path,

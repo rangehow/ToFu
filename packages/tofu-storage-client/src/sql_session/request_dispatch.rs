@@ -171,6 +171,7 @@ impl SqlSession {
             || research.discovery_ideate
             || research.discovery_seeds
             || self.is_turn_attempt_command(operation, payload, guidance.managed_late_guidance)
+            || (self.turn_recovery_owner_scope && operation == "turn.recover")
             || is_knowledge_command(operation, payload)
         {
             Some("command")

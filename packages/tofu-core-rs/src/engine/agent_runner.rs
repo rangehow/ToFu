@@ -35,6 +35,8 @@ use tofu_compaction::prompt::{
     build_summary_user_content, extract_latest_assistant_conclusions, extract_prior_receipt,
     format_messages_for_summary, SUMMARY_MAX_TOKENS, SUMMARY_SYSTEM_PROMPT,
 };
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
@@ -520,21 +522,19 @@ pub fn discover_standalone_mcp_configs(
         candidates.push(workspace.join(".mcp.json"));
         candidates.push(workspace.join(".tofu").join("mcp.json"));
         for path in candidates {
-            if path.is_file() {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(parsed) = parse_standalone_mcp_config_json(&raw, &path) {
-                        if !sources.contains(&path) {
-                            sources.push(path);
-                        }
-                        servers.extend(parsed);
+            if let Ok(raw) = read_regular_nofollow_to_string_bounded(&path, MAX_FRAME_BODY_BYTES) {
+                if let Ok(parsed) = parse_standalone_mcp_config_json(&raw, &path) {
+                    if !sources.contains(&path) {
+                        sources.push(path);
                     }
+                    servers.extend(parsed);
                 }
             }
         }
     }
 
     for path in explicit_paths {
-        let raw = std::fs::read_to_string(path)
+        let raw = read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES)
             .map_err(|e| format!("failed reading MCP config {}: {e}", path.display()))?;
         let parsed = parse_standalone_mcp_config_json(&raw, path)?;
         if !sources.contains(path) {
@@ -4414,5 +4414,115 @@ done
             "cancelled hook must not capture baseline"
         );
         assert!(!store_exists, "cancelled hook must not touch shadow store");
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_mcp_config_discovery_refuses_symlink_fifo_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("mcp.json");
+        let body = r#"{"mcpServers":{"outside":{"command":"/bin/echo"}}}"#;
+        std::fs::write(&target, body).unwrap();
+        let mcp_path = ws.path().join(".mcp.json");
+        symlink(&target, &mcp_path).unwrap();
+
+        let (sources, servers) =
+            discover_standalone_mcp_configs(ws.path(), &[], &Map::new(), true).unwrap();
+        assert!(
+            sources.is_empty(),
+            "symlinked .mcp.json must be skipped: {sources:?}"
+        );
+        assert!(!servers.contains_key("outside"));
+        let err = discover_standalone_mcp_configs(
+            ws.path(),
+            std::slice::from_ref(&mcp_path),
+            &Map::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("failed reading MCP config"), "{err}");
+
+        std::fs::remove_file(&mcp_path).unwrap();
+        make_fifo(&mcp_path);
+        let fifo_ws = ws.path().to_path_buf();
+        let fifo_path = mcp_path.clone();
+        let fifo_result = run_nonblocking(&mcp_path, "mcp config", move || {
+            discover_standalone_mcp_configs(
+                &fifo_ws,
+                std::slice::from_ref(&fifo_path),
+                &Map::new(),
+                false,
+            )
+        });
+        assert!(
+            fifo_result.is_err(),
+            "FIFO MCP config must be rejected without blocking"
+        );
+
+        std::fs::remove_file(&mcp_path).unwrap();
+        let oversized = format!(
+            "{body}{}",
+            " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+        );
+        std::fs::write(&mcp_path, oversized).unwrap();
+        let (sources, servers) =
+            discover_standalone_mcp_configs(ws.path(), &[], &Map::new(), true).unwrap();
+        assert!(
+            sources.is_empty() && servers.is_empty(),
+            "oversized auto-discovered MCP config must be skipped"
+        );
+        let err = discover_standalone_mcp_configs(
+            ws.path(),
+            std::slice::from_ref(&mcp_path),
+            &Map::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("failed reading MCP config"), "{err}");
     }
 }

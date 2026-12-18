@@ -37,6 +37,8 @@ use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::restart_drain::PLANNED_RESTART_STOP;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 /// Every cause a stop of this process may stamp on an attempt it settles.
 ///
@@ -376,7 +378,7 @@ impl RestartLookup {
 
 /// Parse the JSON record at `path`, or `None` when it is absent or unreadable.
 fn read_record(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -616,6 +618,91 @@ mod tests {
             StopAttribution::from_json(&json!({"cause": "cancelled", "forced": true})),
             None,
             "a generic word must not read back as a stop cause"
+        );
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_records_refuse_symlink_fifo_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let outside = dir.path().join("outside.json");
+        std::fs::write(
+            &outside,
+            json!({"managerPid": 4242, "lastRestart": {"restartId": "r"}}).to_string(),
+        )
+        .unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(
+            read_record(&path).is_none(),
+            "symlinked restart record must be rejected"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        make_fifo(&path);
+        let fifo_path = path.clone();
+        let fifo_result = run_nonblocking(&path, "stop attribution record", move || {
+            read_record(&fifo_path)
+        });
+        assert!(
+            fifo_result.is_none(),
+            "FIFO restart record must be rejected without blocking"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let oversized = format!(
+            "{}{}",
+            json!({"managerPid": 4242}),
+            " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+        );
+        std::fs::write(&path, oversized).unwrap();
+        assert!(
+            read_record(&path).is_none(),
+            "oversized restart record must be rejected"
         );
     }
 }

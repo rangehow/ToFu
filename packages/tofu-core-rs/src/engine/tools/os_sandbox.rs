@@ -24,6 +24,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 /// Sensitive entries directly under `$HOME` denied to everyday shell commands.
 pub const SENSITIVE_HOME_ENTRIES: &[&str] = &[
@@ -155,7 +157,7 @@ impl SandboxPolicy {
         if !meta.file_type().is_file() {
             return None;
         }
-        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = read_regular_nofollow_to_string_bounded(&dot_git, MAX_FRAME_BODY_BYTES).ok()?;
         let gitdir = raw.trim().strip_prefix("gitdir:")?.trim();
         let gitdir_path = if Path::new(gitdir).is_absolute() {
             PathBuf::from(gitdir)
@@ -165,7 +167,9 @@ impl SandboxPolicy {
         let canon = std::fs::canonicalize(&gitdir_path).ok()?;
         // `.git/worktrees/<name>` -> common `.git` dir is two levels up when commondir says `../..`.
         let commondir_file = canon.join("commondir");
-        if let Ok(rel) = std::fs::read_to_string(&commondir_file) {
+        if let Ok(rel) =
+            read_regular_nofollow_to_string_bounded(&commondir_file, MAX_FRAME_BODY_BYTES)
+        {
             let rel = rel.trim();
             if !rel.is_empty() {
                 let common = if Path::new(rel).is_absolute() {
@@ -830,5 +834,143 @@ mod tests {
         assert!(build_macos_seatbelt_profile(&policy).is_none());
         let prepared = PreparedSandbox::prepare(&policy);
         assert!(!prepared.is_active());
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_git_common_dir_refuses_symlink_fifo_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        let gitdir = base.path().join("repo").join("worktrees").join("wt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let canon_gitdir = std::fs::canonicalize(&gitdir).unwrap();
+        let policy = SandboxPolicy::for_workspace(ws.clone(), vec![]);
+        let common = base.path().join("common.git");
+        std::fs::create_dir_all(&common).unwrap();
+        let commondir = gitdir.join("commondir");
+
+        let symlink_target = base.path().join("symlink-commondir");
+        std::fs::write(&symlink_target, format!("{}\n", common.display())).unwrap();
+        symlink(&symlink_target, &commondir).unwrap();
+        assert_eq!(
+            policy.linked_git_common_dir(),
+            Some(canon_gitdir.clone()),
+            "symlinked commondir must be ignored"
+        );
+
+        std::fs::remove_file(&commondir).unwrap();
+        make_fifo(&commondir);
+        let fifo_policy = policy.clone();
+        let got = run_nonblocking(&commondir, "git commondir", move || {
+            fifo_policy.linked_git_common_dir()
+        });
+        assert_eq!(
+            got,
+            Some(canon_gitdir.clone()),
+            "FIFO commondir must be ignored without blocking"
+        );
+
+        std::fs::remove_file(&commondir).unwrap();
+        std::fs::write(
+            &commondir,
+            format!(
+                "{}\n{}",
+                common.display(),
+                " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            policy.linked_git_common_dir(),
+            Some(canon_gitdir),
+            "oversized commondir must be ignored"
+        );
+
+        let ws_oversized = base.path().join("ws-oversized-dot-git");
+        std::fs::create_dir_all(&ws_oversized).unwrap();
+        std::fs::write(
+            ws_oversized.join(".git"),
+            format!(
+                "gitdir: {}\n{}",
+                gitdir.display(),
+                " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+            ),
+        )
+        .unwrap();
+        assert!(
+            SandboxPolicy::for_workspace(ws_oversized, vec![])
+                .linked_git_common_dir()
+                .is_none(),
+            "oversized .git file must be ignored"
+        );
+
+        let ws_symlink = base.path().join("ws-symlink-dot-git");
+        std::fs::create_dir_all(&ws_symlink).unwrap();
+        let dot_git_target = base.path().join("dot-git-target");
+        std::fs::write(&dot_git_target, format!("gitdir: {}\n", gitdir.display())).unwrap();
+        symlink(&dot_git_target, ws_symlink.join(".git")).unwrap();
+        assert!(
+            SandboxPolicy::for_workspace(ws_symlink, vec![])
+                .linked_git_common_dir()
+                .is_none(),
+            "symlinked .git file must be ignored"
+        );
+
+        let ws_fifo = base.path().join("ws-fifo-dot-git");
+        std::fs::create_dir_all(&ws_fifo).unwrap();
+        let dot_git_fifo = ws_fifo.join(".git");
+        make_fifo(&dot_git_fifo);
+        assert!(
+            SandboxPolicy::for_workspace(ws_fifo, vec![])
+                .linked_git_common_dir()
+                .is_none(),
+            "FIFO .git file must be ignored"
+        );
     }
 }

@@ -48,6 +48,8 @@
 //! bounded boot-side `recentRuns` outcome history) are additive.
 
 use super::*;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 /// The legacy `lastRun.reason` older builds wrote for a stop whose drain ran past
 /// the wall-clock budget those builds had.
@@ -472,7 +474,7 @@ fn same_run(last_run: &Value, pid: u32, started_at_ms: u64) -> bool {
 
 /// Read the restart history, tolerating a missing or corrupt file.
 pub(super) fn read_history(path: &Path) -> Map<String, Value> {
-    let mut state = fs::read_to_string(path)
+    let mut state = read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|value| value.as_object().cloned())
@@ -906,5 +908,89 @@ mod forensics_tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&foreign);
         let _ = fs::remove_dir_all(&panic_dir);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_history_reads_refuse_symlink_fifo_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RESTART_HISTORY_FILE);
+        let outside = dir.path().join("outside-history.json");
+        fs::write(
+            &outside,
+            json!({"version": 1, "recentStartMs": [1], "lastRun": {"pid": 9}}).to_string(),
+        )
+        .unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(
+            read_history(&path).get("lastRun").is_none(),
+            "symlinked restart history must be ignored"
+        );
+
+        fs::remove_file(&path).unwrap();
+        make_fifo(&path);
+        let fifo_path = path.clone();
+        let fifo_state =
+            run_nonblocking(&path, "restart history", move || read_history(&fifo_path));
+        assert!(
+            fifo_state.get("lastRun").is_none(),
+            "FIFO restart history must be ignored without blocking"
+        );
+
+        fs::remove_file(&path).unwrap();
+        let oversized = format!(
+            "{}{}",
+            json!({"version": 1, "recentStartMs": [1], "lastRun": {"pid": 9}}),
+            " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+        );
+        fs::write(&path, oversized).unwrap();
+        assert!(
+            read_history(&path).get("lastRun").is_none(),
+            "oversized restart history must be ignored"
+        );
     }
 }

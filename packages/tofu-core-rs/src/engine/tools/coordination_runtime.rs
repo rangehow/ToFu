@@ -3094,7 +3094,7 @@ pub(super) fn tool_delegate_project_work(
                 &now_iso(),
                 now_unix_ms(),
             );
-            let _ = record_put(
+            if let Err(merge_err) = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 WORKER_ASSIGNMENT_NAMESPACE,
@@ -3103,7 +3103,20 @@ pub(super) fn tool_delegate_project_work(
                 live_ver,
                 &cc.storage
                     .cmd_id(&format!("delegate-rec-merge:{assignment_id}")),
-            );
+            ) {
+                eprintln!(
+                    "tool_delegate_project_work: assignment merge update failed assignment={assignment_id}: {merge_err}"
+                );
+                return ToolRun::Finished {
+                    output: format!(
+                        "Worker enqueued (op=record.put assignment={assignment_id} \
+                         worker={worker_conv_id} parent={parent}) but assignment record update failed: \
+                         initial={err}; merge={merge_err}",
+                        parent = cc.storage.conversation_id,
+                    ),
+                    is_error: true,
+                };
+            }
         } else {
             return ToolRun::Finished {
                 output: format!(
@@ -3796,6 +3809,7 @@ fn launch_claimed_dependent_assignment(
             }
 
             // Initialize optional independent review loop if configured.
+            let mut review_loop_init_error: Option<String> = None;
             if let (Some(spec), Some(loop_id)) = (
                 pending.get("review_spec").filter(|v| v.is_object()),
                 pending
@@ -3832,7 +3846,7 @@ fn launch_claimed_dependent_assignment(
                     "updatedAt": launch_now_ms,
                 });
                 let loop_key = review_loop_key(owner, &project_path, loop_id);
-                let _ = record_put(
+                if let Err(err) = record_put(
                     client,
                     owner,
                     REVIEW_LOOP_NAMESPACE,
@@ -3840,17 +3854,26 @@ fn launch_claimed_dependent_assignment(
                     loop_record,
                     None,
                     &format!("review-loop-dep-init:{loop_id}"),
-                );
+                ) {
+                    eprintln!(
+                        "launch_claimed_dependent_assignment: review loop init persistence failed assignment={dep_asgn_id} loop={loop_id}: {err}"
+                    );
+                    review_loop_init_error = Some(err);
+                }
             }
 
-            LaunchClaimOutcome::Launched(json!({
+            let mut launched = json!({
                 "assignment_id": dep_asgn_id,
                 "worker_conversation_id": worker_conv_id,
                 "title": title,
                 "branch": branch,
                 "workspace": worker_workspace_str,
                 "turn_id": turn_id,
-            }))
+            });
+            if let Some(err) = review_loop_init_error {
+                launched["review_loop_init_error"] = json!(err);
+            }
+            LaunchClaimOutcome::Launched(launched)
         }
         Err(err) if is_command_id_reused_error(&err) => {
             // A prior process already committed `delegate-dep-turn:{dep_asgn_id}`;
@@ -4224,18 +4247,18 @@ pub fn record_delegated_worker_restart_handoff(
     scope: &Value,
     previous_attempt_id: &str,
     successor_attempt_id: &str,
-) {
+) -> Result<(), String> {
     let Some(assignment_id) = scope["assignmentId"].as_str() else {
-        return;
+        return Ok(());
     };
     if successor_attempt_id.is_empty() || successor_attempt_id == previous_attempt_id {
-        return;
+        return Ok(());
     }
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
         let current_status = doc.get("status").and_then(Value::as_str);
         if is_terminal_assignment_status(current_status) {
-            return;
+            return Ok(());
         }
         let expected_task_id = format!("conversation-attempt:{successor_attempt_id}");
         if let Some(current_attempt) = doc
@@ -4244,13 +4267,13 @@ pub fn record_delegated_worker_restart_handoff(
             .filter(|s| !s.is_empty())
         {
             if current_attempt != previous_attempt_id && current_attempt != successor_attempt_id {
-                return;
+                return Ok(());
             }
             if current_attempt == successor_attempt_id
                 && current_status == Some("running")
                 && doc.get("task_id").and_then(Value::as_str) == Some(expected_task_id.as_str())
             {
-                return;
+                return Ok(());
             }
         }
         if let Some(obj) = doc.as_object_mut() {
@@ -4264,7 +4287,7 @@ pub fn record_delegated_worker_restart_handoff(
             obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
         }
         let cmd = worker_restart_handoff_command_id(owner, assignment_id, successor_attempt_id);
-        let _ = record_put(
+        record_put(
             client,
             owner,
             WORKER_ASSIGNMENT_NAMESPACE,
@@ -4272,8 +4295,14 @@ pub fn record_delegated_worker_restart_handoff(
             doc,
             version,
             &cmd,
-        );
+        )
+        .map_err(|err| {
+            format!(
+                "delegated worker restart handoff persistence failed assignment={assignment_id} successor={successor_attempt_id}: {err}"
+            )
+        })?;
     }
+    Ok(())
 }
 
 fn worker_wake_command_id(assignment_id: &str, attempt_token: &str, mapped_status: &str) -> String {
@@ -6341,7 +6370,7 @@ pub(super) fn tool_dispatch_project_assignment(
                 obj.remove("parent_notified_status");
                 obj.remove("parent_notified_attempt_id");
             }
-            let _ = record_put(
+            if let Err(err) = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 WORKER_ASSIGNMENT_NAMESPACE,
@@ -6350,7 +6379,14 @@ pub(super) fn tool_dispatch_project_assignment(
                 version,
                 &cc.storage
                     .cmd_id(&format!("dispatch-asgn-rec:{assignment_id}")),
-            );
+            ) {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Follow-up dispatched to worker {worker_conv} but assignment record update failed: {err}"
+                    ),
+                    is_error: true,
+                };
+            }
             ToolRun::Finished {
                 output: json!({
                     "ok": true,
@@ -6549,7 +6585,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
     let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
     let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
-    let _ = record_put(
+    let cancel_persist = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
         WORKER_ASSIGNMENT_NAMESPACE,
@@ -6585,6 +6621,17 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     } else {
         (Vec::new(), Vec::new())
     };
+    if let Err(err) = cancel_persist {
+        eprintln!(
+            "tool_cancel_project_work: assignment cancellation persistence failed assignment={assignment_id} worker={worker_conv}: {err}"
+        );
+        return ToolRun::Finished {
+            output: format!(
+                "Worker {worker_conv} cancellation was issued but assignment {assignment_id} record update failed: {err}"
+            ),
+            is_error: true,
+        };
+    }
     ToolRun::Finished {
         output: json!({
             "ok": true,
@@ -7444,7 +7491,7 @@ pub(super) fn append_owner_delegation_audit(
         "{}:{action}:{now_ms}:{}",
         cc.storage.owner_user_id, cc.storage.call_id
     );
-    let _ = record_put(
+    if let Err(err) = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
         ROUTER_AUDIT_NAMESPACE,
@@ -7452,7 +7499,11 @@ pub(super) fn append_owner_delegation_audit(
         record.clone(),
         None,
         &cc.storage.cmd_id(&format!("audit-{action}:{now_ms}")),
-    );
+    ) {
+        eprintln!(
+            "tofu-engine serve: delegated action audit persistence failed action={action} target={target} outcome={outcome}: {err}"
+        );
+    }
     if let Some(root) = cc.data_root {
         let history_path = root.join("lifecycle_approvals.delegated-history.jsonl");
         let written = (|| -> std::io::Result<()> {
@@ -8477,7 +8528,7 @@ fn absorb_mailbox_arrivals(
                         "segment": sealed,
                         "messages": open,
                     });
-                    let _ = record_put(
+                    record_put(
                         client,
                         owner,
                         ns,
@@ -8485,7 +8536,12 @@ fn absorb_mailbox_arrivals(
                         seg_doc,
                         Some(0),
                         &format!("mbox-seal:{mailbox}:{sealed}"),
-                    );
+                    )
+                    .map_err(|err| {
+                        format!(
+                            "mailbox segment seal persistence failed mailbox={mailbox} segment={sealed}: {err}"
+                        )
+                    })?;
                     open = Vec::new();
                     seen_ids.clear();
                     sealed += 1;
@@ -8495,7 +8551,7 @@ fn absorb_mailbox_arrivals(
                 let loc_key = format!("{mailbox}:message:{msg_id}");
                 if let Ok(loc_row) = record_get(client, owner, ns, &loc_key) {
                     let loc_ver = loc_row.get("version").and_then(Value::as_u64);
-                    let _ = record_put(
+                    record_put(
                         client,
                         owner,
                         ns,
@@ -8503,7 +8559,12 @@ fn absorb_mailbox_arrivals(
                         json!({"segment": sealed}),
                         loc_ver,
                         &format!("mbox-loc:{mailbox}:{msg_id}:{sealed}"),
-                    );
+                    )
+                    .map_err(|err| {
+                        format!(
+                            "mailbox message location persistence failed mailbox={mailbox} message={msg_id}: {err}"
+                        )
+                    })?;
                 }
             }
             next_tickets = ticket;
@@ -9629,7 +9690,7 @@ fn spawn_review_loop_reviewer(
     assignment_doc["task_id"] = json!(rev_task_id);
     assignment_doc["updated_at"] = json!(rev_now_iso);
     assignment_doc["updated_at_ms"] = json!(rev_now_ms);
-    if record_put(
+    if let Err(initial_err) = record_put(
         client,
         owner,
         WORKER_ASSIGNMENT_NAMESPACE,
@@ -9637,30 +9698,40 @@ fn spawn_review_loop_reviewer(
         assignment_doc,
         init_ver,
         &format!("review-rev-run:{loop_id}:r{round_number}:{label}"),
-    )
-    .is_err()
-    {
-        if let Ok(Some((_, mut live_doc, live_ver))) =
-            find_assignment(client, owner, &assignment_id)
-        {
-            merge_enqueued_assignment_doc(
-                &mut live_doc,
-                &rev_turn_id,
-                &rev_attempt_id,
-                &rev_task_id,
-                &rev_now_iso,
-                rev_now_ms,
-            );
-            let _ = record_put(
-                client,
-                owner,
-                WORKER_ASSIGNMENT_NAMESPACE,
-                &assignment_key,
-                live_doc,
-                live_ver,
-                &format!("review-rev-merge:{loop_id}:r{round_number}:{label}"),
-            );
-        }
+    ) {
+        let Some((_, mut live_doc, live_ver)) =
+            find_assignment(client, owner, &assignment_id).map_err(|find_err| {
+                format!(
+                    "reviewer {label} assignment {assignment_id} update failed for {loop_id} round {round_number}: initial={initial_err}; reload={find_err}"
+                )
+            })?
+        else {
+            return Err(format!(
+                "reviewer {label} assignment {assignment_id} update failed for {loop_id} round {round_number}: {initial_err}"
+            ));
+        };
+        merge_enqueued_assignment_doc(
+            &mut live_doc,
+            &rev_turn_id,
+            &rev_attempt_id,
+            &rev_task_id,
+            &rev_now_iso,
+            rev_now_ms,
+        );
+        record_put(
+            client,
+            owner,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &assignment_key,
+            live_doc,
+            live_ver,
+            &format!("review-rev-merge:{loop_id}:r{round_number}:{label}"),
+        )
+        .map_err(|merge_err| {
+            format!(
+                "reviewer {label} assignment {assignment_id} update failed for {loop_id} round {round_number}: initial={initial_err}; merge={merge_err}"
+            )
+        })?;
     }
     Ok((assignment_id, worker_conv_id))
 }
@@ -9744,7 +9815,7 @@ fn dispatch_review_loop_rework(
     }
     doc["updated_at"] = json!(now_iso());
     doc["updated_at_ms"] = json!(now_unix_ms());
-    let _ = record_put(
+    record_put(
         client,
         owner,
         WORKER_ASSIGNMENT_NAMESPACE,
@@ -9752,7 +9823,12 @@ fn dispatch_review_loop_rework(
         doc,
         version,
         &format!("review-rework-rec:{loop_id}:r{round_number}:{author_aid}"),
-    );
+    )
+    .map_err(|err| {
+        format!(
+            "review rework assignment {author_aid} update failed for {loop_id} round {round_number}: {err}"
+        )
+    })?;
     Ok(new_attempt_id)
 }
 
@@ -10984,10 +11060,10 @@ mod supply_and_liveness_tests {
         merge_enqueued_assignment_doc, normalize_project_path, now_unix_ms,
         reconcile_orphaned_delegated_workers, record_delegated_worker_restart_handoff, record_put,
         release_dependent_assignments, router_home_path, select_native_supply_models,
-        settle_delegated_worker_attempt, tool_get_conversation, tool_request_user_decision,
-        tool_send_project_message, worker_assignment_key, worker_restart_handoff_command_id,
-        worker_wake_command_id, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
-        MAX_RECEIPT_COMMAND_ID_BYTES, WORKER_ASSIGNMENT_NAMESPACE,
+        settle_delegated_worker_attempt, tool_cancel_project_work, tool_get_conversation,
+        tool_request_user_decision, tool_send_project_message, worker_assignment_key,
+        worker_restart_handoff_command_id, worker_wake_command_id, CoordinationContext,
+        COORDINATION_BINDING_NAMESPACE, MAX_RECEIPT_COMMAND_ID_BYTES, WORKER_ASSIGNMENT_NAMESPACE,
     };
 
     const TENANT_ID: u64 = 1;
@@ -11366,6 +11442,116 @@ mod supply_and_liveness_tests {
         )
         .expect("recomputed payload must use a distinct receipt");
         assert_eq!(r2["version"], json!(2));
+    }
+
+    #[test]
+    fn cancel_project_work_surfaces_assignment_record_put_failure() {
+        let db = IsolatedDb::start("cancel-record-put-fail");
+        let proxy = FaultProxy::start(db.port);
+        let client = Arc::new(proxy.client());
+        let data_root = ScratchDir::new("cancel-record-put-fail-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-cancel-fail"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-cancel-fail",
+                "parent_conversation_id": "coord-cancel-fail",
+                "worker_conversation_id": "worker-cancel-fail",
+                "project_path": proj_str,
+                "workspace": "",
+                "title": "Cancel persistence",
+                "status": "pending",
+            }),
+        );
+        proxy.set_fail_pred(Some(Arc::new(|op, payload| {
+            op == "record.put"
+                && payload.get("namespace") == Some(&json!(WORKER_ASSIGNMENT_NAMESPACE))
+                && payload.pointer("/value/status") == Some(&json!("cancelled"))
+        })));
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: "coord-cancel-fail",
+            task_id: "task-cancel-fail",
+            turn_id: "turn-cancel-fail",
+            call_id: "call-cancel-fail",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let run = tool_cancel_project_work(
+            &cc,
+            &json!({
+                "assignment_id": "asgn-cancel-fail",
+                "cause": "superseded",
+                "reason": "record persistence failure test",
+            }),
+        );
+        let crate::engine::types::ToolRun::Finished { output, is_error } = run else {
+            panic!("expected Finished tool output");
+        };
+        assert!(is_error, "record.put failure must surface: {output}");
+        assert!(
+            output.contains("assignment asgn-cancel-fail record update failed"),
+            "unexpected output: {output}"
+        );
+        assert!(
+            output.contains("injected test fault"),
+            "unexpected output: {output}"
+        );
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_surfaces_record_put_failure() {
+        let db = IsolatedDb::start("handoff-record-put-fail");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-handoff-fail"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-handoff-fail",
+                "status": "running",
+                "attempt_id": "att-1",
+                "task_id": "conversation-attempt:att-1",
+            }),
+        );
+        proxy.set_fail_op(Some("record.put"));
+        let err = record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": "asgn-handoff-fail"}),
+            "att-1",
+            "att-2",
+        )
+        .expect_err("failing record.put must surface an error");
+        assert!(
+            err.contains("delegated worker restart handoff persistence failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("injected test fault"),
+            "unexpected error: {err}"
+        );
+        proxy.set_fail_op(None);
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-handoff-fail")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["attempt_id"], json!("att-1"));
     }
 
     fn make_unit(
@@ -13142,7 +13328,8 @@ mod supply_and_liveness_tests {
                 &json!({"assignmentId": aid}),
                 "att-1",
                 "att-2",
-            );
+            )
+            .expect("terminal handoff must be a no-op");
             let puts: Vec<_> = proxy
                 .take_recorded()
                 .into_iter()
@@ -13180,7 +13367,8 @@ mod supply_and_liveness_tests {
             ("att-1", "att-2", "stale-previous"),
         ] {
             proxy.take_recorded();
-            record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, prev, succ);
+            record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, prev, succ)
+                .expect("guarded handoff must be a no-op");
             let puts: Vec<_> = proxy
                 .take_recorded()
                 .into_iter()
@@ -13199,7 +13387,8 @@ mod supply_and_liveness_tests {
 
         // 3. Valid handoff emits a content-addressed command_id and updates atomically; repeat is a no-op.
         proxy.take_recorded();
-        record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, "att-3", "att-4");
+        record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, "att-3", "att-4")
+            .expect("valid handoff");
         let puts: Vec<_> = proxy
             .take_recorded()
             .into_iter()
@@ -13235,7 +13424,8 @@ mod supply_and_liveness_tests {
         assert_eq!(handed["restart_resumed_from"], json!("att-3"));
 
         proxy.take_recorded();
-        record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, "att-3", "att-4");
+        record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, "att-3", "att-4")
+            .expect("idempotent repeat handoff");
         let repeat_puts: Vec<_> = proxy
             .take_recorded()
             .into_iter()
@@ -13270,7 +13460,8 @@ mod supply_and_liveness_tests {
             &json!({"assignmentId": "asgn-pending"}),
             "att-old",
             "att-new",
-        );
+        )
+        .expect("pending handoff");
         let (_, pending_doc, _) = find_assignment(&client, OWNER_ID, "asgn-pending")
             .unwrap()
             .unwrap();
@@ -13300,7 +13491,8 @@ mod supply_and_liveness_tests {
                 &json!({"assignmentId": aid}),
                 "att-1",
                 succ,
-            );
+            )
+            .expect("bounded handoff");
             let fb_cmds: Vec<_> = proxy
                 .take_recorded()
                 .into_iter()

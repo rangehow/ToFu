@@ -4511,7 +4511,8 @@ fn reconcile_orphaned_delegated_workers_settles_dead_running_assignments_and_res
         "workspace": proj_str,
         "title": "Orphan audit",
     });
-    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-successor-99");
+    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-successor-99")
+        .expect("restart handoff");
     let (_, handed_doc, _) = find_assignment(&client, owner, &aid).unwrap().unwrap();
     assert_eq!(handed_doc["attempt_id"], json!("att-successor-99"));
     assert_eq!(
@@ -4640,7 +4641,8 @@ fn record_delegated_worker_restart_handoff_and_settle_delegated_worker_attempt_p
     });
 
     // Hand off `old_att -> att-succ-done`, then complete and notify parent via `att-succ-done`.
-    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-succ-done");
+    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-succ-done")
+        .expect("restart handoff");
     settle_delegated_worker_attempt(
         &client,
         owner,
@@ -4691,7 +4693,8 @@ fn record_delegated_worker_restart_handoff_and_settle_delegated_worker_attempt_p
     assert_eq!(turns_before, 1, "expected 1 initial parent wake turn");
 
     // Late restart handoff and late stale cancellation from `old_att` must both be ignored.
-    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-succ-done");
+    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-succ-done")
+        .expect("late restart handoff must be a guarded no-op");
     settle_delegated_worker_attempt(
         &client,
         owner,

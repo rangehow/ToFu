@@ -3187,9 +3187,18 @@ async fn run_proactive_digest_task(
         now_iso,
         put_payload,
     );
-    let _ = routes
+    if let Err(err) = routes
         .command("record.put", put_payload, Some(cmd_id))
-        .await;
+        .await
+    {
+        return (
+            false,
+            format!(
+                "Proactive digest persistence failed ({date}): {}",
+                err.message
+            ),
+        );
+    }
     let summary = if empty {
         format!(
             "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities, 0 memory graduations"
@@ -3264,7 +3273,15 @@ async fn run_proactive_quiet_release_task(
                 now_iso,
                 put,
             );
-            let _ = routes.command("record.put", put, Some(cmd_id)).await;
+            if let Err(err) = routes.command("record.put", put, Some(cmd_id)).await {
+                return (
+                    false,
+                    format!(
+                        "Quiet-hours release failed to mark held entry {key} released: {}",
+                        err.message
+                    ),
+                );
+            }
         }
         let mut receipt = Map::new();
         receipt.insert(
@@ -3296,7 +3313,15 @@ async fn run_proactive_quiet_release_task(
             now_iso,
             receipt,
         );
-        let _ = routes.command("record.put", receipt, Some(cmd_id)).await;
+        if let Err(err) = routes.command("record.put", receipt, Some(cmd_id)).await {
+            return (
+                false,
+                format!(
+                    "Quiet-hours release failed to persist receipt: {}",
+                    err.message
+                ),
+            );
+        }
     }
     (true, format!("Quiet-hours release: {summary}"))
 }
@@ -3376,7 +3401,15 @@ async fn run_provider_probe_daily_task(
         now_iso,
         put,
     );
-    let _ = routes.command("record.put", put, Some(cmd_id)).await;
+    if let Err(err) = routes.command("record.put", put, Some(cmd_id)).await {
+        return (
+            false,
+            format!(
+                "Provider health audit failed to persist receipt: {}",
+                err.message
+            ),
+        );
+    }
     (
         true,
         format!(
@@ -3486,7 +3519,12 @@ async fn run_daily_optimizer_task(
         now_iso,
         put,
     );
-    let _ = routes.command("record.put", put, Some(cmd_id)).await;
+    if let Err(err) = routes.command("record.put", put, Some(cmd_id)).await {
+        return (
+            false,
+            format!("Daily optimizer failed to persist receipt: {}", err.message),
+        );
+    }
     (
         true,
         format!(
@@ -5682,6 +5720,7 @@ mod tests {
         model_routing: std::sync::Mutex<Option<Value>>,
         claim_refused: std::sync::atomic::AtomicBool,
         fail_scheduler_writes: std::sync::atomic::AtomicBool,
+        fail_record_puts: std::sync::atomic::AtomicBool,
     }
 
     impl InMemoryDispatchStore {
@@ -5696,6 +5735,7 @@ mod tests {
                 model_routing: Default::default(),
                 claim_refused: Default::default(),
                 fail_scheduler_writes: Default::default(),
+                fail_record_puts: Default::default(),
             }
         }
     }
@@ -5837,6 +5877,18 @@ mod tests {
                     Ok(json!({"ok": true}))
                 }
                 "record.put" => {
+                    if self
+                        .fail_record_puts
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "injected record.put failure",
+                            true,
+                            None,
+                            None,
+                        ));
+                    }
                     let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
                     let key = payload["key"].as_str().unwrap_or("").to_owned();
                     let val = payload.get("value").cloned().unwrap_or(Value::Null);
@@ -8642,6 +8694,75 @@ mod tests {
         assert!(failed["recordError"]
             .as_str()
             .is_some_and(|e| e.contains("scheduler.task.record_result")));
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_scheduler_runners_surface_record_put_failures() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let data_dir = std::env::temp_dir().join(format!(
+            "tofu-sched-record-put-fail-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let owner = 9i64;
+        store.records.lock().unwrap().insert(
+            ("router.proactive.held.v1".into(), format!("{owner}:held-1")),
+            (
+                1,
+                json!({
+                    "kind": "question",
+                    "held_at": 1_796_890_000_000i64,
+                    "released": false,
+                    "payload": {"question": "Ship hotfix?", "blocking": false}
+                }),
+            ),
+        );
+        store
+            .fail_record_puts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let now_iso = "2026-12-10T10:05:00";
+        let now_ms = 1_796_897_100_000i64;
+
+        let (ok, summary) = run_proactive_digest_task(&routes, owner, now_iso, now_ms).await;
+        assert!(!ok, "digest must surface record.put failure: {summary}");
+        assert!(
+            summary.contains("Proactive digest persistence failed"),
+            "{summary}"
+        );
+        assert!(summary.contains("injected record.put failure"), "{summary}");
+
+        let (ok, summary) = run_proactive_quiet_release_task(&routes, owner, now_iso, now_ms).await;
+        assert!(
+            !ok,
+            "quiet release must surface record.put failure: {summary}"
+        );
+        assert!(summary.contains("Quiet-hours release failed"), "{summary}");
+        assert!(summary.contains("injected record.put failure"), "{summary}");
+
+        let (ok, summary) = run_provider_probe_daily_task(&routes, owner, now_iso).await;
+        assert!(
+            !ok,
+            "provider probe must surface record.put failure: {summary}"
+        );
+        assert!(
+            summary.contains("Provider health audit failed to persist receipt"),
+            "{summary}"
+        );
+        assert!(summary.contains("injected record.put failure"), "{summary}");
+
+        let (ok, summary) = run_daily_optimizer_task(&routes, owner, now_iso).await;
+        assert!(
+            !ok,
+            "daily optimizer must surface record.put failure: {summary}"
+        );
+        assert!(
+            summary.contains("Daily optimizer failed to persist receipt"),
+            "{summary}"
+        );
+        assert!(summary.contains("injected record.put failure"), "{summary}");
+
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

@@ -658,7 +658,9 @@ pub fn append_restart_outcome_log(
         return;
     }
     let level = if ok { "INFO" } else { "ERROR" };
-    let words = if ok {
+    let words = if ok && stage == "accepted" {
+        "restart accepted".to_owned()
+    } else if ok {
         "restart succeeded".to_owned()
     } else {
         let single_line = reason
@@ -1065,6 +1067,19 @@ mod tests {
             "consumed {} bytes past OUTPUT_LIMIT",
             consumed.load(Ordering::Relaxed)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_audit_distinguishes_admission_from_readiness() {
+        let dir = scratch("restart-audit-stage");
+        append_restart_outcome_log(&dir, "tofu-ctl", true, "accepted", "");
+        append_restart_outcome_log(&dir, "tofu-ctl", true, "ready", "");
+        let log = fs::read_to_string(dir.join("logs/server-manager.log")).unwrap();
+        let entries: Vec<_> = log.lines().collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains("restart accepted"), "{log}");
+        assert!(entries[1].contains("restart succeeded"), "{log}");
         let _ = fs::remove_dir_all(&dir);
     }
 

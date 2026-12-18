@@ -2040,6 +2040,146 @@ fn ctl_start_verifies_an_explicit_worker_data_directory() {
 }
 
 #[test]
+fn ctl_restart_wait_follows_maintenance_through_worker_and_storage_readiness() {
+    let project = TempDir::new("restart-maintenance");
+    init_fake_project(project.path());
+    let polls = Arc::new(AtomicU64::new(0));
+    let server_polls = Arc::clone(&polls);
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/restart") => (
+            200,
+            json!({
+                "ok": true, "observed": "maintenance", "waitingForMaintenance": true,
+                "lastRestart": {"restartId": "restart:requested", "outcome": "deferred"},
+            }),
+        ),
+        ("GET", "/status") => {
+            assert_eq!(req.query["probe"], "1");
+            let poll = server_polls.fetch_add(1, Ordering::SeqCst);
+            let receipt = if poll == 0 {
+                json!({"restartId": "restart:requested", "outcome": "deferred"})
+            } else {
+                json!({
+                    "restartId": "restart:requested", "outcome": "spawned",
+                    "workerPid": 2002, "workerProcessStartTime": 120,
+                })
+            };
+            (
+                200,
+                json!({
+                    "ok": true, "observed": "running", "running": true, "liveness": true,
+                    "ready": true, "storageReady": poll != 1, "lastRestart": receipt,
+                    "pid": if poll == 0 { 1001 } else { 2002 },
+                    "processStartTime": if poll == 0 { 100 } else { 120 },
+                    "port": 15999,
+                }),
+            )
+        }
+        _ => (404, json!({"ok": false})),
+    });
+
+    let restart = |timing: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["ctl", "restart", "--json", "--project"])
+            .arg(project.path())
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(timing)
+            .env_remove("PORT")
+            .env_remove("TOFU_DATA_DIR")
+            .output()
+            .unwrap()
+    };
+    let accepted = restart(&["--no-wait"]);
+    let status: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert!(accepted.status.success(), "{status}");
+    assert_eq!(status["waitingForMaintenance"], true, "{status}");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    let output = restart(&["--wait", "3"]);
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{status}");
+    assert_eq!(status["pid"], 2002, "{status}");
+    assert_eq!(status["storageReady"], true);
+    assert!(polls.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn ctl_restart_wait_rejects_unconfirmed_readiness() {
+    let project = TempDir::new("restart-readiness-proof");
+    init_fake_project(project.path());
+    let requested_dir = project.path().join("requested/data");
+    fs::create_dir_all(&requested_dir).unwrap();
+    let requested_dir = fs::canonicalize(requested_dir).unwrap();
+    let ready = json!({
+        "ok": true, "observed": "running", "running": true, "liveness": true,
+        "ready": true, "storageReady": true, "lastRestart": {
+            "restartId": "restart:requested", "outcome": "spawned",
+            "workerPid": 2002, "workerProcessStartTime": 120,
+        },
+        "pid": 2002, "processStartTime": 120, "port": 15999, "workerDataDir": requested_dir,
+    });
+
+    for (case, expected_error) in [
+        ("unverified-storage", "storage"),
+        ("superseded", "superseded"),
+        ("reused-pid", "worker"),
+        ("malformed-status", "worker"),
+        ("missing-restart", "identity"),
+        ("wrong-port", "Requested port"),
+        ("wrong-directory", "Requested data directory"),
+    ] {
+        let mut report = ready.clone();
+        match case {
+            "unverified-storage" => report["storageReady"] = json!(false),
+            "superseded" => report["lastRestart"]["restartId"] = json!("restart:other"),
+            "reused-pid" => report["processStartTime"] = json!(125),
+            "malformed-status" => report = json!("temporarily missing status"),
+            "missing-restart" => {}
+            "wrong-port" => report["port"] = json!(15888),
+            "wrong-directory" => report["workerDataDir"] = json!(project.path().join("data")),
+            _ => unreachable!(),
+        }
+        let server =
+            MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/restart") if case == "missing-restart" => (200, json!({"ok": true})),
+                ("POST", "/restart") => (
+                    200,
+                    json!({
+                        "ok": true, "launcherPid": 2002,
+                        "lastRestart": {
+                            "restartId": "restart:requested", "outcome": "spawned",
+                            "workerPid": 2002, "workerProcessStartTime": 120,
+                        },
+                    }),
+                ),
+                ("GET", "/status") => (200, report.clone()),
+                _ => (404, json!({"ok": false})),
+            });
+        let output = Command::new(tofu_bin())
+            .args(["ctl", "restart", "--json", "--wait", "1", "--project"])
+            .arg(project.path())
+            .args([
+                "--supervisor-port",
+                &server.port.to_string(),
+                "--",
+                "--port",
+                "15999",
+            ])
+            .env("TOFU_DATA_DIR", &requested_dir)
+            .env_remove("PORT")
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{case}: {status}");
+        assert_eq!(status["ok"], false);
+        assert!(
+            status["error"].as_str().unwrap().contains(expected_error),
+            "{case}: {status}"
+        );
+    }
+}
+
+#[test]
 fn ctl_start_wait_distinguishes_queued_maintenance_from_readiness() {
     let project = TempDir::new("start-maintenance");
     init_fake_project(project.path());

@@ -2313,3 +2313,33 @@ on `packages/tofu-db`, `bench_p3_*`, `spill_backlog_bench`, `bench_suite`):
 - Settled idle schedule: `walked_pages=0`, `vfs_reads=0`, `vfs_read_bytes=0`, `vfs_write_bytes=0`, `elapsed=0.017 ms` (**628× faster**, 100% idle I/O elimination) plus quiescent thread park waking immediately on write commit.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+
+## Checkpoint window-local liveness (2026-12-18)
+
+Problem: `Engine::checkpoint` materialized every pending staged payload in the
+retired WAL window. The COW entity tree stages a fresh page per write and
+never reports which previously staged page it replaced, so a window that
+rewrote one row 64 times materialized 63 dead leaves (67 blocks / 11,797
+bytes vs 4 / 989 for one rewrite) although the WAL frame and the history
+segment retiring it already carry those bytes. Decision (R5-SP stage 2):
+`AuthorityDatabase::checkpoint_wal_window` runs
+`Engine::drop_superseded_staged_payloads` before the checkpoint. With no live
+snapshot pin and no backup anchor, it walks the live graph rooted at the
+authority state root through the online collector's own mark walk
+(`authority_gc_online::visit_live_graph_blocks`, which reads staged payloads
+first and resolves blob manifests) and drops staged payloads that an active
+committed transaction names but no live root reaches. Only committed
+transactions' IDs are candidates (an uncommitted prepared commit or a foreign
+raw writer always materializes), engine metadata roots are protected, and a
+failed walk drops nothing. A live pin or backup anchor keeps full
+materialization: it can still read an older tree the final root no longer
+reaches. Alternatives rejected: per-write reference accounting in the COW page
+writer (needs exact sharing accounting against pinned roots for every replaced
+page); leaving the amplification to the online collector (it runs long after
+the window, so the durable footprint and the rotation fence still pay for
+every superseded version); dropping by age alone (only the walk proves
+unreachability). Verification: `cargo test --locked --offline -p tofu-db --lib
+window_liveness` (a 64-rewrite window materializes 4 blocks / 6,951 bytes —
+identical block count to one rewrite, the extra bytes being the history
+segment that must hold all 64 commits — and the checkpointed final row reopens
+without WAL replay).

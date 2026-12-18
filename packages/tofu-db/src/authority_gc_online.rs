@@ -294,6 +294,21 @@ struct IncrementalMarkOutcome {
     new_internals: Vec<PendingInternalNode>,
 }
 
+/// Enumerates every block the live graphs rooted at `roots` reach — pages,
+/// semantic value references, and blob manifests/chunks — passing each ID to
+/// `insert`. No subtree cache and no GC epoch: callers that need a live set
+/// inside their own authority hold use this (checkpoint window liveness,
+/// R5-SP stage 2). Readers answer staged payloads first, so a root whose
+/// pages are still staged walks correctly.
+pub(crate) fn visit_live_graph_blocks(
+    roots: &[Option<BlockId>],
+    reader: &crate::block::TraversalReader<'_>,
+    stopped: &dyn Fn() -> io::Result<()>,
+    insert: &dyn Fn(BlockId) -> io::Result<()>,
+) -> io::Result<()> {
+    mark_entity_graphs_incremental(roots, reader, None, stopped, insert, &|_| {}).map(|_| ())
+}
+
 fn mark_entity_graphs_incremental(
     roots: &[Option<BlockId>],
     reader: &crate::block::TraversalReader<'_>,

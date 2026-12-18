@@ -1910,6 +1910,88 @@ impl Engine {
         self.blocks.flush_pending_references(&references)
     }
 
+    /// Window-local liveness at materialization (R5-SP stage 2): drops staged
+    /// payloads that only superseded page versions of this window's committed
+    /// transactions reach, so the checkpoint that retires the window
+    /// materializes what its final roots reach rather than every version the
+    /// window ever staged. Returns the dropped block count.
+    ///
+    /// Conservative and crash-safe: only IDs an active committed transaction's
+    /// envelope names are candidates, so a staged page from an uncommitted
+    /// prepared commit or a foreign raw writer always materializes; engine
+    /// metadata roots (payload/history manifests and their segments) are never
+    /// candidates; and a walk failure drops nothing. Dropped bytes stay carried
+    /// by the WAL frame of the transaction that staged them and by the history
+    /// segment that retires it, exactly like the superseded pages the online
+    /// collector reclaims after publication.
+    pub(crate) fn drop_superseded_staged_payloads(&mut self) -> io::Result<usize> {
+        let Some(Some(authority_state_root)) = self.state.authority_state_root else {
+            return Ok(0);
+        };
+        let (payloads, _) = self.blocks.pending_checkpoint_snapshot()?;
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        let staged: BTreeSet<BlockId> = payloads.into_iter().map(|(id, _)| id).collect();
+        let mut protected: BTreeSet<BlockId> = BTreeSet::new();
+        protected.extend(self.state.payload_manifest_block_id);
+        protected.extend(self.state.history_manifest_block_id);
+        protected.extend(
+            self.staged_history
+                .iter()
+                .map(|reference| reference.block_id),
+        );
+        protected.extend(
+            self.staged_history
+                .iter()
+                .filter_map(|reference| reference.payload_index_block_id),
+        );
+        if let Some(manifest) = self.history_manifest.as_ref() {
+            for reference in &manifest.segments {
+                protected.insert(reference.block_id);
+                protected.extend(reference.payload_index_block_id);
+            }
+        }
+        let mut candidates: BTreeSet<BlockId> = self
+            .committed
+            .iter()
+            .flat_map(|transaction| {
+                transaction
+                    .envelope
+                    .block_ids
+                    .iter()
+                    .copied()
+                    .chain(transaction.envelope.authority_state_update.flatten())
+            })
+            .filter(|id| staged.contains(id) && !protected.contains(id))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let live = std::cell::RefCell::new(BTreeSet::<BlockId>::new());
+        let stopped = || Ok(());
+        let reader = self.blocks.traversal_reader(stopped)?;
+        crate::authority_gc_online::visit_live_graph_blocks(
+            &[Some(authority_state_root)],
+            &reader,
+            &stopped,
+            &|block_id| {
+                if candidates.contains(&block_id) {
+                    live.borrow_mut().insert(block_id);
+                }
+                Ok(())
+            },
+        )?;
+        let mut live = live.into_inner();
+        // The walk itself is the only proof a staged ID is unreachable.
+        candidates.retain(|id| !live.remove(id));
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        self.blocks.retire_staged_payloads(&candidates)?;
+        Ok(candidates.len())
+    }
+
     /// Materializes pending staged blocks before WAL retirement. Sorted blocks
     /// across hash shards share bounded segments, rather than one file per shard.
     /// The extended catalog is durable before staged copies are retired. A full

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek as _, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::inspect::{
     build_frontend_bundle, git_head, measure_frontend_bundle, run_smoke_gate, sha256_file,
-    short_hash, target_dir, EPHEMERAL_STARTUP_TIMEOUT,
+    short_hash, target_dir, EPHEMERAL_STARTUP_TIMEOUT, STREAM_HASH_BUF_BYTES,
 };
 use super::planner::{ProbeOutcome, VerifyCmdOutcome};
 use super::probe::{http_get_json, parse_probe_spec, run_probes, run_verify_cmds, tail_lines};
@@ -46,8 +46,29 @@ impl EphemeralProcess {
     }
 
     fn stderr_tail(&self, lines: usize) -> String {
-        match fs::read(self.stderr.path()) {
-            Ok(bytes) => tail_lines(&String::from_utf8_lossy(&bytes), lines),
+        let read = (|| -> io::Result<String> {
+            let mut file = self.stderr.reopen()?;
+            let limit = STREAM_HASH_BUF_BYTES as u64;
+            let len = file.metadata()?.len();
+            let seeked = if len > limit {
+                file.seek(SeekFrom::End(-(STREAM_HASH_BUF_BYTES as i64)))? > 0
+            } else {
+                false
+            };
+            let mut bytes = Vec::with_capacity(len.min(limit) as usize);
+            file.take(limit).read_to_end(&mut bytes)?;
+            let slice = if seeked {
+                match bytes.iter().position(|&b| b == b'\n') {
+                    Some(nl) => &bytes[nl + 1..],
+                    None => &bytes[..],
+                }
+            } else {
+                &bytes[..]
+            };
+            Ok(tail_lines(&String::from_utf8_lossy(slice), lines))
+        })();
+        match read {
+            Ok(tail) => tail,
             Err(e) => format!("read stderr log: {e}"),
         }
     }
@@ -1041,5 +1062,58 @@ kill -STOP $$"#,
                 assert!(process.child.try_wait().unwrap().is_some());
             }
         }
+    }
+
+    #[test]
+    fn stderr_tail_reads_only_trailing_window_without_partial_leading_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("true");
+        let mut process = EphemeralProcess::spawn(&mut cmd, dir.path(), "fixture").unwrap();
+        assert!(process.child.wait().unwrap().success());
+
+        let mut line_idx = 0usize;
+        let mut total_bytes = 0usize;
+        let target_bytes = STREAM_HASH_BUF_BYTES * 2 + 1024;
+        let mut writer = std::io::BufWriter::new(process.stderr.as_file_mut());
+        while total_bytes < target_bytes {
+            // 30 bytes per line; `65536 % 30 == 16`, so seeking `End(-65536)` lands on the
+            // second UTF-8 byte of `é` (offset 14) and must drop that partial leading line.
+            let line = format!("entry-{line_idx:06}-é-abcdefghijklm\n");
+            std::io::Write::write_all(&mut writer, line.as_bytes()).unwrap();
+            total_bytes += line.len();
+            line_idx += 1;
+        }
+        std::io::Write::flush(&mut writer).unwrap();
+        drop(writer);
+
+        let last_line = format!("entry-{:06}-é-abcdefghijklm", line_idx - 1);
+        let tail = process.stderr_tail(usize::MAX);
+        assert!(
+            tail.len() <= STREAM_HASH_BUF_BYTES,
+            "stderr_tail returned {} bytes, exceeding {STREAM_HASH_BUF_BYTES}",
+            tail.len()
+        );
+        assert!(
+            !tail.contains("entry-000000-"),
+            "stderr_tail must not include lines before the trailing window"
+        );
+        assert!(
+            !tail.contains('\u{FFFD}'),
+            "stderr_tail leaked a split UTF-8 codepoint from a partial leading line"
+        );
+        assert!(tail.ends_with(&last_line), "missing final line");
+        let first_line = tail.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line.len(),
+            last_line.len(),
+            "leading partial line was not stripped: {first_line:?}"
+        );
+        assert!(
+            first_line.starts_with("entry-") && first_line.ends_with("-abcdefghijklm"),
+            "unexpected leading line: {first_line:?}"
+        );
+        let last_two = process.stderr_tail(2);
+        let expected_two = format!("entry-{:06}-é-abcdefghijklm\n{last_line}", line_idx - 2);
+        assert_eq!(last_two, expected_two);
     }
 }

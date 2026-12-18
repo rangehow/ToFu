@@ -17,7 +17,7 @@ pub const TYPESCRIPT_OUTPUT: &str = "clients/typescript/src/api-v4.generated.ts"
 pub const KOTLIN_OUTPUT: &str = "android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt";
 pub const SWIFT_OUTPUT: &str = "ios/Sources/TofuClientCore/ApiV4Generated.swift";
 
-const MAX_STREAMING_BUDGET_BYTES: i64 = 64 * 1024 * 1024;
+pub(crate) const MAX_STREAMING_BUDGET_BYTES: i64 = 64 * 1024 * 1024;
 
 fn exact_keys(map: &Object, expected: &[&str]) -> bool {
     if map.len() != expected.len() {

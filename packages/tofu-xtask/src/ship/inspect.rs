@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::io::Read as _;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -34,7 +34,104 @@ pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ── Git, digest & script helpers ────────────────────────────────────────────
 
-const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
+pub(super) const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
+
+pub(super) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| match err {
+            Errno::LOOP => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to follow symbolic link",
+            ),
+            Errno::ISDIR | Errno::NXIO => {
+                io::Error::new(io::ErrorKind::InvalidData, "path must be a regular file")
+            }
+            other => io::Error::from(other),
+        })?;
+        File::from(fd)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        let link_meta = fs::symlink_metadata(path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "path must be a regular file",
+            ));
+        }
+        File::open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "path must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(super) fn read_regular_nofollow_to_string_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<String> {
+    let file = open_regular_nofollow(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(STREAM_HASH_BUF_BYTES as u64) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn sha256_regular_nofollow(path: &Path) -> Option<String> {
+    let max_bytes = crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64;
+    let file = open_regular_nofollow(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum FileIdentity {
@@ -410,12 +507,15 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .map(str::to_owned);
     }
 
+    let max_bytes = crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64;
     let current_slot = root.join("data/releases/current");
     if let Ok(resolved) = fs::canonicalize(&current_slot) {
         snap.has_slot_server = resolved.join("tofu-server").is_file();
         snap.has_slot_engine = resolved.join("tofu-engine").is_file();
         snap.has_slot_sql_authority = resolved.join("tofu-sql-authority").is_file();
-        if let Ok(manifest_text) = fs::read_to_string(resolved.join("manifest.json")) {
+        if let Ok(manifest_text) =
+            read_regular_nofollow_to_string_bounded(&resolved.join("manifest.json"), max_bytes)
+        {
             if let Ok(manifest) = serde_json::from_str::<Value>(&manifest_text) {
                 snap.release_slot_sha = manifest
                     .get("sha256")
@@ -430,10 +530,14 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
                 }
             }
         }
-        if let Ok(receipt_text) = fs::read_to_string(resolved.join("deploy-receipt.json")) {
+        let receipt_path = resolved.join("deploy-receipt.json");
+        if let Ok(receipt_text) = read_regular_nofollow_to_string_bounded(&receipt_path, max_bytes)
+        {
             if let Ok(receipt) = serde_json::from_str::<Value>(&receipt_text) {
                 snap.release_slot_verified =
                     receipt.get("state").and_then(Value::as_str) == Some("verified");
+                snap.release_slot_frontend_manifest_sha =
+                    super::deploy::read_receipt_frontend_manifest_sha(&receipt_path);
             }
         }
     }
@@ -471,7 +575,9 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
         (None, None) => {}
     }
 
-    snap.frontend_bundle_present = root.join("static/vite/manifest.json").is_file();
+    let disk_manifest = root.join("static/vite/manifest.json");
+    snap.disk_frontend_manifest_sha = sha256_regular_nofollow(&disk_manifest);
+    snap.frontend_bundle_present = snap.disk_frontend_manifest_sha.is_some();
     snap
 }
 
@@ -525,5 +631,86 @@ mod tests {
         assert_eq!(digests[1], (expected_large, large.len() as u64));
         assert_eq!(digests[2], (expected_small, small.len() as u64));
         assert_eq!(sha256_file(&server).unwrap(), digests[0].0);
+    }
+
+    #[test]
+    fn open_regular_nofollow_rejects_symlink_dir_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let regular = tmp.path().join("manifest.json");
+        fs::write(&regular, b"hello").unwrap();
+        assert_eq!(
+            read_regular_nofollow_to_string_bounded(&regular, 5).unwrap(),
+            "hello"
+        );
+        let over = read_regular_nofollow_to_string_bounded(&regular, 4).unwrap_err();
+        assert_eq!(over.kind(), io::ErrorKind::InvalidData);
+
+        let sparse = tmp.path().join("sparse.json");
+        let sparse_file = File::create(&sparse).unwrap();
+        sparse_file.set_len(1024).unwrap();
+        drop(sparse_file);
+        let sparse_err = read_regular_nofollow_to_string_bounded(&sparse, 512).unwrap_err();
+        assert_eq!(sparse_err.kind(), io::ErrorKind::InvalidData);
+
+        let missing = tmp.path().join("missing.json");
+        assert_eq!(
+            open_regular_nofollow(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            open_regular_nofollow(tmp.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("manifest-link.json");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert_eq!(
+                open_regular_nofollow(&link).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                read_regular_nofollow_to_string_bounded(&link, 64)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let dangling = tmp.path().join("dangling.json");
+            std::os::unix::fs::symlink(tmp.path().join("nope"), &dangling).unwrap();
+            assert_eq!(
+                open_regular_nofollow(&dangling).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let fifo = tmp.path().join("pipe");
+            let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let fifo_bg = fifo.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(
+                    open_regular_nofollow(&fifo_bg)
+                        .map(|_| ())
+                        .map_err(|e| e.kind()),
+                );
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Err(kind)) => {
+                    handle.join().unwrap();
+                    assert_eq!(kind, io::ErrorKind::InvalidData);
+                }
+                Ok(Ok(())) => {
+                    handle.join().unwrap();
+                    panic!("open_regular_nofollow accepted FIFO");
+                }
+                Err(_) => {
+                    let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                    let _ = handle.join();
+                    panic!("open_regular_nofollow blocked on FIFO");
+                }
+            }
+        }
     }
 }

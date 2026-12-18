@@ -257,28 +257,33 @@ pub fn read_turn_record(
 /// Resolve the owner request source for a Coordinator/Router reply Turn.
 ///
 /// `turn.create_pair` stores the pairing input Turn in the reply's
-/// `parentTurnId`. Only a genuine plain-human input Turn (never a wake,
-/// notice, synthetic input or a forwarded Turn that cannot be forwarded
-/// again) or a delivered human steer recorded on the reply is an owner
-/// request; wakes and nonhuman notices return `None`. The reply Turn's own
-/// `turnId` is never returned as `source_turn_id`.
+/// `parentTurnId`. A genuine human input Turn (plain, or a forwarded owner
+/// request carrying `forwarded: true`), or a delivered human steer recorded
+/// on the reply, is an owner request; wakes, synthetic inputs and nonhuman
+/// notices return `None`. The reply Turn's own `turnId` is never returned as
+/// `source_turn_id`, and a forwarded parent never yields a router
+/// `route_to_project(source_turn_id=...)` hint.
 pub fn coordination_owner_source(
     reply_turn: &Value,
     parent_turn: Option<&Value>,
     owner_user_id: u64,
 ) -> Option<Value> {
     if let Some(parent) = parent_turn {
-        let plain_human = parent.get("actor").and_then(Value::as_str) == Some("human")
-            && turn_owner_evidence_matches(parent, owner_user_id)
-            && check_require_human_turn(parent, false).is_ok();
-        if plain_human {
-            let turn_id = parent
-                .get("turnId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !turn_id.is_empty() {
-                return Some(json!({"turnId": turn_id}));
+        if let Ok(needs_forwarded_verify) = check_require_human_turn(parent, true) {
+            if turn_owner_evidence_matches(parent, owner_user_id) {
+                let turn_id = parent
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !turn_id.is_empty() {
+                    let mut source = Map::new();
+                    source.insert("turnId".into(), json!(turn_id));
+                    if needs_forwarded_verify {
+                        source.insert("forwarded".into(), json!(true));
+                    }
+                    return Some(Value::Object(source));
+                }
             }
         }
     }

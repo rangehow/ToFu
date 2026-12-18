@@ -621,8 +621,10 @@ pub fn compose_system_prompt(
 /// cross-turn KV-cache prefix hits.
 ///
 /// `owner_request` is the resolved owner request source (`{"turnId": ...}`
-/// for the paired human input Turn, or `{"steerId": ...}` for a delivered
-/// human steer), never the assistant reply Turn itself.
+/// for the paired human input Turn, `{"turnId": ..., "forwarded": true}` for
+/// a forwarded owner input, or `{"steerId": ...}` for a delivered human
+/// steer), never the assistant reply Turn itself. A forwarded input never
+/// emits a router `route_to_project(source_turn_id=...)` hint.
 pub fn compose_coordination_turn_note(
     role: SessionRole,
     owner_request: Option<&Value>,

@@ -430,7 +430,8 @@ fn coordination_note_uses_owner_request_source_not_reply_turn_id() {
     assert!(compose_coordination_turn_note(SessionRole::GlobalRouterL0, None).is_none());
     assert!(compose_coordination_turn_note(SessionRole::ProjectCoordinatorL1, None).is_none());
 
-    // A forwarded parent cannot be forwarded again (route_to_project refuses it).
+    // A forwarded parent is the Project Coordinator's owner request, but the
+    // router must not be told to forward it again (route_to_project refuses it).
     let forwarded_turn = json!({
         "turnId": "forwarded-turn-1",
         "actor": "human",
@@ -443,7 +444,21 @@ fn coordination_note_uses_owner_request_source_not_reply_turn_id() {
             }
         }
     });
-    assert!(coordination_owner_source(&reply_turn, Some(&forwarded_turn), 1).is_none());
+    let forwarded_source = coordination_owner_source(&reply_turn, Some(&forwarded_turn), 1)
+        .expect("forwarded owner source");
+    assert_eq!(forwarded_source["turnId"], "forwarded-turn-1");
+    assert_eq!(forwarded_source["forwarded"], true);
+    let router_note =
+        compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&forwarded_source))
+            .unwrap();
+    assert!(!router_note.contains("source_turn_id"), "{router_note}");
+    let coordinator_note =
+        compose_coordination_turn_note(SessionRole::ProjectCoordinatorL1, Some(&forwarded_source))
+            .unwrap();
+    assert!(
+        coordinator_note.contains("This Turn answers the owner's own message"),
+        "{coordinator_note}"
+    );
 
     // A delivered human steer on a nonhuman-triggered reply is the owner's request.
     let steered_reply = json!({

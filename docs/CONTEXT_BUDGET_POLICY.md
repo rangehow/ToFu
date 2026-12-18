@@ -1241,9 +1241,10 @@ causes:
 - **Strictly immutable Layer-1 `Role::System` & ephemeral `<system_turn_context>`**:
   - Volatile `coordination_request_lines` move to Layer-4 `tail_notes`
     (`compose_coordination_turn_note`); the note resolves the owner request
-    source from the reply Turn's `parentTurnId` (a plain-human input Turn) or a
-    delivered human steer, omits itself on wakes/nonhuman notices, and never
-    names the assistant reply Turn as `source_turn_id`.
+    source from the reply Turn's `parentTurnId` (a human input Turn) or a
+    delivered human steer, omits itself on wakes/nonhuman notices, never names
+    the assistant reply Turn as `source_turn_id`, and never offers a forwarded
+    input as a router `route_to_project(source_turn_id=...)` target.
   - Layer-1 static context is frozen once per `(owner, conversation_id,
     compaction_epoch, profile)` in `session_layer1_prefix_v1` (removing live
     node online-state flapping) and consolidated into ONE canonical

@@ -227,7 +227,6 @@ pub fn persist_workspace_tree_index(workspace: &Path) -> Result<usize, String> {
     let tofu_dir = canonical_root.join(".tofu");
     fs::create_dir_all(&tofu_dir).map_err(|e| format!("failed creating .tofu dir: {e}"))?;
     let target = tofu_dir.join("tree_index.tfix");
-    let tmp = tofu_dir.join(format!(".tree_index.{}.tmp", std::process::id()));
     let now_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -238,7 +237,6 @@ pub fn persist_workspace_tree_index(workspace: &Path) -> Result<usize, String> {
         .map(|rel| (dir_mtime_ns(&canonical_root.join(rel)) / 1_000_000_000) as i64)
         .collect();
     let root_str = canonical_root.to_string_lossy();
-    let tmp_str = tmp.to_string_lossy();
     let written = tree_index_core::persist_write(
         &root_str,
         now_s,
@@ -246,13 +244,9 @@ pub fn persist_workspace_tree_index(workspace: &Path) -> Result<usize, String> {
         &idx.sizes,
         &mtimes,
         &[],
-        &tmp_str,
+        &target.to_string_lossy(),
     )
     .map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed publishing tree_index.tfix: {e}")
-    })?;
     Ok(written)
 }
 
@@ -1731,5 +1725,50 @@ mod tests {
             .expect("chatty rg stub must drain without deadlocking");
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), cap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_workspace_tree_index_refuses_symlinked_target_and_leaves_no_tmp() {
+        use std::os::unix::fs::symlink;
+
+        let ws = scratch_dir("tfix_symlink");
+        fs::write(ws.join("note.txt"), "hello\n").unwrap();
+        fs::create_dir_all(ws.join(".tofu")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("tree_index.tfix");
+        fs::write(&victim, b"outside-original").unwrap();
+        let target = ws.join(".tofu").join("tree_index.tfix");
+        symlink(&victim, &target).unwrap();
+
+        let err = persist_workspace_tree_index(&ws).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"outside-original");
+        let leftovers = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".tree_index") && name.ends_with(".tmp"))
+                .collect()
+        };
+        assert!(
+            leftovers(&ws.join(".tofu")).is_empty(),
+            "leftover temp files after refusal"
+        );
+
+        fs::remove_file(&target).unwrap();
+        let bytes = persist_workspace_tree_index(&ws).unwrap();
+        assert!(bytes > 22);
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_file());
+        assert!(
+            leftovers(&ws.join(".tofu")).is_empty(),
+            "leftover temp files after successful publish"
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 }

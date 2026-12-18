@@ -9,13 +9,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::{read_regular_nofollow_bounded, write_private_bytes_atomic};
 use tofu_oauth::cloaking::{
     build_claude_headers, build_codex_headers, resolve_codex_client_identity_from_env,
     SessionIdCache,
@@ -1250,7 +1251,7 @@ impl OAuthTokenManager {
         }
         let path = self.personal_host_record_path(owner_user_id, tenant_id, record)?;
         let _record_lock = acquire_advisory_file_lock(&path.with_extension("json.lock"))?;
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES).ok()?;
         let existing: Value = serde_json::from_slice(&bytes).ok()?;
         let obj = existing.as_object()?;
         if !host_record_matches_owned_subject(obj, record) {
@@ -1275,7 +1276,7 @@ impl OAuthTokenManager {
     ) -> Option<OAuthTokenRecord> {
         let path = self.personal_host_record_path(owner_user_id, tenant_id, record)?;
         let _lock = acquire_advisory_file_lock(&path.with_extension("json.lock"))?;
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES).ok()?;
         let existing: Value = serde_json::from_slice(&bytes).ok()?;
         let obj = existing.as_object()?;
         if !host_record_matches_owned_subject(obj, record) {
@@ -1328,7 +1329,7 @@ impl OAuthTokenManager {
         let Some(_lock) = acquire_advisory_file_lock(&path.with_extension("json.lock")) else {
             return;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES) else {
             return;
         };
         let Ok(mut existing) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1436,7 +1437,7 @@ impl OAuthTokenManager {
         }
         if record.provider == OAuthProviderKind::Claude && is_sentinel {
             let path = config_dir.join("oauth").join("claude.json");
-            let bytes = std::fs::read(path).ok()?;
+            let bytes = read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES).ok()?;
             let val: Value = serde_json::from_slice(&bytes).ok()?;
             return OAuthTokenRecord::from_json(&val, OAuthProviderKind::Claude).ok();
         }
@@ -1572,58 +1573,20 @@ fn acquire_advisory_file_lock(lock_path: &Path) -> Option<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     let file = options.open(lock_path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
     file.lock().ok()?;
     Some(file)
 }
 
-fn unique_host_tmp_path(path: &Path) -> PathBuf {
-    static HOST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = HOST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = now_unix_nanos();
-    let pid = std::process::id();
-    path.with_extension(format!("json.tmp.{pid}.{nanos}.{seq}"))
-}
-
 fn write_host_file_atomic(path: &Path, serialized: &[u8]) -> bool {
-    let tmp_path = unique_host_tmp_path(path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let Ok(mut file) = options.open(&tmp_path) else {
-        return false;
-    };
-    if file.write_all(serialized).is_err() || file.sync_all().is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
-    }
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    if std::fs::rename(&tmp_path, path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
-    }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    true
+    write_private_bytes_atomic(path, serialized).is_ok()
 }
 
 fn now_unix_secs() -> f64 {
@@ -1968,10 +1931,6 @@ mod tests {
     fn concurrent_sync_personal_host_record_temp_paths_do_not_collide() {
         let cfg = temp_oauth_dir("concurrent");
         let codex_file = cfg.join("oauth").join("codex.json");
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..64 {
-            assert!(seen.insert(unique_host_tmp_path(&codex_file)));
-        }
         let now = 1_800_000_000.0;
         std::fs::write(
             &codex_file,
@@ -2020,7 +1979,7 @@ mod tests {
         let leftover_tmps: Vec<_> = std::fs::read_dir(cfg.join("oauth"))
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(
             leftover_tmps.is_empty(),
@@ -2117,5 +2076,154 @@ mod tests {
         let (res, read) = run(b"hello".to_vec(), usize::MAX);
         assert_eq!(res.expect("usize::MAX limit must succeed"), b"hello");
         assert_eq!(read, 5);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_lock_and_atomic_write_refuse_symlinked_lock_and_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_oauth_dir("nofollow-write");
+        let lock_path = dir.join("oauth").join("codex.json.lock");
+        let lock_target = dir.join("lock-target");
+        std::fs::write(&lock_target, b"lock-target").unwrap();
+        symlink(&lock_target, &lock_path).unwrap();
+        assert!(
+            acquire_advisory_file_lock(&lock_path).is_none(),
+            "symlinked lock file must be rejected"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+        make_fifo(&lock_path);
+        let lock_fifo = run_nonblocking(&lock_path, "oauth lock", {
+            let lock_path = lock_path.clone();
+            move || acquire_advisory_file_lock(&lock_path).is_none()
+        });
+        assert!(
+            lock_fifo,
+            "FIFO lock file must be rejected without blocking"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+
+        let host_path = dir.join("oauth").join("codex.json");
+        let outside = dir.join("outside-host.json");
+        let original = br#"{"refresh_token":"keep"}"#;
+        std::fs::write(&outside, original).unwrap();
+        symlink(&outside, &host_path).unwrap();
+        assert!(
+            !write_host_file_atomic(&host_path, br#"{"refresh_token":"overwrite"}"#),
+            "symlinked host target must be refused"
+        );
+        assert!(std::fs::symlink_metadata(&host_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&outside).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personal_host_record_reads_refuse_symlink_fifo_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_oauth_dir("nofollow-read");
+        let host_path = dir.join("oauth").join("claude.json");
+        let outside = dir.join("outside-claude.json");
+        std::fs::write(
+            &outside,
+            json!({
+                "provider": "claude",
+                "access_token": "target-token",
+                "refresh_token": "target-refresh",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        symlink(&outside, &host_path).unwrap();
+        let mgr = OAuthTokenManager::new(
+            Arc::new(MemStore::default()),
+            Arc::new(HookTransport(|_: &str, _: &[u8]| OAuthHttpResponse {
+                status: 500,
+                body: String::new(),
+            })),
+            SecretKeySource::ConfigDir(dir.clone()),
+        );
+        let sentinel = OAuthTokenRecord::from_json(
+            &json!({"format": "tofu.credential-secret/v1", "oauth": "claude"}),
+            OAuthProviderKind::Claude,
+        )
+        .unwrap();
+        assert!(
+            mgr.resolve_personal_host_record(1, "", &sentinel, 1_800_000_000.0)
+                .is_none(),
+            "symlinked host record must be rejected"
+        );
+
+        std::fs::remove_file(&host_path).unwrap();
+        make_fifo(&host_path);
+        let fifo_mgr = Arc::clone(&mgr);
+        let fifo_sentinel = sentinel.clone();
+        let fifo_result = run_nonblocking(&host_path, "oauth host record", move || {
+            fifo_mgr.resolve_personal_host_record(1, "", &fifo_sentinel, 1_800_000_000.0)
+        });
+        assert!(
+            fifo_result.is_none(),
+            "FIFO host record must be rejected without blocking"
+        );
+
+        std::fs::remove_file(&host_path).unwrap();
+        let oversized = format!(
+            "{{\"provider\":\"claude\",\"access_token\":\"big\"}}{}",
+            " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+        );
+        std::fs::write(&host_path, oversized).unwrap();
+        assert!(
+            mgr.resolve_personal_host_record(1, "", &sentinel, 1_800_000_000.0)
+                .is_none(),
+            "oversized host record must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

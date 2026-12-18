@@ -15,7 +15,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::engine::resident::{ActiveTurnRegistry, RecoveredBackgroundObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tofu_core_utils::json_store::replace_json_atomically;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::{read_regular_nofollow_bounded, replace_json_atomically};
 use tofu_process_identity::checkpoint_writer;
 use tofu_storage_client::{StorageBackend, StorageV2Client};
 use tofu_tasks::background::{is_background_command_id, shlex_quote, wrap_for_record};
@@ -291,7 +292,10 @@ impl Record {
             }
             value => value,
         };
-        let payload = match fs::read(self.path.join("completion.json")) {
+        let payload = match read_regular_nofollow_bounded(
+            &self.path.join("completion.json"),
+            MAX_FRAME_BODY_BYTES,
+        ) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if code.is_none() && signal.is_none() && !interrupted {
@@ -376,7 +380,7 @@ pub(super) fn request_stop(
     if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(false);
     }
-    let source = match fs::read(path.join(RECORD)) {
+    let source = match read_regular_nofollow_bounded(&path.join(RECORD), MAX_FRAME_BODY_BYTES) {
         Ok(bytes) => serde_json::from_slice::<Source>(&bytes)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -399,8 +403,10 @@ pub(super) fn request_stop(
     };
     if record.logged_exit().is_some()
         || record.wake_ready()
-        || record.path.join("completion.json").is_file()
-        || !record.path.join(STOP_READY).is_file()
+        || fs::symlink_metadata(record.path.join("completion.json"))
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+        || !fs::symlink_metadata(record.path.join(STOP_READY))
+            .is_ok_and(|metadata| metadata.file_type().is_file())
     {
         return Ok(false);
     }
@@ -421,7 +427,8 @@ fn owned_records(root: &Path, storage: &StorageV2Client) -> Vec<Record> {
                 return None;
             }
             let path = entry.path();
-            let bytes = fs::read(path.join(RECORD)).ok()?;
+            let bytes =
+                read_regular_nofollow_bounded(&path.join(RECORD), MAX_FRAME_BODY_BYTES).ok()?;
             let source = serde_json::from_slice::<Source>(&bytes).ok()?;
             (source.format == FORMAT
                 && source.backend == backend_label(storage)
@@ -612,5 +619,132 @@ impl Record {
             };
         }
         false
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tofu_storage_client::ClientConfig;
+
+    fn test_storage() -> StorageV2Client {
+        StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, &[7u8; 32], 7, Some(1))).unwrap()
+    }
+
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    fn source_json(command_id: &str) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "format": FORMAT,
+            "backend": "tofudb",
+            "owner_user_id": 7,
+            "tenant_id": 1,
+            "command_id": command_id,
+            "conversation": "conv-w33",
+            "command": "true",
+            "started_at_ms": 1u64,
+            "launcher": {},
+            "child": {"pid": 999999u64},
+            "stop_protocol": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn record_reads_refuse_symlink_fifo_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = records_root(dir.path());
+        let command_id = "bg_0123456789ab";
+        let record_dir = root.join(command_id);
+        std::fs::create_dir_all(&record_dir).unwrap();
+        let record_path = record_dir.join(RECORD);
+        let outside = dir.path().join("outside-record.json");
+        std::fs::write(&outside, source_json(command_id)).unwrap();
+        symlink(&outside, &record_path).unwrap();
+        let storage = test_storage();
+        assert!(
+            owned_records(&root, &storage).is_empty(),
+            "symlinked record must be ignored"
+        );
+        assert!(
+            request_stop(
+                dir.path(),
+                &storage,
+                "conv-w33",
+                command_id,
+                &serde_json::json!({"pid": 999999u64}),
+            )
+            .is_err(),
+            "symlinked record must fail closed in request_stop"
+        );
+
+        std::fs::remove_file(&record_path).unwrap();
+        make_fifo(&record_path);
+        let fifo_root = root.clone();
+        let records = run_nonblocking(&record_path, "background record", move || {
+            owned_records(&fifo_root, &test_storage())
+        });
+        assert!(records.is_empty(), "FIFO record must be ignored");
+
+        std::fs::remove_file(&record_path).unwrap();
+        let oversized = format!(
+            "{}{}",
+            source_json(command_id),
+            " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
+        );
+        std::fs::write(&record_path, oversized).unwrap();
+        assert!(
+            owned_records(&root, &storage).is_empty(),
+            "oversized record must be ignored"
+        );
+        assert!(
+            request_stop(
+                dir.path(),
+                &storage,
+                "conv-w33",
+                command_id,
+                &serde_json::json!({"pid": 999999u64}),
+            )
+            .is_err(),
+            "oversized record must fail closed in request_stop"
+        );
     }
 }

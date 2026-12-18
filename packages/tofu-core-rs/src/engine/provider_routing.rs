@@ -31,6 +31,8 @@ use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 use tofu_storage_client::{CredentialRedactor, KnownCredentialRedactor, StorageV2Client};
 
 use crate::wire::Protocol;
@@ -589,8 +591,8 @@ impl SecretKeySource {
                 }
                 let primary = dir.join(SECRET_KEY_FILE);
                 let fallback = dir.join("config").join(SECRET_KEY_FILE);
-                let raw = std::fs::read(&primary)
-                    .or_else(|_| std::fs::read(&fallback))
+                let raw = read_regular_nofollow_bounded(&primary, MAX_FRAME_BODY_BYTES)
+                    .or_else(|_| read_regular_nofollow_bounded(&fallback, MAX_FRAME_BODY_BYTES))
                     .map_err(|_| {
                         RouteResolveError::new(
                             RouteResolveErrorKind::CredentialSecretInvalid,
@@ -3796,6 +3798,89 @@ mod tests {
                 .contains("only configured for a local_cli"),
             "{}",
             unknown_err.detail
+        );
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_key_source_refuses_symlink_fifo_and_oversized_key_files() {
+        use std::io::Write as _;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join(SECRET_KEY_FILE);
+        let outside = dir.path().join("outside.key");
+        std::fs::write(&outside, b"outside-secret-key").unwrap();
+        symlink(&outside, &key_path).unwrap();
+        let source = SecretKeySource::ConfigDir(dir.path().to_path_buf());
+        assert!(
+            source.resolve_key_bytes().is_err(),
+            "symlinked secret key file must be rejected"
+        );
+
+        std::fs::remove_file(&key_path).unwrap();
+        make_fifo(&key_path);
+        let fifo_source = SecretKeySource::ConfigDir(dir.path().to_path_buf());
+        let fifo_result = run_nonblocking(&key_path, "secret key", move || {
+            fifo_source.resolve_key_bytes()
+        });
+        assert!(
+            fifo_result.is_err(),
+            "FIFO secret key file must be rejected without blocking"
+        );
+
+        std::fs::remove_file(&key_path).unwrap();
+        let mut file = std::fs::File::create(&key_path).unwrap();
+        file.write_all(b"k").unwrap();
+        file.set_len((tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        drop(file);
+        let oversized_source = SecretKeySource::ConfigDir(dir.path().to_path_buf());
+        assert!(
+            oversized_source.resolve_key_bytes().is_err(),
+            "oversized secret key file must be rejected"
         );
     }
 }

@@ -177,8 +177,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
     canonical(left) == canonical(right)
 }
 
-fn release_source_revision(project: &Path) -> Option<String> {
-    let manifest = read_object(&project.join("data/releases/current/manifest.json"));
+fn manifest_source_revision(manifest: &Object) -> Option<String> {
     let revision = manifest.str_of("sourceRevision");
     if revision.is_empty()
         || !matches!(revision.len(), 40 | 64)
@@ -188,6 +187,11 @@ fn release_source_revision(project: &Path) -> Option<String> {
         return None;
     }
     Some(revision.to_owned())
+}
+
+fn release_source_revision(project: &Path) -> Option<String> {
+    let manifest = read_object(&project.join("data/releases/current/manifest.json"));
+    manifest_source_revision(&manifest)
 }
 
 fn release_matches(project: &Path, canonical_release: &Path, revision: &str) -> bool {
@@ -201,7 +205,7 @@ fn release_matches(project: &Path, canonical_release: &Path, revision: &str) -> 
     declared.is_empty() || sha256_file(canonical_release).ok().as_deref() == Some(declared)
 }
 
-fn git_revision(project: &Path, environment: &Env) -> Result<Option<String>, String> {
+pub(crate) fn git_revision(project: &Path, environment: &Env) -> Result<Option<String>, String> {
     if !project.join(".git").exists() || !project.join(ROOT_MANIFEST).is_file() {
         return Ok(None);
     }
@@ -1638,6 +1642,95 @@ fn prepared_server(
     })
 }
 
+/// Resolve a published release pinned by its exact server digest, without
+/// consulting checkout HEAD or invoking cargo.
+///
+/// `data/releases/current/tofu-server` is canonicalized once: the returned
+/// runtime names the immutable slot binary, so a concurrent symlink flip of
+/// `current` cannot change the bytes between verification and launch. Every
+/// mismatch or missing binary fails closed; this never falls back to building
+/// the checkout from HEAD.
+pub fn prepare_pinned_release(
+    project: &Path,
+    expected_sha: &str,
+) -> Result<PreparedRuntime, String> {
+    if !crate::certification::is_sha256(expected_sha) {
+        return Err(format!(
+            "Pinned release digest '{expected_sha}' is not a lowercase SHA-256 digest"
+        ));
+    }
+    let project = canonical(project);
+    let release_binary = project
+        .join(crate::deploy_receipt::RELEASES_RELATIVE)
+        .join(crate::deploy_receipt::CURRENT_LINK)
+        .join(crate::win32::exe_name(SERVER_BIN));
+    let binary = fs::canonicalize(&release_binary).map_err(|error| {
+        format!(
+            "Pinned release binary {} cannot be resolved: {error}",
+            release_binary.display()
+        )
+    })?;
+    let slot_dir = binary.parent().ok_or_else(|| {
+        format!(
+            "Pinned release binary {} has no release slot directory",
+            binary.display()
+        )
+    })?;
+    if !server_binary::is_executable_file(&binary) {
+        return Err(format!(
+            "Required {SERVER_BIN} executable is missing or not executable: {}",
+            binary.display()
+        ));
+    }
+    let server_sha256 = sha256_file(&binary)
+        .map_err(|error| format!("Cannot fingerprint {}: {error}", binary.display()))?;
+    if server_sha256 != expected_sha {
+        return Err(format!(
+            "Pinned release server {} hashes to {server_sha256}, expected {expected_sha}; refusing to restart",
+            binary.display()
+        ));
+    }
+    let manifest_path = slot_dir.join(crate::deploy_receipt::MANIFEST_FILE);
+    let manifest = read_object(&manifest_path);
+    let declared = manifest.str_of("sha256").trim().to_ascii_lowercase();
+    if !declared.is_empty() && declared != expected_sha {
+        return Err(format!(
+            "Pinned release manifest {} declares server sha256 {declared}, expected {expected_sha}; refusing to restart",
+            manifest_path.display()
+        ));
+    }
+    let revision = manifest_source_revision(&manifest);
+    let engine = prepared_binary(
+        ENGINE_BIN,
+        slot_dir.join(crate::win32::exe_name(ENGINE_BIN)),
+    )?;
+    let sql_authority = prepared_binary(
+        SQL_AUTHORITY_BIN,
+        slot_dir.join(crate::win32::exe_name(SQL_AUTHORITY_BIN)),
+    )?;
+    let pairs = vec![
+        (SERVER_BIN, server_sha256.as_str()),
+        (ENGINE_BIN, engine.sha256.as_str()),
+        (SQL_AUTHORITY_BIN, sql_authority.sha256.as_str()),
+    ];
+    let generation = generation_digest(revision.as_deref(), &pairs);
+    Ok(PreparedRuntime {
+        server: PreparedServer {
+            binary,
+            sha256: server_sha256,
+            source_revision: revision.clone(),
+            fingerprints_path: project
+                .join("data")
+                .join(crate::fingerprint::BINARY_FINGERPRINTS_FILE),
+        },
+        engine,
+        sql_authority: Some(sql_authority),
+        source_revision: revision,
+        source_root: None,
+        generation,
+    })
+}
+
 /// Resolve one runtime generation. Source checkouts build from the committed
 /// revision; a published release is reused only when its own manifest names
 /// the same revision. Explicit operator pins keep their selected executables.
@@ -2415,6 +2508,136 @@ done
             "expected cancellation error, got: {err}"
         );
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn pinned_release_fixture(root: &Path, revision: &str) -> (PathBuf, String) {
+        let slot = root.join("data/releases/slot-old");
+        make_exec(
+            &slot.join("tofu-server"),
+            "#!/bin/sh\n# pinned old server\n",
+        );
+        make_exec(
+            &slot.join("tofu-engine"),
+            "#!/bin/sh\n# pinned old engine\n",
+        );
+        make_exec(
+            &slot.join("tofu-sql-authority"),
+            "#!/bin/sh\n# pinned old sql\n",
+        );
+        let server_sha = sha256_file(&slot.join("tofu-server")).unwrap();
+        fs::write(
+            slot.join("manifest.json"),
+            format!(r#"{{"sourceRevision":"{revision}","sha256":"{server_sha}"}}"#),
+        )
+        .unwrap();
+        let releases = root.join("data/releases");
+        fs::create_dir_all(&releases).unwrap();
+        std::os::unix::fs::symlink("slot-old", releases.join("current")).unwrap();
+        (slot, server_sha)
+    }
+
+    #[test]
+    fn prepare_pinned_release_reuses_the_older_slot_when_head_has_moved() {
+        let root = repository("pinned-release-older");
+        let old_revision = git(&root, &["rev-parse", "HEAD"]);
+        let (slot, server_sha) = pinned_release_fixture(&root, &old_revision);
+        let new_revision = commit_all(&root, "advance HEAD past the release");
+        assert_ne!(new_revision, old_revision);
+        let marker = root.join("cargo-invoked");
+        make_exec(
+            &root.join("tools/cargo"),
+            &format!(
+                "#!/bin/sh\nprintf invoked > '{}'\nexit 1\n",
+                marker.display()
+            ),
+        );
+        let environment = env_with_cargo(&root);
+        assert_eq!(
+            git_revision(&root, &environment).unwrap().as_deref(),
+            Some(new_revision.as_str()),
+            "the checkout HEAD must have advanced before pinning"
+        );
+
+        let runtime = prepare_pinned_release(&root, &server_sha).unwrap();
+        let canonical_slot = fs::canonicalize(&slot).unwrap();
+        assert_eq!(runtime.server.binary, canonical_slot.join("tofu-server"));
+        assert_eq!(runtime.server.sha256, server_sha);
+        assert_eq!(
+            runtime.source_revision.as_deref(),
+            Some(old_revision.as_str())
+        );
+        assert_eq!(runtime.engine.binary, canonical_slot.join("tofu-engine"));
+        assert_eq!(
+            runtime
+                .sql_authority
+                .as_ref()
+                .map(|sql| sql.binary.as_path()),
+            Some(canonical_slot.join("tofu-sql-authority").as_path())
+        );
+        assert!(runtime.source_root.is_none());
+        assert!(runtime.verify().is_ok());
+        assert!(!marker.exists(), "pinned release must never invoke cargo");
+        assert!(!root.join("target/tofu-managed-server").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepare_pinned_release_fails_closed_on_digest_or_manifest_mismatch() {
+        let root = repository("pinned-release-mismatch");
+        let revision = git(&root, &["rev-parse", "HEAD"]);
+        let (slot, server_sha) = pinned_release_fixture(&root, &revision);
+        let marker = root.join("cargo-invoked");
+        make_exec(
+            &root.join("tools/cargo"),
+            &format!(
+                "#!/bin/sh\nprintf invoked > '{}'\nexit 1\n",
+                marker.display()
+            ),
+        );
+
+        let wrong = "f".repeat(64);
+        let error = prepare_pinned_release(&root, &wrong).unwrap_err();
+        assert!(
+            error.contains("hashes to") || error.contains(&wrong),
+            "{error}"
+        );
+
+        // The binary matches expected_sha, but the slot manifest declares another digest.
+        fs::write(
+            slot.join("manifest.json"),
+            format!(r#"{{"sourceRevision":"{revision}","sha256":"{wrong}"}}"#),
+        )
+        .unwrap();
+        let error = prepare_pinned_release(&root, &server_sha).unwrap_err();
+        assert!(error.contains("manifest"), "{error}");
+        assert!(!marker.exists(), "pinned release must never invoke cargo");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepare_pinned_release_fails_closed_when_sibling_binaries_are_missing() {
+        let root = repository("pinned-release-siblings");
+        let revision = git(&root, &["rev-parse", "HEAD"]);
+        let (slot, server_sha) = pinned_release_fixture(&root, &revision);
+
+        fs::remove_file(slot.join("tofu-engine")).unwrap();
+        let error = prepare_pinned_release(&root, &server_sha).unwrap_err();
+        assert!(
+            error.contains(ENGINE_BIN) || error.contains("tofu-engine"),
+            "{error}"
+        );
+
+        make_exec(
+            &slot.join("tofu-engine"),
+            "#!/bin/sh\n# pinned old engine\n",
+        );
+        fs::remove_file(slot.join("tofu-sql-authority")).unwrap();
+        let error = prepare_pinned_release(&root, &server_sha).unwrap_err();
+        assert!(
+            error.contains(SQL_AUTHORITY_BIN) || error.contains("tofu-sql-authority"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

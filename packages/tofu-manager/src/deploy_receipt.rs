@@ -923,6 +923,46 @@ fn read_json_object(path: &Path) -> Result<Object, String> {
     }
 }
 
+fn normalized_sha256(value: &str) -> Option<String> {
+    let digest = value.trim().to_ascii_lowercase();
+    crate::certification::is_sha256(&digest).then_some(digest)
+}
+
+/// Read the frontend manifest SHA-256 recorded by the deploy that published
+/// `slot_dir`, across every receipt schema location:
+/// `/frontend/manifestSha256`, `/build/frontend/manifestSha256`,
+/// `/liveFrontendManifestSha256` and `/build/artifacts[role=frontend]`.
+/// Receipts are read through [`read_object`] (no-follow, regular file only),
+/// and values must normalize to a lowercase SHA-256 digest.
+pub fn read_frontend_manifest_sha(slot_dir: &Path) -> Option<String> {
+    let receipt = read_object(&slot_dir.join(RECEIPT_FILE));
+    let lookup = |keys: &[&str]| -> Option<String> {
+        let mut value = receipt.get(*keys.first()?)?;
+        for key in &keys[1..] {
+            value = value.get(*key)?;
+        }
+        value.as_str().and_then(normalized_sha256)
+    };
+    for keys in [
+        &["frontend", "manifestSha256"][..],
+        &["build", "frontend", "manifestSha256"][..],
+        &["liveFrontendManifestSha256"][..],
+    ] {
+        if let Some(digest) = lookup(keys) {
+            return Some(digest);
+        }
+    }
+    receipt
+        .get("build")
+        .and_then(|build| build.get("artifacts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|artifact| artifact.get("role").and_then(Value::as_str) == Some("frontend"))
+        .filter_map(|artifact| artifact.get("manifestSha256").and_then(Value::as_str))
+        .find_map(normalized_sha256)
+}
+
 /// Resolve `current` inside one release root (`data/releases`).
 fn current_slot(root: &Path) -> Option<PathBuf> {
     let link = root.join(CURRENT_LINK);
@@ -2597,6 +2637,67 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
         let big = evaluate(&root);
         assert_eq!(big.trust, Trust::Unverified);
         assert!(big.reason.starts_with(REASON_UNREADABLE), "{}", big.reason);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_frontend_manifest_sha_resolves_every_schema_and_rejects_symlinks_and_non_hex() {
+        let root = scratch("frontend-manifest-sha");
+        let slot = root.join("slot");
+        fs::create_dir_all(&slot).unwrap();
+        let digest = "a".repeat(64);
+        let check = |receipt: serde_json::Value, expected: Option<&str>| {
+            fs::write(slot.join(RECEIPT_FILE), receipt.to_string()).unwrap();
+            assert_eq!(read_frontend_manifest_sha(&slot).as_deref(), expected);
+        };
+
+        check(
+            json!({"frontend": {"manifestSha256": digest}}),
+            Some(&digest),
+        );
+        check(
+            json!({"build": {"frontend": {"manifestSha256": digest}}}),
+            Some(&digest),
+        );
+        check(json!({"liveFrontendManifestSha256": digest}), Some(&digest));
+        check(
+            json!({"build": {"artifacts": [
+                {"role": "server", "manifestSha256": "b".repeat(64)},
+                {"role": "frontend", "manifestSha256": digest},
+            ]}}),
+            Some(&digest),
+        );
+        check(
+            json!({"frontend": {"manifestSha256": digest.to_ascii_uppercase()}}),
+            Some(&digest),
+        );
+        check(
+            json!({"frontend": {"manifestSha256": "not-a-digest"}}),
+            None,
+        );
+        check(
+            json!({"frontend": {"manifestSha256": "g".repeat(64)}}),
+            None,
+        );
+        check(json!({"liveFrontendManifestSha256": 42}), None);
+        check(
+            json!({
+                "frontend": {"manifestSha256": "nope"},
+                "liveFrontendManifestSha256": digest,
+            }),
+            Some(&digest),
+        );
+
+        let outside = root.join("outside.json");
+        fs::write(
+            &outside,
+            json!({"frontend": {"manifestSha256": digest}}).to_string(),
+        )
+        .unwrap();
+        fs::remove_file(slot.join(RECEIPT_FILE)).unwrap();
+        std::os::unix::fs::symlink(&outside, slot.join(RECEIPT_FILE)).unwrap();
+        assert_eq!(read_frontend_manifest_sha(&slot), None);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -92,6 +92,41 @@ fn report(out: &Output) -> String {
     )
 }
 
+/// The restart request pins the exact published server digest. Without the pin
+/// a supervisor whose checkout HEAD moved after publishing rebuilds from HEAD
+/// instead of booting the published (or rolled-back) slot.
+#[test]
+fn the_restart_request_pins_the_expected_server_digest() {
+    let root = scratch("payload");
+    let payload_path = root.join("payload.json");
+    let bin = stub_curl(
+        &root,
+        &format!(
+            "#!/bin/sh\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--data-binary\" ]; then printf '%s' \"$2\" > '{}'; fi\n\
+               shift\n\
+             done\n\
+             printf '200'\nexit 0\n",
+            payload_path.to_string_lossy()
+        ),
+    );
+    let out = run_gate(&bin, &root);
+    assert!(out.status.success(), "{}", report(&out));
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&payload_path).unwrap()).unwrap();
+    assert_eq!(
+        payload["expectedBinarySha256"],
+        serde_json::json!(DIGEST),
+        "the restart must pin the published server digest: {payload}"
+    );
+    assert_eq!(
+        payload["source"],
+        serde_json::json!("release-server"),
+        "the restart must keep its release-server provenance: {payload}"
+    );
+}
+
 /// (1) The 2026-12-12 failure: curl read `200` off the supervisor, then failed
 /// to write the body to a sink that had been deleted underneath it. The restart
 /// happened; the deploy must continue to the digest and smoke gates.

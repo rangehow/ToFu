@@ -3702,6 +3702,7 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-bytes-util",
  "tofu-contracts",
+ "tofu-storage-client",
  "url",
  "uuid",
 ]

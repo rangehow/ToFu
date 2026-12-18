@@ -4153,7 +4153,7 @@ pub fn settle_delegated_worker_turn(
 }
 
 fn is_terminal_assignment_status(status: Option<&str>) -> bool {
-    matches!(status, Some("completed" | "failed" | "cancelled"))
+    tofu_contracts::worker_assignment::is_terminal_status(status)
 }
 
 fn worker_restart_handoff_command_id(

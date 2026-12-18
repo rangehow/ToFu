@@ -182,7 +182,11 @@ On the same hourly cadence, `tofu-manager` performs fail-closed retention for:
   empty), already-merged (`HEAD` ancestry), inactive (no live process `cwd`, no
   in-progress Git operation, no active integration lease/intent, not a `.spare-*`
   slot) worktrees without `--force`, and prunes metadata for disappeared
-  directories (`git worktree prune --expire=now`).
+  directories (`git worktree prune --expire=now`). Managed `worker/asgn-*`
+  worktrees are also protected while their authoritative
+  `project.worker.assignment.v1` record is active (non-terminal or unsettled
+  attempt); if the storage connection is present but unreadable or the record
+  cannot be proved settled, they are kept fail-closed.
 
 `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) surfaces read-only worktree
 accumulation (`gitWorktrees`) and stale `static/vite/assets/` (`frontendAssets`)

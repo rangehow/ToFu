@@ -387,10 +387,10 @@ fn normalize_data_dir(raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn managed_worktree_roots(
+fn data_root_candidates(
     main_checkout: &Path,
     env: Option<&HashMap<String, String>>,
-) -> Vec<(PathBuf, PathBuf)> {
+) -> Vec<PathBuf> {
     let mut data_roots = Vec::new();
     let explicit = match env {
         Some(map) => map.get("TOFU_DATA_DIR").cloned(),
@@ -406,9 +406,16 @@ fn managed_worktree_roots(
     {
         data_roots.push(default_data);
     }
+    data_roots
+}
+
+fn managed_worktree_roots(
+    main_checkout: &Path,
+    env: Option<&HashMap<String, String>>,
+) -> Vec<(PathBuf, PathBuf)> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
-    for data_root in data_roots {
+    for data_root in data_root_candidates(main_checkout, env) {
         for sub in ["integration/worktrees", "worktrees"] {
             let raw = data_root.join(sub);
             if !raw.is_dir() {
@@ -421,6 +428,176 @@ fn managed_worktree_roots(
         }
     }
     roots
+}
+
+/// Liveness of the authoritative Worker assignment record that owns a managed
+/// worker worktree. Only `Settled` may be reclaimed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerAssignmentState {
+    Active,
+    Unavailable,
+    Settled,
+}
+
+fn worker_assignment_id(entry: &WorktreeEntry) -> Option<String> {
+    if let Some(id) = entry
+        .branch
+        .as_deref()
+        .and_then(|branch| branch.strip_prefix("refs/heads/worker/"))
+        .filter(|id| id.starts_with(tofu_contracts::worker_assignment::LEGACY_KEY_PREFIX))
+    {
+        return Some(id.to_owned());
+    }
+    let name = entry.path.file_name()?.to_str()?;
+    let parent = entry.path.parent()?.file_name()?.to_str()?;
+    if name.starts_with(tofu_contracts::worker_assignment::LEGACY_KEY_PREFIX)
+        && (parent == "worktrees" || parent.starts_with("tofu-worktrees-"))
+    {
+        return Some(name.to_owned());
+    }
+    None
+}
+
+fn storage_connection_file(
+    main_checkout: &Path,
+    env: Option<&HashMap<String, String>>,
+) -> Option<PathBuf> {
+    for data_root in data_root_candidates(main_checkout, env) {
+        for name in ["native-storage-connection.json", "storage-connection.json"] {
+            let path = data_root.join(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn record_get_payload(owner: u64, key: &str) -> serde_json::Map<String, Value> {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "namespace".into(),
+        json!(tofu_contracts::worker_assignment::NAMESPACE),
+    );
+    payload.insert("key".into(), json!(key));
+    payload.insert("user_id".into(), json!(owner));
+    payload
+}
+
+fn probe_worker_assignments(
+    main_checkout: &Path,
+    env: Option<&HashMap<String, String>>,
+    entries: &[WorktreeEntry],
+) -> HashMap<String, WorkerAssignmentState> {
+    let mut ids: Vec<String> = entries.iter().filter_map(worker_assignment_id).collect();
+    ids.sort();
+    ids.dedup();
+    let mut states = HashMap::new();
+    if ids.is_empty() {
+        return states;
+    }
+    let all_unavailable = |ids: &[String]| -> HashMap<String, WorkerAssignmentState> {
+        ids.iter()
+            .map(|id| (id.clone(), WorkerAssignmentState::Unavailable))
+            .collect()
+    };
+    let Some(connection_file) = storage_connection_file(main_checkout, env) else {
+        for id in ids {
+            states.insert(id, WorkerAssignmentState::Settled);
+        }
+        return states;
+    };
+    let Ok(config) = tofu_storage_client::read_connection_file(&connection_file) else {
+        return all_unavailable(&ids);
+    };
+    let Ok(client) = tofu_storage_client::StorageV2Client::new(config) else {
+        return all_unavailable(&ids);
+    };
+    let owner = client.owner_id();
+    let prefixed_payloads: Vec<(String, serde_json::Map<String, Value>)> = ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                record_get_payload(owner, &format!("{owner}:{id}")),
+            )
+        })
+        .collect();
+    let requests: Vec<(&str, Option<&serde_json::Map<String, Value>>)> = prefixed_payloads
+        .iter()
+        .map(|(_, payload)| ("record.get", Some(payload)))
+        .collect();
+    let results = client.query_many_refs(&requests, None);
+    let mut missing: Vec<String> = Vec::new();
+    for (id, result) in ids.iter().zip(results.into_iter()) {
+        match result {
+            Err(_) => {
+                states.insert(id.clone(), WorkerAssignmentState::Unavailable);
+            }
+            Ok(value) => match value.get("value").filter(|v| v.is_object()) {
+                Some(doc) => {
+                    let state =
+                        if tofu_contracts::worker_assignment::assignment_record_is_active(doc) {
+                            WorkerAssignmentState::Active
+                        } else {
+                            WorkerAssignmentState::Settled
+                        };
+                    states.insert(id.clone(), state);
+                }
+                None => missing.push(id.clone()),
+            },
+        }
+    }
+    if !missing.is_empty() {
+        let legacy_payloads: Vec<(String, serde_json::Map<String, Value>)> = missing
+            .iter()
+            .map(|id| (id.clone(), record_get_payload(owner, id)))
+            .collect();
+        let legacy_requests: Vec<(&str, Option<&serde_json::Map<String, Value>>)> = legacy_payloads
+            .iter()
+            .map(|(_, payload)| ("record.get", Some(payload)))
+            .collect();
+        let legacy_results = client.query_many_refs(&legacy_requests, None);
+        for (id, result) in missing.into_iter().zip(legacy_results.into_iter()) {
+            match result {
+                Err(_) => {
+                    states.insert(id, WorkerAssignmentState::Unavailable);
+                }
+                Ok(value) => match value.get("value").filter(|v| v.is_object()) {
+                    Some(doc) => {
+                        let state =
+                            if tofu_contracts::worker_assignment::assignment_record_is_active(doc) {
+                                WorkerAssignmentState::Active
+                            } else {
+                                WorkerAssignmentState::Settled
+                            };
+                        states.insert(id, state);
+                    }
+                    // An absent record cannot prove the assignment settled (creation window).
+                    None => {
+                        states.insert(id, WorkerAssignmentState::Unavailable);
+                    }
+                },
+            }
+        }
+    }
+    states
+}
+
+fn active_assignment_reason(
+    entry: &WorktreeEntry,
+    assignment_states: &HashMap<String, WorkerAssignmentState>,
+) -> Option<&'static str> {
+    let id = worker_assignment_id(entry)?;
+    match assignment_states
+        .get(&id)
+        .copied()
+        .unwrap_or(WorkerAssignmentState::Unavailable)
+    {
+        WorkerAssignmentState::Settled => None,
+        WorkerAssignmentState::Active => Some("active_worker_assignment"),
+        WorkerAssignmentState::Unavailable => Some("worker_assignment_liveness_unavailable"),
+    }
 }
 
 fn delete_merged_worker_branch(
@@ -1851,12 +2028,16 @@ fn classify_linked_worktree(
     unmerged_batch: Option<&HashSet<String>>,
     also_accept_candidate_ref: bool,
     env: Option<&HashMap<String, String>>,
+    assignment_states: &HashMap<String, WorkerAssignmentState>,
 ) -> Classification {
     if entry.bare {
         return Classification::Protected("main_checkout");
     }
     if entry.locked {
         return Classification::Protected("locked");
+    }
+    if let Some(reason) = active_assignment_reason(entry, assignment_states) {
+        return Classification::Protected(reason);
     }
     if entry.prunable || !entry.path.exists() {
         if let Some(reason) = active_integration_lease_reason(git_common_dir, &entry.path, None) {
@@ -1976,6 +2157,8 @@ where
     };
 
     let mut need_metadata_prune = false;
+    let assignment_states =
+        probe_worker_assignments(&main_checkout, env, entries.get(1..).unwrap_or(&[]));
 
     for (idx, entry) in entries.iter().enumerate() {
         let path_str = entry.path.to_string_lossy().into_owned();
@@ -2002,6 +2185,7 @@ where
             unmerged_batch.as_ref(),
             false,
             env,
+            &assignment_states,
         );
 
         match decision {
@@ -2053,6 +2237,25 @@ where
                         status: "reclaimable".into(),
                         reason: "merged_clean_settled".into(),
                         action: "would_remove".into(),
+                        error: None,
+                    });
+                    continue;
+                }
+                // Re-read the authoritative assignment record immediately before
+                // mutation so a worktree whose assignment became active after the
+                // initial classification is never reclaimed.
+                let fresh_states =
+                    probe_worker_assignments(&main_checkout, env, std::slice::from_ref(entry));
+                if let Some(reason) = active_assignment_reason(entry, &fresh_states) {
+                    report.reclaimable = report.reclaimable.saturating_sub(1);
+                    report.protected += 1;
+                    report.entries.push(PruneWorktreeDecision {
+                        path: path_str,
+                        branch: entry.branch.clone(),
+                        head: entry.head.clone(),
+                        status: "protected".into(),
+                        reason: reason.into(),
+                        action: "keep".into(),
                         error: None,
                     });
                     continue;
@@ -2243,6 +2446,8 @@ where
         branch_ref: expected_branch_ref.as_deref(),
         detached_oid: distinct_source,
     };
+    let assignment_states =
+        probe_worker_assignments(&repo_main, Some(env), entries.get(1..).unwrap_or(&[]));
 
     let mut reclaimed = 0usize;
     let mut need_prune = false;
@@ -2282,6 +2487,7 @@ where
             None,
             false,
             Some(env),
+            &assignment_states,
         ) else {
             continue;
         };
@@ -2375,6 +2581,7 @@ where
 
     let caller_cwd = current_caller_cwd();
     let proc_cwds = proc_cwds_provider();
+    let assignment_states = probe_worker_assignments(&repo_main, None, std::slice::from_ref(entry));
     match classify_linked_worktree(
         entry,
         &repo_main,
@@ -2384,6 +2591,7 @@ where
         None,
         true,
         None,
+        &assignment_states,
     ) {
         Classification::MissingDirectory => {
             let _ = run_git(&repo_main, &["worktree", "prune", "--expire=now"], None);
@@ -3839,5 +4047,85 @@ mod tests {
             batch_unmerged_commits(root, &["not-a-valid-oid"], None),
             None
         );
+    }
+
+    #[test]
+    fn prune_worktrees_preserves_worker_worktree_until_assignment_record_settles() {
+        let repo = init_repo();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wt_root = root.join("data/worktrees");
+        fs::create_dir_all(&wt_root).unwrap();
+        let active_wt = wt_root.join("asgn-active");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-active",
+                active_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let entry = WorktreeEntry {
+            path: active_wt.clone(),
+            head: Some(head.clone()),
+            branch: Some("refs/heads/worker/asgn-active".into()),
+            bare: false,
+            detached: false,
+            locked: false,
+            prunable: false,
+        };
+        assert_eq!(worker_assignment_id(&entry).as_deref(), Some("asgn-active"));
+        let active_states =
+            HashMap::from([("asgn-active".to_owned(), WorkerAssignmentState::Active)]);
+        assert_eq!(
+            active_assignment_reason(&entry, &active_states),
+            Some("active_worker_assignment")
+        );
+        let settled_states =
+            HashMap::from([("asgn-active".to_owned(), WorkerAssignmentState::Settled)]);
+        assert_eq!(active_assignment_reason(&entry, &settled_states), None);
+        assert!(
+            tofu_contracts::worker_assignment::assignment_record_is_active(&json!({
+                "status": "running",
+                "attempt_id": "att-1"
+            }))
+        );
+        assert!(
+            tofu_contracts::worker_assignment::assignment_record_is_active(&json!({
+                "status": "completed",
+                "attempt_id": "att-2",
+                "settled_attempt_id": "att-1"
+            }))
+        );
+        assert!(
+            !tofu_contracts::worker_assignment::assignment_record_is_active(&json!({
+                "status": "completed",
+                "attempt_id": "att-2",
+                "settled_attempt_id": "att-2"
+            }))
+        );
+
+        // An unreadable authoritative storage connection fails closed: the
+        // clean worker worktree (HEAD is an ancestor of main) is NOT reclaimed.
+        fs::write(
+            root.join("data/native-storage-connection.json"),
+            b"{ not-a-valid-storage-connection",
+        )
+        .unwrap();
+        let dry = prune_worktrees(root, PruneWorktreesOptions { apply: false }, None).unwrap();
+        assert_eq!(
+            decision_for(&dry, &active_wt),
+            "protected:worker_assignment_liveness_unavailable:keep"
+        );
+        let applied = prune_worktrees(root, PruneWorktreesOptions { apply: true }, None).unwrap();
+        assert_eq!(applied.removed, 0, "{applied:?}");
+        assert_eq!(
+            decision_for(&applied, &active_wt),
+            "protected:worker_assignment_liveness_unavailable:keep"
+        );
+        assert!(active_wt.is_dir());
     }
 }

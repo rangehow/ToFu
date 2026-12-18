@@ -1,10 +1,39 @@
 //! Identity of durable project Worker assignment records.
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const NAMESPACE: &str = "project.worker.assignment.v1";
 pub const LEGACY_KEY_PREFIX: &str = "asgn-";
 pub const SQL_OWNER_SCOPED_CAPABILITY: &str = "ownerScopedWorkerAssignments";
+
+/// Terminal assignment statuses (mirrored by the coordinator runtime).
+pub fn is_terminal_status(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "failed" | "cancelled"))
+}
+
+/// An authoritative assignment record is live while it is non-terminal or
+/// still carries an unsettled attempt.
+pub fn assignment_record_is_active(doc: &Value) -> bool {
+    let status = doc.get("status").and_then(Value::as_str);
+    if !is_terminal_status(status) {
+        return true;
+    }
+    let attempt = doc
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let settled = doc
+        .get("settled_attempt_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match attempt {
+        Some(active) => settled != Some(active),
+        None => false,
+    }
+}
 
 /// The Worker conversation id for `assignment_id`.
 ///

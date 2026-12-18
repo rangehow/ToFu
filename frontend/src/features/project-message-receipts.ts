@@ -36,7 +36,7 @@ export function createProjectMessageReceipts(read: (beforeId: string) => Promise
       if (!current()) return;
       body.replaceChildren(text(t('projectCoordination.messageCaveat'), 'small'));
       if (!page.messages.length) body.append(createEmptyState({ title: t('projectCoordination.empty') }));
-      for (const message of page.messages.slice(0, 20)) {
+      for (const message of page.messages) {
         const card = document.createElement('article');
         card.className = 'ui-card ui-stack ui-stack--tight';
         card.append(text(message.sender, 'strong'));
@@ -54,9 +54,9 @@ export function createProjectMessageReceipts(read: (beforeId: string) => Promise
       if (!current()) return;
       body.replaceChildren(createAlert({ variant: 'warning', title: t('projectCoordination.messagesUnavailable'),
         body: reason instanceof Error ? reason.message : String(reason) }).el);
+      body.append(createButton({ label: t('projectCoordination.retry'), size: 'sm',
+        onClick: () => { void load(''); } }));
     }
-    if (current()) body.append(createButton({ label: t('projectCoordination.retry'), size: 'sm',
-      onClick: () => { void load(''); } }));
   }
   return section;
 }

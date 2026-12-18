@@ -704,4 +704,108 @@ mod real_authority {
             .record_events(&[json!({"type": "round_start", "roundNum": 2})])
             .is_err());
     }
+
+    #[test]
+    fn real_storage_adopts_already_committed_event_after_lost_response() {
+        let daemon = Daemon::start();
+        let client = daemon.client();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let pair = command(
+            &client,
+            "turn.create_pair",
+            json!({
+                "conversation_id": "adopt-conv",
+                "user_id": 7,
+                "command_id": "create-adopt-pair",
+                "input_projection": {"content": "start"},
+                "config": {"model": "fixture"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "adopt",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            }),
+            "create-adopt-pair",
+        );
+        let attempt = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+        command(
+            &client,
+            "turn.attempt.bind",
+            json!({"attempt_id": attempt, "task_id": "task-adopt", "user_id": 7}),
+            "bind-adopt",
+        );
+        let identity = StorageIdentity {
+            owner_user_id: 7,
+            conversation_id: "adopt-conv".into(),
+            task_id: "task-adopt".into(),
+            turn_id: turn_id.clone(),
+            attempt_id: attempt.clone(),
+        };
+        let head = client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": "adopt-conv",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let base_revision = head["projectionRevision"].as_u64().unwrap();
+        let new_store = || {
+            StorageV2DurableStore::new(
+                client.clone(),
+                identity.clone(),
+                CheckpointArchive {
+                    archive_id: "adopt-ckpt".into(),
+                    created_at_ms: now,
+                },
+                Arc::new(Projection(AtomicU64::new(100), base_revision)),
+                Arc::new(Requeue::default()),
+            )
+            .unwrap()
+        };
+        let first = new_store();
+        let event = json!({"type": "round_start", "roundNum": 1, "seq": 1});
+        first.record_events(std::slice::from_ref(&event)).unwrap();
+        let committed = first.read_turn().unwrap()["projectionRevision"]
+            .as_u64()
+            .unwrap();
+        // Simulate a response lost after the commit: a fresh binding (empty
+        // pending map) resumes at the pre-commit revision and replays the
+        // identical event. The durable task row proves it already committed.
+        let resumed = new_store();
+        resumed.record_events(std::slice::from_ref(&event)).unwrap();
+        assert_eq!(
+            resumed
+                .read_task_events(0, 10)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            resumed.read_turn().unwrap()["projectionRevision"],
+            json!(committed)
+        );
+        // Adoption resyncs the revision cursor so later events continue past
+        // the committed row.
+        resumed
+            .record_events(&[json!({"type": "round_start", "roundNum": 2, "seq": 2})])
+            .unwrap();
+        assert_eq!(
+            resumed.read_turn().unwrap()["projectionRevision"],
+            json!(committed + 1)
+        );
+    }
 }

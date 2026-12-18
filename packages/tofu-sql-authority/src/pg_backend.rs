@@ -1445,9 +1445,7 @@ impl PgBackend {
         receipt_required: bool,
         transaction_timeout_s: Option<f64>,
     ) -> Result<Value, StorageError> {
-        if receipt_required && !command_id.is_some_and(|id| !id.is_empty() && id.chars().count() <= 200) {
-            return Err(StorageError::protocol("A valid command_id is required"));
-        }
+        crate::receipt::require_command_id(operation_name, command_id, receipt_required)?;
         let identity = if receipt_required {
             Some(receipt::command_receipt_identity_v2(command_id.unwrap_or_default(), operation_name, payload_digest)?)
         } else {

@@ -1911,10 +1911,6 @@ mod tests {
             unreachable!()
         }
 
-        fn snapshot_tasks(&self, _owner: i64) -> Value {
-            json!([])
-        }
-
         fn remove_task(
             &self,
             _owner: i64,

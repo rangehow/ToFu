@@ -269,47 +269,42 @@ impl NativeExecution {
         Err(TaskExecutionFailure::not_found(task_id))
     }
 
-    pub(super) fn snapshot_tasks_impl(&self, owner_user_id: i64) -> Value {
-        let Some(owner_user_id) = u64::try_from(owner_user_id).ok().filter(|id| *id > 0) else {
-            return json!([]);
-        };
-        let mut rows = self
-            .host
-            .snapshot_owned(owner_user_id)
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut seen: HashSet<String> = rows
-            .iter()
-            .filter_map(|row| {
-                row.get("task_id")
-                    .or_else(|| row.get("id"))
+    pub(super) fn snapshot_tasks_impl(
+        &self,
+        owner_user_id: i64,
+    ) -> Result<Vec<Value>, TaskExecutionFailure> {
+        let owner_user_id = u64::try_from(owner_user_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let mut rows = self.host.snapshot_owned(owner_user_id);
+        if let Some(path) = &self.resident_control {
+            let unavailable = || {
+                TaskExecutionFailure::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "execution_host_unavailable",
+                    "Execution host unavailable",
+                    "The resident execution owner did not confirm the task list.",
+                )
+            };
+            let endpoint =
+                ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
+            let snapshot = CommandControlClient::list_active_tasks(&endpoint, owner_user_id, true)
+                .map_err(|_| unavailable())?;
+            let remote_tasks = snapshot["tasks"].as_array().ok_or_else(unavailable)?;
+            let mut seen: HashSet<String> = rows
+                .iter()
+                .filter_map(|row| row["task_id"].as_str().map(str::to_owned))
+                .collect();
+            for remote in remote_tasks {
+                let task_id = remote
+                    .get("id")
+                    .or_else(|| remote.get("task_id"))
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-            })
-            .collect();
-        if let Some(path) = &self.resident_control {
-            if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
-                if let Ok(snapshot) =
-                    CommandControlClient::list_active_tasks(&endpoint, owner_user_id, true)
-                {
-                    if let Some(remote_tasks) = snapshot.get("tasks").and_then(Value::as_array) {
-                        for remote in remote_tasks {
-                            let Some(task_id) = remote
-                                .get("id")
-                                .or_else(|| remote.get("task_id"))
-                                .and_then(Value::as_str)
-                                .filter(|id| !id.is_empty())
-                            else {
-                                continue;
-                            };
-                            if !seen.insert(task_id.to_owned()) {
-                                continue;
-                            }
-                            rows.push(project_resident_task_row(task_id, remote));
-                        }
-                    }
+                    .ok_or_else(unavailable)?;
+                if seen.insert(task_id.to_owned()) {
+                    rows.push(project_resident_task_row(task_id, remote));
                 }
             }
         }
@@ -324,7 +319,7 @@ impl NativeExecution {
             }
         }
         active_rows.extend(settled_rows);
-        Value::Array(active_rows)
+        Ok(active_rows)
     }
 
     pub(super) fn remove_task_impl(

@@ -329,8 +329,7 @@ fn start_task_dispatches_and_validates_standalone_deliverable_kinds() {
     assert!(requests.iter().all(|r| r.messages.len() >= 2));
 
     // snapshot_tasks surfaces each deliverable with its exact kind & metadata, strictly owner-scoped.
-    let snap7 = exec.snapshot_tasks(7);
-    let rows7 = snap7.as_array().unwrap();
+    let rows7 = exec.snapshot_tasks(7).unwrap();
     assert_eq!(rows7.len(), 4);
     for (expected_kind, payload) in &cases {
         let tid = payload["taskId"].as_str().unwrap();
@@ -341,7 +340,7 @@ fn start_task_dispatches_and_validates_standalone_deliverable_kinds() {
         assert_eq!(row["kind"], *expected_kind);
     }
     assert!(
-        exec.snapshot_tasks(8).as_array().unwrap().is_empty(),
+        exec.snapshot_tasks(8).unwrap().is_empty(),
         "foreign owner must see zero tasks"
     );
 }
@@ -486,13 +485,8 @@ fn split_process_snapshot_tasks_and_remove_task_enforce_owner_isolation_over_res
     .expect("local task settled");
 
     // Owner 7 observes local + resident tasks (active first), zero owner 9 tasks.
-    let snap7 = exec.snapshot_tasks(7);
-    let ids7: Vec<&str> = snap7
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r["task_id"].as_str())
-        .collect();
+    let snap7 = exec.snapshot_tasks(7).unwrap();
+    let ids7: Vec<&str> = snap7.iter().filter_map(|r| r["task_id"].as_str()).collect();
     assert_eq!(
         ids7[0], "res-7-live",
         "active resident task must appear first: {ids7:?}"
@@ -503,13 +497,8 @@ fn split_process_snapshot_tasks_and_remove_task_enforce_owner_isolation_over_res
     assert!(!ids7.contains(&"res-9-done"), "cross-owner leak: {ids7:?}");
 
     // Owner 9 observes only owner 9 tasks.
-    let snap9 = exec.snapshot_tasks(9);
-    let ids9: Vec<&str> = snap9
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r["task_id"].as_str())
-        .collect();
+    let snap9 = exec.snapshot_tasks(9).unwrap();
+    let ids9: Vec<&str> = snap9.iter().filter_map(|r| r["task_id"].as_str()).collect();
     assert_eq!(ids9, vec!["res-9-live", "res-9-done"]);
 
     // remove_task refuses active resident task with 409 task_active.
@@ -527,7 +516,6 @@ fn split_process_snapshot_tasks_and_remove_task_enforce_owner_isolation_over_res
     assert_eq!(removed["taskId"], "res-7-done");
     let after7: Vec<String> = exec
         .snapshot_tasks(7)
-        .as_array()
         .unwrap()
         .iter()
         .filter_map(|r| r["task_id"].as_str().map(str::to_owned))
@@ -540,7 +528,6 @@ fn split_process_snapshot_tasks_and_remove_task_enforce_owner_isolation_over_res
     let local_only = NativeExecution::new(Arc::clone(&host));
     let local_ids: Vec<String> = local_only
         .snapshot_tasks(7)
-        .as_array()
         .unwrap()
         .iter()
         .filter_map(|r| r["task_id"].as_str().map(str::to_owned))

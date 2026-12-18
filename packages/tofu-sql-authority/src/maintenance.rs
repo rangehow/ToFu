@@ -463,48 +463,107 @@ pub fn restore(project_root: &Path, requested_backup: &Path) -> Result<Value, St
     fs::copy(&backup_path, &candidate).map_err(io_err)?;
     map_op(backup::sync_file(&candidate), false)?;
 
-    let mut moved_current = false;
-    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let install = (|| -> Result<(), StorageError> {
-        if sqlite_path.exists() {
-            fs::rename(&sqlite_path, &previous).map_err(io_err)?;
-            moved_current = true;
+    let state = match restore_install(&candidate, &sqlite_path, &previous, &data_dir, &backups, &mut |path| {
+        backup::sync_file(path)
+    }) {
+        Ok(state) => state,
+        Err(error) => {
+            lease.release();
+            return Err(error);
         }
-        for suffix in ["-wal", "-shm"] {
-            let active = appended(&sqlite_path, suffix);
-            let archived = appended(&previous, suffix);
-            if active.exists() {
-                fs::rename(&active, &archived).map_err(io_err)?;
-                moved_sidecars.push((active, archived));
-            }
-        }
-        fs::rename(&candidate, &sqlite_path).map_err(io_err)?;
-        map_op(backup::sync_file(&sqlite_path), false)?;
-        map_op(backup::sync_directory(&data_dir), false)?;
-        map_op(backup::sync_directory(&backups), false)?;
-        Ok(())
-    })();
-
-    if let Err(error) = install {
-        let _ = fs::remove_file(&candidate);
-        if moved_current && previous.exists() && !sqlite_path.exists() {
-            let _ = fs::rename(&previous, &sqlite_path);
-        }
-        for (active, archived) in &moved_sidecars {
-            if archived.exists() && !active.exists() {
-                let _ = fs::rename(archived, active);
-            }
-        }
-        lease.release();
-        return Err(error);
-    }
+    };
 
     lease.release();
     Ok(json!({
         "ok": true,
         "restored": relative_to_root(&backup_path, &project_root)?,
-        "previous": if moved_current { Some(relative_to_root(&previous, &project_root)?) } else { None },
+        "previous": if state.moved_current { Some(relative_to_root(&previous, &project_root)?) } else { None },
     }))
+}
+
+#[derive(Default)]
+struct RestoreInstallState {
+    moved_current: bool,
+    installed: bool,
+    moved_sidecars: Vec<(PathBuf, PathBuf)>,
+}
+
+fn install_restore_candidate(
+    state: &mut RestoreInstallState,
+    candidate: &Path,
+    sqlite_path: &Path,
+    previous: &Path,
+    data_dir: &Path,
+    backups: &Path,
+    sync_installed: &mut dyn FnMut(&Path) -> OpResult<()>,
+) -> Result<(), StorageError> {
+    if sqlite_path.exists() {
+        fs::rename(sqlite_path, previous).map_err(io_err)?;
+        state.moved_current = true;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let active = appended(sqlite_path, suffix);
+        let archived = appended(previous, suffix);
+        if active.exists() {
+            fs::rename(&active, &archived).map_err(io_err)?;
+            state.moved_sidecars.push((active, archived));
+        }
+    }
+    fs::rename(candidate, sqlite_path).map_err(io_err)?;
+    state.installed = true;
+    map_op(sync_installed(sqlite_path), false)?;
+    map_op(backup::sync_directory(data_dir), false)?;
+    map_op(backup::sync_directory(backups), false)?;
+    Ok(())
+}
+
+fn rollback_restore_install(
+    state: &RestoreInstallState,
+    candidate: &Path,
+    sqlite_path: &Path,
+    previous: &Path,
+    data_dir: &Path,
+    backups: &Path,
+) {
+    if state.installed {
+        // The candidate is now the live DB: remove it (and any sidecars that
+        // could have been opened with it) before putting `previous` back.
+        let _ = fs::remove_file(sqlite_path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(appended(sqlite_path, suffix));
+        }
+    }
+    let _ = fs::remove_file(candidate);
+    if state.moved_current && previous.exists() && !sqlite_path.exists() {
+        let _ = fs::rename(previous, sqlite_path);
+    }
+    // Restore old sidecars only after the database file itself is restored, so
+    // a failed restore never leaves a new database beside old WAL/SHM files.
+    for (active, archived) in &state.moved_sidecars {
+        if archived.exists() && !active.exists() {
+            let _ = fs::rename(archived, active);
+        }
+    }
+    let _ = backup::sync_directory(data_dir);
+    let _ = backup::sync_directory(backups);
+}
+
+fn restore_install(
+    candidate: &Path,
+    sqlite_path: &Path,
+    previous: &Path,
+    data_dir: &Path,
+    backups: &Path,
+    sync_installed: &mut dyn FnMut(&Path) -> OpResult<()>,
+) -> Result<RestoreInstallState, StorageError> {
+    let mut state = RestoreInstallState::default();
+    if let Err(error) =
+        install_restore_candidate(&mut state, candidate, sqlite_path, previous, data_dir, backups, sync_installed)
+    {
+        rollback_restore_install(&state, candidate, sqlite_path, previous, data_dir, backups);
+        return Err(error);
+    }
+    Ok(state)
 }
 
 fn read_small_json_object(path: &Path) -> Option<Map<String, Value>> {
@@ -773,5 +832,50 @@ pub fn init_sqlite(db_path: &Path) -> Result<Value, StorageError> {
             let _ = connection.execute_batch("ROLLBACK;");
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_install_rolls_back_new_database_and_restores_old_sidecars_after_post_rename_sync_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let backups = data_dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let sqlite_path = data_dir.join("tofu.db");
+        let candidate = data_dir.join(".tofu-restore-test.new");
+        let previous = backups.join("pre-restore-test.sqlite3");
+        let previous_bytes = b"previous-database-bytes".to_vec();
+        let candidate_bytes = b"candidate-database-bytes".to_vec();
+        fs::write(&sqlite_path, &previous_bytes).unwrap();
+        fs::write(&candidate, &candidate_bytes).unwrap();
+        fs::write(appended(&sqlite_path, "-wal"), b"old-wal").unwrap();
+        fs::write(appended(&sqlite_path, "-shm"), b"old-shm").unwrap();
+
+        let mut injected_path = None;
+        let error = restore_install(&candidate, &sqlite_path, &previous, &data_dir, &backups, &mut |installed| {
+            assert_eq!(installed, sqlite_path.as_path());
+            // The failure is injected after the candidate rename has installed the new DB.
+            assert_eq!(fs::read(installed).unwrap(), candidate_bytes);
+            injected_path = Some(installed.to_path_buf());
+            Err(StorageError::new("database_internal", "injected post-rename sync failure").into())
+        })
+        .err()
+        .expect("post-rename sync failure must fail restore");
+
+        assert_eq!(error.code, "database_internal");
+        assert_eq!(injected_path.as_deref(), Some(sqlite_path.as_path()));
+        // Previous DB bytes are restored and the new DB is gone.
+        assert_eq!(fs::read(&sqlite_path).unwrap(), previous_bytes);
+        assert!(!candidate.exists());
+        assert!(!previous.exists());
+        // Old sidecars sit beside the restored DB, never beside the new one.
+        assert_eq!(fs::read(appended(&sqlite_path, "-wal")).unwrap(), b"old-wal");
+        assert_eq!(fs::read(appended(&sqlite_path, "-shm")).unwrap(), b"old-shm");
+        assert!(!appended(&previous, "-wal").exists());
+        assert!(!appended(&previous, "-shm").exists());
     }
 }

@@ -467,7 +467,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn same_run(last_run: &Value, pid: u32, started_at_ms: u64) -> bool {
+pub(super) fn same_run(last_run: &Value, pid: u32, started_at_ms: u64) -> bool {
     last_run.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
         && last_run.get("startedAtMs").and_then(Value::as_u64) == Some(started_at_ms)
 }
@@ -908,6 +908,95 @@ mod forensics_tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&foreign);
         let _ = fs::remove_dir_all(&panic_dir);
+    }
+
+    #[test]
+    fn draining_predecessor_clean_shutdown_preserves_successor_in_flight_marker() {
+        let dir = temp_dir("overlap-clean");
+        let predecessor_started = 1_700_000_000_000u64;
+        let successor_started = predecessor_started + 1_000;
+        let seed_previous = json!({
+            "pid": 111,
+            "startedAtMs": predecessor_started - 5_000,
+            "verdict": "clean",
+            "reason": "server_shutdown",
+        });
+        let seed_successor = json!({
+            "pid": 222,
+            "startedAtMs": successor_started,
+            "inFlight": true,
+            "placeholder": true,
+        });
+        let seed_recent = json!([{
+            "startedAtMs": predecessor_started - 5_000,
+            "verdict": "clean",
+            "reason": "server_shutdown",
+        }]);
+        write_control_file_atomic(
+            &dir.join(RESTART_HISTORY_FILE),
+            &json!({
+                "version": 1,
+                "recentStartMs": [predecessor_started, successor_started],
+                "recentRuns": seed_recent,
+                "previousRun": seed_previous,
+                "lastRun": seed_successor,
+            }),
+        )
+        .unwrap();
+
+        // The draining predecessor finishes after its successor already wrote
+        // its boot marker: the predecessor must not clobber the successor's
+        // in-flight record or the preserved previousRun.
+        let drain = json!({"verdict": "planned", "forceSettledAttempts": []});
+        record_clean_shutdown_history(
+            &dir,
+            111,
+            predecessor_started,
+            "server_shutdown",
+            Some(&drain),
+        );
+        let raw = fs::read_to_string(dir.join(RESTART_HISTORY_FILE)).unwrap();
+        let state: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(state["lastRun"], seed_successor, "{state}");
+        assert_eq!(state["previousRun"], seed_previous, "{state}");
+        let recent = state["recentRuns"].as_array().expect("recentRuns array");
+        assert!(
+            recent.iter().any(|entry| {
+                entry["startedAtMs"] == json!(predecessor_started)
+                    && entry["verdict"] == json!("clean")
+                    && entry["reason"] == json!("server_shutdown")
+            }),
+            "the predecessor's clean outcome must be appended to recentRuns: {recent:?}"
+        );
+        assert_eq!(recent.len(), 2, "{recent:?}");
+
+        // A run that still owns `lastRun` writes its own clean record and keeps
+        // the preserved previousRun and outcome history intact.
+        record_clean_shutdown_history(
+            &dir,
+            222,
+            successor_started,
+            "server_shutdown",
+            Some(&drain),
+        );
+        let raw = fs::read_to_string(dir.join(RESTART_HISTORY_FILE)).unwrap();
+        let state: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(state["lastRun"]["pid"], json!(222), "{state}");
+        assert_eq!(
+            state["lastRun"]["startedAtMs"],
+            json!(successor_started),
+            "{state}"
+        );
+        assert_eq!(state["lastRun"]["verdict"], json!("clean"), "{state}");
+        assert_eq!(state["lastRun"]["drain"], drain, "{state}");
+        assert_eq!(state["previousRun"], seed_previous, "{state}");
+        assert_eq!(
+            state["recentRuns"].as_array().map(Vec::len),
+            Some(2),
+            "{state}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

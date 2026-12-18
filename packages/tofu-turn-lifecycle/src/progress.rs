@@ -150,18 +150,61 @@ pub fn task_is_limit(task: &Value) -> bool {
         })
 }
 
+/// True when a `needs_external_resource` blocker's `check` or `ownerAction`
+/// says the wait ends only when the owner answers in this conversation (a
+/// choice/decision). Such a wait is an owner decision, not an autonomous
+/// external probe: the contract requires `needs_owner_decision` with a live
+/// `questionId`, and no scheduled recheck can ever satisfy it.
+pub fn blocker_requires_owner_reply(blocker: &Map<String, Value>) -> bool {
+    fn text_names_owner_reply(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        let in_conversation = [
+            "本对话",
+            "此对话",
+            "这个对话",
+            "this conversation",
+            "in this chat",
+            "in chat",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        let reply_words = [
+            "答复", "回答", "回复", "选择", "决定", "reply", "answer", "choice", "decide",
+        ];
+        let owner_words = ["owner", "负责人", "用户", "user", "you"];
+        let has_reply = reply_words.iter().any(|needle| lower.contains(needle));
+        let has_owner = owner_words.iter().any(|needle| lower.contains(needle));
+        (in_conversation && has_reply) || (has_owner && has_reply)
+    }
+    ["check", "ownerAction"].iter().any(|field| {
+        blocker
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(text_names_owner_reply)
+    })
+}
+
+/// True when a typed blocker is an autonomously recheckable external resource
+/// wait: `needs_external_resource`, not a terminal limit (`unavailable: true`),
+/// and its check does not require the owner's own reply/decision.
+pub fn blocker_is_recheckable_external(blocker: &Value) -> bool {
+    let Some(obj) = blocker.as_object() else {
+        return false;
+    };
+    obj.get("kind").and_then(Value::as_str) == Some("needs_external_resource")
+        && obj.get("unavailable") != Some(&Value::Bool(true))
+        && !blocker_requires_owner_reply(obj)
+}
+
 /// True when a `pending` task declares an actionable external resource wait
-/// (`needs_external_resource` without `unavailable: true`).
+/// (`needs_external_resource` without `unavailable: true`) whose check can be
+/// probed autonomously (never an owner reply/decision).
 pub fn task_is_actionable_external_wait(task: &Value) -> bool {
     if task.get("status").and_then(Value::as_str) != Some("pending") {
         return false;
     }
     task.get("blocker")
-        .and_then(Value::as_object)
-        .is_some_and(|b| {
-            b.get("kind").and_then(Value::as_str) == Some("needs_external_resource")
-                && b.get("unavailable") != Some(&Value::Bool(true))
-        })
+        .is_some_and(blocker_is_recheckable_external)
 }
 
 /// True when a `pending` task claims `needs_owner_decision` whose `questionId`
@@ -243,6 +286,10 @@ pub fn classify_pending_wait_kind(
                 || evidence_phase == Some("limit")
             {
                 PendingWaitKind::TerminalLimit
+            } else if blocker_requires_owner_reply(blocker) {
+                // The check is the owner's own reply/choice in this conversation:
+                // only the owner can end it, never a scheduled autonomous recheck.
+                PendingWaitKind::OwnerDecision
             } else {
                 PendingWaitKind::ExternalResource
             }
@@ -2183,5 +2230,59 @@ mod tests {
         assert!(kept_titles.contains(&"Pending live dispatch"));
         assert!(!kept_titles.contains(&"Terminal external limit"));
         assert!(!kept_titles.contains(&"Pending zombie dispatch"));
+    }
+
+    #[test]
+    fn owner_reply_external_resource_is_not_revivable_but_recheckable_external_wait_is() {
+        let owner_reply_row = json!({
+            "title": "Owner chooses arming flag",
+            "status": "pending",
+            "blocker": {
+                "kind": "needs_external_resource",
+                "resource": "Owner 选择 arming 旗标（--pad fixed vs --pad-width N）",
+                "check": "owner 在本对话的答复",
+                "ownerAction": "在本对话回答：选 `--pad fixed` 还是 `--pad-width N`"
+            }
+        });
+        let recheckable_row = json!({
+            "title": "Wait for GPU slot",
+            "status": "pending",
+            "blocker": {
+                "kind": "needs_external_resource",
+                "resource": "GPU 0",
+                "check": "nvidia-smi free > 40GB",
+                "ownerAction": "Wait for slot"
+            }
+        });
+        let empty_q: HashSet<String> = HashSet::new();
+
+        let owner_reply_kind =
+            classify_pending_wait_kind(&owner_reply_row, Some(&empty_q), None, None, None);
+        assert_eq!(owner_reply_kind, PendingWaitKind::OwnerDecision);
+        assert!(!owner_reply_kind.is_revivable());
+        assert!(!task_is_actionable_external_wait(&owner_reply_row));
+        assert!(!blocker_is_recheckable_external(
+            owner_reply_row.get("blocker").unwrap()
+        ));
+
+        let recheckable_kind =
+            classify_pending_wait_kind(&recheckable_row, Some(&empty_q), None, None, None);
+        assert_eq!(recheckable_kind, PendingWaitKind::ExternalResource);
+        assert!(recheckable_kind.is_revivable());
+        assert!(task_is_actionable_external_wait(&recheckable_row));
+        assert!(blocker_is_recheckable_external(
+            recheckable_row.get("blocker").unwrap()
+        ));
+
+        let diag = summarize_wait_diagnostics(
+            &[owner_reply_row, recheckable_row],
+            None,
+            Some(&empty_q),
+            None,
+            None,
+        );
+        assert_eq!(diag.external_resource, 1);
+        assert_eq!(diag.owner_decision, 1);
+        assert_eq!(diag.actionable_revive_count(), 1);
     }
 }

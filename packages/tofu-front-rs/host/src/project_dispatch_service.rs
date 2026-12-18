@@ -6260,6 +6260,11 @@ mod tests {
                                     "title": "Unsupported cluster tier",
                                     "status": "pending",
                                     "blocker": { "kind": "needs_external_resource", "resource": "H200", "check": "nvidia-smi", "unavailable": true, "limit": "Hardware not provisioned" }
+                                },
+                                {
+                                    "title": "Owner chooses arming flag",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_external_resource", "resource": "Owner 选择 arming 旗标", "check": "owner 在本对话的答复", "ownerAction": "在本对话回答：选 `--pad fixed` 还是 `--pad-width N`" }
                                 }
                             ]
                         }
@@ -6292,7 +6297,7 @@ mod tests {
             .count();
         assert_eq!(
             wd_wakes_after_clean_board, wd_wakes_before_clean_board,
-            "live owner decisions and terminal limits must NOT wake Watchdog"
+            "live owner decisions, terminal limits, and owner-reply waits mislabeled as external resources must NOT wake Watchdog"
         );
 
         // Seed an idle project with dangling_decision + orphaned pending dispatch + actionable external wait.
@@ -6341,6 +6346,11 @@ mod tests {
                                     "title": "Wait for GPU slot",
                                     "status": "pending",
                                     "blocker": { "kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi free > 40GB" }
+                                },
+                                {
+                                    "title": "Owner chooses arming flag",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_external_resource", "resource": "Owner 选择 arming 旗标", "check": "owner 在本对话的答复", "ownerAction": "在本对话回答：选 `--pad fixed` 还是 `--pad-width N`" }
                                 }
                             ]
                         }

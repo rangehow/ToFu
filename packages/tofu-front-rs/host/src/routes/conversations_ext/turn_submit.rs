@@ -928,18 +928,13 @@ pub(super) fn ordinary_config(
             return Err(AdmissionError::BadRequest("Invalid modelRef"));
         };
         if let Some(model) = reference.get("model_id") {
-            if ordinary.get("model") != Some(model) {
-                return Err(AdmissionError::BadRequest("Model and modelRef disagree"));
-            }
+            // A routed `{creator_id, model_id}` reference binds the model
+            // choice. Split stored/composer choices heal to the reference
+            // instead of wedging every ordinary send behind a 400.
+            ordinary.insert("model".into(), model.clone());
             ordinary.insert("creatorId".into(), reference["creator_id"].clone());
         } else {
             let provider = &reference["provider_id"];
-            if ordinary
-                .get("preferredProviderId")
-                .is_some_and(|preferred| meaningful(preferred) && preferred != provider)
-            {
-                return Err(AdmissionError::BadRequest("Provider and modelRef disagree"));
-            }
             ordinary.insert("preferredProviderId".into(), provider.clone());
             ordinary.insert("offeringId".into(), reference["offering_id"].clone());
         }
@@ -2443,7 +2438,48 @@ mod tests {
         assert!(Path::new(config["projectPath"].as_str().unwrap()).is_dir());
         assert!(writes[2].1["expected_conversation_revision"].is_null());
         assert_eq!(writes[2].1["require_new_conversation"], true);
+        drop(writes);
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_model_choice_heals_to_stored_model_ref_instead_of_rejecting_the_send() {
+        let store = Arc::new(Store {
+            settings: json!({
+                "model": "deepseek-v4.1-flash-1214",
+                "preset": "deepseek-v4.1-flash-1214",
+                "modelRef": {
+                    "creator_id": "deepseek",
+                    "model_id": "deepseek-v4.1-flash-1017"
+                }
+            }),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-submit-split-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["config"]["model"] = json!("deepseek-v4.1-flash-1214");
+        body["config"]["modelRef"] =
+            json!({"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1017"});
+        let (status, response) =
+            request(&routes, "ordinary-conversation", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0].1["config"]["model"],
+            json!("deepseek-v4.1-flash-1017")
+        );
+        assert_eq!(writes[0].1["config"]["creatorId"], json!("deepseek"));
+        assert_eq!(
+            writes[0].1["config"]["modelRef"]["model_id"],
+            json!("deepseek-v4.1-flash-1017")
+        );
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

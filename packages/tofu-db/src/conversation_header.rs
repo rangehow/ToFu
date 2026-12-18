@@ -1214,8 +1214,16 @@ pub(crate) fn ensure_for_turn(
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| invalid_data("conversation settings are malformed"))?;
-    settings.extend(incoming);
+    settings.extend(
+        incoming
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     settings.remove("activeTaskId");
+    tofu_contracts::conversation_settings::normalize_conversation_model_choice(
+        &mut settings,
+        Some(&incoming),
+    );
     header.insert("settings".to_owned(), Value::Object(settings));
     store_header(
         database,
@@ -1452,8 +1460,16 @@ pub(crate) fn advance_for_turn_append(
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| invalid_data("conversation settings are malformed"))?;
-        settings.extend(incoming);
+        settings.extend(
+            incoming
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         settings.remove("activeTaskId");
+        tofu_contracts::conversation_settings::normalize_conversation_model_choice(
+            &mut settings,
+            Some(&incoming),
+        );
         header.insert("settings".to_owned(), Value::Object(settings));
         store_header(
             database,
@@ -2964,7 +2980,7 @@ pub(crate) fn update_settings(
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_data("conversation settings update is malformed"))?;
-    let merged = if request.replace {
+    let mut merged = if request.replace {
         let expected = request
             .expected_settings_json
             .as_ref()
@@ -2980,12 +2996,20 @@ pub(crate) fn update_settings(
             }))
             .map_err(|_| invalid_data("conversation result cannot be encoded"));
         }
-        updates
+        updates.clone()
     } else {
         let mut merged = current;
-        merged.extend(updates);
+        merged.extend(
+            updates
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         merged
     };
+    tofu_contracts::conversation_settings::normalize_conversation_model_choice(
+        &mut merged,
+        Some(&updates),
+    );
     header.insert("settings".to_owned(), Value::Object(merged));
     let index_value = store_header(
         database,

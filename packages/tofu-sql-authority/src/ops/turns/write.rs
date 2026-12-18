@@ -213,9 +213,10 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
         let mut settings = loaded_obj_or_empty(current.get("settings_json"))?;
         let mut incoming = incoming.clone();
         incoming.shift_remove("activeTaskId");
-        for (key, value) in incoming {
-            settings.insert(key, value);
+        for (key, value) in &incoming {
+            settings.insert(key.clone(), value.clone());
         }
+        tofu_contracts::conversation_settings::normalize_conversation_model_choice(&mut settings, Some(&incoming));
         session.execute(
             "UPDATE storage_conversations SET settings_json=?,updated_at_ms=? WHERE id=? AND user_id=?",
             &params![dump_param(&Value::Object(settings))?, now, conv_id, user_id],

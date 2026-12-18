@@ -209,7 +209,7 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
 ### Unified Cargo workspace & contract codegen
 
 - **One root Cargo workspace**: `Cargo.toml` + single `Cargo.lock` cover all
-  **39 first-party crates** (38 under `packages/` + `plugins/tofu-trading`),
+  **42 first-party crates** (41 under `packages/` + `plugins/tofu-trading`),
   excluding only `data` and `.tofu`. See [`docs/MONOREPO.md`](MONOREPO.md) and
   [`docs/CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md).
 - **Contract generation (`packages/tofu-xtask/`)**: Machine-readable contracts

@@ -7,7 +7,7 @@ Cargo workspace (`packages/tofu-xtask`).
 
 - `tofu-xtask contracts [--check] [--root DIR]` (`make contracts` /
   `make contracts-check`): validates the canonical machine-readable contracts in
-  `contracts/` and renders all 148 retained non-Python outputs (Rust,
+  `contracts/` and renders all 168 retained non-Python outputs (Rust,
   TypeScript, Kotlin, Swift, C headers, embedded JSON mirrors, and golden wire
   fixtures). Fails on any stale output or orphan file under
   `contracts/fixtures/`. Python emitters were retired with the Python tree; no
@@ -59,7 +59,7 @@ See `contracts/AGENTS.md` for the full contract -> consumer table.
   - `src/storage_and_replay.rs`: model context, task event delivery, worker control, request inspector, and checkpoint control contracts -> `packages/tofu-db/src/generated_*.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
   - `src/policy_and_abi.rs`: tool result surfaces and native checkpoint-storage ABI -> `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`
 - **Shared infrastructure**: `src/names.rs` (identifier spelling), `src/json.rs` (contract JSON accessors), `src/yaml_json.rs` (duplicate-key-rejecting YAML loader and deterministic JSON formatters), `src/output.rs` (`rustfmt` invocation and atomic publication).
-- **Repo gates & live shipping**: `src/retired_tests.rs`, `src/package_map.rs`, `src/docs_paths.rs`, `src/architecture.rs`, `src/native_proof.rs`, and decomposed `src/ship/` (9 modules: `mod`, `planner`, `inspect`, `deploy`, `publish`, `probe`, `verify_live`, `tests_planner`, `tests_delivery`).
+- **Repo gates & live shipping**: `src/retired_tests.rs`, `src/package_map.rs`, `src/docs_paths.rs`, `src/architecture.rs`, `src/native_proof.rs`, and decomposed `src/ship/` (10 modules: `mod`, `planner`, `inspect`, `deploy`, `file_lock`, `publish`, `probe`, `verify_live`, `tests_planner`, `tests_delivery`).
 
 ## Invariants
 

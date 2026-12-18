@@ -620,21 +620,19 @@ pub(super) fn record_clean_shutdown_history(
     drain: Option<&Value>,
 ) {
     let path = data_root.join(RESTART_HISTORY_FILE);
-    let existing = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or_else(|| json!({}));
-    let recent_starts = existing
-        .get("recentStartMs")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    // The bounded outcome history must survive a clean exit: the successor boot
-    // is what appends this run's outcome, so wiping the array here would reset
-    // the tally on every restart — exactly the counter the guard must not have.
-    let recent_runs = existing
-        .get("recentRuns")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let mut state = restart_forensics::read_history(&path);
+    state.entry("recentRuns").or_insert_with(|| json!([]));
+    let previous_last_run = state.get("lastRun").cloned().unwrap_or(Value::Null);
+    // A successor run may already have booted and written its own in-flight
+    // marker while this process was still draining. In that overlap this
+    // process no longer owns `lastRun`, so it must never clobber the
+    // successor's marker (or the preserved `previousRun`): it only appends its
+    // own clean outcome to `recentRuns`.
+    let last_run_owned_by_other = previous_last_run
+        .get("pid")
+        .and_then(Value::as_u64)
+        .is_some()
+        && !restart_forensics::same_run(&previous_last_run, pid, started_at_ms);
     let normalized_reason = match shutdown_reason {
         "manual" | "owner_stop" => "manual",
         other if !other.is_empty() => other,
@@ -657,13 +655,18 @@ pub(super) fn record_clean_shutdown_history(
             record.insert("drain".into(), drain.clone());
         }
     }
-    let next_state = json!({
-        "version": 1,
-        "recentStartMs": recent_starts,
-        "recentRuns": recent_runs,
-        "lastRun": last_run,
-    });
-    let _ = write_control_file_atomic(&path, &next_state);
+    if last_run_owned_by_other {
+        let existing = Value::Object(state.clone());
+        let mut outcomes = recent_run_outcomes(&existing, started_at_ms);
+        push_run_outcome(
+            &mut outcomes,
+            run_outcome(&last_run, "clean", normalized_reason),
+        );
+        state.insert("recentRuns".into(), Value::Array(outcomes));
+    } else {
+        state.insert("lastRun".into(), last_run);
+    }
+    let _ = write_control_file_atomic(&path, &Value::Object(state));
 }
 
 /// CLI configuration for `tofu-engine serve`.

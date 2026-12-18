@@ -64,9 +64,12 @@ interface TaskList {
   region: HTMLElement;
 }
 
-/* The latest summary of each project's lead, so a board mounted again (a project switch back)
- * paints its counts at once while its fresh summary reads. One entry per project. */
-const lastSummaries = new Map<string, { conversationId: string; tasks: TaskDeliverableSummary[]; otherCount: number }>();
+/* The latest summary of the current project's lead, so a board mounted again paints its counts
+ * at once while its fresh summary reads. Only the active project is kept: another project or
+ * lead replaces the entry instead of growing a per-project cache over the session. */
+let lastSummary: {
+  projectPath: string; conversationId: string; tasks: TaskDeliverableSummary[]; otherCount: number;
+} | null = null;
 
 async function defaultOpener(): Promise<DeliverableOpener> {
   const module = await import('./lead-deliverables/open');
@@ -77,8 +80,8 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
   const now = ports.now || (() => Date.now());
   let opener: Promise<DeliverableOpener> | null = null;
   const openerPort = () => (opener ??= (ports.opener || defaultOpener)());
-  const remembered = lastSummaries.get(ports.projectPath);
-  const resumed = remembered?.conversationId === ports.conversationId ? remembered : undefined;
+  const resumed = lastSummary?.projectPath === ports.projectPath
+    && lastSummary.conversationId === ports.conversationId ? lastSummary : undefined;
   let summary: TaskDeliverableSummary[] = resumed ? resumed.tasks : [];
   let byKey = new Map(summary.map(task => [task.key, task]));
   let otherCount = resumed ? resumed.otherCount : 0;
@@ -98,7 +101,7 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     summary = page.tasks.map(task => ({ ...task }));
     byKey = new Map(summary.map(task => [task.key, task]));
     otherCount = page.otherCount;
-    lastSummaries.set(ports.projectPath, { conversationId: ports.conversationId, tasks: summary, otherCount });
+    lastSummary = { projectPath: ports.projectPath, conversationId: ports.conversationId, tasks: summary, otherCount };
     changed();
   }
 

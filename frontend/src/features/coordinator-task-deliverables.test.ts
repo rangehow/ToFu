@@ -407,6 +407,27 @@ it("a board mounted again for the same lead paints the last counts before its su
     subscribe: () => () => {} }, () => {}).count(KEY_A)).toBe(0);
 });
 
+it('forgets a project summary once another project becomes current instead of keeping every visited project', async () => {
+  setup();
+  await flush();
+  const other = createTaskDeliverables({
+    conversationId: 'lead', projectPath: '/work/other', now: () => NOW,
+    read: async () => ({ conversationId: 'lead', items: [], nextCursor: null, tasks: [
+      { key: KEY_B, title: 'Deck', count: 1, latestAt: NOW }], otherCount: 0 }),
+    subscribe: () => () => {},
+  }, () => {});
+  try {
+    await flush();
+  } finally { other.destroy(); }
+  const back = createTaskDeliverables({
+    conversationId: 'lead', projectPath: '/work/tofu', now: () => NOW,
+    read: () => new Promise(() => {}), subscribe: () => () => {},
+  }, () => {});
+  try {
+    expect(back.count(KEY_A)).toBe(0);
+  } finally { back.destroy(); }
+});
+
 
 it('keeps current work first and shows recorded off-board status separately from delivery evidence', async () => {
   const completed = 'd'.repeat(32), cancelled = 'e'.repeat(32), unknown = 'f'.repeat(32);

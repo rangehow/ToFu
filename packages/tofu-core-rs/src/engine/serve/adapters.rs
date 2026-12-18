@@ -876,6 +876,32 @@ impl ProjectionAccumulator {
     }
 }
 
+/// Typed failure for a persisted projection document whose entry shape is not
+/// the contract object (never panic on corrupt stored rows).
+fn persisted_projection_shape_error(label: &str, detail: &str) -> StoreError {
+    StoreError {
+        code: "invalid_projection_shape".to_owned(),
+        message: format!("persisted projection {label}: {detail}"),
+        transient: false,
+        not_dispatched: false,
+    }
+}
+
+/// Borrow a tool-round row as a JSON object or return a typed error when the
+/// persisted document carries a malformed (non-object) entry.
+fn round_row_mut<'a>(
+    rounds: &'a mut [Value],
+    idx: usize,
+    label: &str,
+) -> Result<&'a mut Map<String, Value>, StoreError> {
+    rounds
+        .get_mut(idx)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            persisted_projection_shape_error(label, &format!("entry {idx} is not a JSON object"))
+        })
+}
+
 impl LiveProjection {
     pub fn new(
         base_revision: u64,
@@ -1411,9 +1437,7 @@ impl LiveProjection {
                 let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                 let mut changed = Vec::new();
                 {
-                    let row = guard.tool_rounds[idx]
-                        .as_object_mut()
-                        .expect("tool_rounds entries are JSON objects");
+                    let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                     copy_non_null_fields_tracked(
                         row,
                         event,
@@ -1490,9 +1514,7 @@ impl LiveProjection {
                     let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                     let mut changed = Vec::new();
                     {
-                        let row = guard.tool_rounds[idx]
-                            .as_object_mut()
-                            .expect("tool_rounds entries are JSON objects");
+                        let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                         copy_non_null_fields_tracked(
                             row,
                             event,
@@ -1558,9 +1580,7 @@ impl LiveProjection {
                     let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                     let mut changed = Vec::new();
                     {
-                        let row = guard.tool_rounds[idx]
-                            .as_object_mut()
-                            .expect("tool_rounds entries are JSON objects");
+                        let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                         copy_non_null_fields_tracked(
                             row,
                             event,
@@ -1625,9 +1645,7 @@ impl LiveProjection {
                 let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                 let mut changed = Vec::new();
                 {
-                    let row = guard.tool_rounds[idx]
-                        .as_object_mut()
-                        .expect("tool_rounds entries are JSON objects");
+                    let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                     copy_non_null_fields_tracked(
                         row,
                         event,
@@ -1739,9 +1757,7 @@ impl LiveProjection {
                 let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                 let mut changed = Vec::new();
                 {
-                    let row = guard.tool_rounds[idx]
-                        .as_object_mut()
-                        .expect("tool_rounds entries are JSON objects");
+                    let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                     copy_non_null_fields_tracked(
                         row,
                         event,
@@ -1792,9 +1808,7 @@ impl LiveProjection {
                     let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                     let mut changed = Vec::new();
                     {
-                        let row = guard.tool_rounds[idx]
-                            .as_object_mut()
-                            .expect("tool_rounds entries are JSON objects");
+                        let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                         copy_non_null_fields_tracked(
                             row,
                             event,
@@ -1884,9 +1898,7 @@ impl LiveProjection {
                     let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, op_id);
                     let mut changed = Vec::new();
                     {
-                        let row = guard.tool_rounds[idx]
-                            .as_object_mut()
-                            .expect("tool_rounds entries are JSON objects");
+                        let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                         copy_non_null_fields_tracked(
                             row,
                             event,
@@ -1990,9 +2002,7 @@ impl LiveProjection {
                     let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, op_id);
                     let mut changed = Vec::new();
                     {
-                        let row = guard.tool_rounds[idx]
-                            .as_object_mut()
-                            .expect("tool_rounds entries are JSON objects");
+                        let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
                         copy_non_null_fields_tracked(
                             row,
                             event,
@@ -2040,9 +2050,7 @@ impl LiveProjection {
                 let (idx, inserted) = guard.find_or_insert_program_round_idx(pid, rn);
                 let mut changed = Vec::new();
                 {
-                    let row = guard.tool_rounds[idx]
-                        .as_object_mut()
-                        .expect("program round entries are JSON objects");
+                    let row = round_row_mut(&mut guard.tool_rounds, idx, "programRounds")?;
                     copy_non_null_fields_tracked(
                         row,
                         event,
@@ -2105,9 +2113,7 @@ impl LiveProjection {
                 let (idx, inserted) = guard.find_or_insert_program_round_idx(pid, rn);
                 let mut changed = Vec::new();
                 {
-                    let row = guard.tool_rounds[idx]
-                        .as_object_mut()
-                        .expect("program round entries are JSON objects");
+                    let row = round_row_mut(&mut guard.tool_rounds, idx, "programRounds")?;
                     copy_missing_non_null_fields_tracked(
                         row,
                         event,
@@ -2148,9 +2154,7 @@ impl LiveProjection {
                 let (idx, inserted) = guard.find_or_insert_program_round_idx(pid, rn);
                 let mut changed = Vec::new();
                 {
-                    let row = guard.tool_rounds[idx]
-                        .as_object_mut()
-                        .expect("program round entries are JSON objects");
+                    let row = round_row_mut(&mut guard.tool_rounds, idx, "programRounds")?;
                     copy_missing_non_null_fields_tracked(
                         row,
                         event,
@@ -5878,5 +5882,39 @@ mod artifact_offload_command_id_tests {
             artifact_offload_command_id(u64::MAX, &"a".repeat(250), &"k".repeat(250), p1);
         assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
         assert!(!fb_extreme.bytes().any(|b| b.is_ascii_control()));
+    }
+}
+
+#[cfg(test)]
+mod projection_shape_guard_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_tool_round_entry_returns_typed_error_instead_of_panicking() {
+        let mut rounds = vec![json!("not-an-object")];
+        let error = round_row_mut(&mut rounds, 0, "toolRounds")
+            .expect_err("non-object persisted entry must be a typed error");
+        assert_eq!(error.code, "invalid_projection_shape");
+        assert!(!error.transient);
+        assert!(error.message.contains("toolRounds"));
+        assert!(error.message.contains("entry 0"));
+    }
+
+    #[test]
+    fn malformed_program_round_entry_and_missing_index_are_typed_errors() {
+        let mut rounds = vec![json!(7)];
+        let error = round_row_mut(&mut rounds, 0, "programRounds")
+            .expect_err("non-object program entry must be a typed error");
+        assert_eq!(error.code, "invalid_projection_shape");
+        let missing = round_row_mut(&mut rounds, 4, "toolRounds")
+            .expect_err("missing index must be a typed error");
+        assert_eq!(missing.code, "invalid_projection_shape");
+    }
+
+    #[test]
+    fn valid_round_entry_is_borrowed_unchanged() {
+        let mut rounds = vec![json!({"toolCallId": "c1"})];
+        let row = round_row_mut(&mut rounds, 0, "toolRounds").unwrap();
+        assert_eq!(row.get("toolCallId"), Some(&json!("c1")));
     }
 }

@@ -7,8 +7,11 @@
  * tile to the top of the copy (offset -7.83px when the description wraps to
  * two lines and -2px against the 64px min-block-size card).
  */
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+const { readFileSync } = await vi.importActual<{
+  readFileSync(path: URL, encoding: 'utf8'): string;
+}>('node:fs');
 
 const css = readFileSync(
   new URL('../../styles/application/40-welcome-studio-launchpad.css', import.meta.url),

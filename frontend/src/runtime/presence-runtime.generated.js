@@ -359,6 +359,7 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
       // retired here, before either surface's synchronous reconnect refresh.
       resetProjectReadEpoch(true);
       globalRouter.recover?.();
+      runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
       for (var listener of Array.from(projectReadListeners)) listener('reconnect');
     }) : null;
   }

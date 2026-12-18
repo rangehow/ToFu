@@ -21,6 +21,14 @@ pub enum WorkerCleanup<'a> {
     },
 }
 
+fn read_worker_head(admin: &Path) -> ProjectResult<String> {
+    let head_bytes = crate::fs_compat::read_regular_nofollow_bounded(
+        &admin.join("HEAD"),
+        crate::worktree_prune::MAX_GIT_POINTER_BYTES,
+    )?;
+    String::from_utf8(head_bytes).map_err(|_| lane_err("Invalid worker HEAD"))
+}
+
 pub fn reclaim_worker_lane(
     project: &Path,
     owner_root: &Path,
@@ -46,7 +54,7 @@ pub fn reclaim_worker_lane(
     let git = |args: &[&str]| lanes_git(&project, args, &HashMap::new(), &[], "", None, true);
     let branch_ref = format!("refs/heads/{branch}");
     let saved = format!("{WIP_REF_PREFIX}{branch}");
-    let head = fs::read_to_string(admin.join("HEAD"))?;
+    let head = read_worker_head(&admin)?;
     let trunk = head
         .trim_end()
         .strip_prefix("ref: refs/heads/")
@@ -335,5 +343,65 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         assert!(a.is_dir() && b.is_dir() && fake.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_head_reader_rejects_symlink_fifo_and_oversized_head() {
+        use crate::fs_compat::make_fifo;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn run_without_blocking<T: Send + 'static>(
+            label: &str,
+            fifo: &Path,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ = fs::OpenOptions::new().write(true).open(fifo);
+                    panic!("{label} blocked on FIFO {}", fifo.display());
+                }
+            }
+        }
+
+        let tmp = TempDirGuard::new("worker-head-nofollow-").unwrap();
+        let admin = tmp.path().join("admin");
+        fs::create_dir(&admin).unwrap();
+        let head_path = admin.join("HEAD");
+        fs::write(&head_path, "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read_worker_head(&admin).unwrap(), "ref: refs/heads/main\n");
+
+        let saved_head = tmp.path().join("saved-HEAD");
+        fs::rename(&head_path, &saved_head).unwrap();
+        symlink(&saved_head, &head_path).unwrap();
+        let err = read_worker_head(&admin).expect_err("symlinked worker HEAD must be rejected");
+        assert!(matches!(err, crate::error::ProjectError::Os(_)), "{err:?}");
+        fs::remove_file(&head_path).unwrap();
+
+        make_fifo(&head_path);
+        let admin_for_fifo = admin.clone();
+        let fifo_path = head_path.clone();
+        let result = run_without_blocking("worker HEAD FIFO", &fifo_path, move || {
+            read_worker_head(&admin_for_fifo).map_err(|err| format!("{err:?}"))
+        });
+        assert!(
+            result.as_ref().is_err_and(|err| err.contains("Os(")),
+            "{result:?}"
+        );
+        fs::remove_file(&head_path).unwrap();
+
+        let file = fs::File::create(&head_path).unwrap();
+        file.set_len(crate::worktree_prune::MAX_GIT_POINTER_BYTES + 1)
+            .unwrap();
+        drop(file);
+        let err = read_worker_head(&admin).expect_err("oversized worker HEAD must be rejected");
+        assert!(matches!(err, crate::error::ProjectError::Os(_)), "{err:?}");
     }
 }

@@ -106,7 +106,10 @@ fn create_writer(
             _ => Err(lane_err("Cannot read integration revision")),
         }
     };
-    let frozen = match fs::read(&intent) {
+    let frozen = match crate::fs_compat::read_regular_nofollow_bounded(
+        &intent,
+        tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64,
+    ) {
         Ok(data) => serde_json::from_slice::<Value>(&data)
             .map_err(|_| lane_err("Invalid managed writer intent"))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -298,5 +301,118 @@ mod tests {
         assert_eq!(git(&["for-each-ref", "refs/tofu/assignment-input"]), "");
         assert_eq!(fs::read(project.join(".git/index")).unwrap(), index);
         assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intent_reader_rejects_symlink_fifo_and_oversize_without_blocking() {
+        use crate::fs_compat::make_fifo;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        fn run_without_blocking<T: Send + 'static>(
+            label: &str,
+            fifo: &Path,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ = fs::OpenOptions::new().write(true).open(fifo);
+                    panic!("{label} blocked on FIFO {}", fifo.display());
+                }
+            }
+        }
+
+        let scratch = TempDirGuard::new("intent-nofollow-").unwrap();
+        let project = scratch.path().join("project");
+        let workspaces = scratch.path().join("workspaces");
+        fs::create_dir(&project).unwrap();
+        let git = |args: &[&str]| {
+            lanes_git(&project, args, &HashMap::new(), &[], "", None, true)
+                .unwrap()
+                .stdout_str()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "--local", "user.name", "Fixture"]);
+        git(&["config", "--local", "user.email", "fixture@example.test"]);
+        git(&["config", "--local", "tofu.linearCheckpoint", "false"]);
+        fs::write(project.join("file.txt"), "base\n").unwrap();
+        git(&["add", "--", "file.txt"]);
+        git(&["commit", "-m", "Base"]);
+        let head = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let project_canon = fs::canonicalize(&project).unwrap();
+        let common = fs::canonicalize(project.join(".git")).unwrap();
+        fs::create_dir_all(&workspaces).unwrap();
+        let managed_canon = fs::canonicalize(&workspaces).unwrap();
+        let project_key = format!(
+            "{:x}",
+            Sha256::digest(project_canon.to_string_lossy().as_bytes())
+        );
+        let checkout = managed_canon
+            .join(&project_key[..12])
+            .join("u1")
+            .join("file-worker");
+        let key = format!(
+            "{:x}",
+            Sha256::digest(checkout.to_str().unwrap().as_bytes())
+        );
+        let metadata = common.join("tofu-integration");
+        fs::create_dir_all(&metadata).unwrap();
+        let intent = metadata.join(format!("{key}.create.json"));
+        let frozen = serde_json::json!({
+            "owner": 1,
+            "project": project_canon,
+            "checkout": checkout,
+            "work": "file-worker",
+            "base": head,
+            "assignment": false
+        });
+
+        let target = scratch.path().join("intent-target.json");
+        fs::write(&target, serde_json::to_vec(&frozen).unwrap()).unwrap();
+        symlink(&target, &intent).unwrap();
+        let err = create_integration_writer(&project, &workspaces, 1, "file-worker")
+            .map(|_| ())
+            .expect_err("symlinked intent must be rejected");
+        assert!(
+            format!("{err:?}").contains("Cannot read managed writer intent"),
+            "{err:?}"
+        );
+        fs::remove_file(&intent).unwrap();
+
+        make_fifo(&intent);
+        let project_fifo = project.clone();
+        let workspaces_fifo = workspaces.clone();
+        let fifo_path = intent.clone();
+        let result = run_without_blocking("integration intent FIFO", &fifo_path, move || {
+            create_integration_writer(&project_fifo, &workspaces_fifo, 1, "file-worker")
+                .map(|_| ())
+                .map_err(|err| format!("{err:?}"))
+        });
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.contains("Cannot read managed writer intent")),
+            "{result:?}"
+        );
+        fs::remove_file(&intent).unwrap();
+
+        let file = File::create(&intent).unwrap();
+        file.set_len(MAX_FRAME_BODY_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let err = create_integration_writer(&project, &workspaces, 1, "file-worker")
+            .map(|_| ())
+            .expect_err("oversized intent must be rejected");
+        assert!(
+            format!("{err:?}").contains("exceeds maximum size"),
+            "{err:?}"
+        );
     }
 }

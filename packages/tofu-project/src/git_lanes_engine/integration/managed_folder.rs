@@ -4,6 +4,7 @@
 
 use super::{lane_err, lanes_git, linear_checkpoint, project_identity};
 use crate::error::{ProjectError, ProjectResult};
+use crate::fs_compat::{open_regular_nofollow, read_regular_nofollow_bounded};
 use crate::git_landing_engine::publication::{
     managed_adoption::{self, PreparedAdoption, UnbornRepository},
     record_working_input,
@@ -22,10 +23,11 @@ use rustix::fs::{linkat, renameat_with, AtFlags, RenameFlags, CWD};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 const ARTIFACT_PREFIX: &str = ".tofu";
 const GIT_CONFIGURATION: &[(&str, &str)] = &[
@@ -182,8 +184,9 @@ impl<'a> Candidate<'a> {
             shared_object_store: None,
         };
         let config_path = candidate.directory.join("config");
-        let patched = fs::read_to_string(&config_path)
+        let patched = read_regular_nofollow_bounded(&config_path, MAX_FRAME_BODY_BYTES as u64)
             .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .filter(|cfg| cfg.contains("\tbare = true\n") && !cfg.contains("[tofu]"))
             .map(|cfg| {
                 let mut updated = cfg.replacen(
@@ -198,7 +201,7 @@ impl<'a> Candidate<'a> {
                 updated
             });
         if let Some(updated) = patched {
-            fs::write(&config_path, updated.as_bytes()).map_err(os_error)?;
+            crate::state_file::write_atomic(&config_path, updated.as_bytes()).map_err(os_error)?;
         } else {
             for (key, value) in [
                 ("core.bare", "false"),
@@ -687,7 +690,10 @@ fn install(
         if let Err(error) = fs::rename(candidate, &git_target) {
             if let Some(guide) = guide {
                 let placed = root.join(GUIDANCE);
-                if let (Ok(original), Ok(current)) = (fs::read(guide), fs::read(&placed)) {
+                if let (Ok(original), Ok(current)) = (
+                    read_regular_nofollow_bounded(guide, MAX_FRAME_BODY_BYTES as u64),
+                    read_regular_nofollow_bounded(&placed, MAX_FRAME_BODY_BYTES as u64),
+                ) {
                     if original == current {
                         let _ = fs::remove_file(placed);
                     }
@@ -900,7 +906,7 @@ pub fn prepare_managed_folder(
         if let Some(exclude) = repository.exclude() {
             let info = candidate.directory.join("info");
             fs::create_dir_all(&info).map_err(os_error)?;
-            fs::write(info.join("exclude"), exclude).map_err(os_error)?;
+            crate::state_file::write_atomic(&info.join("exclude"), exclude).map_err(os_error)?;
         }
         if options.apply {
             candidate.shared_object_store = Some(root.join(".git/objects"));
@@ -936,10 +942,23 @@ pub fn prepare_managed_folder(
         }
         if let Some(repository) = unborn {
             let preserved_config = candidate.directory.join("tofu-adoption-config");
-            let index = fs::read(candidate.directory.join("index")).map_err(os_error)?;
-            let config = fs::read(preserved_config).map_err(os_error)?;
-            let exclude = fs::read(candidate.directory.join("info/exclude")).map_err(os_error)?;
-            let guide_bytes = guide.as_ref().map(fs::read).transpose().map_err(os_error)?;
+            let mut index_file =
+                open_regular_nofollow(&candidate.directory.join("index")).map_err(os_error)?;
+            let mut index = Vec::new();
+            index_file.read_to_end(&mut index).map_err(os_error)?;
+            let config =
+                read_regular_nofollow_bounded(&preserved_config, MAX_FRAME_BODY_BYTES as u64)
+                    .map_err(os_error)?;
+            let exclude = read_regular_nofollow_bounded(
+                &candidate.directory.join("info/exclude"),
+                MAX_FRAME_BODY_BYTES as u64,
+            )
+            .map_err(os_error)?;
+            let guide_bytes = guide
+                .as_ref()
+                .map(|path| read_regular_nofollow_bounded(path, MAX_FRAME_BODY_BYTES as u64))
+                .transpose()
+                .map_err(os_error)?;
             repository.publish(
                 PreparedAdoption {
                     commit: baseline.as_deref().expect("adoption has a commit"),
@@ -977,7 +996,7 @@ fn prepare_adoption_config(
     repository: &UnbornRepository,
 ) -> ProjectResult<()> {
     let file = candidate.directory.join("tofu-adoption-config");
-    fs::write(&file, repository.config()).map_err(os_error)?;
+    crate::state_file::write_atomic(&file, repository.config()).map_err(os_error)?;
     let path = path_text(&file)?;
     for key in ["tofu.managedRepository", "tofu.linearCheckpoint"] {
         candidate.git(

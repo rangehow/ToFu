@@ -4,7 +4,6 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -345,8 +344,18 @@ pub fn load_registry(root: Option<&str>, tmp_roots: &[String]) -> ProjectResult<
         return Ok(None);
     };
     let path = shlex_compat::posix_join(root, REGISTRY_FILENAME);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
+    let text = match crate::fs_compat::read_regular_nofollow_bounded(
+        Path::new(&path),
+        tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64,
+    ) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                return Err(ProjectError::ToolchainRegistry(format!(
+                    "{path}: cannot be read ({error})"
+                )))
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(ProjectError::ToolchainRegistry(format!(
@@ -519,6 +528,7 @@ pub fn status(root: &str, tmp_roots: &[String]) -> ProjectResult<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn validates_toolchain_registry() {
@@ -549,5 +559,74 @@ mod tests {
             matches!(bad_err, ProjectError::ToolchainRegistry(ref msg) if !msg.is_empty()),
             "unexpected error: {bad_err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_loader_rejects_symlink_fifo_and_oversize_files() {
+        use crate::fs_compat::make_fifo;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        fn run_without_blocking<T: Send + 'static>(
+            label: &str,
+            fifo: &Path,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ = fs::OpenOptions::new().write(true).open(fifo);
+                    panic!("{label} blocked on FIFO {}", fifo.display());
+                }
+            }
+        }
+
+        let dir = crate::tempdir_guard::TempDirGuard::new("tofu-toolchains-nofollow-").unwrap();
+        let root = dir.path();
+        let root_str = root.to_str().unwrap();
+        let registry = root.join(REGISTRY_FILENAME);
+        let valid = br#"{"version":1,"toolchains":{}}"#;
+        let target = dir.path().join("valid-registry.json");
+        fs::write(&target, valid).unwrap();
+
+        symlink(&target, &registry).unwrap();
+        let err = load_registry(Some(root_str), &[])
+            .expect_err("symlinked toolchain registry must be rejected");
+        assert!(
+            matches!(err, ProjectError::ToolchainRegistry(ref msg) if msg.contains("cannot be read")),
+            "{err:?}"
+        );
+        fs::remove_file(&registry).unwrap();
+
+        make_fifo(&registry);
+        let root_fifo = root_str.to_owned();
+        let fifo_path = registry.clone();
+        let result = run_without_blocking("toolchain registry FIFO", &fifo_path, move || {
+            load_registry(Some(&root_fifo), &[]).is_err()
+        });
+        assert!(result);
+        fs::remove_file(&registry).unwrap();
+
+        let file = fs::File::create(&registry).unwrap();
+        file.set_len(MAX_FRAME_BODY_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let err = load_registry(Some(root_str), &[])
+            .expect_err("oversized toolchain registry must be rejected");
+        assert!(
+            matches!(err, ProjectError::ToolchainRegistry(ref msg) if msg.contains("exceeds maximum size")),
+            "{err:?}"
+        );
+        fs::remove_file(&registry).unwrap();
+
+        fs::write(&registry, valid).unwrap();
+        let loaded = load_registry(Some(root_str), &[]).expect("valid registry loads");
+        assert!(loaded.is_some());
     }
 }

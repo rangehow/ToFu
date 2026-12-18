@@ -15,7 +15,7 @@
 //!   `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`,
 //!   `rebase-merge`, `rebase-apply`).
 //! - Never touches worktrees with staged, unstaged, or untracked changes
-//!   (`git status --porcelain=v1 -z --untracked-files=all` must be empty).
+//!   (`git status --porcelain=v1 -z --untracked-files=normal` must be empty).
 //! - Never touches worktrees whose `HEAD` has unmerged commits not reachable from
 //!   the destination branch `HEAD` (`git merge-base --is-ancestor`).
 //! - Never invokes `git worktree remove --force`.
@@ -26,7 +26,9 @@
 //!   or invoking `git worktree remove`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -211,11 +213,8 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
 }
 
 fn read_small_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    fs::read_to_string(path).ok()
+    let bytes = crate::fs_compat::read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Resolve the Git common directory (`<repo>/.git` or bare repo dir) from a
@@ -529,7 +528,7 @@ fn probe_worker_assignments(
         .collect();
     let results = client.query_many_refs(&requests, None);
     let mut missing: Vec<String> = Vec::new();
-    for (id, result) in ids.iter().zip(results.into_iter()) {
+    for (id, result) in ids.iter().zip(results) {
         match result {
             Err(_) => {
                 states.insert(id.clone(), WorkerAssignmentState::Unavailable);
@@ -558,7 +557,7 @@ fn probe_worker_assignments(
             .map(|(_, payload)| ("record.get", Some(payload)))
             .collect();
         let legacy_results = client.query_many_refs(&legacy_requests, None);
-        for (id, result) in missing.into_iter().zip(legacy_results.into_iter()) {
+        for (id, result) in missing.into_iter().zip(legacy_results) {
             match result {
                 Err(_) => {
                     states.insert(id, WorkerAssignmentState::Unavailable);
@@ -739,8 +738,8 @@ fn removing_dir_protection_reason(
     {
         return Some("active_process");
     }
-    if let Some(reason) = active_integration_lease_reason(git_common_dir, path, Some(canon))
-        .or_else(|| active_integration_lease_reason(git_common_dir, original_sibling, None))
+    if let Some(reason) = active_integration_lease_reason(git_common_dir, path, Some(canon), None)
+        .or_else(|| active_integration_lease_reason(git_common_dir, original_sibling, None, None))
     {
         return Some(reason);
     }
@@ -1061,14 +1060,87 @@ fn integration_lease_keys(raw_path: &Path, canonical_path: Option<&Path>) -> Vec
     keys
 }
 
+type IntegrationMetaListing = Result<Option<HashSet<OsString>>, &'static str>;
+
+fn read_integration_meta_names(git_common_dir: &Path) -> IntegrationMetaListing {
+    let meta_dir = git_common_dir.join("tofu-integration");
+    match fs::metadata(&meta_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("active_integration_lease"),
+    }
+    let entries = fs::read_dir(&meta_dir).map_err(|_| "active_integration_lease")?;
+    let mut names = HashSet::new();
+    for entry in entries {
+        names.insert(entry.map_err(|_| "active_integration_lease")?.file_name());
+    }
+    Ok(Some(names))
+}
+
+fn integration_lock_is_held(lock_path: &Path) -> bool {
+    match File::options()
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+    {
+        Ok(file) => match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = FileExt::unlock(&file);
+                false
+            }
+            Err(_) => true,
+        },
+        Err(_) => true,
+    }
+}
+
 /// Returns `Some(reason)` if an active integration creation intent or held
-/// exclusive writer lease exists for this worktree path.
+/// exclusive writer lease exists for this worktree path. Classification passes
+/// a directory listing captured once per sweep to avoid per-key probes on large
+/// worktree sets; TOCTOU rechecks pass `None` for direct filesystem probes.
 fn active_integration_lease_reason(
     git_common_dir: &Path,
     raw_path: &Path,
     canonical_path: Option<&Path>,
+    preloaded_meta_names: Option<&IntegrationMetaListing>,
 ) -> Option<&'static str> {
     let meta_dir = git_common_dir.join("tofu-integration");
+    if let Some(listing) = preloaded_meta_names {
+        let names = match listing {
+            Ok(Some(names)) => names,
+            Ok(None) => return None,
+            Err(reason) => return Some(reason),
+        };
+        if names.is_empty() {
+            return None;
+        }
+        for key in integration_lease_keys(raw_path, canonical_path) {
+            let intent_name = OsString::from(format!("{key}.create.json"));
+            if names.contains(&intent_name) {
+                match fs::symlink_metadata(meta_dir.join(&intent_name)) {
+                    Ok(_) => return Some("active_integration_intent"),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Some("active_integration_intent"),
+                }
+            }
+            let lock_name = OsString::from(format!("{key}.lock"));
+            if !names.contains(&lock_name) {
+                continue;
+            }
+            let lock_path = meta_dir.join(&lock_name);
+            match fs::symlink_metadata(&lock_path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Some("active_integration_lease"),
+            }
+            if integration_lock_is_held(&lock_path) {
+                return Some("active_integration_lease");
+            }
+        }
+        return None;
+    }
     match fs::metadata(&meta_dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return None,
@@ -1088,21 +1160,8 @@ fn active_integration_lease_reason(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return Some("active_integration_lease"),
         };
-        if lock_exists {
-            match File::options()
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-            {
-                Ok(file) => match file.try_lock_exclusive() {
-                    Ok(()) => {
-                        let _ = FileExt::unlock(&file);
-                    }
-                    Err(_) => return Some("active_integration_lease"),
-                },
-                Err(_) => return Some("active_integration_lease"),
-            }
+        if lock_exists && integration_lock_is_held(&lock_path) {
+            return Some("active_integration_lease");
         }
     }
     None
@@ -1119,7 +1178,6 @@ fn check_marker_exists(path: &Path) -> Result<bool, &'static str> {
 fn resolve_worktree_git_dir(
     wt_real: &Path,
     git_common_dir: &Path,
-    env: Option<&HashMap<String, String>>,
 ) -> Result<PathBuf, &'static str> {
     // Require a regular `.git` pointer file directly inside `wt_real` so Git
     // cannot walk up into a parent repository or accept a standalone `.git`
@@ -1129,29 +1187,16 @@ fn resolve_worktree_git_dir(
     if !dot_git_meta.file_type().is_file() {
         return Err("git_dir_probe_failed");
     }
-    let out =
-        run_git(wt_real, &["rev-parse", "--git-dir"], env).map_err(|_| "git_dir_probe_failed")?;
-    if !out.status.success() {
-        return Err("git_dir_probe_failed");
-    }
-    let raw = String::from_utf8(out.stdout).map_err(|_| "git_dir_probe_failed")?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("git_dir_probe_failed");
-    }
-    let git_dir_path = Path::new(trimmed);
-    let git_dir = if git_dir_path.is_absolute() {
-        git_dir_path.to_path_buf()
-    } else {
-        wt_real.join(git_dir_path)
-    };
-    let git_dir_canon = fs::canonicalize(&git_dir).map_err(|_| "git_dir_probe_failed")?;
+    let git_dir_canon = worktree_git_dir_from_file(wt_real).ok_or("git_dir_probe_failed")?;
     let worktrees_dir = canonicalize_lossy(&git_common_dir.join("worktrees"));
     if !git_dir_canon.is_dir()
         || git_dir_canon == git_common_dir
         || git_dir_canon == worktrees_dir
         || !git_dir_canon.starts_with(&worktrees_dir)
     {
+        return Err("git_dir_probe_failed");
+    }
+    if common_from_admin(&git_dir_canon).as_deref() != Some(git_common_dir) {
         return Err("git_dir_probe_failed");
     }
     verify_worktree_backlink(wt_real, &git_dir_canon)?;
@@ -1223,7 +1268,7 @@ pub(crate) fn check_worker_checkout(
     if git_dir_has_operation_state(&admin)? || check_marker_exists(&admin.join("sequencer"))? {
         return Err("in_progress_git_operation");
     }
-    if let Some(reason) = active_integration_lease_reason(common, workspace, Some(&real)) {
+    if let Some(reason) = active_integration_lease_reason(common, workspace, Some(&real), None) {
         return Err(reason);
     }
 
@@ -1333,9 +1378,12 @@ fn worktree_is_clean(
     wt_real: &Path,
     env: Option<&HashMap<String, String>>,
 ) -> Result<bool, &'static str> {
+    // `normal` reports any non-empty untracked directory while avoiding a full
+    // recursive listing; for the boolean emptiness check it is equivalent to
+    // `all` (empty untracked directories are never reported by either).
     let out = run_git(
         wt_real,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         env,
     )
     .map_err(|_| "status_probe_failed")?;
@@ -1545,10 +1593,14 @@ pub fn reclaim_worktree_target_cache(wt_real: &Path, env: Option<&HashMap<String
 
 fn read_packed_ref_names(git_common_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
-    let Ok(text) = fs::read_to_string(git_common_dir.join("packed-refs")) else {
+    let Ok(file) = crate::fs_compat::open_regular_nofollow(&git_common_dir.join("packed-refs"))
+    else {
         return names;
     };
-    for line in text.lines() {
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            return HashSet::new();
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
             continue;
@@ -1563,7 +1615,7 @@ fn read_packed_ref_names(git_common_dir: &Path) -> HashSet<String> {
     names
 }
 
-fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1579,7 +1631,7 @@ fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<PathBuf>) {
         if meta.file_type().is_dir() {
             walk_regular_files_no_symlinks(&path, out);
         } else if meta.file_type().is_file() {
-            out.push(path);
+            out.push((path, meta.len()));
         }
     }
 }
@@ -1642,7 +1694,7 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
     if refs_dir.is_dir() {
         let mut ref_files = Vec::new();
         walk_regular_files_no_symlinks(&refs_dir, &mut ref_files);
-        for file in ref_files {
+        for (file, len) in ref_files {
             if file
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1650,13 +1702,7 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
             {
                 continue;
             }
-            if has_active_lock_file(&file) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&file) else {
-                continue;
-            };
-            if !meta.file_type().is_file() || meta.len() != 0 {
+            if len != 0 || has_active_lock_file(&file) {
                 continue;
             }
             let Ok(rel) = file.strip_prefix(&refs_dir) else {
@@ -1666,6 +1712,11 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
             let ref_name = format!("refs/{rel_posix}");
             let path_str = file.to_string_lossy().into_owned();
             if apply {
+                let still_zero_regular = fs::symlink_metadata(&file)
+                    .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == 0);
+                if !still_zero_regular || has_active_lock_file(&file) {
+                    continue;
+                }
                 match fs::remove_file(&file) {
                     Ok(()) => {
                         report.repaired += 1;
@@ -1718,10 +1769,10 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
     }
 
     if logs_refs_dir.is_dir() {
-        let packed_refs = read_packed_ref_names(git_common_dir);
+        let mut packed_refs: Option<HashSet<String>> = None;
         let mut log_files = Vec::new();
         walk_regular_files_no_symlinks(&logs_refs_dir, &mut log_files);
-        for file in log_files {
+        for (file, len) in log_files {
             if file
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1729,13 +1780,7 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
             {
                 continue;
             }
-            if has_active_lock_file(&file) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&file) else {
-                continue;
-            };
-            if !meta.file_type().is_file() || meta.len() != 0 {
+            if len != 0 || has_active_lock_file(&file) {
                 continue;
             }
             let Ok(rel) = file.strip_prefix(&logs_refs_dir) else {
@@ -1747,11 +1792,21 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
             }
             let ref_name = format!("refs/{rel_posix}");
             let loose_exists = refs_dir.join(rel).exists();
-            if loose_exists || packed_refs.contains(&ref_name) {
+            if loose_exists {
+                continue;
+            }
+            let packed_names =
+                packed_refs.get_or_insert_with(|| read_packed_ref_names(git_common_dir));
+            if packed_names.contains(&ref_name) {
                 continue;
             }
             let path_str = file.to_string_lossy().into_owned();
             if apply {
+                let still_zero_regular = fs::symlink_metadata(&file)
+                    .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == 0);
+                if !still_zero_regular || has_active_lock_file(&file) {
+                    continue;
+                }
                 match fs::remove_file(&file) {
                     Ok(()) => {
                         report.repaired += 1;
@@ -1810,6 +1865,30 @@ enum Classification {
     Protected(&'static str),
     MissingDirectory,
     MergedCleanSettled(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorktreePathState {
+    Missing,
+    Unreadable,
+    Canonical(PathBuf),
+}
+
+fn probe_worktree_path_state(path: &Path) -> WorktreePathState {
+    if !path.exists() {
+        return WorktreePathState::Missing;
+    }
+    match fs::canonicalize(path) {
+        Ok(real) => WorktreePathState::Canonical(real),
+        Err(_) => WorktreePathState::Unreadable,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreCleanClassification {
+    Protected(&'static str),
+    MissingDirectory,
+    NeedsCleanCheck(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1884,7 +1963,7 @@ where
             return Err("path_unreadable");
         }
     }
-    let git_dir = resolve_worktree_git_dir(&current_real, ctx.git_common_dir, ctx.env)?;
+    let git_dir = resolve_worktree_git_dir(&current_real, ctx.git_common_dir)?;
     if git_dir_is_locked(&git_dir)? {
         return Err("locked");
     }
@@ -1907,7 +1986,7 @@ where
         return Err("spare_pool_reserved");
     }
     if let Some(reason) =
-        active_integration_lease_reason(ctx.git_common_dir, ctx.raw_path, Some(&current_real))
+        active_integration_lease_reason(ctx.git_common_dir, ctx.raw_path, Some(&current_real), None)
     {
         return Err(reason);
     }
@@ -2019,8 +2098,9 @@ where
     }
 }
 
-fn classify_linked_worktree(
+fn classify_linked_worktree_before_clean(
     entry: &WorktreeEntry,
+    path_state: &WorktreePathState,
     main_checkout: &Path,
     git_common_dir: &Path,
     caller_cwd: Option<&Path>,
@@ -2029,45 +2109,60 @@ fn classify_linked_worktree(
     also_accept_candidate_ref: bool,
     env: Option<&HashMap<String, String>>,
     assignment_states: &HashMap<String, WorkerAssignmentState>,
-) -> Classification {
+    integration_meta_names: Option<&IntegrationMetaListing>,
+) -> PreCleanClassification {
     if entry.bare {
-        return Classification::Protected("main_checkout");
+        return PreCleanClassification::Protected("main_checkout");
     }
     if entry.locked {
-        return Classification::Protected("locked");
+        return PreCleanClassification::Protected("locked");
     }
     if let Some(reason) = active_assignment_reason(entry, assignment_states) {
-        return Classification::Protected(reason);
+        return PreCleanClassification::Protected(reason);
     }
-    if entry.prunable || !entry.path.exists() {
-        if let Some(reason) = active_integration_lease_reason(git_common_dir, &entry.path, None) {
-            return Classification::Protected(reason);
+    if entry.prunable || matches!(path_state, WorktreePathState::Missing) {
+        if let Some(reason) = active_integration_lease_reason(
+            git_common_dir,
+            &entry.path,
+            None,
+            integration_meta_names,
+        ) {
+            return PreCleanClassification::Protected(reason);
         }
-        return Classification::MissingDirectory;
+        return PreCleanClassification::MissingDirectory;
     }
-    let Ok(wt_real) = fs::canonicalize(&entry.path) else {
-        return Classification::Protected("path_unreadable");
+    let wt_real = match path_state {
+        WorktreePathState::Canonical(real) => real,
+        WorktreePathState::Unreadable => {
+            return PreCleanClassification::Protected("path_unreadable")
+        }
+        WorktreePathState::Missing => return PreCleanClassification::MissingDirectory,
     };
-    if wt_real == main_checkout {
-        return Classification::Protected("main_checkout");
+    if wt_real.as_path() == main_checkout {
+        return PreCleanClassification::Protected("main_checkout");
     }
-    if let Some(reason) = active_cwd_reason(caller_cwd, None, proc_cwds, &entry.path, &wt_real) {
-        return Classification::Protected(reason);
+    if let Some(reason) =
+        active_cwd_reason(caller_cwd, None, proc_cwds, &entry.path, wt_real.as_path())
+    {
+        return PreCleanClassification::Protected(reason);
     }
     if wt_real
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with(SPARE_PREFIX))
     {
-        return Classification::Protected("spare_pool_reserved");
+        return PreCleanClassification::Protected("spare_pool_reserved");
     }
-    if let Some(reason) =
-        active_integration_lease_reason(git_common_dir, &entry.path, Some(&wt_real))
-    {
-        return Classification::Protected(reason);
+    if let Some(reason) = active_integration_lease_reason(
+        git_common_dir,
+        &entry.path,
+        Some(wt_real.as_path()),
+        integration_meta_names,
+    ) {
+        return PreCleanClassification::Protected(reason);
     }
     let Some(head) = entry.head.as_deref().filter(|h| is_valid_oid(h)) else {
-        return Classification::Protected("missing_head");
+        return PreCleanClassification::Protected("missing_head");
     };
     // Check ancestry before expensive `git status` when batch ancestry already
     // proves the worktree has unmerged commits.
@@ -2079,27 +2174,61 @@ fn classify_linked_worktree(
         env,
     ) {
         Ok(true) => {}
-        Ok(false) => return Classification::Protected("unmerged_commits"),
-        Err(reason) => return Classification::Protected(reason),
+        Ok(false) => return PreCleanClassification::Protected("unmerged_commits"),
+        Err(reason) => return PreCleanClassification::Protected(reason),
     }
-    let git_dir = match resolve_worktree_git_dir(&wt_real, git_common_dir, env) {
+    let git_dir = match resolve_worktree_git_dir(wt_real.as_path(), git_common_dir) {
         Ok(dir) => dir,
-        Err(reason) => return Classification::Protected(reason),
+        Err(reason) => return PreCleanClassification::Protected(reason),
     };
     match git_dir_is_locked(&git_dir) {
-        Ok(true) => return Classification::Protected("locked"),
+        Ok(true) => return PreCleanClassification::Protected("locked"),
         Ok(false) => {}
-        Err(reason) => return Classification::Protected(reason),
+        Err(reason) => return PreCleanClassification::Protected(reason),
     }
     match git_dir_has_in_progress_operation(&git_dir) {
-        Ok(true) => return Classification::Protected("in_progress_git_operation"),
+        Ok(true) => return PreCleanClassification::Protected("in_progress_git_operation"),
         Ok(false) => {}
-        Err(reason) => return Classification::Protected(reason),
+        Err(reason) => return PreCleanClassification::Protected(reason),
     }
-    match worktree_is_clean(&wt_real, env) {
-        Ok(true) => Classification::MergedCleanSettled(wt_real),
-        Ok(false) => Classification::Protected("dirty_working_tree"),
-        Err(reason) => Classification::Protected(reason),
+    PreCleanClassification::NeedsCleanCheck(wt_real.clone())
+}
+
+fn classify_linked_worktree(
+    entry: &WorktreeEntry,
+    path_state: &WorktreePathState,
+    main_checkout: &Path,
+    git_common_dir: &Path,
+    caller_cwd: Option<&Path>,
+    proc_cwds: Result<&[PathBuf], &'static str>,
+    unmerged_batch: Option<&HashSet<String>>,
+    also_accept_candidate_ref: bool,
+    env: Option<&HashMap<String, String>>,
+    assignment_states: &HashMap<String, WorkerAssignmentState>,
+    integration_meta_names: Option<&IntegrationMetaListing>,
+) -> Classification {
+    match classify_linked_worktree_before_clean(
+        entry,
+        path_state,
+        main_checkout,
+        git_common_dir,
+        caller_cwd,
+        proc_cwds,
+        unmerged_batch,
+        also_accept_candidate_ref,
+        env,
+        assignment_states,
+        integration_meta_names,
+    ) {
+        PreCleanClassification::Protected(reason) => Classification::Protected(reason),
+        PreCleanClassification::MissingDirectory => Classification::MissingDirectory,
+        PreCleanClassification::NeedsCleanCheck(wt_real) => {
+            match worktree_is_clean(&wt_real, env) {
+                Ok(true) => Classification::MergedCleanSettled(wt_real),
+                Ok(false) => Classification::Protected("dirty_working_tree"),
+                Err(reason) => Classification::Protected(reason),
+            }
+        }
     }
 }
 
@@ -2130,11 +2259,23 @@ where
     let proc_cwds = proc_cwds_provider();
     let managed_roots = managed_worktree_roots(&main_checkout, env);
 
+    let path_states: Vec<WorktreePathState> = entries
+        .iter()
+        .map(|entry| probe_worktree_path_state(&entry.path))
+        .collect();
+    let integration_meta_names = read_integration_meta_names(&git_common_dir);
     let linked_heads: Vec<&str> = entries
         .iter()
+        .enumerate()
         .skip(1)
-        .filter(|entry| !entry.locked && !entry.prunable && entry.path.exists())
-        .filter_map(|entry| entry.head.as_deref())
+        .filter(|(idx, entry)| {
+            !entry.locked
+                && !entry.prunable
+                && path_states
+                    .get(*idx)
+                    .is_some_and(|state| matches!(state, WorktreePathState::Canonical(_)))
+        })
+        .filter_map(|(_, entry)| entry.head.as_deref())
         .filter(|oid| is_valid_oid(oid))
         .collect();
     let unmerged_batch = batch_unmerged_commits(&main_checkout, &linked_heads, env);
@@ -2159,6 +2300,56 @@ where
     let mut need_metadata_prune = false;
     let assignment_states =
         probe_worker_assignments(&main_checkout, env, entries.get(1..).unwrap_or(&[]));
+    let mut pre_classifications: Vec<Option<PreCleanClassification>> =
+        Vec::with_capacity(entries.len());
+    let mut clean_candidates: Vec<(usize, PathBuf)> = Vec::new();
+    for (idx, (entry, state)) in entries.iter().zip(path_states.iter()).enumerate() {
+        if idx == 0 {
+            pre_classifications.push(None);
+            continue;
+        }
+        let classification = classify_linked_worktree_before_clean(
+            entry,
+            state,
+            &main_checkout,
+            &git_common_dir,
+            caller_cwd.as_deref(),
+            proc_cwds.as_deref().map_err(|err| *err),
+            unmerged_batch.as_ref(),
+            false,
+            env,
+            &assignment_states,
+            Some(&integration_meta_names),
+        );
+        if let PreCleanClassification::NeedsCleanCheck(wt_real) = &classification {
+            clean_candidates.push((idx, wt_real.clone()));
+        }
+        pre_classifications.push(Some(classification));
+    }
+    let entry_count = entries.len();
+    let clean_results: Vec<Option<Result<bool, &'static str>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = clean_candidates
+            .iter()
+            .map(|(idx, wt_real)| {
+                let idx = *idx;
+                let wt_real = wt_real.as_path();
+                let handle = scope.spawn(move || worktree_is_clean(wt_real, env));
+                (idx, handle)
+            })
+            .collect();
+        let mut results: Vec<Option<Result<bool, &'static str>>> =
+            (0..entry_count).map(|_| None).collect();
+        for (idx, handle) in handles {
+            let result = match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err("status_probe_failed"),
+            };
+            if let Some(slot) = results.get_mut(idx) {
+                *slot = Some(result);
+            }
+        }
+        results
+    });
 
     for (idx, entry) in entries.iter().enumerate() {
         let path_str = entry.path.to_string_lossy().into_owned();
@@ -2176,17 +2367,22 @@ where
             continue;
         }
 
-        let decision = classify_linked_worktree(
-            entry,
-            &main_checkout,
-            &git_common_dir,
-            caller_cwd.as_deref(),
-            proc_cwds.as_deref().map_err(|err| *err),
-            unmerged_batch.as_ref(),
-            false,
-            env,
-            &assignment_states,
-        );
+        let decision = match pre_classifications
+            .get(idx)
+            .and_then(|value| value.as_ref())
+        {
+            Some(PreCleanClassification::Protected(reason)) => Classification::Protected(reason),
+            Some(PreCleanClassification::MissingDirectory) => Classification::MissingDirectory,
+            Some(PreCleanClassification::NeedsCleanCheck(wt_real)) => {
+                match clean_results.get(idx).copied().flatten() {
+                    Some(Ok(true)) => Classification::MergedCleanSettled(wt_real.clone()),
+                    Some(Ok(false)) => Classification::Protected("dirty_working_tree"),
+                    Some(Err(reason)) => Classification::Protected(reason),
+                    None => Classification::Protected("status_probe_failed"),
+                }
+            }
+            None => Classification::Protected("path_unreadable"),
+        };
 
         match decision {
             Classification::Protected(reason) => {
@@ -2453,19 +2649,20 @@ where
     let mut need_prune = false;
 
     for entry in entries.iter().skip(1) {
-        let entry_path_for_prefix = if entry.path.exists() {
-            canonicalize_lossy(&entry.path)
-        } else {
-            entry.path.clone()
+        let path_state = probe_worktree_path_state(&entry.path);
+        let entry_path_for_prefix = match &path_state {
+            WorktreePathState::Canonical(real) => real.clone(),
+            WorktreePathState::Missing | WorktreePathState::Unreadable => entry.path.clone(),
         };
         let Some((_, matched_root_real)) = managed_roots.iter().find(|(raw, real)| {
             entry_path_for_prefix.starts_with(real) || entry.path.starts_with(raw)
         }) else {
             continue;
         };
-        if entry.prunable || !entry.path.exists() {
+        if entry.prunable || matches!(path_state, WorktreePathState::Missing) {
             if !entry.locked
-                && active_integration_lease_reason(&git_common_dir, &entry.path, None).is_none()
+                && active_integration_lease_reason(&git_common_dir, &entry.path, None, None)
+                    .is_none()
             {
                 need_prune = true;
             }
@@ -2480,6 +2677,7 @@ where
         }
         let Classification::MergedCleanSettled(wt_real) = classify_linked_worktree(
             entry,
+            &path_state,
             &repo_main,
             &git_common_dir,
             caller_cwd.as_deref(),
@@ -2488,6 +2686,7 @@ where
             false,
             Some(env),
             &assignment_states,
+            None,
         ) else {
             continue;
         };
@@ -2569,10 +2768,13 @@ where
     if !target_canon.starts_with(&managed_root_real) && !workspace_path.starts_with(managed_root) {
         return Ok(false);
     }
-    let Some(entry) = entries.iter().skip(1).find(|entry| {
-        entry.path == workspace_path
-            || (entry.path.exists() && canonicalize_lossy(&entry.path) == target_canon)
-    }) else {
+    let found = entries.iter().skip(1).find_map(|entry| {
+        let path_state = probe_worktree_path_state(&entry.path);
+        let matches_target = entry.path == workspace_path
+            || matches!(&path_state, WorktreePathState::Canonical(real) if real == &target_canon);
+        matches_target.then_some((entry, path_state))
+    });
+    let Some((entry, path_state)) = found else {
         if !workspace_path.exists() {
             let _ = run_git(&repo_main, &["worktree", "prune", "--expire=now"], None);
         }
@@ -2584,6 +2786,7 @@ where
     let assignment_states = probe_worker_assignments(&repo_main, None, std::slice::from_ref(entry));
     match classify_linked_worktree(
         entry,
+        &path_state,
         &repo_main,
         &git_common_dir,
         caller_cwd.as_deref(),
@@ -2592,6 +2795,7 @@ where
         true,
         None,
         &assignment_states,
+        None,
     ) {
         Classification::MissingDirectory => {
             let _ = run_git(&repo_main, &["worktree", "prune", "--expire=now"], None);
@@ -2730,6 +2934,28 @@ mod tests {
         git(root, &["add", "README.md"]);
         git(root, &["commit", "-m", "initial"]);
         dir
+    }
+
+    #[cfg(unix)]
+    fn run_fs_probe_without_blocking<T, F>(label: &str, fifo: &Path, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(fifo);
+                panic!("{label} blocked on FIFO {}", fifo.display());
+            }
+        }
     }
 
     #[test]
@@ -4127,5 +4353,273 @@ mod tests {
             "protected:worker_assignment_liveness_unavailable:keep"
         );
         assert!(active_wt.is_dir());
+    }
+
+    #[test]
+    fn prune_protects_nested_untracked_files_and_reclaims_empty_untracked_dirs() {
+        let repo = init_repo();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-untracked-shape-").unwrap();
+        let nested = wts.path().join("nested-untracked");
+        let empty = wts.path().join("empty-untracked-dir");
+        for path in [&nested, &empty] {
+            git(
+                root,
+                &["worktree", "add", "--detach", path.to_str().unwrap(), &head],
+            );
+        }
+        fs::create_dir_all(nested.join("sub")).unwrap();
+        fs::write(nested.join("sub/nested.txt"), "keep\n").unwrap();
+        fs::create_dir_all(empty.join("empty-dir")).unwrap();
+
+        let dry = prune_worktrees(root, PruneWorktreesOptions { apply: false }, None).unwrap();
+        assert_eq!(
+            decision_for(&dry, &nested),
+            "protected:dirty_working_tree:keep"
+        );
+        assert_eq!(
+            decision_for(&dry, &empty),
+            "reclaimable:merged_clean_settled:would_remove"
+        );
+
+        let applied = prune_worktrees(root, PruneWorktreesOptions { apply: true }, None).unwrap();
+        assert_eq!(applied.errors, 0, "{applied:?}");
+        assert_eq!(
+            decision_for(&applied, &nested),
+            "protected:dirty_working_tree:keep"
+        );
+        assert_eq!(
+            decision_for(&applied, &empty),
+            "removed:merged_clean_settled:removed"
+        );
+        assert!(nested.join("sub/nested.txt").is_file());
+        assert!(!empty.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_rejects_linked_git_metadata_and_fifo_pointers_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_repo();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-nofollow-git-").unwrap();
+
+        let sym_wt = wts.path().join("sym-dotgit");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                sym_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let pointer_copy = wts.path().join("valid-dotgit-pointer");
+        fs::write(&pointer_copy, fs::read(sym_wt.join(".git")).unwrap()).unwrap();
+        fs::remove_file(sym_wt.join(".git")).unwrap();
+        symlink(&pointer_copy, sym_wt.join(".git")).unwrap();
+
+        let back_wt = wts.path().join("sym-admin-gitdir");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                back_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let admin = PathBuf::from(git(&back_wt, &["rev-parse", "--absolute-git-dir"]));
+        let backlink = admin.join("gitdir");
+        let backlink_copy = wts.path().join("saved-admin-gitdir");
+        fs::rename(&backlink, &backlink_copy).unwrap();
+        symlink(&backlink_copy, &backlink).unwrap();
+
+        let fifo_wt = wts.path().join("fifo-dotgit");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                fifo_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let fifo_git = fifo_wt.join(".git");
+        fs::remove_file(&fifo_git).unwrap();
+        crate::fs_compat::make_fifo(&fifo_git);
+
+        let dry = prune_worktrees(root, PruneWorktreesOptions { apply: false }, None).unwrap();
+        for (path, label) in [
+            (&sym_wt, "symlinked .git"),
+            (&back_wt, "symlinked admin gitdir"),
+            (&fifo_wt, "FIFO .git"),
+        ] {
+            assert_eq!(
+                decision_for(&dry, path),
+                "protected:git_dir_probe_failed:keep",
+                "{label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packed_refs_rejects_symlink_and_fifo_and_streams_large_regular_files() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_repo();
+        let root = repo.path();
+        let common = canonicalize_lossy(Path::new(&git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )));
+        let wts = TempDirGuard::new("tofu-wt-packed-refs-").unwrap();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let target = wts.path().join("packed-target");
+        fs::write(&target, format!("{oid} refs/heads/from-symlink\n")).unwrap();
+        let packed = common.join("packed-refs");
+        symlink(&target, &packed).unwrap();
+        assert!(
+            read_packed_ref_names(&common).is_empty(),
+            "symlinked packed-refs must be rejected"
+        );
+        fs::remove_file(&packed).unwrap();
+
+        crate::fs_compat::make_fifo(&packed);
+        let common_for_fifo = common.clone();
+        let packed_for_fifo = packed.clone();
+        let names =
+            run_fs_probe_without_blocking("packed-refs FIFO", &packed_for_fifo, move || {
+                read_packed_ref_names(&common_for_fifo)
+            });
+        assert!(names.is_empty());
+        fs::remove_file(&packed).unwrap();
+
+        let mut large = vec![b'#'; tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1];
+        large.push(b'\n');
+        large.extend_from_slice(format!("{oid} refs/heads/after-large\n").as_bytes());
+        fs::write(&packed, &large).unwrap();
+        assert!(
+            read_packed_ref_names(&common).contains("refs/heads/after-large"),
+            "packed-refs must stream without a size clamp"
+        );
+    }
+
+    #[test]
+    fn prune_parallel_scan_preserves_entry_order_and_catches_late_integration_locks() {
+        let repo = init_repo();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wts = TempDirGuard::new("tofu-wt-parallel-order-").unwrap();
+        let paths: Vec<PathBuf> = ["wt-a-intent", "wt-b-dirty", "wt-c-lock", "wt-d-remove"]
+            .into_iter()
+            .map(|name| wts.path().join(name))
+            .collect();
+        for path in &paths {
+            git(
+                root,
+                &["worktree", "add", "--detach", path.to_str().unwrap(), &head],
+            );
+        }
+        fs::create_dir_all(paths[1].join("nested")).unwrap();
+        fs::write(paths[1].join("nested/dirty.txt"), "keep\n").unwrap();
+
+        let (_main, common, entries) = resolve_repo_roots(root, None).unwrap();
+        let expected_paths: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.path.to_string_lossy().into_owned())
+            .collect();
+        let dry = prune_worktrees(root, PruneWorktreesOptions { apply: false }, None).unwrap();
+        assert_eq!(
+            dry.entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>(),
+            expected_paths,
+            "dry-run entries must preserve worktree list order"
+        );
+        assert_eq!(
+            decision_for(&dry, &paths[0]),
+            "reclaimable:merged_clean_settled:would_remove"
+        );
+        assert_eq!(
+            decision_for(&dry, &paths[1]),
+            "protected:dirty_working_tree:keep"
+        );
+        assert_eq!(
+            decision_for(&dry, &paths[2]),
+            "reclaimable:merged_clean_settled:would_remove"
+        );
+        assert_eq!(
+            decision_for(&dry, &paths[3]),
+            "reclaimable:merged_clean_settled:would_remove"
+        );
+
+        let intent_canon = canonicalize_lossy(&paths[0]);
+        let lock_canon = canonicalize_lossy(&paths[2]);
+        let meta_dir = common.join("tofu-integration");
+        let mut held_locks: Vec<File> = Vec::new();
+        let applied = prune_worktrees_with_hooks(
+            root,
+            PruneWorktreesOptions { apply: true },
+            None,
+            || Ok(Vec::new()),
+            |candidate| {
+                fs::create_dir_all(&meta_dir).unwrap();
+                let key = integration_key_for(candidate);
+                if candidate == intent_canon {
+                    fs::write(meta_dir.join(format!("{key}.create.json")), "{}\n").unwrap();
+                } else if candidate == lock_canon {
+                    let lock = File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(meta_dir.join(format!("{key}.lock")))
+                        .unwrap();
+                    lock.try_lock_exclusive().unwrap();
+                    held_locks.push(lock);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.errors, 0, "{applied:?}");
+        assert_eq!(
+            applied
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>(),
+            expected_paths,
+            "apply entries must preserve worktree list order"
+        );
+        assert_eq!(
+            decision_for(&applied, &paths[0]),
+            "protected:active_integration_intent:keep"
+        );
+        assert_eq!(
+            decision_for(&applied, &paths[1]),
+            "protected:dirty_working_tree:keep"
+        );
+        assert_eq!(
+            decision_for(&applied, &paths[2]),
+            "protected:active_integration_lease:keep"
+        );
+        assert_eq!(
+            decision_for(&applied, &paths[3]),
+            "removed:merged_clean_settled:removed"
+        );
+        assert!(paths[0].is_dir());
+        assert!(paths[1].join("nested/dirty.txt").is_file());
+        assert!(paths[2].is_dir());
+        assert!(!paths[3].exists());
+        drop(held_locks);
     }
 }

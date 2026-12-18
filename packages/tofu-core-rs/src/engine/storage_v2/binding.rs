@@ -262,11 +262,13 @@ pub fn read_turn_record(
 
 /// Resolve the owner request source for a Coordinator/Router reply Turn.
 ///
-/// `turn.create_pair` stores the pairing input Turn in the reply's
-/// `parentTurnId`. A genuine human input Turn (plain, or a forwarded owner
-/// request carrying `forwarded: true`), or a delivered human steer recorded
-/// on the reply, is an owner request; wakes, synthetic inputs and nonhuman
-/// notices return `None`. The reply Turn's own `turnId` is never returned as
+/// Precedence follows the owner's current request provenance: (1) a pending
+/// or delivered human steer recorded on the reply, (2) the executed Turn
+/// itself when it is a genuine human Turn, (3) the paired input Turn in the
+/// reply's `parentTurnId` (`turn.create_pair`). A genuine human input Turn
+/// (plain, or a forwarded owner request carrying `forwarded: true`) is an
+/// owner request; wakes, synthetic inputs and nonhuman notices return `None`.
+/// An assistant reply Turn's own `turnId` is never returned as
 /// `source_turn_id`, and a forwarded parent never yields a router
 /// `route_to_project(source_turn_id=...)` hint.
 pub fn coordination_owner_source(
@@ -274,26 +276,34 @@ pub fn coordination_owner_source(
     parent_turn: Option<&Value>,
     owner_user_id: u64,
 ) -> Option<Value> {
-    if let Some(parent) = parent_turn {
-        if let Ok(needs_forwarded_verify) = check_require_human_turn(parent, true) {
-            if turn_owner_evidence_matches(parent, owner_user_id) {
-                let turn_id = parent
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !turn_id.is_empty() {
-                    let mut source = Map::new();
-                    source.insert("turnId".into(), json!(turn_id));
-                    if needs_forwarded_verify {
-                        source.insert("forwarded".into(), json!(true));
-                    }
-                    return Some(Value::Object(source));
-                }
-            }
-        }
+    if let Some(source) = human_steer_source(reply_turn, owner_user_id) {
+        return Some(source);
     }
-    delivered_human_steer_source(reply_turn, owner_user_id)
+    if let Some(source) = human_turn_source(reply_turn, owner_user_id) {
+        return Some(source);
+    }
+    parent_turn.and_then(|parent| human_turn_source(parent, owner_user_id))
+}
+
+fn human_turn_source(turn: &Value, owner_user_id: u64) -> Option<Value> {
+    let needs_forwarded_verify = check_require_human_turn(turn, true).ok()?;
+    if !turn_owner_evidence_matches(turn, owner_user_id) {
+        return None;
+    }
+    let turn_id = turn
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if turn_id.is_empty() {
+        return None;
+    }
+    let mut source = Map::new();
+    source.insert("turnId".into(), json!(turn_id));
+    if needs_forwarded_verify {
+        source.insert("forwarded".into(), json!(true));
+    }
+    Some(Value::Object(source))
 }
 
 /// Read the reply's input Turn (`parentTurnId`) and resolve its owner request
@@ -327,11 +337,11 @@ fn turn_owner_evidence_matches(turn: &Value, owner_user_id: u64) -> bool {
         })
 }
 
-fn delivered_human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Option<Value> {
+fn human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Option<Value> {
     let records = reply_turn
         .pointer("/projection/_userSteerInjects")
         .and_then(Value::as_array)?;
-    for record in records {
+    for record in records.iter().rev() {
         let Some(rec) = record.as_object() else {
             continue;
         };
@@ -348,7 +358,13 @@ fn delivered_human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Optio
         {
             continue;
         }
-        if rec.get("deliveryState").and_then(Value::as_str) != Some("delivered") {
+        // A `pending` steer is committed onto the active reply and will be
+        // injected at its next boundary; `delivered` was already consumed by a
+        // provider round. `queued` missed the Turn and belongs to the next one.
+        if !matches!(
+            rec.get("deliveryState").and_then(Value::as_str),
+            Some("pending" | "delivered")
+        ) {
             continue;
         }
         let Some(author) = rec.get("author").and_then(Value::as_object) else {

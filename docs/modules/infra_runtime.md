@@ -441,7 +441,12 @@ no receipt — every release published before this contract existed — reads as
 `workerRuntime.releaseVerification`, the manager logs a warning when it is about
 to serve an unverified release, `supervisor.sh` warns when its release pin would
 serve one, and `scripts/deploy_local.sh --status` prints the trust line, so an
-unverified release is visible instead of silently trusted. `scripts/deploy_receipt.sh show`
+unverified release is visible instead of silently trusted. A `published` (or
+otherwise unverified) receipt is recoverable without a restart loop:
+`releaseVerification.recovery` and the manager warning name
+`bash scripts/deploy_receipt.sh reverify --release-dir <slot>`, which re-measures
+the live gates and never restarts the worker (`deploy_receipt.sh retry` returns
+`reverify-only`, exit 4). `scripts/deploy_receipt.sh show`
 prints the same verdict from the shell (exit 0 verified, 3 unverified/absent),
 and the Rust tests drive both readers over the same trees so they cannot drift.
 A receipt may also carry a `build` block (see below): `confirm` refuses when it
@@ -775,6 +780,18 @@ receipt.
 
 **Decision.** The bundle is measured, named and refusable.
 
+- An application restart never rebuilds it. Managed lifecycle preflight
+  (`tofu-manager` -> `tofu ctl prepare-frontend` with
+  `TOFU_MANAGED_BY=supervisor-preflight`) validates the shipped graph and, when
+  the slot deploy receipt records `frontend.manifestSha256`, requires the
+  on-disk `static/vite/manifest.json` to hash to that digest. A mismatch is
+  refused by name (`frontend-bundle-mismatch`) before the old worker stops, with
+  both digests and the sanctioned `make ship` / frontend-refresh command;
+  authoring-input drift against newer checkout sources is a build question for
+  the ship, not permission for a restart to rewrite `static/vite`. Manual
+  `tofu ctl prepare-frontend` (no managed owner) and `tofu install source` keep
+  the repair build. This closes the path that left a restarted process serving a
+  freshly rebuilt manifest while the deploy receipt still named the old one.
 - `scripts/frontend_bundle_digest.mjs` is the ONE implementation of the
   question. It emits `manifestSha256` (the name → chunk graph), `treeSha256`
   (sha256 over `path\0sha256` lines of every file the manifest reaches), `files`,

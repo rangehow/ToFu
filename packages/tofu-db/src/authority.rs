@@ -3512,8 +3512,40 @@ impl AuthorityDatabase {
     /// the overlay first — a checkpoint must never publish with pending
     /// deltas. An empty committed window is reported as `InvalidInput` by
     /// the engine and means "nothing to retire", not a failure.
+    ///
+    /// Window-local liveness (R5-SP stage 2): with no live snapshot pin and no
+    /// backup anchor, superseded staged pages are dropped before the
+    /// checkpoint materializes, so retiring a window costs what its final
+    /// roots reach rather than every version the window staged. A live pin or
+    /// anchor can still read an older tree the final root no longer reaches,
+    /// so their presence subtracts nothing — correctness first. The drop is
+    /// advisory: a refused or failed walk leaves every staged payload for the
+    /// normal materialization.
     pub(crate) fn checkpoint_wal_window(&mut self) -> io::Result<u64> {
-        self.entities.writer_engine_mut()?.checkpoint()
+        let has_live_pins = !self.entities.pinned_snapshots()?.is_empty()
+            || !self
+                .backup_anchors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+        let engine = self.entities.writer_engine_mut()?;
+        if !has_live_pins {
+            match engine.drop_superseded_staged_payloads() {
+                Ok(0) => {}
+                Ok(dropped) => crate::engine_log::info(
+                    "window_liveness",
+                    &format!("step=checkpoint dropped_superseded_staged={dropped}"),
+                ),
+                Err(error) => crate::engine_log::info(
+                    "window_liveness",
+                    &format!(
+                        "step=checkpoint drop_skipped kind={:?} error={error}",
+                        error.kind()
+                    ),
+                ),
+            }
+        }
+        engine.checkpoint()
     }
 
     /// Graceful-stop retirement of the WAL window into indexed history

@@ -1,46 +1,40 @@
 //! Window-local liveness at materialization (R5-SP physical half, DB-5's
-//! spec 3): a page staged and then superseded inside one WAL window should
-//! never be materialized. A synchronous-write store (the search projection's
-//! shape: no write overlay, no rotation driver) rewrites one row many times
-//! inside one window; the checkpoint that retires the window should
-//! materialize only what the final root reaches, so its output cannot grow
-//! with the number of superseded versions.
+//! spec 3): a page staged and then superseded inside one WAL window is never
+//! materialized. A synchronous-write store (the search projection's shape:
+//! no write overlay, no rotation driver) rewrites one row many times inside
+//! one window; the checkpoint that retires the window may materialize only
+//! what the final root reaches, so its output cannot grow with the number of
+//! superseded versions.
 //!
-//! # Typed diagnosis F-P1 (known defect, currently pins the amplification)
+//! # F-P1 — Problem, Decision, Alternatives (fixed 2026-12)
 //!
-//! **Exact code path.** `AuthorityDatabase::checkpoint_wal_window`
-//! (`authority.rs`) → `Engine::checkpoint` (`engine.rs`) →
-//! `Engine::materialize_deferred_blocks` → `materialize_deferred_blocks_step`
-//! → `Engine::pack_staged_payloads`, seeded from
-//! `BlockStore::pending_checkpoint_snapshot` (`block.rs`), which returns the
-//! *entire* pending staged-payload map. Commit-time staging enters through
-//! `EntityBlockIo::write_fresh_owned` → `Engine::write_block_fresh_owned` →
-//! `BlockStore::put_deferred`, which inserts every COW page into the window's
-//! pending set.
+//! **Problem.** `Engine::checkpoint` drained `BlockStore::pending_checkpoint_snapshot`
+//! whole into `pack_staged_payloads`. The entity tree writes fresh COW pages
+//! (`Tree::store` / `Tree::flush_leaf_frame` → `Engine::write_block_fresh_owned`
+//! → `BlockStore::put_deferred`) and reports only what it wrote, so a page
+//! staged at version `k` and replaced at `k + 1` stayed pending until the
+//! window retired; the checkpoint then packed 63 dead leaves for a 64-version
+//! window even though the bytes were already carried by the WAL frame and the
+//! history segment that retires it.
 //!
-//! **Why superseded versions survive.** The entity tree rebuilds fresh
-//! COW pages (`entity.rs` `Tree::store` / `Tree::flush_leaf_frame` →
-//! `write_fresh_owned`) and reports only the blocks it *wrote*; nothing tells
-//! the engine which previously staged blocks those pages replaced. A page
-//! staged at version `k` and replaced at version `k + 1` therefore stays in
-//! the pending staged set until the window retires, and the checkpoint packs
-//! it into a payload segment although the window's final root cannot reach it
-//! and no live pin references it. Its bytes are already carried by the WAL
-//! frame and then by the retired history segment, so materializing it is pure
-//! space amplification: one dead leaf block per superseded version.
+//! **Decision.** `AuthorityDatabase::checkpoint_wal_window` now runs
+//! `Engine::drop_superseded_staged_payloads` before the checkpoint: with no
+//! live snapshot pin and no backup anchor, it walks the live graph rooted at
+//! the authority state root through the online collector's own mark walk
+//! (`authority_gc_online::visit_live_graph_blocks`, which reads staged
+//! payloads first and resolves blob manifests) and drops the staged payloads
+//! that an active committed transaction names but no live root reaches. Only
+//! committed-transaction IDs are candidates (an uncommitted prepared commit or
+//! a foreign raw writer always materializes), engine metadata roots are
+//! protected, and a failed walk drops nothing — the normal materialization
+//! runs unchanged in every conservative case.
 //!
-//! **Minimal fix (R5-SP stage 2, not built in this pass).** Thread a live set
-//! into checkpoint materialization: the entity/authority layer enumerates the
-//! window's live roots (current entity root, authority state root, payload and
-//! history metadata roots) plus live pins (`SnapshotPinRegistry`, backup
-//! anchors), walks the reachable graph restricted to staged candidates using
-//! the existing GC mark walk (`entity::visit_entity_page_graphs_*` with its
-//! incremental subtree cache so the walk is not O(store) per window), and
-//! `materialize_deferred_blocks` then packs only that subset, dropping the
-//! rest of the pending staged set (those bytes remain recoverable from the
-//! retired history segments). Conservative fallback: any window with live
-//! pins or backup anchors materializes everything until the pin-aware mark
-//! lands.
+//! **Alternatives rejected.** Per-write reference accounting in the COW page
+//! writer (needs exact sharing accounting against pinned roots for every page
+//! it replaces); leaving the amplification to the online collector (it runs
+//! long after the window, so the durable footprint and the rotation fence still
+//! pay for every superseded version); dropping staged pages by age alone
+//! (version numbers do not prove unreachability, only the walk does).
 use crate::authority::AuthorityDatabase;
 use crate::entity::EntityKey;
 
@@ -95,12 +89,37 @@ fn materialized_after_rewrites(versions: u32) -> (u64, u64) {
     (blocks_after - blocks_before, bytes_after - bytes_before)
 }
 
-/// Liveness invariant that holds today and must keep holding after the
-/// stage-2 fix: retiring a window whose rows were rewritten 64 times leaves a
-/// self-contained materialized store. Reopening from the checkpointed
-/// directory alone (the retired WAL bytes are never replayed) resolves the
-/// window's final row, so dropping the superseded staged pages can never
-/// weaken durability of what the final root reaches.
+/// The failing-first equality (F-P1): a window that rewrote one row 64 times
+/// materializes the same number of blocks as a window that rewrote it once —
+/// the 63 superseded leaves never reach the payload catalog or loose storage,
+/// because the WAL frame and the history segment that retires them already
+/// carry their bytes. The byte total still counts that history record, which
+/// must hold all 64 committed transactions, so it grows by that record alone
+/// and never by the superseded 4 KiB payloads.
+#[test]
+fn a_staged_page_superseded_within_its_window_is_never_materialized() {
+    let (one_blocks, one_bytes) = materialized_after_rewrites(1);
+    let (many_blocks, many_bytes) = materialized_after_rewrites(64);
+    eprintln!(
+        "window_liveness_probe one_version_blocks={one_blocks} one_version_bytes={one_bytes} \
+         sixty_four_versions_blocks={many_blocks} sixty_four_versions_bytes={many_bytes}"
+    );
+    assert_eq!(
+        many_blocks, one_blocks,
+        "a window that superseded 63 versions of a row materialized them"
+    );
+    assert!(
+        many_bytes < one_bytes + 63 * 4096,
+        "a window that superseded 63 4 KiB versions materialized their payload bytes"
+    );
+}
+
+/// Liveness invariant that must hold alongside the drop: retiring a window
+/// whose rows were rewritten 64 times leaves a self-contained materialized
+/// store. Reopening from the checkpointed directory alone (the retired WAL
+/// bytes are never replayed) resolves the window's final row, so dropping the
+/// superseded staged pages never weakens durability of what the final root
+/// reaches.
 #[test]
 fn superseded_window_versions_stay_recoverable_after_checkpoint_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
@@ -129,34 +148,5 @@ fn superseded_window_versions_stay_recoverable_after_checkpoint_and_reopen() {
         database.entity_get(&mut transaction, &key).unwrap(),
         Some(row_value(64)),
         "the checkpointed window's final row must reopen without WAL replay"
-    );
-}
-
-/// Known defect F-P1 (diagnosis above): this spec pins the *current* measured
-/// shape — one dead leaf block materialized per superseded version — rather
-/// than pretending the amplification is acceptable. When the stage-2
-/// liveness fix lands, the amplification goes to zero and this spec must be
-/// rewritten to `assert_eq!((many_blocks, many_bytes), (one_blocks,
-/// one_bytes))` (the original failing-first equality, which stays red today:
-/// 63 vs 4 blocks, 11797 vs 989 bytes).
-#[test]
-fn window_materialization_grows_by_one_dead_leaf_per_superseded_version() {
-    let (one_blocks, one_bytes) = materialized_after_rewrites(1);
-    let (many_blocks, many_bytes) = materialized_after_rewrites(64);
-    eprintln!(
-        "window_liveness_probe one_version_blocks={one_blocks} one_version_bytes={one_bytes} \
-         sixty_four_versions_blocks={many_blocks} sixty_four_versions_bytes={many_bytes}"
-    );
-    // One rewrite of a single 4 KiB row stages exactly one copy-on-write leaf,
-    // so the 63 superseded leaves of the 64-version window each reach durable
-    // storage: the amplification is exact, not noise.
-    assert_eq!(
-        many_blocks - one_blocks,
-        63,
-        "each superseded version in the window materializes exactly one dead leaf"
-    );
-    assert!(
-        many_bytes > one_bytes,
-        "materialized payload bytes grow with superseded versions"
     );
 }

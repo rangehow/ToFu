@@ -29,6 +29,7 @@
 
 mod dispatch_events;
 mod runtime;
+mod worker_stall;
 pub(crate) use runtime::{admit_dag, verify_dag_node};
 pub use runtime::{settle_dag_worker, WorkerCompletion};
 
@@ -5458,6 +5459,19 @@ where
                 {
                     eprintln!(
                         "tofu-front-host: router scheduler sweep failed for owner {owner_id}: {}",
+                        error.message()
+                    );
+                }
+                if let Err(error) = worker_stall::sweep_stalled_worker_attempts(
+                    &routes,
+                    owner_id,
+                    port.clone(),
+                    now,
+                )
+                .await
+                {
+                    eprintln!(
+                        "tofu-front-host: stalled worker attempt sweep failed for owner {owner_id}: {}",
                         error.message()
                     );
                 }

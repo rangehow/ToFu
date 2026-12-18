@@ -22,7 +22,8 @@ use crate::execution_host::{
 use serde_json::{json, Map, Value};
 use tofu_core_rs::engine::tools::{FileEditGuard, FileEditMutex};
 use tofu_front_host::project_dispatch_service::{
-    DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe, WorkerProgress,
+    CoordinatorWakeOutcome, DispatchEffectPort, VerificationOutcome, VerifyNodeCommand,
+    WorkerProbe, WorkerProgress,
 };
 use tofu_project::dag_pump::{AbortWorkerCommand, SpawnWorkerCommand};
 use tofu_project::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS;
@@ -157,6 +158,15 @@ pub struct PreparedDispatchTurn {
     terminal: bool,
 }
 
+/// Delivery outcome of a busy coordinator conversation (`turn_in_progress`):
+/// a committed steer to the active attempt, a retried dispatch Turn that
+/// materialized after all, or a durable queue entry.
+pub enum BusyWakeOutcome {
+    Steered(String),
+    Dispatched,
+    Queued,
+}
+
 pub struct DispatchTurn<'a> {
     pub owner: i64,
     pub conversation: &'a str,
@@ -221,8 +231,8 @@ pub trait WorkerConversationPort: Send + Sync {
     }
 
     /// When a target Coordinator/Router is busy (`turn_in_progress`), commit a
-    /// live steer (`turn.steer.commit`, returning `Ok(Some(task_id))`) or fall
-    /// back cleanly to `queue.enqueue` (`Ok(None)`) instead of failing forever.
+    /// live steer (`turn.steer.commit`), retry the dispatch Turn, or fall back
+    /// cleanly to `queue.enqueue` instead of failing forever.
     fn steer_or_enqueue_busy_conversation(
         &self,
         _owner: i64,
@@ -230,7 +240,7 @@ pub trait WorkerConversationPort: Send + Sync {
         _key: &str,
         _brief: &str,
         _config: &Value,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<BusyWakeOutcome, String> {
         Err("Busy conversation steer/queue fallback unavailable".into())
     }
 
@@ -687,7 +697,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
         key: &str,
         brief: &str,
         config: &Value,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<BusyWakeOutcome, String> {
         let mut steer_window_closed = false;
         if let Ok(Value::Array(jobs)) = self.client.query(
             "worker_job.active.list",
@@ -749,7 +759,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                         None,
                     );
                     if steer.is_ok() {
-                        return Ok(Some(task_id.to_owned()));
+                        return Ok(BusyWakeOutcome::Steered(task_id.to_owned()));
                     }
                     steer_window_closed = true;
                 }
@@ -768,7 +778,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 })
                 .is_ok()
         {
-            return Ok(None);
+            return Ok(BusyWakeOutcome::Dispatched);
         }
         let queue_id = format!("q-wake-{}", &sha256_hex(key.as_bytes())[..20]);
         self.client
@@ -801,7 +811,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 None,
             )
             .map_err(|error| format!("enqueue busy wake: {}: {}", error.code, error.message))?;
-        Ok(None)
+        Ok(BusyWakeOutcome::Queued)
     }
 
     fn cancel_conversation_worker_jobs(
@@ -1484,7 +1494,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
         conversation: &str,
         key: &str,
         brief: &str,
-    ) -> Result<(), String> {
+    ) -> Result<CoordinatorWakeOutcome, String> {
         let actor = u64::try_from(owner)
             .ok()
             .filter(|owner| *owner != 0)
@@ -1536,56 +1546,66 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 config: &context,
             }) {
                 Ok(prepared) => {
-                    if !prepared.terminal {
-                        let _ = CommandControlClient::call(
-                            &endpoint,
-                            "wake",
-                            "",
-                            actor,
-                            json!({}),
-                            None,
-                        );
+                    if prepared.terminal {
+                        return Ok(CoordinatorWakeOutcome::Noop);
                     }
-                    return Ok(());
+                    let _ =
+                        CommandControlClient::call(&endpoint, "wake", "", actor, json!({}), None);
+                    return Ok(CoordinatorWakeOutcome::Dispatched);
                 }
                 Err(error) if error.contains("turn_in_progress") => {
-                    if let Some(task_id) = turns.steer_or_enqueue_busy_conversation(
+                    match turns.steer_or_enqueue_busy_conversation(
                         owner,
                         conversation,
                         key,
                         brief,
                         &context,
                     )? {
-                        let steer_cmd = wake_steer_command_id(key);
-                        let _ = CommandControlClient::call(
-                            &endpoint,
-                            "steer",
-                            &task_id,
-                            actor,
-                            json!({
-                                "commandId": steer_cmd,
-                                "text": brief,
-                                "author": {
-                                    "actor": "virtual_user",
+                        BusyWakeOutcome::Steered(task_id) => {
+                            let steer_cmd = wake_steer_command_id(key);
+                            let _ = CommandControlClient::call(
+                                &endpoint,
+                                "steer",
+                                &task_id,
+                                actor,
+                                json!({
+                                    "commandId": steer_cmd,
                                     "text": brief,
-                                    "origin": {"blockId": "origin", "initiator": "proactive"},
-                                },
-                            }),
-                            None,
-                        );
-                    } else {
-                        // Either retried `dispatch_worker_turn` or enqueued into durable queue;
-                        // wake resident engine immediately so an idle lane drains without delay.
-                        let _ = CommandControlClient::call(
-                            &endpoint,
-                            "wake",
-                            "",
-                            actor,
-                            json!({}),
-                            None,
-                        );
+                                    "author": {
+                                        "actor": "virtual_user",
+                                        "text": brief,
+                                        "origin": {"blockId": "origin", "initiator": "proactive"},
+                                    },
+                                }),
+                                None,
+                            );
+                            return Ok(CoordinatorWakeOutcome::Steered);
+                        }
+                        BusyWakeOutcome::Dispatched => {
+                            let _ = CommandControlClient::call(
+                                &endpoint,
+                                "wake",
+                                "",
+                                actor,
+                                json!({}),
+                                None,
+                            );
+                            return Ok(CoordinatorWakeOutcome::Dispatched);
+                        }
+                        BusyWakeOutcome::Queued => {
+                            // Enqueued into the durable queue; wake resident engine
+                            // immediately so an idle lane drains without delay.
+                            let _ = CommandControlClient::call(
+                                &endpoint,
+                                "wake",
+                                "",
+                                actor,
+                                json!({}),
+                                None,
+                            );
+                            return Ok(CoordinatorWakeOutcome::Queued);
+                        }
                     }
-                    return Ok(());
                 }
                 Err(error) => return Err(error),
             }
@@ -1606,32 +1626,36 @@ impl DispatchEffectPort for NativeDispatchEffects {
         }) {
             Ok(prepared) => prepared,
             Err(error) if error.contains("turn_in_progress") => {
-                if let Some(task_id) = turns.steer_or_enqueue_busy_conversation(
+                match turns.steer_or_enqueue_busy_conversation(
                     owner,
                     conversation,
                     key,
                     brief,
                     &context,
                 )? {
-                    let steer_cmd = wake_steer_command_id(key);
-                    let _ = self.host.steer(SteerRequest {
-                        owner_user_id: actor,
-                        task_id,
-                        command_id: steer_cmd,
-                        text: brief.to_owned(),
-                        author: Some(json!({
-                            "actor": "virtual_user",
-                            "text": brief,
-                            "origin": {"blockId": "origin", "initiator": "proactive"},
-                        })),
-                    });
+                    BusyWakeOutcome::Steered(task_id) => {
+                        let steer_cmd = wake_steer_command_id(key);
+                        let _ = self.host.steer(SteerRequest {
+                            owner_user_id: actor,
+                            task_id,
+                            command_id: steer_cmd,
+                            text: brief.to_owned(),
+                            author: Some(json!({
+                                "actor": "virtual_user",
+                                "text": brief,
+                                "origin": {"blockId": "origin", "initiator": "proactive"},
+                            })),
+                        });
+                        return Ok(CoordinatorWakeOutcome::Steered);
+                    }
+                    BusyWakeOutcome::Dispatched => return Ok(CoordinatorWakeOutcome::Dispatched),
+                    BusyWakeOutcome::Queued => return Ok(CoordinatorWakeOutcome::Queued),
                 }
-                return Ok(());
             }
             Err(error) => return Err(error),
         };
         if terminal {
-            return Ok(());
+            return Ok(CoordinatorWakeOutcome::Noop);
         }
         let mut messages = Vec::new();
         if let Some(role_str) = session_role_str {
@@ -1668,7 +1692,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 base_revision,
                 context,
             })
-            .map(|_| ())
+            .map(|_| CoordinatorWakeOutcome::Dispatched)
             .map_err(|error| format!("{:?}: {}", error.code(), error.detail()))
     }
 
@@ -2478,9 +2502,11 @@ mod tests {
                 _key: &str,
                 _brief: &str,
                 _cfg: &Value,
-            ) -> Result<Option<String>, String> {
+            ) -> Result<BusyWakeOutcome, String> {
                 self.steered.fetch_add(1, Ordering::SeqCst);
-                Ok(Some("conversation-attempt:att-busy".into()))
+                Ok(BusyWakeOutcome::Steered(
+                    "conversation-attempt:att-busy".into(),
+                ))
             }
         }
 

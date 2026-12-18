@@ -164,6 +164,12 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   refusal.
 - The 15-second Tick (`spawn_sweeper`) retires stale redline cards and
   re-queues stalled DAG workers.
+- Every wake attempt returns its delivery outcome (`dispatched`/`steered`/
+  `queued`/`noop`) and appends one `coordinator.wake` record to the durable
+  lead-audit stream; the scheduler sweep appends one `scheduler.task` record
+  per due task and one `watchdog.review` record per reviewed project board with
+  the same counts the brief uses (docs/LOGGING.md, "Durable lead-audit
+  stream").
 - **Unified pure-Rust role tool surface and prompt assembly** (2026-12-08):
   - *Problem*: After Python retirement, `tofu-engine serve` (`execute_job.rs`)
     and `tofu-server` (`execution_host/storage.rs`) diverged: neither advertised

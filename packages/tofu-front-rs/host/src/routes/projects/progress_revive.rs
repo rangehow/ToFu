@@ -560,8 +560,29 @@ pub(super) async fn handle_coordination_progress_revive(
     .await;
 
     match wake_res {
-        Ok(Ok(())) => {}
+        Ok(Ok(outcome)) => {
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &req.project,
+                &binding.conversation_id,
+                &wake_key,
+                outcome.as_str(),
+                "owner_revive",
+                None,
+            );
+        }
         Ok(Err(err)) => {
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &req.project,
+                &binding.conversation_id,
+                &wake_key,
+                "error",
+                "owner_revive",
+                Some(&err),
+            );
             return v4_internal_error(
                 method,
                 &format!("Failed to wake Coordinator: {err}"),
@@ -570,12 +591,18 @@ pub(super) async fn handle_coordination_progress_revive(
             );
         }
         Err(err) => {
-            return v4_internal_error(
-                method,
-                &format!("Coordinator wake task failed: {err}"),
-                path,
-                request_id,
+            let message = format!("Coordinator wake task failed: {err}");
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &req.project,
+                &binding.conversation_id,
+                &wake_key,
+                "error",
+                "owner_revive",
+                Some(&message),
             );
+            return v4_internal_error(method, &message, path, request_id);
         }
     }
 
@@ -791,7 +818,7 @@ mod tests {
             conversation: &str,
             key: &str,
             brief: &str,
-        ) -> Result<(), String> {
+        ) -> Result<crate::project_dispatch_service::CoordinatorWakeOutcome, String> {
             self.wakes.lock().unwrap().push((
                 owner,
                 project.to_owned(),
@@ -799,7 +826,7 @@ mod tests {
                 key.to_owned(),
                 brief.to_owned(),
             ));
-            Ok(())
+            Ok(crate::project_dispatch_service::CoordinatorWakeOutcome::Dispatched)
         }
 
         fn abort_worker(

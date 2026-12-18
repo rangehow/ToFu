@@ -1344,7 +1344,7 @@ pub(super) async fn handle_coordination_report_links(
     )
 }
 
-const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+use tofu_contracts::worker_assignment::NAMESPACE as WORKER_ASSIGNMENT_NAMESPACE;
 const PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT: usize = 64;
 
 #[derive(Clone)]

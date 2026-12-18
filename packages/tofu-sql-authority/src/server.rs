@@ -457,6 +457,7 @@ impl Server {
                 health["ownerScopedWorkerClaims"] = json!(1);
                 health["ownerScopedProjectIntegration"] = json!(1);
                 health["ownerScopedAssignmentPublication"] = json!(1);
+                health[tofu_contracts::worker_assignment::SQL_OWNER_SCOPED_CAPABILITY] = json!(1);
                 if !self.read_only_preview {
                     health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
                     health[tofu_contracts::coordinator_board::CAPABILITY] = json!(1);

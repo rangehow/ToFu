@@ -393,15 +393,15 @@ pub fn attempt_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
 
 /// `_attempt_dispatchable_list`.
 pub fn attempt_dispatchable_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let created_before = integer(payload, "created_before_ms", None, Some(0), None)?;
     let limit = integer(payload, "limit", Some(8), Some(1), Some(32))?;
     let rows = session.fetch_all(
-        "SELECT a.*, t.user_id AS owner_user_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE a.status='pending' AND a.task_id='' AND a.queue_state='' AND a.dispatch_mode=? AND a.created_at<=? AND t.status='pending' AND t.current_attempt_id=a.attempt_id ORDER BY a.created_at, a.attempt_id LIMIT ?",
-        &params![CONVERSATION_EXECUTOR_DISPATCH_MODE, created_before, limit],
+        "SELECT a.*, t.user_id AS owner_user_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE t.user_id=? AND a.status='pending' AND a.task_id='' AND a.queue_state='' AND a.dispatch_mode=? AND a.created_at<=? AND t.status='pending' AND t.current_attempt_id=a.attempt_id ORDER BY a.created_at, a.attempt_id LIMIT ?",
+        &params![owner, CONVERSATION_EXECUTOR_DISPATCH_MODE, created_before, limit],
     )?;
     let mut dispatchable = Vec::new();
     for row in &rows {
-        let owner = row.int("owner_user_id")?;
         let turn = session.fetch_one(
             "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=? AND current_attempt_id=? AND status='pending'",
             &params![row.get("conversation_id"), owner, row.get("turn_id"), row.get("attempt_id")],

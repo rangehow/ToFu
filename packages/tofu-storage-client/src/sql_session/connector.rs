@@ -80,6 +80,7 @@ impl SessionConnector for SqlConnector {
             swarm_status_reads: false,
             project_integration: false,
             assignment_publication: false,
+            worker_assignments: false,
             coordinator_report_publication: false,
             coordinator_board_write: false,
             coordinator_deadline_delivery: false,
@@ -167,6 +168,8 @@ impl SessionConnector for SqlConnector {
             session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication =
             session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
+        session.worker_assignments = native_exec
+            && health[tofu_contracts::worker_assignment::SQL_OWNER_SCOPED_CAPABILITY] == 1;
         session.coordinator_report_publication = native_exec
             && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
@@ -292,6 +295,7 @@ pub(super) struct SqlSession {
     pub(super) swarm_status_reads: bool,
     pub(super) project_integration: bool,
     pub(super) assignment_publication: bool,
+    pub(super) worker_assignments: bool,
     pub(super) coordinator_report_publication: bool,
     pub(super) coordinator_board_write: bool,
     pub(super) coordinator_deadline_delivery: bool,

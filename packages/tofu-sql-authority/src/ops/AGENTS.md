@@ -21,7 +21,7 @@ PostgreSQL backends.
   `operation_registry()`, `NATIVE_ONLY_OPERATIONS`, and `unported_operations()`.
 - **Core & conversation/turn domains**:
   - `core.rs` + `core/` (`codecs`, `events`, `invocations`, `project`, `py`,
-    `records.rs` + `records/{discovery_birth,discovery_publication,ideate_map,survey_map}.rs`).
+    `records.rs` + `records/{discovery_birth,discovery_publication,ideate_map,survey_map,worker_assignments}.rs`).
   - `conversations.rs` + `conversations/` (7 modules: `clone`, `diagnostic`,
     `legacy`, `portable_import`, `search`, `support`, `usage`). Clone and
     import use `turns::projection_with_stable_segments` for wire normalization.

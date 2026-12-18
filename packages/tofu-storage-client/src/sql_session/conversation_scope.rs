@@ -247,7 +247,7 @@ pub(super) struct ConversationGuidanceScope {
 
 pub(super) struct CompactionScope {
     pub(super) scheduled_compaction: Option<&'static str>,
-    pub(super) background_receipt: Option<&'static str>,
+    pub(super) conversation_queue_kind: Option<&'static str>,
 }
 
 impl SqlSession {
@@ -680,7 +680,19 @@ impl SqlSession {
             } else {
                 None
             };
-        let background_receipt = if matches!(operation, "queue.list" | "queue.enqueue") {
+        let worker_queue_read = self.worker_assignments
+            && operation == "queue.list"
+            && payload
+                .keys()
+                .all(|key| matches!(key.as_str(), "user_id" | "conv_id"))
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload
+                .get("conv_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+        let conversation_queue_kind = if worker_queue_read {
+            Some("query")
+        } else if matches!(operation, "queue.list" | "queue.enqueue") {
             let Some(kind) = background_receipt_kind(self.owner, operation, payload, command_id)
             else {
                 return Err(refusal(
@@ -694,7 +706,7 @@ impl SqlSession {
         };
         Ok(CompactionScope {
             scheduled_compaction,
-            background_receipt,
+            conversation_queue_kind,
         })
     }
 

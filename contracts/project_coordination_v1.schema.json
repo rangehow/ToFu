@@ -562,11 +562,11 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "resource", "check", "ownerAction"],
-          "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it.",
+          "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it. The check must be an externally probeable condition the system can re-check autonomously; a choice or answer only the owner can give in this conversation is a needs_owner_decision, never this kind.",
           "properties": {
             "kind": {"const": "needs_external_resource"},
             "resource": {"$ref": "#/$defs/progressText", "description": "The exact external resource, credential, dataset or decision artifact awaited."},
-            "check": {"$ref": "#/$defs/progressText", "description": "The exact check that proves the resource is present."},
+            "check": {"$ref": "#/$defs/progressText", "description": "The exact externally probeable check that proves the resource is present (never the owner's own reply or choice, which is needs_owner_decision)."},
             "ownerAction": {"$ref": "#/$defs/progressText", "description": "One concrete thing the owner does elsewhere to obtain the resource, e.g. confirming receipt on a phone. This is an actionable wait, not a limit."}
           }
         },
@@ -587,7 +587,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "questionId", "question"],
-          "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language.",
+          "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language. Any choice or answer only the owner can give in this conversation belongs here, never in needs_external_resource.",
           "properties": {
             "kind": {"const": "needs_owner_decision"},
             "questionId": {"$ref": "#/$defs/progressBlockerRef"},
@@ -889,7 +889,7 @@
         "terminal_limit",
         "unclassified"
       ],
-      "description": "Structured wait classification for an open pending row (or orphaned active_dispatch row). dangling_decision flags a needs_owner_decision whose questionId matches no live open ask_human question (never passive waiting); terminal_limit marks an unavailable external resource (a terminal limit, never an active wait)."
+      "description": "Structured wait classification for an open pending row (or orphaned active_dispatch row). dangling_decision flags a needs_owner_decision whose questionId matches no live open ask_human question (never passive waiting); owner_decision marks a live needs_owner_decision or a needs_external_resource whose check/ownerAction requires the owner's reply in this conversation (an owner answer, never autonomously revivable); terminal_limit marks an unavailable external resource (a terminal limit, never an active wait)."
     },
     "progressWaitDiagnostics": {
       "type": "object",
@@ -955,7 +955,7 @@
         "stalledTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows positively proved stalled (phase ready_to_dispatch, ended, delivered, or orphaned): no live Worker runs and the row needs a dispatch, completion, or cancellation. They stay in_progress; unknown or unverified rows are never included."},
         "orphanedTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of open rows (in_progress or pending active_dispatch) whose linked Worker assignment has no live Worker job or was lost (phase orphaned)."},
         "danglingDecisionTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring needs_owner_decision whose questionId does not match any live active openQuestions entry (missing or resolved). Actionable for Coordinator review/revival, never passive waiting."},
-        "recheckableWaitTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring an actionable needs_external_resource (unavailable != true) whose external condition can be probed and resumed once ready."},
+        "recheckableWaitTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring an actionable needs_external_resource (unavailable != true) whose externally probeable condition can be re-checked autonomously and resumed once ready; a check/ownerAction requiring the owner's reply in this conversation is an owner_decision, never recheckable."},
         "terminalLimitTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring a terminal external limit (needs_external_resource with unavailable: true), separated from active waits and archivable via prune_limits."},
         "waitDiagnostics": {"$ref": "#/$defs/progressWaitDiagnostics"},
         "openQuestions": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryQuestion"}, "description": "Active open ask_human questions owned by this Coordinator conversation at read time, used to cross-check needs_owner_decision blockers and link rows directly to their live decision card."},

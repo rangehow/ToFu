@@ -338,6 +338,39 @@ fn build_turn_failure(payload: &Value) -> Value {
 
 // ── Snapshot aggregation & stall predicate ──────────────────────────────────
 
+/// Mirror of `tofu_turn_lifecycle::progress::blocker_requires_owner_reply`
+/// (this crate does not depend on tofu-turn-lifecycle): a `needs_external_resource`
+/// whose check/ownerAction is the owner's own reply/choice in this conversation
+/// is an owner decision, never an autonomously recheckable external wait.
+fn blocker_requires_owner_reply(blocker: &Map<String, Value>) -> bool {
+    fn text_names_owner_reply(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        let in_conversation = [
+            "本对话",
+            "此对话",
+            "这个对话",
+            "this conversation",
+            "in this chat",
+            "in chat",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        let reply_words = [
+            "答复", "回答", "回复", "选择", "决定", "reply", "answer", "choice", "decide",
+        ];
+        let owner_words = ["owner", "负责人", "用户", "user", "you"];
+        let has_reply = reply_words.iter().any(|needle| lower.contains(needle));
+        let has_owner = owner_words.iter().any(|needle| lower.contains(needle));
+        (in_conversation && has_reply) || (has_owner && has_reply)
+    }
+    ["check", "ownerAction"].iter().any(|field| {
+        blocker
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(text_names_owner_reply)
+    })
+}
+
 fn aggregate_board_progress(payload: &Value) -> Value {
     let board = payload.get("board").and_then(Value::as_object);
     let evidence_rows = payload.get("evidence_rows").and_then(Value::as_array);
@@ -481,6 +514,7 @@ fn aggregate_board_progress(payload: &Value) -> Value {
                 || (bkind == "needs_external_resource"
                     && blocker.and_then(|b| b.get("unavailable")) == Some(&Value::Bool(true)));
             let is_recheckable_external = !is_terminal_limit
+                && !blocker.is_some_and(blocker_requires_owner_reply)
                 && (wait_kind == "external_resource" || bkind == "needs_external_resource");
 
             if is_dangling_decision {
@@ -2145,6 +2179,16 @@ mod settlement_tests {
                         }
                     },
                     {
+                        "title": "Owner reply mislabeled as external resource",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "Owner 选择 arming 旗标",
+                            "check": "owner 在本对话的答复",
+                            "ownerAction": "在本对话回答：选 `--pad fixed` 还是 `--pad-width N`"
+                        }
+                    },
+                    {
                         "title": "Terminal limit row",
                         "status": "pending",
                         "blocker": {
@@ -2162,6 +2206,7 @@ mod settlement_tests {
                 {"taskKey": "k-real", "phase": "waiting"},
                 {"taskKey": "k-orphan", "phase": "orphaned", "assignmentId": "asgn-zombie-1"},
                 {"taskKey": "k-gpu", "phase": "waiting"},
+                {"taskKey": "k-owner-reply", "phase": "waiting"},
                 {"taskKey": "k-limit", "phase": "limit"}
             ],
             "open_question_ids": ["hg_real_1"],

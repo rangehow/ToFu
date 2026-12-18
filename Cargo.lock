@@ -3396,6 +3396,7 @@ dependencies = [
  "tofu-conversation-sync",
  "tofu-core-utils",
  "tofu-knowledge-studio",
+ "tofu-manager",
  "tofu-media-studio",
  "tofu-memory",
  "tofu-model-routing",
@@ -3464,7 +3465,9 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
  "tofu-process-identity",
+ "tofu-storage-client",
  "tokio",
 ]
 
@@ -3699,6 +3702,7 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-bytes-util",
  "tofu-contracts",
+ "tofu-storage-client",
  "url",
  "uuid",
 ]

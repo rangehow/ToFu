@@ -1,8 +1,6 @@
-//! Native Rust handlers for durable task state, cursor event replay, turn trace,
-//! conversation task listings, metadata-only request inspector reads, per-round
-//! snapshot payload reads, and raw archive chunk reads
-//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-tasks/src/{durable_chat_replay,
-//! request_inspector,turn_trace,event_log}.py` + `packages/tofu-turn-lifecycle/src`):
+//! Native Rust handlers for task registry reads and controls, durable task
+//! state, cursor event replay, turn traces, and request inspector reads:
+//! - `GET` / `HEAD` `/api/v4/tasks`
 //! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}`
@@ -15,13 +13,6 @@
 //! Current task detail reads the committed projection of an owned native
 //! conversation Attempt. Live trace and complex request replay have separate
 //! admission paths.
-//!
-//! Intentionally kept proxied to Python:
-//! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
-//! - `GET /api/v4/tasks/{id}/stream` (live SSE replay over `TaskRuntime`)
-//! - `GET /api/v4/tasks/{task_id}/proof`
-//! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
-//!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
 mod conversation_wire;
 mod current_attempt;
@@ -537,7 +528,18 @@ pub(crate) async fn handle(
             let mut rows = if let Some(execution) = routes.task_execution() {
                 let execution = Arc::clone(execution);
                 match crate::spawn_blocking(move || execution.snapshot_tasks(owner_id)).await {
-                    Ok(value) => value.as_array().cloned().unwrap_or_default(),
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(error)) => {
+                        return Some(v4_problem(
+                            method,
+                            error.status,
+                            &error.code,
+                            &error.title,
+                            &error.detail,
+                            path,
+                            request_id,
+                        ));
+                    }
                     Err(_) => {
                         return Some(v4_internal_error(
                             method,
@@ -550,14 +552,24 @@ pub(crate) async fn handle(
             } else {
                 Vec::new()
             };
-            let kind = query_param(query, "kind").unwrap_or_default();
-            let status = query_param(query, "status").unwrap_or_default();
-            if !kind.is_empty() {
-                rows.retain(|row| row.get("kind").and_then(Value::as_str) == Some(kind.as_str()));
-            }
-            if !status.is_empty() {
+            let filter = |name| query_param(query, name).filter(|value| !value.is_empty());
+            let kind = filter("kind");
+            let status = filter("status");
+            let direction = filter("direction");
+            let lang = filter("lang");
+            if kind.is_some() || status.is_some() || direction.is_some() || lang.is_some() {
                 rows.retain(|row| {
-                    row.get("status").and_then(Value::as_str) == Some(status.as_str())
+                    kind.as_deref()
+                        .is_none_or(|kind| row["kind"].as_str() == Some(kind))
+                        && status
+                            .as_deref()
+                            .is_none_or(|status| row["status"].as_str() == Some(status))
+                        && direction.as_deref().is_none_or(|direction| {
+                            row["meta"]["direction"].as_str() == Some(direction)
+                        })
+                        && lang
+                            .as_deref()
+                            .is_none_or(|lang| row["meta"]["lang"].as_str() == Some(lang))
                 });
             }
             let total = rows.len();
@@ -932,13 +944,13 @@ mod execution_port_tests {
             Ok(json!({"aborted": true, "taskId": task_id}))
         }
 
-        fn snapshot_tasks(&self, owner_user_id: i64) -> Value {
-            json!([{
+        fn snapshot_tasks(&self, owner_user_id: i64) -> Result<Vec<Value>, TaskExecutionFailure> {
+            Ok(vec![json!({
                 "id": "native-task",
                 "kind": "native-turn",
                 "status": "running",
                 "owner": owner_user_id,
-            }])
+            })])
         }
     }
 

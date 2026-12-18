@@ -24,6 +24,7 @@ use crate::log_retention::LOG_FILE_MODE;
 struct FileSink {
     path: PathBuf,
     file: File,
+    write_failed: bool,
     #[cfg(unix)]
     dev_ino: (u64, u64),
 }
@@ -55,8 +56,9 @@ impl FileSink {
             }
             Ok(Self {
                 path: path.to_path_buf(),
-                dev_ino: (meta.dev(), meta.ino()),
                 file,
+                write_failed: false,
+                dev_ino: (meta.dev(), meta.ino()),
             })
         }
         #[cfg(not(unix))]
@@ -77,6 +79,7 @@ impl FileSink {
             Ok(Self {
                 path: path.to_path_buf(),
                 file,
+                write_failed: false,
             })
         }
     }
@@ -221,17 +224,48 @@ pub fn format_line(epoch: f64, level: Level, logger: &str, message: &str) -> Str
     )
 }
 
+/// The single diagnostic line emitted when a manager log append fails. It
+/// carries the target path and the OS error and is reported once per failure
+/// episode (reset by the next successful append).
+pub(crate) fn append_failure_line(path: &Path, error: &io::Error) -> String {
+    format!(
+        "manager log append failed path={} error={error}",
+        path.display()
+    )
+}
+
 pub fn write(level: Level, logger: &str, message: &str) {
     let line = format_line(crate::timing::now(), level, logger, message);
     let mut guard = SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut failure: Option<(PathBuf, io::Error)> = None;
     let file_written = match guard.as_mut() {
-        Some(sink) => sink.append(line.as_bytes()).is_ok(),
+        Some(sink) => match sink.append(line.as_bytes()) {
+            Ok(()) => {
+                sink.write_failed = false;
+                true
+            }
+            Err(error) => {
+                if !sink.write_failed {
+                    sink.write_failed = true;
+                    failure = Some((sink.path.clone(), error));
+                }
+                false
+            }
+        },
         None => false,
     };
-    if should_mirror_to_stderr(guard.as_ref(), file_written) {
+    let mirror = should_mirror_to_stderr(guard.as_ref(), file_written);
+    drop(guard);
+    if mirror || failure.is_some() {
         let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(line.as_bytes());
-        let _ = stderr.flush();
+        if mirror {
+            let _ = stderr.write_all(line.as_bytes());
+            let _ = stderr.flush();
+        }
+        if let Some((path, error)) = failure {
+            let _ = writeln!(stderr, "{}", append_failure_line(&path, &error));
+            let _ = stderr.flush();
+        }
     }
 }
 
@@ -254,6 +288,16 @@ macro_rules! slog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_failure_line_names_target_path_and_error() {
+        let line = append_failure_line(
+            Path::new("/tmp/logs/server-manager.log"),
+            &io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert!(line.contains("path=/tmp/logs/server-manager.log"), "{line}");
+        assert!(line.contains("error=denied"), "{line}");
+    }
 
     #[test]
     fn line_matches_python_logging_layout() {

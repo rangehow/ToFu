@@ -53,6 +53,8 @@ pub enum ConfigError {
     TlsUnsupported(String),
     /// `TOFUDB_OWNER_ID` is not a positive integer.
     InvalidOwnerId(String),
+    /// The manager's execution service record must be an absolute path.
+    InvalidExecutionStatePath(PathBuf),
     /// `--log-level` is not a supported level.
     InvalidLogLevel(String),
     /// The command line carried an unknown argument.
@@ -89,6 +91,12 @@ impl std::fmt::Display for ConfigError {
                     "TOFUDB_OWNER_ID must be a positive integer: {value}"
                 )
             }
+            Self::InvalidExecutionStatePath(path) => write!(
+                formatter,
+                "{} must be an absolute path: {}",
+                tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV,
+                path.display()
+            ),
             Self::InvalidLogLevel(value) => write!(
                 formatter,
                 "log level must be one of debug|info|warn|error: {value}"
@@ -313,17 +321,8 @@ fn validate_upstream(raw: &str) -> Result<(), ConfigError> {
 }
 
 fn parse_owner_id(raw: Option<&str>) -> Result<u64, ConfigError> {
-    let value = raw
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("1");
-    let parsed: u64 = value
-        .parse()
-        .map_err(|_| ConfigError::InvalidOwnerId(value.to_owned()))?;
-    if parsed == 0 {
-        return Err(ConfigError::InvalidOwnerId(value.to_owned()));
-    }
-    Ok(parsed)
+    tofu_storage_client::parse_configured_scope_id(raw)
+        .ok_or_else(|| ConfigError::InvalidOwnerId(raw.unwrap_or_default().trim().to_owned()))
 }
 
 #[cfg(test)]

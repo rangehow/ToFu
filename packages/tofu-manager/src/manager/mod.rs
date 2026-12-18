@@ -20,6 +20,7 @@ mod services;
 mod spawn;
 mod state;
 mod storage_selection;
+pub use storage_selection::bind_install_storage;
 
 use crate::datapaths;
 use crate::envpolicy::{self, Env};

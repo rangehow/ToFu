@@ -47,6 +47,7 @@ import {
   coordinatorProgressHeadline,
   coordinatorTaskLimit,
   coordinatorTaskStatus,
+  isOrphanedProgressEvidence,
   isRevivableWaitKind,
   reviveModeForWaitKind,
 } from './coordinator-progress-summary';
@@ -91,6 +92,11 @@ export type CoordinatorProgressView =
       openQuestions?: CoordinatorProgressState['openQuestions'];
       /** Server-computed pending wait breakdown. */
       waitDiagnostics?: CoordinatorProgressState['waitDiagnostics'];
+      /** Server-projected liveness buckets (progressState.*TaskKeys): the single
+       * authority for stalled, orphaned and unverified rows. */
+      stalledTaskKeys?: CoordinatorProgressState['stalledTaskKeys'];
+      orphanedTaskKeys?: CoordinatorProgressState['orphanedTaskKeys'];
+      unverifiedTaskKeys?: CoordinatorProgressState['unverifiedTaskKeys'];
       /** Project path owning this board; enables direct 1-click owner prune & revive fallbacks. */
       projectPath?: string }
   | { kind: 'empty' }
@@ -538,6 +544,7 @@ export function analyzePrunableTasks(
   keys: readonly string[],
   evidenceByKey?: Map<string, ProgressEvidenceRow>,
   say: (text: string) => string = text => text,
+  orphanedTaskKeys?: readonly string[],
 ): CoordinatorProgressPruneBreakdown {
   let completed = 0;
   let cancelled = 0;
@@ -546,6 +553,11 @@ export function analyzePrunableTasks(
   let stale = 0;
   const items: PrunableTaskItem[] = [];
   const staleItems: PrunableTaskItem[] = [];
+  // Server orphanedTaskKeys are authoritative; evidence rows are the offline fallback.
+  const orphanKeys = orphanedTaskKeys ? new Set(orphanedTaskKeys) : undefined;
+  const isOrphan = (key: string | undefined, evidence: ProgressEvidenceRow | undefined) =>
+    orphanKeys ? key !== undefined && orphanKeys.has(key)
+      : Boolean(evidence && isOrphanedProgressEvidence(evidence));
   tasks.forEach((task, index) => {
     const title = say(task.title);
     if (task.status === 'completed') {
@@ -566,19 +578,18 @@ export function analyzePrunableTasks(
     const key = keys[index];
     const evidence = key ? evidenceByKey?.get(key) : undefined;
     if (task.status === 'in_progress') {
-      if (evidence && (evidence.phase === 'orphaned' || evidence.live === false)) {
+      if (isOrphan(key, evidence)) {
         orphaned += 1;
-        items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
+        items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence?.failureReason) });
       } else if (evidence && STALLED_IN_PROGRESS_PHASES.has(evidence.phase)) {
         stale += 1;
         staleItems.push({ title, category: 'stale' });
       }
       return;
     }
-    if (task.status === 'pending' && evidence
-      && (evidence.phase === 'orphaned' || evidence.waitKind === 'orphaned_dispatch')) {
+    if (task.status === 'pending' && isOrphan(key, evidence)) {
       orphaned += 1;
-      items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
+      items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence?.failureReason) });
     }
   });
   return {
@@ -740,7 +751,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const linked = key ? workersByKey.get(key) ?? [] : [];
       const evidence = key ? evidenceByKey?.get(key) : undefined;
       const waitKind = classifyPendingTask(task, evidence, openQuestionIds);
-      const orphaned = (status === 'in_progress' && !!evidence && (evidence.phase === 'orphaned' || evidence.live === false))
+      const orphaned = (status === 'in_progress' && isOrphanedProgressEvidence(evidence))
         || waitKind === 'orphaned_dispatch';
       const stalled = (status === 'in_progress' && orphaned) || (status === 'in_progress' && !!evidence
         && STALLED_IN_PROGRESS_PHASES.has(evidence.phase));
@@ -912,7 +923,14 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const { board, translation } = view;
       translated = !!translation?.texts.some(entry => entry.text !== entry.source);
       const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
-      const state = coordinatorProgressHeadline(board, view.progressEvidence, keys.length ? keys : undefined, 'board');
+      const keyBuckets = view.stalledTaskKeys !== undefined || view.orphanedTaskKeys !== undefined
+        || view.unverifiedTaskKeys !== undefined
+        ? { stalledTaskKeys: view.stalledTaskKeys, orphanedTaskKeys: view.orphanedTaskKeys,
+            unverifiedTaskKeys: view.unverifiedTaskKeys }
+        : undefined;
+      const state = coordinatorProgressHeadline(
+        board, view.progressEvidence, keys.length ? keys : undefined, 'board', keyBuckets,
+      );
       if (state) {
         const tally = document.createElement('span');
         tally.className = 'coordinator-progress-tally';
@@ -943,7 +961,9 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       } else {
       const evidenceByKey = view.progressEvidence
         ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
-      const pruneBreakdown = analyzePrunableTasks(board.tasks, keys, evidenceByKey, say);
+      const pruneBreakdown = analyzePrunableTasks(
+        board.tasks, keys, evidenceByKey, say, view.orphanedTaskKeys,
+      );
       const prunableCount = pruneBreakdown.total;
       const canPrune = Boolean(actionPorts.prune || view.projectPath);
       const canRevive = Boolean(actionPorts.revive || view.projectPath);

@@ -1,5 +1,8 @@
 //! Public lifecycle operations (`start`, `stop`, `restart`, `status`) and worker termination.
 
+use super::storage_selection::{
+    installation_binding, select_storage, worker_installation_binding, StorageSelection,
+};
 use super::{
     env_from_value, env_value, merge, obj, value_text, Inner, LifecycleManager, Prepared,
     DEFAULT_WORKER_SHUTDOWN_HARD_SECS, RESTART_IN_PROGRESS, WORKER_TERMINATE_TIMEOUT_MARGIN,
@@ -11,12 +14,35 @@ use crate::lockstatus::port_accepts;
 use crate::mlog;
 use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
-use crate::resource_policy::persistent_data_path;
+use crate::resource_policy::{persistent_data_path, Composition};
 use crate::server_binary;
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Default)]
+pub(super) struct StartPreparation<'a> {
+    pub(super) prepared: Option<Prepared>,
+    pub(super) installation_binding: Option<&'a str>,
+    pub(super) admitted_storage_selection: Option<&'a Value>,
+}
+
+struct BoundInstallLaunch {
+    composition: Composition,
+    selection: StorageSelection,
+    data_directory: PathBuf,
+}
+
+const INSTALL_STORAGE_MISMATCH: &str =
+    "storage selection differs from the source installation; use the same project storage settings for preparation and launch";
+
+fn start_lock_conflict(directory: &Path, detail: &str) -> Object {
+    obj(json!({
+        "ok": false, "observed": "conflict", "alreadyRunning": false, "launcherPid": null,
+        "message": format!("Cannot start from {} because {detail}", directory.display())
+    }))
+}
 
 /// The identity of a restart this manager is performing.
 ///
@@ -81,7 +107,36 @@ impl LifecycleManager {
         explicit: bool,
     ) -> Object {
         let mut s = self.lock();
-        self.start_locked(&mut s, server_args, server_env, source, explicit, None)
+        self.start_locked(
+            &mut s,
+            server_args,
+            server_env,
+            source,
+            explicit,
+            StartPreparation::default(),
+        )
+    }
+
+    pub(crate) fn start_installation(
+        &self,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        installation_binding: &str,
+    ) -> Object {
+        let mut s = self.lock();
+        self.start_locked(
+            &mut s,
+            server_args,
+            server_env,
+            source,
+            true,
+            StartPreparation {
+                prepared: None,
+                installation_binding: Some(installation_binding),
+                ..StartPreparation::default()
+            },
+        )
     }
 
     pub(super) fn start_locked(
@@ -91,8 +146,9 @@ impl LifecycleManager {
         server_env: Option<&Value>,
         source: &str,
         explicit: bool,
-        mut prepared: Option<Prepared>,
+        preparation: StartPreparation<'_>,
     ) -> Object {
+        let mut prepared = preparation.prepared;
         if server_args.is_some_and(|args| !args.is_array()) {
             return obj(json!({"ok": false, "message": "serverArgs must be a JSON array"}));
         }
@@ -104,8 +160,36 @@ impl LifecycleManager {
         if !environment_error.is_empty() {
             return obj(json!({"ok": false, "message": environment_error}));
         }
-        let status = self.lock_status(s);
-        if status.truthy("running") {
+        let current_data_dir = self.worker_data_directory(s);
+        let status = crate::lockstatus::read_lock_status(&self.project, &current_data_dir);
+        let worker_running = status.truthy("running");
+        if !worker_running {
+            let foreign_owner = Self::foreign_owner(s, &status);
+            if !foreign_owner.is_empty() {
+                return start_lock_conflict(&current_data_dir, &foreign_owner);
+            }
+        }
+        let launcher_alive = !worker_running && Self::launcher_is_alive(s);
+        let mut bound_install = None;
+        let mut installation_worker_selection = None;
+        if let Some(expected) = preparation.installation_binding {
+            if worker_running || launcher_alive {
+                let worker = Self::worker(s);
+                let locked_worker_matches =
+                    !worker_running || worker.get("pid") == status.get("pid");
+                installation_worker_selection =
+                    self.installation_worker_selection(s, &worker, expected);
+                if !locked_worker_matches || installation_worker_selection.is_none() {
+                    return obj(json!({"ok": false, "message": INSTALL_STORAGE_MISMATCH}));
+                }
+            } else {
+                match self.bind_install_launch(&forwarded, self.port(s), expected) {
+                    Ok(launch) => bound_install = Some(launch),
+                    Err(error) => return obj(json!({"ok": false, "message": error})),
+                }
+            }
+        }
+        if worker_running {
             let identity_error = self.identity_error(s, &status);
             if identity_error.is_none() {
                 self.reconcile_live_worker_port(s, &status);
@@ -134,6 +218,7 @@ impl LifecycleManager {
                 s.state.str_of("launchSource").to_owned()
             };
             Self::remember_worker(s, &status, &launch_source);
+            Self::remember_installation_worker_selection(s, installation_worker_selection);
             let observed = if port_accepts(self.port(s)) {
                 "running"
             } else {
@@ -160,27 +245,93 @@ impl LifecycleManager {
                 self.status_locked(s, false),
             );
         }
-        if let Some(args) = server_args.and_then(Value::as_array) {
-            let cleaned: Vec<String> = args.iter().map(value_text).collect();
-            if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
-                return obj(json!({"ok": false, "message": "serverArgs exceeds safety limit"}));
-            }
-            s.state.insert("serverArgs".into(), json!(cleaned));
-        }
-        if server_env.is_some() {
-            Self::set_server_environment(s, project_environment.unwrap_or_default(), &forwarded);
-        }
-        if server_args.is_some() || server_env.is_some() {
-            self.refresh_port(s);
-        }
-        let launch_data_dir = if let Some(prepared) = &prepared {
+        let launch_data_dir = if launcher_alive {
+            current_data_dir
+        } else if let Some(launch) = &bound_install {
+            launch.data_directory.clone()
+        } else if let Some(prepared) = &prepared {
             persistent_data_path(&self.project, &prepared.environment)
         } else if explicit || server_env.is_some() {
-            crate::datapaths::storage_data_directory(&self.project, &Self::server_env(s))
+            crate::datapaths::storage_data_directory(&self.project, &forwarded)
         } else {
-            self.worker_data_directory(s)
+            current_data_dir
         };
         let status = crate::lockstatus::read_lock_status(&self.project, &launch_data_dir);
+        let foreign_owner = Self::foreign_owner(s, &status);
+        if !foreign_owner.is_empty() {
+            return start_lock_conflict(&launch_data_dir, &foreign_owner);
+        }
+        if let Some(pid) = status.i64_of("pid").filter(|_| status.truthy("running")) {
+            if !launcher_alive || Some(pid) != Self::worker(s).i64_of("pid") {
+                return start_lock_conflict(
+                    &launch_data_dir,
+                    &format!("pid {pid} already holds the instance lock"),
+                );
+            }
+            if let Some(error) = self.identity_error(s, &status) {
+                return start_lock_conflict(&launch_data_dir, &error);
+            }
+        }
+
+        // A recorded launcher owns the admitted settings before it publishes
+        // its lock. Validate and stage settings only for a new launch.
+        let mut cold_launch = None;
+        if !launcher_alive {
+            let args = if let Some(args) = server_args.and_then(Value::as_array) {
+                let cleaned: Vec<String> = args.iter().map(value_text).collect();
+                if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
+                    return obj(json!({"ok": false, "message": "serverArgs exceeds safety limit"}));
+                }
+                cleaned
+            } else {
+                Self::server_args(s)
+            };
+            let settings_supplied = server_args.is_some() || server_env.is_some();
+            let port = if settings_supplied {
+                envpolicy::server_port(&args, &self.effective_env(&forwarded))
+            } else {
+                self.port(s)
+            };
+            if prepared.is_none() {
+                let (composition, selection) = if let Some(mut launch) = bound_install {
+                    if !forwarded.contains_key("PORT") {
+                        launch
+                            .composition
+                            .environment
+                            .insert("PORT".into(), port.to_string());
+                    }
+                    (launch.composition, Some(launch.selection))
+                } else {
+                    let mut environment = forwarded.clone();
+                    environment.insert(
+                        "TOFU_DATA_DIR".into(),
+                        launch_data_dir.to_string_lossy().into_owned(),
+                    );
+                    match self.composition(&environment, port) {
+                        Ok(composition) => (composition, None),
+                        Err(error) => return obj(json!({"ok": false, "message": error})),
+                    }
+                };
+                let argv = match server_binary::worker_argv(&composition.environment, port, &args) {
+                    Ok(argv) => argv,
+                    Err(error) => return obj(json!({"ok": false, "message": error})),
+                };
+                cold_launch = Some((composition, argv, selection));
+            }
+            if server_args.is_some() {
+                s.state.insert("serverArgs".into(), json!(args));
+            }
+            if server_env.is_some() {
+                Self::set_server_environment(
+                    s,
+                    project_environment.unwrap_or_default(),
+                    &forwarded,
+                );
+            }
+            if settings_supplied {
+                s.state.insert("port".into(), json!(port));
+            }
+        }
         let (conflict, foreign) = self.port_conflict(s, &status);
         if conflict {
             s.state.insert("desired".into(), json!("running"));
@@ -200,11 +351,14 @@ impl LifecycleManager {
             );
         }
         s.state.insert("desired".into(), json!("running"));
-        self.settle_departed_worker(s);
-        if explicit {
-            Self::clear_failure_budget(s);
+        if !launcher_alive {
+            self.settle_departed_worker(s);
         }
-        if Self::launcher_is_alive(s) {
+        if launcher_alive {
+            if explicit {
+                Self::clear_failure_budget(s);
+            }
+            Self::remember_installation_worker_selection(s, installation_worker_selection);
             Self::set_observed(s, "starting", "");
             self.save_logged(s);
             let pid = Self::worker(s).get("pid").cloned().unwrap_or(Value::Null);
@@ -215,26 +369,36 @@ impl LifecycleManager {
                 self.status_locked(s, false),
             );
         }
-        Self::remember_replacement_data_directory(s, &launch_data_dir);
-        let expected = Self::storage_selection_for_recovery(s);
-        let (selection, composition) = if let Some(launch) = &mut prepared {
-            (
-                self.prepare_storage_selection(&mut launch.environment, expected),
-                None,
-            )
+        let expected = preparation.admitted_storage_selection.or_else(|| {
+            if explicit {
+                None
+            } else {
+                Self::storage_selection_for_recovery(s)
+            }
+        });
+        let select = |environment: &mut Env| {
+            if explicit {
+                self.prepare_storage_selection(environment, expected)
+            } else {
+                self.verify_recovery_storage_selection(environment, expected)
+            }
+        };
+        let (selection, launch) = if let Some(prepared) = &mut prepared {
+            (select(&mut prepared.environment), None)
         } else {
-            let mut composition =
-                match self.composition(&Self::server_env_for_recovery(s), self.port(s)) {
-                    Ok(composition) => composition,
-                    Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
-                };
-            let selection = self.prepare_storage_selection(&mut composition.environment, expected);
-            (selection, Some(composition))
+            let (mut composition, argv, selection) =
+                cold_launch.expect("a new start without prepared inputs has a cold launch");
+            let selection = selection.map_or_else(|| select(&mut composition.environment), Ok);
+            (selection, Some((composition, argv)))
         };
         let selection = match selection {
             Ok(selection) => selection,
             Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
         };
+        if explicit {
+            Self::clear_failure_budget(s);
+        }
+        Self::remember_replacement_data_directory(s, &launch_data_dir);
         Self::remember_replacement_storage_selection(
             s,
             &selection.fingerprint,
@@ -256,7 +420,26 @@ impl LifecycleManager {
             }
         }
         let prepare_engine = explicit && prepared.is_none();
-        self.spawn_with_composition(s, source, prepared, explicit, prepare_engine, composition)
+        self.spawn_with_composition(s, source, prepared, explicit, prepare_engine, launch)
+    }
+
+    fn bind_install_launch(
+        &self,
+        forwarded: &Env,
+        port: u16,
+        expected: &str,
+    ) -> Result<BoundInstallLaunch, String> {
+        let mut composition = self.composition(forwarded, port)?;
+        let data_directory = persistent_data_path(&self.project, &composition.environment);
+        let selection = select_storage(&self.project, &mut composition.environment)?;
+        if installation_binding(&data_directory, &selection.fingerprint) != expected {
+            return Err(INSTALL_STORAGE_MISMATCH.into());
+        }
+        Ok(BoundInstallLaunch {
+            composition,
+            selection,
+            data_directory,
+        })
     }
 
     fn set_server_environment(s: &mut Inner, project: Env, forwarded: &Env) {
@@ -269,12 +452,7 @@ impl LifecycleManager {
     }
 
     pub(super) fn refresh_port(&self, s: &mut Inner) {
-        let args: Vec<String> = s
-            .state
-            .get("serverArgs")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(value_text).collect())
-            .unwrap_or_default();
+        let args = Self::server_args(s);
         let env = self.effective_env(&Self::server_env(s));
         s.state
             .insert("port".into(), json!(envpolicy::server_port(&args, &env)));
@@ -478,7 +656,18 @@ impl LifecycleManager {
         s: &mut Inner,
         source: &str,
         keep_desired_running: bool,
+        drain: (Object, f64),
+    ) -> Object {
+        self.stop_with_settings(s, source, keep_desired_running, drain, |_| {})
+    }
+
+    fn stop_with_settings(
+        &self,
+        s: &mut Inner,
+        source: &str,
+        keep_desired_running: bool,
         (mut status, shutdown_hard_seconds): (Object, f64),
+        configure: impl FnOnce(&mut Inner),
     ) -> Object {
         let foreign_owner = if status.truthy("running") {
             String::new()
@@ -500,54 +689,39 @@ impl LifecycleManager {
             }
         }
         let was_running = status.truthy("running");
-        let planned_reason = if was_running {
-            Self::remember_worker(s, &status, "");
-            if keep_desired_running {
-                "restart"
-            } else {
-                "manual"
-            }
-        } else {
+        if !was_running {
             self.settle_departed_worker(s);
-            ""
-        };
-        s.state.insert(
-            "desired".into(),
-            json!(if keep_desired_running {
-                "running"
-            } else {
-                "stopped"
-            }),
-        );
-        s.state.insert("launchSource".into(), json!(source));
-        let recovery = if keep_desired_running {
-            "manager-restart"
-        } else {
-            ""
-        };
-        s.state.insert(
-            "pendingWorkerExitIntent".into(),
-            if was_running {
-                json!({"pid": status.get("pid"), "host": hostname(), "reason": planned_reason, "requestedAt": now(), "recoverySource": recovery})
-            } else {
-                json!({})
-            },
-        );
-        if !keep_desired_running {
-            s.state.insert("storageBlocker".into(), json!({}));
-            s.state.insert("replacementRetry".into(), json!({}));
-            s.replacement_inputs = None;
         }
-        Self::set_observed(s, if was_running { "stopping" } else { "stopped" }, "");
-        self.disable_legacy_guard();
-        // desired=stopped must win before the signal is sent.
-        if let Err(error) = self.save(s) {
-            mlog!(
-                Error,
-                "could not persist the stop intent to {}: {error}",
-                self.state_path.display()
+        let (desired, planned_reason, recovery) = if keep_desired_running {
+            ("running", "restart", "manager-restart")
+        } else {
+            ("stopped", "manual", "")
+        };
+        let commit = self.persist_stop_intent(s, &status, planned_reason, recovery, |s| {
+            if was_running {
+                Self::remember_worker(s, &status, "");
+            }
+            configure(s);
+            s.state.insert("desired".into(), json!(desired));
+            s.state.insert("launchSource".into(), json!(source));
+            if !keep_desired_running {
+                s.state.insert("storageBlocker".into(), json!({}));
+                s.state.insert("replacementRetry".into(), json!({}));
+            }
+        });
+        if let Err(message) = commit {
+            return merge(
+                obj(
+                    json!({"ok": false, "wasRunning": was_running, "exitCode": 1,
+                           "stage": "state persistence", "message": message}),
+                ),
+                self.status_locked(s, false),
             );
         }
+        if !keep_desired_running {
+            s.replacement_inputs = None;
+        }
+        self.disable_legacy_guard();
         let (mut ok, killed, mut message) = self.terminate(s, &status, shutdown_hard_seconds);
         if ok && !keep_desired_running {
             if let Err(error) = self.stop_resident_services(s) {
@@ -586,6 +760,40 @@ impl LifecycleManager {
             ),
             self.status_locked(s, false),
         )
+    }
+
+    /// Publish the exit intent and any launch settings before signaling the worker.
+    pub(super) fn persist_stop_intent(
+        &self,
+        s: &mut Inner,
+        status: &Object,
+        reason: &str,
+        recovery: &str,
+        configure: impl FnOnce(&mut Inner),
+    ) -> Result<(), String> {
+        let previous_state = s.state.clone();
+        let previous_project_env = s.project_env.clone();
+        configure(s);
+        let running = status.truthy("running");
+        let intent = if running {
+            json!({"pid": status.get("pid"), "host": hostname(), "reason": reason,
+                   "requestedAt": now(), "recoverySource": recovery})
+        } else {
+            json!({})
+        };
+        s.state.insert("pendingWorkerExitIntent".into(), intent);
+        Self::set_observed(s, if running { "stopping" } else { "stopped" }, "");
+        if let Err(error) = self.save(s) {
+            s.state = previous_state;
+            s.project_env = previous_project_env;
+            let message = format!(
+                "could not persist the stop intent to {}: {error}",
+                self.state_path.display()
+            );
+            mlog!(Error, "{message}");
+            return Err(message);
+        }
+        Ok(())
     }
 
     pub(super) fn worker_drain(&self, s: &Inner) -> (Object, f64) {
@@ -760,25 +968,7 @@ impl LifecycleManager {
         {
             return self.refuse_restart(&mut self.lock(), "validation", &error, Object::new());
         }
-        let operation = format!("manager {source} before shutdown");
-        let preparation_started = Instant::now();
-        self.record_restart_preparation("compiling", started);
-        let runtime = match crate::runtime_binaries::prepare(
-            &self.project,
-            &self.source_root,
-            &composition.environment,
-        ) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                return self.refuse_restart(
-                    &mut self.lock(),
-                    "server preparation",
-                    &error,
-                    Object::new(),
-                );
-            }
-        };
-        let mut preparation_environment = runtime.apply(&composition.environment);
+        let mut preparation_environment = composition.environment;
         let storage_selection =
             match self.prepare_storage_selection(&mut preparation_environment, None) {
                 Ok(selection) => selection,
@@ -791,6 +981,26 @@ impl LifecycleManager {
                     )
                 }
             };
+        let admitted_storage_selection = json!(storage_selection.fingerprint);
+        let operation = format!("manager {source} before shutdown");
+        let preparation_started = Instant::now();
+        self.record_restart_preparation("compiling", started);
+        let runtime = match crate::runtime_binaries::prepare(
+            &self.project,
+            &self.source_root,
+            &preparation_environment,
+        ) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return self.refuse_restart(
+                    &mut self.lock(),
+                    "server preparation",
+                    &error,
+                    Object::new(),
+                );
+            }
+        };
+        preparation_environment = runtime.apply(&preparation_environment);
         let server = runtime.server.clone();
         let server_prepared = Instant::now();
         self.record_restart_preparation("validating", started);
@@ -923,6 +1133,11 @@ impl LifecycleManager {
                 Object::new(),
             );
         }
+        if let Err(error) = self
+            .prepare_storage_selection(&mut prepared.environment, Some(&admitted_storage_selection))
+        {
+            return self.refuse_restart(&mut s, "storage selection", &error, Object::new());
+        }
         let mut refusal =
             envpolicy::production_environment_error(&self.project, &prepared.environment);
         if refusal.is_empty() {
@@ -949,24 +1164,10 @@ impl LifecycleManager {
             }
         }
         let verified = Instant::now();
-        // Stop and replacement must persist this state file; a volume refusing
-        // its write (EDQUOT/ENOSPC) refuses here, while the old worker serves.
-        if let Err(error) = self.save(&mut s) {
-            return self.refuse_restart(
-                &mut s,
-                "state persistence",
-                &format!(
-                    "the server manager cannot write its state file {}: {error}; free space on that volume and retry",
-                    self.state_path.display()
-                ),
-                Object::new(),
-            );
-        }
-        let persisted = Instant::now();
         Self::set_restart_preparation(&mut s, "prepared", started.elapsed().as_secs());
         mlog!(
             Info,
-            "restart preparation: server {:.1}s, storage-engine {:.1}s, resident {:.1}s, storage-probe {:.1}s, frontend {:.1}s, verify {:.1}s, persist {:.1}s",
+            "restart preparation: server {:.1}s, storage-engine {:.1}s, resident {:.1}s, storage-probe {:.1}s, frontend {:.1}s, verify {:.1}s",
             server_prepared
                 .duration_since(preparation_started)
                 .as_secs_f64(),
@@ -983,7 +1184,6 @@ impl LifecycleManager {
                 .duration_since(probe_prepared)
                 .as_secs_f64(),
             verified.duration_since(frontend_prepared).as_secs_f64(),
-            persisted.duration_since(verified).as_secs_f64(),
         );
         let target_data_dir = persistent_data_path(&self.project, &prepared.environment);
         let drain = match self.prepare_restart_drain(&s, &target_data_dir) {
@@ -995,57 +1195,57 @@ impl LifecycleManager {
         } else {
             None
         };
-        if server_args.is_some() {
-            s.state.insert("serverArgs".into(), json!(preparation_args));
-        }
-        let retention = if retention_reason.is_empty() {
-            json!({})
-        } else {
-            json!({"reason": retention_reason, "since": now(),
-                   "engineSha256": prepared.storage_plan.as_ref().and_then(|p| p.get("binarySha256")).and_then(Value::as_str).unwrap_or("")})
-        };
-        s.state.insert("storageRetention".into(), retention);
-        if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
-            record.insert("serverBinarySha256".into(), json!(server.sha256));
-            record.insert("serverSourceRevision".into(), json!(server.source_revision));
-            record.insert("runtimeGeneration".into(), json!(runtime.generation));
-            record.insert("engineBinarySha256".into(), json!(runtime.engine.sha256));
-            record.insert(
-                "sqlAuthorityBinarySha256".into(),
-                json!(runtime
-                    .sql_authority
-                    .as_ref()
-                    .map(|sql| sql.sha256.as_str())),
-            );
-            record.insert(
-                "storageBinarySha256".into(),
-                json!(prepared
-                    .storage_plan
-                    .as_ref()
-                    .and_then(|plan| plan.get("binarySha256"))
-                    .and_then(Value::as_str)),
-            );
-            if !retention_reason.is_empty() {
-                record.insert("storageRetained".into(), json!(retention_reason));
-            }
-            if !engine_decision.is_empty() {
-                record.insert(
-                    "engineDecision".into(),
-                    json!({"decision": engine_decision.get("decision"), "message": engine_decision.get("message")}),
-                );
-            }
-        }
-        Self::set_server_environment(&mut s, project_environment.unwrap_or_default(), &forwarded);
-        self.refresh_port(&mut s);
-        Self::remember_replacement_data_directory(&mut s, &target_data_dir);
-        Self::remember_replacement_storage_selection(
-            &mut s,
-            &storage_selection.fingerprint,
-            Some(storage_selection.local_lease),
-        );
-        // The commit point.
         let stop_started = Instant::now();
-        let stopped = self.stop_locked(&mut s, source, true, drain);
+        let stopped = self.stop_with_settings(&mut s, source, true, drain, |s| {
+            if server_args.is_some() {
+                s.state.insert("serverArgs".into(), json!(preparation_args));
+            }
+            let retention = if retention_reason.is_empty() {
+                json!({})
+            } else {
+                json!({"reason": retention_reason, "since": now(),
+                       "engineSha256": prepared.storage_plan.as_ref().and_then(|p| p.get("binarySha256")).and_then(Value::as_str).unwrap_or("")})
+            };
+            s.state.insert("storageRetention".into(), retention);
+            if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+                record.insert("serverBinarySha256".into(), json!(server.sha256));
+                record.insert("serverSourceRevision".into(), json!(server.source_revision));
+                record.insert("runtimeGeneration".into(), json!(runtime.generation));
+                record.insert("engineBinarySha256".into(), json!(runtime.engine.sha256));
+                record.insert(
+                    "sqlAuthorityBinarySha256".into(),
+                    json!(runtime
+                        .sql_authority
+                        .as_ref()
+                        .map(|sql| sql.sha256.as_str())),
+                );
+                record.insert(
+                    "storageBinarySha256".into(),
+                    json!(prepared
+                        .storage_plan
+                        .as_ref()
+                        .and_then(|plan| plan.get("binarySha256"))
+                        .and_then(Value::as_str)),
+                );
+                if !retention_reason.is_empty() {
+                    record.insert("storageRetained".into(), json!(retention_reason));
+                }
+                if !engine_decision.is_empty() {
+                    record.insert(
+                        "engineDecision".into(),
+                        json!({"decision": engine_decision.get("decision"), "message": engine_decision.get("message")}),
+                    );
+                }
+            }
+            Self::set_server_environment(s, project_environment.unwrap_or_default(), &forwarded);
+            self.refresh_port(s);
+            Self::remember_replacement_data_directory(s, &target_data_dir);
+            Self::remember_replacement_storage_selection(
+                s,
+                &storage_selection.fingerprint,
+                Some(storage_selection.local_lease),
+            );
+        });
         let stop_finished = Instant::now();
         if !stopped.truthy("ok") {
             let message = if stopped.str_of("message").is_empty() {
@@ -1053,6 +1253,12 @@ impl LifecycleManager {
             } else {
                 stopped.str_of("message").to_owned()
             };
+            if stopped.str_of("stage") == "state persistence" {
+                let mut refused =
+                    self.refuse_restart(&mut s, "state persistence", &message, stopped);
+                refused.insert("lastRestart".into(), json!(s.state.obj_of("lastRestart")));
+                return refused;
+            }
             mlog!(
                 Error,
                 "worker restart failed at stop stage after {:.1}s{}: {message}",
@@ -1071,7 +1277,12 @@ impl LifecycleManager {
         if let Some(directory) = outgoing_lease_dir {
             self.wait_for_stopped_sidecar_release_at(&directory);
         }
-        Self::clear_failure_budget(&mut s);
+        Self::remember_replacement_data_directory(&mut s, &target_data_dir);
+        Self::remember_replacement_storage_selection(
+            &mut s,
+            &storage_selection.fingerprint,
+            Some(storage_selection.local_lease),
+        );
         let args = s.state.get("serverArgs").cloned().unwrap_or(json!([]));
         let env = s.state.get("serverEnv").cloned().unwrap_or(json!({}));
         let mut result = self.start_locked(
@@ -1080,7 +1291,11 @@ impl LifecycleManager {
             Some(&env),
             source,
             true,
-            Some(prepared),
+            StartPreparation {
+                prepared: Some(prepared),
+                admitted_storage_selection: Some(&admitted_storage_selection),
+                ..StartPreparation::default()
+            },
         );
         let outcome = self.settle_restart_start_outcome(&mut s, &result);
         let elapsed = started.elapsed().as_secs_f64();
@@ -1134,6 +1349,10 @@ impl LifecycleManager {
         if !engine_decision.is_empty() {
             result.insert("engineDecision".into(), Value::Object(engine_decision));
         }
+        // Spawn and retry replies can be assembled before the restart is settled.
+        if let Some(record) = s.state.get("lastRestart") {
+            result.insert("lastRestart".into(), record.clone());
+        }
         result
     }
 
@@ -1149,7 +1368,16 @@ impl LifecycleManager {
             }
             .to_owned();
             let message = result.str_of("message").to_owned();
-            self.settle_restart(s, &outcome, &message, obj(json!({"stage": "start"})));
+            let worker = Self::worker(s);
+            let mut fields = obj(json!({"stage": "start"}));
+            if outcome == "spawned" {
+                fields.insert("workerPid".into(), json!(worker.get("pid")));
+                fields.insert(
+                    "workerProcessStartTime".into(),
+                    json!(worker.get("processStartTime")),
+                );
+            }
+            self.settle_restart(s, &outcome, &message, fields);
             self.save_logged(s);
         }
         // `retire_storage_slots` retains the digest recorded in the active
@@ -1309,6 +1537,19 @@ impl LifecycleManager {
                 prep.insert("updatedAt".into(), json!(now_ts));
             }
         }
+        let worker_storage_binding = if ready == json!(true)
+            && liveness == json!(true)
+            && probe.truthy("storageReady")
+            && !conflict
+            && identity_error.is_none()
+            && low
+                .i64_of("pid")
+                .is_some_and(|pid| worker.i64_of("pid") == Some(pid))
+        {
+            worker_installation_binding(&worker)
+        } else {
+            None
+        };
         let fields = json!({
             "desired": s.state.get("desired"), "observed": observed, "port": self.port(s),
             "health": liveness, "liveness": liveness, "ready": ready,
@@ -1317,6 +1558,7 @@ impl LifecycleManager {
             "readinessState": probe.get("readinessState"),
             "storageReady": probe.get("storageReady"), "storageState": probe.get("storageState"),
             "storageError": probe.get("storageError"),
+            "workerStorageBindingSha256": worker_storage_binding,
             "storageLease": if storage_lease.is_empty() { Value::Null } else { Value::Object(storage_lease) },
             "nativeStorageService": pick(&storage_record, &["state", "pid", "nativePid", "serviceId", "error"]),
             "executionService": pick(&execution_record, &["state", "pid", "serviceId", "implementation", "error"]),
@@ -1438,6 +1680,10 @@ mod restart_identity_tests {
         {
             let mut s = mgr.lock();
             s.state.insert(
+                "worker".into(),
+                json!({"pid": 2002, "processStartTime": 120}),
+            );
+            s.state.insert(
                 "lastRestart".into(),
                 json!({"source": "deploy", "outcome": "started"}),
             );
@@ -1447,6 +1693,8 @@ mod restart_identity_tests {
             );
             assert_eq!(outcome, "spawned");
             assert_eq!(s.state.obj_of("lastRestart").str_of("outcome"), "spawned");
+            assert_eq!(s.state["lastRestart"]["workerPid"], 2002);
+            assert_eq!(s.state["lastRestart"]["workerProcessStartTime"], 120);
         }
         assert!(old_slot.exists(), "active serving slot must be preserved");
         assert!(

@@ -160,6 +160,8 @@ pub use storage_port::{ApiStoragePort, RouteStorageError};
 use storage_port::{RouteStore, StorageV2ApiPort};
 
 pub(crate) use dispatcher::RouteRequest;
+#[cfg(test)]
+pub(crate) use envelopes::attach_error_cause;
 pub(crate) use envelopes::{
     encode_v4_envelope_and_utf8_sha256, encode_v4_envelope_bytes, if_none_match_matches,
     json_bytes_response, native_error_response, native_storage_error_response, optional_bool,

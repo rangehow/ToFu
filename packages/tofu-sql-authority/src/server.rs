@@ -457,6 +457,7 @@ impl Server {
                 health["ownerScopedWorkerClaims"] = json!(1);
                 health["ownerScopedProjectIntegration"] = json!(1);
                 health["ownerScopedAssignmentPublication"] = json!(1);
+                health[tofu_contracts::worker_assignment::SQL_OWNER_SCOPED_CAPABILITY] = json!(1);
                 if !self.read_only_preview {
                     health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
                     health[tofu_contracts::coordinator_board::CAPABILITY] = json!(1);
@@ -469,6 +470,7 @@ impl Server {
                     health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
                     health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
                     health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] = json!(1);
+                    health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_TURN_RECOVERY_CAPABILITY] = json!(1);
                 }
                 health["ownerScopedTurnEvents"] = json!(1);
                 health["ownerScopedConversationAttemptBounds"] = json!(1);

@@ -390,6 +390,182 @@ fn layer1_system_prompt_is_byte_immutable_across_turns_and_single_canonical_mess
 }
 
 #[test]
+fn coordination_note_uses_owner_request_source_not_reply_turn_id() {
+    use tofu_core_rs::engine::storage_v2::coordination_owner_source;
+
+    let owner_turn = json!({
+        "turnId": "owner-turn-1",
+        "actor": "human",
+        "projection": {
+            "role": "user",
+            "content": "欢迎界面的样式好像有点问题，图标偏位了。",
+            "origin": {"initiator": "human"}
+        }
+    });
+    let reply_turn = json!({
+        "turnId": "reply-turn-2",
+        "actor": "assistant",
+        "parentTurnId": "owner-turn-1",
+        "projection": {"content": ""}
+    });
+    let source =
+        coordination_owner_source(&reply_turn, Some(&owner_turn), 1).expect("owner source");
+    assert_eq!(source["turnId"], "owner-turn-1");
+    assert!(source.get("steerId").is_none());
+    let note = compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&source)).unwrap();
+    assert!(note.contains("source_turn_id=\"owner-turn-1\""), "{note}");
+    assert!(!note.contains("reply-turn-2"), "{note}");
+
+    // A nonhuman wake/notice parent is not an owner request.
+    let notice_turn = json!({
+        "turnId": "notice-turn-1",
+        "actor": "virtual_user",
+        "projection": {
+            "role": "user",
+            "content": "[Watchdog Notice]",
+            "origin": {"initiator": "proactive"}
+        }
+    });
+    assert!(coordination_owner_source(&reply_turn, Some(&notice_turn), 1).is_none());
+    assert!(compose_coordination_turn_note(SessionRole::GlobalRouterL0, None).is_none());
+    assert!(compose_coordination_turn_note(SessionRole::ProjectCoordinatorL1, None).is_none());
+
+    // A forwarded parent is the Project Coordinator's owner request, but the
+    // router must not be told to forward it again (route_to_project refuses it).
+    let forwarded_turn = json!({
+        "turnId": "forwarded-turn-1",
+        "actor": "human",
+        "projection": {
+            "role": "user",
+            "content": "fix the welcome icons",
+            "origin": {
+                "initiator": "human",
+                "forwardedFrom": {"conversationId": "router-conv", "turnId": "owner-0"}
+            }
+        }
+    });
+    let forwarded_source = coordination_owner_source(&reply_turn, Some(&forwarded_turn), 1)
+        .expect("forwarded owner source");
+    assert_eq!(forwarded_source["turnId"], "forwarded-turn-1");
+    assert_eq!(forwarded_source["forwarded"], true);
+    let router_note =
+        compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&forwarded_source))
+            .unwrap();
+    assert!(!router_note.contains("source_turn_id"), "{router_note}");
+    let coordinator_note =
+        compose_coordination_turn_note(SessionRole::ProjectCoordinatorL1, Some(&forwarded_source))
+            .unwrap();
+    assert!(
+        coordinator_note.contains("This Turn answers the owner's own message"),
+        "{coordinator_note}"
+    );
+
+    // A delivered human steer on a nonhuman-triggered reply is the owner's request.
+    let steered_reply = json!({
+        "turnId": "reply-turn-3",
+        "actor": "assistant",
+        "parentTurnId": "notice-turn-1",
+        "projection": {
+            "_userSteerInjects": [{
+                "blockId": "injection:user-steer:steer-9",
+                "commandId": "steer-9",
+                "deliveryState": "delivered",
+                "author": {
+                    "actor": "human",
+                    "text": "顺便也看看图标",
+                    "origin": {"initiator": "human"}
+                }
+            }]
+        }
+    });
+    let source =
+        coordination_owner_source(&steered_reply, Some(&notice_turn), 1).expect("steer source");
+    assert_eq!(source["steerId"], "steer-9");
+    let note = compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&source)).unwrap();
+    assert!(note.contains("source_steer_id=\"steer-9\""), "{note}");
+
+    // A synthetic steer author or an undelivered steer never creates owner authority.
+    let nonhuman_steer = json!({
+        "turnId": "reply-turn-4",
+        "actor": "assistant",
+        "parentTurnId": "notice-turn-1",
+        "projection": {
+            "_userSteerInjects": [{
+                "blockId": "injection:user-steer:steer-10",
+                "commandId": "steer-10",
+                "deliveryState": "delivered",
+                "author": {
+                    "actor": "virtual_user",
+                    "text": "notice",
+                    "origin": {"initiator": "proactive"}
+                }
+            }]
+        }
+    });
+    assert!(coordination_owner_source(&nonhuman_steer, Some(&notice_turn), 1).is_none());
+    let queued_steer = json!({
+        "turnId": "reply-turn-5",
+        "actor": "assistant",
+        "parentTurnId": "notice-turn-1",
+        "projection": {
+            "_userSteerInjects": [{
+                "blockId": "injection:user-steer:steer-11",
+                "commandId": "steer-11",
+                "deliveryState": "queued",
+                "author": {
+                    "actor": "human",
+                    "text": "queued follow-up",
+                    "origin": {"initiator": "human"}
+                }
+            }]
+        }
+    });
+    assert!(coordination_owner_source(&queued_steer, Some(&notice_turn), 1).is_none());
+
+    // A pending human steer on a human-parented reply is the current request
+    // and outranks both the reply Turn and the pairing human parent Turn.
+    let pending_human_steer = json!({
+        "turnId": "reply-turn-6",
+        "actor": "assistant",
+        "parentTurnId": "owner-turn-1",
+        "projection": {
+            "_userSteerInjects": [{
+                "blockId": "injection:user-steer:steer-12",
+                "commandId": "steer-12",
+                "deliveryState": "pending",
+                "author": {
+                    "actor": "human",
+                    "text": "also center the title",
+                    "origin": {"initiator": "human"}
+                }
+            }]
+        }
+    });
+    let source = coordination_owner_source(&pending_human_steer, Some(&owner_turn), 1)
+        .expect("pending steer source");
+    assert_eq!(source["steerId"], "steer-12");
+    assert!(source.get("turnId").is_none(), "{source}");
+    let note = compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&source)).unwrap();
+    assert!(note.contains("source_steer_id=\"steer-12\""), "{note}");
+    assert!(!note.contains("owner-turn-1"), "{note}");
+    assert!(!note.contains("reply-turn-6"), "{note}");
+
+    // An executed human Turn itself names its own turnId.
+    let human_self = coordination_owner_source(&owner_turn, None, 1).expect("human self source");
+    assert_eq!(human_self["turnId"], "owner-turn-1");
+    assert!(human_self.get("steerId").is_none());
+
+    // Owner-scoped evidence, when present, must name the same owner.
+    let foreign_owner_turn = json!({
+        "turnId": "owner-turn-2",
+        "user_id": 99,
+        "actor": "human",
+        "projection": {"role": "user", "content": "foreign", "origin": {"initiator": "human"}}
+    });
+    assert!(coordination_owner_source(&reply_turn, Some(&foreign_owner_turn), 1).is_none());
+}
+
+#[test]
 fn passive_background_notice_is_emitted_once_not_five_times() {
     let root = unique_temp_dir("passive-once");
     let data_root = root.join("data");
@@ -451,7 +627,7 @@ fn passive_background_notice_is_emitted_once_not_five_times() {
         workspace: Some(&ws),
         owner_user_id: 7,
         role: SessionRole::Unspecified,
-        turn: None,
+        owner_request: None,
         config: &cfg,
         last_user_text: Some("hello"),
         memory_enabled: true,

@@ -827,6 +827,11 @@
       "owner": "Dockerfile",
       "status": "documented"
     },
+    "TOFU_MANAGED_EXECUTION_STATE_FILE": {
+      "description": "Internal manager-to-server launch binding. When the manager provides a resident execution host, it passes the absolute execution-service.json path to the API worker. Worker data-directory options do not change the manager's control record. This is not an operator override.",
+      "owner": "packages/tofu-manager/src/manager/services.rs",
+      "status": "documented"
+    },
     "TOFU_MANAGER_BINARY": {
       "description": "Test-only path override for the compiled Rust tofu-manager binary exercised by rust_manager_parity tests; defaults to <repo>/target/debug/tofu-manager and skips when absent.",
       "owner": "packages/tofu-cli/src/ctl.rs",

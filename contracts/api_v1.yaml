@@ -10485,7 +10485,7 @@ paths:
       tags:
       - tasks
       summary: List tasks
-      description: ''
+      description: Lists the authenticated owner's tasks from the live execution registries.
       parameters:
       - name: kind
         in: query
@@ -10575,6 +10575,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The resident execution host could not confirm the task list (execution_host_unavailable).
           content:
             application/problem+json:
               schema:

@@ -94,8 +94,8 @@ Cargo and npm resolve from their lockfiles. Offline installation requires their
 cached dependencies and a browser executable.
 
 `--port` explicitly updates the application port. An existing ready application
-is verified on rerun. The lifecycle manager rejects a requested port change
-while the application is running. `--api-key-file` reads a single provider key
+is verified on rerun. The CLI reports a port mismatch if the running worker
+is serving on a different port. `--api-key-file` reads a single provider key
 into the private `.env` file. You can add a key later from **Settings → Providers**.
 Set `TOFU_CHROMIUM` to a local executable when Chromium is outside PATH.
 
@@ -106,7 +106,10 @@ graph, so the same
 `tofu install source` step revalidates the frontend and prepares storage
 without a compiler, Node or npm. Source install and desktop first run use
 the selected TofuDB executable to initialize a fresh authority. They verify
-any configured or installed SHA-256 pin before launching `init`. Source install
+any configured or installed SHA-256 pin before launching `init` and check for
+`CONTROL` after it exits. An existing authority with a nonempty `CONTROL` is
+reused, including older stores without `store-format.v1`. A populated authority
+with missing or unusable `CONTROL` causes an installation error. Source install
 also verifies the executable against the digest approved by preparation and
 adopts an updated project pin after deployment. Source install uses the same
 storage settings as `tofu ctl start`. Project `.env` settings for the backend
@@ -118,12 +121,47 @@ starts the native SQL Sidecar for selected local SQLite deployments and opens
 the existing database at the configured data root. Setting
 `TOFU_STORAGE_CONNECTION_FILE` selects an existing authority. The installer
 skips local engine preparation and initialization, then uses `tofu ctl start`
-and the runtime healthcheck to verify launch. A positive `tofu ctl start --wait`
+and the runtime healthcheck to verify launch. On an installer launch, the
+manager verifies a digest of the prepared data directory and authority
+selection before starting or accepting an existing worker. The installation
+wait checks `workerStorageBindingSha256` in the manager’s readiness status for
+that worker. The final health check uses the worker PID and listening port
+confirmed by startup. When the
+manager reports the worker's process start time, the check verifies it too.
+Configure the selected authority in the project's `.env` when the installer and supervisor
+run in different environments. A positive `tofu ctl start --wait`
 waits for application readiness and for the same worker to report storage
-ready. A timed-out JSON reply carries `ok: false`, the application readiness,
-and the last reported storage state and error. The manager waits for a local
-storage lease only when starting a local authority. Startup still checks the
-application instance lock and validates the supplied external connection.
+ready. The wait starts after the manager accepts the launch and includes the
+time spent querying manager status. A timed-out JSON reply carries `ok: false`,
+the application readiness, and the last reported storage state and error.
+An accepted `--no-wait` start reports the launcher's PID when available or
+the manager's retry reason. If the manager confirms a stop during `--wait`,
+the wait ends with a failing exit status. When `TOFU_DATA_DIR` selects a
+directory explicitly, the CLI reports a mismatch with the active worker even
+on a repeated `--no-wait` start. With `--wait`, success requires the ready
+worker to report that directory. The JSON error includes
+`requestedWorkerDataDir` and the manager’s reported `workerDataDir` when
+available. An explicit `--listen`, `--port` or `PORT` also has to match
+the reported worker port. With `--wait`, the CLI verifies the port of the
+ready worker. A mismatch includes `requestedPort` and the reported `port`
+in JSON.
+
+During offline storage maintenance, `--no-wait` returns success once the
+manager queues the start.
+`--wait` keeps polling across maintenance and exits unsuccessfully if its
+wait expires while the start is queued. Its JSON reply reports
+`waitingForMaintenance: true` and the held lease in that case. The manager
+waits for a local storage lease only when starting a local authority. Startup
+still checks the application instance lock and validates the supplied external
+connection.
+
+For an external authority, cold startup checks the selected connection
+document against the runtime client's connection rules before preparing
+artifacts or starting a worker. A missing or invalid document keeps the
+worker stopped and reports the reason. The external authority's owner can
+refresh the document at the same configured path and the manager retries
+against that selection.
+
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 
@@ -162,6 +200,9 @@ Runtime healthcheck also uses the reported server port by default. An explicit
 `--port` selects the endpoint, and a different port uses the local project
 configuration for filesystem diagnostics. With the supervisor offline, the
 commands resolve paths from the local project and environment.
+On a managed port where the supervisor publishes worker state, runtime
+healthcheck requires the health response PID to match the reported running
+worker. A wait can recheck the supervisor when the worker changes.
 With `--wait`, the runtime check polls until the storage authority reports
 ready or the startup wait expires. A reachable server with unavailable storage
 returns a failing check and reports its last storage state when the wait

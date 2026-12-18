@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::turn_steer::{committed_record, Delivery as SteerDelivery};
+use tofu_core_utils::turn_contracts::{check_require_human_turn, steer_author_turn};
 use tofu_storage_client::{StorageBackend, StorageError, StorageV2Client};
 
 use super::super::events::admit;
@@ -135,6 +136,12 @@ pub struct StorageV2DurableStore {
     flow_root_attempt_id: Option<String>,
     model_continuation: Mutex<Option<Value>>,
     steer_deliveries: Mutex<HashMap<u32, BTreeSet<String>>>,
+    /// Confirmed wake batches awaiting their `background_command_inject`
+    /// event: round -> exact (queue_id, command_id) deliveries. Sent as
+    /// `background_command_ack` on that round's `round_end` record only,
+    /// so the queue rows are removed in the same transaction as the
+    /// projection that carries the `_bgCommandInjects` evidence block.
+    background_deliveries: Mutex<HashMap<u32, Vec<(String, String)>>>,
     checkpoint_created: AtomicBool,
     steers_known_empty_at_rev: Mutex<Option<u64>>,
     // A failed command may have committed: keep its exact prepared payload and
@@ -251,6 +258,134 @@ pub fn read_turn_record(
     client
         .query("turn.get", payload.as_object(), None, None)
         .map_err(storage_error)
+}
+
+/// Resolve the owner request source for a Coordinator/Router reply Turn.
+///
+/// Precedence follows the owner's current request provenance: (1) a pending
+/// or delivered human steer recorded on the reply, (2) the executed Turn
+/// itself when it is a genuine human Turn, (3) the paired input Turn in the
+/// reply's `parentTurnId` (`turn.create_pair`). A genuine human input Turn
+/// (plain, or a forwarded owner request carrying `forwarded: true`) is an
+/// owner request; wakes, synthetic inputs and nonhuman notices return `None`.
+/// An assistant reply Turn's own `turnId` is never returned as
+/// `source_turn_id`, and a forwarded parent never yields a router
+/// `route_to_project(source_turn_id=...)` hint.
+pub fn coordination_owner_source(
+    reply_turn: &Value,
+    parent_turn: Option<&Value>,
+    owner_user_id: u64,
+) -> Option<Value> {
+    if let Some(source) = human_steer_source(reply_turn, owner_user_id) {
+        return Some(source);
+    }
+    if let Some(source) = human_turn_source(reply_turn, owner_user_id) {
+        return Some(source);
+    }
+    parent_turn.and_then(|parent| human_turn_source(parent, owner_user_id))
+}
+
+fn human_turn_source(turn: &Value, owner_user_id: u64) -> Option<Value> {
+    let needs_forwarded_verify = check_require_human_turn(turn, true).ok()?;
+    if !turn_owner_evidence_matches(turn, owner_user_id) {
+        return None;
+    }
+    let turn_id = turn
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if turn_id.is_empty() {
+        return None;
+    }
+    let mut source = Map::new();
+    source.insert("turnId".into(), json!(turn_id));
+    if needs_forwarded_verify {
+        source.insert("forwarded".into(), json!(true));
+    }
+    Some(Value::Object(source))
+}
+
+/// Read the reply's input Turn (`parentTurnId`) and resolve its owner request
+/// source for the Layer-4 coordination note and `route_to_project`.
+pub fn resolve_owner_request_source(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    reply_turn: &Value,
+) -> Option<Value> {
+    if owner_user_id == 0 || conversation_id.is_empty() {
+        return None;
+    }
+    let parent = reply_turn
+        .get("parentTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|parent_id| {
+            read_turn_record(client, owner_user_id, conversation_id, parent_id).ok()
+        });
+    coordination_owner_source(reply_turn, parent.as_ref(), owner_user_id)
+}
+
+fn turn_owner_evidence_matches(turn: &Value, owner_user_id: u64) -> bool {
+    ["user_id", "owner_user_id"]
+        .iter()
+        .all(|key| match turn.get(*key) {
+            None | Some(Value::Null) => true,
+            Some(value) => value.as_u64() == Some(owner_user_id),
+        })
+}
+
+fn human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Option<Value> {
+    let records = reply_turn
+        .pointer("/projection/_userSteerInjects")
+        .and_then(Value::as_array)?;
+    for record in records.iter().rev() {
+        let Some(rec) = record.as_object() else {
+            continue;
+        };
+        let Some(command_id) = rec
+            .get("commandId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if rec.get("blockId").and_then(Value::as_str)
+            != Some(format!("injection:user-steer:{command_id}").as_str())
+        {
+            continue;
+        }
+        // A `pending` steer is committed onto the active reply and will be
+        // injected at its next boundary; `delivered` was already consumed by a
+        // provider round. `queued` missed the Turn and belongs to the next one.
+        if !matches!(
+            rec.get("deliveryState").and_then(Value::as_str),
+            Some("pending" | "delivered")
+        ) {
+            continue;
+        }
+        let Some(author) = rec.get("author").and_then(Value::as_object) else {
+            continue;
+        };
+        if !author
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            continue;
+        }
+        if !turn_owner_evidence_matches(&Value::Object(author.clone()), owner_user_id) {
+            continue;
+        }
+        let author_turn = steer_author_turn(author);
+        if check_require_human_turn(&author_turn, false).is_ok() {
+            return Some(json!({"steerId": command_id}));
+        }
+    }
+    None
 }
 
 /// Pin a settled source snapshot via `turn.resume.plan.read`.
@@ -910,6 +1045,7 @@ impl StorageV2DurableStore {
             flow_root_attempt_id: None,
             model_continuation: Mutex::new(None),
             steer_deliveries: Mutex::new(HashMap::new()),
+            background_deliveries: Mutex::new(HashMap::new()),
             checkpoint_created: AtomicBool::new(false),
             steers_known_empty_at_rev: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -1159,6 +1295,41 @@ impl StorageV2DurableStore {
                 }
             }
         }
+        if event["type"] == "round_end" {
+            if let Some(round) = event["roundNum"]
+                .as_u64()
+                .and_then(|round| u32::try_from(round).ok())
+            {
+                // The prepared event for this round carries the
+                // `_bgCommandInjects` evidence block (see LiveProjection):
+                // send the ACK on this record only, never on a batch —
+                // both authorities refuse ACK-bearing batch entries, and
+                // the ACK must validate against this record's next
+                // projection, which the block is part of.
+                let pending = self
+                    .background_deliveries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(deliveries) = pending.get(&round) {
+                    if let Some(block_id) = prepared
+                        .event_payload
+                        .get("backgroundCommandBlockId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        payload["background_command_ack"] = json!({
+                            "block_id": block_id,
+                            "deliveries": deliveries.iter()
+                                .map(|(queue_id, command_id)| json!({
+                                    "queue_id": queue_id,
+                                    "command_id": command_id,
+                                }))
+                                .collect::<Vec<_>>(),
+                        });
+                    }
+                }
+            }
+        }
         if terminal.is_some() && prepared.status == "completed" {
             if let Some(candidate) = self
                 .model_continuation
@@ -1310,6 +1481,44 @@ impl StorageV2DurableStore {
         if events.is_empty() {
             return Ok(None);
         }
+        // An ACK-bearing round_end must travel as a single
+        // `turn.event.record`: both authorities refuse ACK-bearing batch
+        // entries, and the ACK validates against that record's next
+        // projection. Split such a batch at the barrier, preserving order
+        // and sequences.
+        if events.len() > 1 && terminal.is_none() {
+            let has_pending_ack = {
+                let pending = self
+                    .background_deliveries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                !pending.is_empty()
+            };
+            if has_pending_ack
+                && events
+                    .iter()
+                    .any(|event| event["type"] == "background_command_inject")
+            {
+                let mut sequences = Vec::with_capacity(events.len());
+                for event in events {
+                    let single = self.record_with_sequences(
+                        std::slice::from_ref(event),
+                        None,
+                        include_sequences,
+                    )?;
+                    match single {
+                        Some(mut seqs) if seqs.len() == 1 => sequences.append(&mut seqs),
+                        Some(_) => {
+                            return Err(acknowledgement(
+                                "Single-event record returned unexpected sequences",
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                return Ok(include_sequences.then_some(sequences));
+            }
+        }
         let operation = if events.len() == 1 {
             "turn.event.record"
         } else {
@@ -1411,12 +1620,13 @@ impl StorageV2DurableStore {
                     if terminal.is_none() {
                         match self.inspect_committed_entries(&pending[&id].payload) {
                             Ok(CommittedEntriesState::ExactMatch)
-                                if was_already_pending
-                                    && !is_tool_effect
+                                if !is_tool_effect
                                     && self.client.backend() == StorageBackend::TofuDb =>
                             {
-                                // Genuine retry of an already-committed nonterminal TofuDB batch
-                                // after a transport drop: adopt it and resync the revision cursor.
+                                // The exact event row is already persisted for this attempt (a
+                                // retry of an already-committed nonterminal TofuDB event after an
+                                // ambiguous response, possibly from a fresh binding): adopt it and
+                                // resync the revision cursor instead of reporting it as stale.
                                 *self
                                     .steers_known_empty_at_rev
                                     .lock()
@@ -1441,12 +1651,25 @@ impl StorageV2DurableStore {
                                         .steer_deliveries
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner());
+                                    let mut bg_deliveries = self
+                                        .background_deliveries
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
                                     for entry in entries_slice {
                                         if let Some(round) = entry["steer_delivery"]["round"]
                                             .as_u64()
                                             .and_then(|round| u32::try_from(round).ok())
                                         {
                                             deliveries.remove(&round);
+                                        }
+                                        if entry.get("background_command_ack").is_some() {
+                                            if let Some(round) = entry["task_event"]["event"]
+                                                ["roundNum"]
+                                                .as_u64()
+                                                .and_then(|round| u32::try_from(round).ok())
+                                            {
+                                                bg_deliveries.remove(&round);
+                                            }
                                         }
                                     }
                                 }
@@ -1524,6 +1747,10 @@ impl StorageV2DurableStore {
                 .steer_deliveries
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let mut bg_deliveries = self
+                .background_deliveries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut any_steer_delivery = false;
             for entry in entries {
                 if let Some(round) = entry["steer_delivery"]["round"]
@@ -1532,6 +1759,16 @@ impl StorageV2DurableStore {
                 {
                     deliveries.remove(&round);
                     any_steer_delivery = true;
+                }
+                if entry.get("background_command_ack").is_some() {
+                    // The ACK committed in this transaction: the queue rows
+                    // are gone, so the registration must not be resent.
+                    if let Some(round) = entry["task_event"]["event"]["roundNum"]
+                        .as_u64()
+                        .and_then(|round| u32::try_from(round).ok())
+                    {
+                        bg_deliveries.remove(&round);
+                    }
                 }
             }
             if !any_steer_delivery {
@@ -2048,6 +2285,35 @@ impl DurableStore for StorageV2DurableStore {
                 deliveries.entry(round).or_default().insert(block.into());
             }
         }
+        Ok(())
+    }
+
+    fn confirm_background_receipts(
+        &self,
+        round: u32,
+        deliveries: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        // Deferred-confirm, mirroring confirm_steers: registration only.
+        // The ACK is sent from build_record_payload on this round's
+        // round_end record, so an aborted or failed commit never removes
+        // the queue rows and a crash after provider consumption before
+        // commit redelivers — exactly the contract's stated semantics.
+        if self.worker_claim.is_none()
+            || self.flow_root_attempt_id.is_some()
+            || self.identity.task_id != format!("conversation-attempt:{}", self.identity.attempt_id)
+        {
+            return Ok(());
+        }
+        if round == 0 || deliveries.is_empty() {
+            return Err(refused(
+                "Confirmed background batch has no provider round or deliveries",
+            ));
+        }
+        let mut pending = self
+            .background_deliveries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending.insert(round, deliveries.to_vec());
         Ok(())
     }
 

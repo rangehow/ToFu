@@ -278,7 +278,8 @@ roots at acceptance on the context-provider executor
 (`packages/tofu-tasks/::prepare_memory_listing`), so a first load
 overlaps the rest of the start; the listing is process-owned and the task
 holds nothing to release. `memory_list` completions report `listing`
-(`resident`, `persisted` or `walked`) and `snapshotAgeMs` (docs/LOGGING.md).
+(`resident`, `persisted` or `walked`) and `snapshotAgeMs` (owned by
+`packages/tofu-memory/`; `docs/LOGGING.md` defines no record for these fields).
 The first listing of a process also runs the one-time storage migrations; the
 server-store package migration now takes package candidates from the scan's
 entry types instead of a stat per global memory (0.11 s to 0.015 s).

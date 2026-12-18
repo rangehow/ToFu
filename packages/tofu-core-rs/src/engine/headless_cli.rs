@@ -4713,6 +4713,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                         pending_terminal: None,
                         pending_steer_acks: Vec::new(),
                         pending_steer_requeues: Vec::new(),
+                        pending_background_acks: Vec::new(),
                         control_errors: Vec::new(),
                         finish_reason: Some(sig_reason.unwrap_or("error").to_owned()),
                         content: String::new(),

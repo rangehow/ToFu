@@ -154,6 +154,13 @@ end, while line ranges include it.
    control plane. Owner task lists lock the settled table before reading the
    active table, matching the worker's transfer order. A task finishing
    during a refresh appears once, with active tasks still listed first.
+   In split mode the API reads the current resident registry before responding
+   to `GET /api/v4/tasks`. An absent, unreachable, or unreadable resident
+   returns `503 execution_host_unavailable`. A successful empty list means
+   the available registries contain no tasks matching the owner's filters.
+   Standalone mode serves the local registry. The list applies `kind`,
+   `status`, and the exact metadata fields `direction` and `lang` together
+   before counting matches and applying the result limit.
 6. Abort, steer, command interrupt and background-command handoff enter through
    the private execution control, never through a second task store.
 

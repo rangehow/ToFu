@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tofu_manager::{
     datapaths, envpolicy, log_retention,
-    native_engine::{managed_engine_destination, pinned_engine_digest},
+    native_engine::{
+        inspect_tofudb_authority, managed_engine_destination, pinned_engine_digest,
+        TofuDbAuthorityState,
+    },
     resource_policy::{
         configured_storage_connection, deployment_storage_backend, sqlite_authority_bytes,
-        tofudb_authority_has_data,
     },
 };
 
@@ -126,9 +128,10 @@ pub(crate) fn initialize_storage(
     }
     let data = datapaths::runtime_base(project, environment).join("data");
     let authority = data.join("tofudb-authority");
-    if tofudb_authority_has_data(&authority)
-        || (authority.join("CONTROL").is_file() && authority.join("store-format.v1").is_file())
-    {
+    if matches!(
+        inspect_tofudb_authority(&authority)?,
+        TofuDbAuthorityState::Initialized
+    ) {
         return Ok(());
     }
     if sqlite_authority_bytes(&data).is_some() {
@@ -166,6 +169,15 @@ pub(crate) fn initialize_storage(
         .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
     if !status.success() {
         return Err(format!("Native storage initialization failed ({status})"));
+    }
+    if !matches!(
+        inspect_tofudb_authority(&authority)?,
+        TofuDbAuthorityState::Initialized
+    ) {
+        return Err(format!(
+            "Native storage initialization did not create CONTROL in {}",
+            authority.display()
+        ));
     }
     Ok(())
 }
@@ -263,6 +275,14 @@ fn install(options: Options) -> Result<(), String> {
     )]);
     let mut launch_environment =
         tofu_manager::resource_policy::compose(&project, &forwarded, &manager_values).environment;
+    let storage_binding = if options.no_launch {
+        None
+    } else {
+        Some(tofu_manager::manager::bind_install_storage(
+            &project,
+            &mut launch_environment,
+        )?)
+    };
     let approved_engine_sha256 =
         prepare::prepare_native_engine_artifact(&project, &launch_environment, None)?;
     if approved_engine_sha256.is_some() {
@@ -303,36 +323,12 @@ fn install(options: Options) -> Result<(), String> {
     if !updates.is_empty() {
         envpolicy::update_dotenv_file(&dotenv, &updates, &[])?;
     }
-    if options.no_launch {
+    let Some(binding) = storage_binding else {
         return Ok(());
-    }
+    };
 
-    let project = project.to_str().ok_or("Project directory must be UTF-8")?;
-    let mut start = vec![
-        "start".into(),
-        "--project".into(),
-        project.into(),
-        "--ensure".into(),
-        "--wait".into(),
-        "120".into(),
-    ];
-    if let Some(port) = options.port {
-        start.extend(["--".into(), "--port".into(), port.to_string()]);
-    }
-    if ctl::run(&start) != 0 {
-        return Err("The native manager did not report a ready application".into());
-    }
-    let port = envpolicy::server_port(&[], &launch_environment);
-    let check = [
-        "--runtime",
-        "--project",
-        project,
-        "--port",
-        &port.to_string(),
-        "--wait",
-        "15",
-    ];
-    if healthcheck::run(&check.map(str::to_owned)) != 0 {
+    let worker = ctl::start_source_installation(&project, options.port, &binding)?;
+    if healthcheck::check_installed_worker(&project, worker) != 0 {
         return Err("The native application failed its runtime health check".into());
     }
     Ok(())
@@ -584,7 +580,7 @@ mod tests {
             fs::write(
                 &ok_bin,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$3\"\n: > \"$3/CONTROL\"\n: > \"$3/store-format.v1\"\nexit 0\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$3\"\nprintf control > \"$3/CONTROL\"\n: > \"$3/store-format.v1\"\nexit 0\n",
                     args_log.display()
                 ),
             )
@@ -602,7 +598,7 @@ mod tests {
                 ]
             );
 
-            // Second call sees existing CONTROL + store-format.v1 and becomes an idempotent no-op.
+            // An initialized authority keeps the same CONTROL across repeat installs.
             env.insert(
                 "TOFUDB_BIN".into(),
                 failing_bin.to_string_lossy().into_owned(),
@@ -643,7 +639,11 @@ mod tests {
     fn initialize_storage_checks_the_engine_pin_before_writing_authority() {
         let dir = scratch("init-engine-digest");
         let binary = dir.join("tofu-db");
-        fs::write(&binary, "#!/bin/sh\nmkdir -p \"$3\"\n").unwrap();
+        fs::write(
+            &binary,
+            "#!/bin/sh\nmkdir -p \"$3\"\nprintf control > \"$3/CONTROL\"\n",
+        )
+        .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let mut env = envpolicy::Env::from([
             ("TOFU_DATA_LAYOUT".into(), "intree".into()),
@@ -662,6 +662,23 @@ mod tests {
         assert!(result.unwrap_err().contains("changed after preparation"));
         assert!(!dir.join("data/tofudb-authority").exists());
         initialize_storage(&dir, &env, Some(&digest)).unwrap();
+        assert!(dir.join("data/tofudb-authority").is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialize_storage_requires_control_after_a_successful_engine_exit() {
+        let dir = scratch("init-without-control");
+        let binary = dir.join("tofu-db");
+        fs::write(&binary, "#!/bin/sh\nmkdir -p \"$3\"\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let env = envpolicy::Env::from([
+            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
+            ("TOFUDB_BIN".into(), binary.to_string_lossy().into_owned()),
+        ]);
+        let result = initialize_storage(&dir, &env, None);
+        assert!(result.unwrap_err().contains("did not create CONTROL"));
         assert!(dir.join("data/tofudb-authority").is_dir());
         fs::remove_dir_all(dir).unwrap();
     }

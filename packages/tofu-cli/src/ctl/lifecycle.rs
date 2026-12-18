@@ -14,11 +14,145 @@ use super::config::*;
 use super::ensure::*;
 use super::status::*;
 
-fn start_is_ready(status: &Value) -> bool {
+#[derive(Clone, Copy)]
+pub(crate) struct ReadyWorker {
+    pub(crate) pid: u32,
+    pub(crate) port: u16,
+    pub(crate) process_start_time: Option<i64>,
+}
+
+impl ReadyWorker {
+    fn from_status(status: &Value) -> Option<Self> {
+        let pid = status
+            .get("pid")?
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())?;
+        if pid == 0 {
+            return None;
+        }
+        Some(Self {
+            pid,
+            port: doctor::reported_worker_port(status)?,
+            process_start_time: status
+                .get("processStartTime")
+                .and_then(Value::as_i64)
+                .filter(|time| *time > 0),
+        })
+    }
+}
+
+fn worker_is_ready(status: &Value) -> bool {
     status_is_ready(status) && status.get("storageReady").and_then(Value::as_bool) == Some(true)
 }
 
-pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
+fn start_was_stopped(status: &Value) -> bool {
+    status.get("desired").and_then(Value::as_str) == Some("stopped")
+        && status.get("observed").and_then(Value::as_str) == Some("stopped")
+}
+
+fn start_wait_is_complete(status: &Value) -> bool {
+    worker_is_ready(status) || start_was_stopped(status)
+}
+
+fn start_retry_message(status: &Value) -> Option<&str> {
+    if status.get("retrying") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    status
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+}
+
+fn report_worker_target_mismatch(
+    config: &CtlConfig,
+    status: &mut Value,
+    requested_field: &str,
+    requested_value: Value,
+    message: &str,
+) {
+    status["ok"] = json!(false);
+    status[requested_field] = requested_value;
+    status["error"] = json!(message);
+    if config.json {
+        println!("{}", python_pretty(status));
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+fn verify_worker_target(
+    config: &CtlConfig,
+    status: &mut Value,
+    requested_data_dir: Option<&Path>,
+    requested_port: Option<u16>,
+    require_report: bool,
+) -> Result<(), i32> {
+    if let Some(requested) = requested_data_dir {
+        let reported = status["workerDataDir"]
+            .as_str()
+            .map(Path::new)
+            .filter(|path| path.is_absolute());
+        let mismatch = match reported {
+            Some(reported)
+                if reported != requested
+                    && tofu_manager::win32::canonical_path(reported)
+                        != tofu_manager::win32::canonical_path(requested) =>
+            {
+                Some(format!(
+                    "Requested data directory {} differs from the worker's directory {}.",
+                    requested.display(),
+                    reported.display(),
+                ))
+            }
+            None if require_report => Some(format!(
+                "The manager did not report the worker's data directory. The request selected {}.",
+                requested.display(),
+            )),
+            _ => None,
+        };
+        if let Some(message) = mismatch {
+            report_worker_target_mismatch(
+                config,
+                status,
+                "requestedWorkerDataDir",
+                json!(requested),
+                &message,
+            );
+            return Err(1);
+        }
+    }
+
+    if let Some(requested) = requested_port {
+        let mismatch = match doctor::reported_worker_port(status) {
+            Some(reported) if reported != requested => Some(format!(
+                "Requested port {requested} differs from the worker's port {reported}."
+            )),
+            None if require_report => Some(format!(
+                "The manager did not report the worker's port. The request selected port {requested}."
+            )),
+            _ => None,
+        };
+        if let Some(message) = mismatch {
+            report_worker_target_mismatch(
+                config,
+                status,
+                "requestedPort",
+                json!(requested),
+                &message,
+            );
+            return Err(1);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_start(
+    config: &CtlConfig,
+    args: &[String],
+    passthrough: &[String],
+    storage_binding: Option<&str>,
+) -> Result<Option<ReadyWorker>, i32> {
     let mut wait_secs: f64 = 0.0;
     let mut wait_explicit = false;
     let mut ensure_mgr = false;
@@ -28,7 +162,7 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
             "--wait" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("error: --wait requires a number of seconds");
-                    return 2;
+                    return Err(2);
                 };
                 match parse_seconds(val, "--wait") {
                     Ok(secs) => {
@@ -37,7 +171,7 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
                     }
                     Err(err) => {
                         eprintln!("error: {err}");
-                        return 2;
+                        return Err(2);
                     }
                 }
                 i += 2;
@@ -50,7 +184,7 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
                     }
                     Err(err) => {
                         eprintln!("error: {err}");
-                        return 2;
+                        return Err(2);
                     }
                 }
                 i += 1;
@@ -66,12 +200,12 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
             }
             "-h" | "--help" => {
                 println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--ensure] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
-                println!("--wait waits for both application and storage readiness.");
-                return 0;
+                println!("--wait waits for both application and storage readiness.\nUse -- --listen IP:PORT to select the managed worker listener.");
+                return Ok(None);
             }
             other => {
                 eprintln!("error: unknown option `{other}` for `tofu ctl start`");
-                return 2;
+                return Err(2);
             }
         }
     }
@@ -79,6 +213,11 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
     let server_env = collect_forwarded_server_env(&project);
+    let requested_port = doctor::requested_server_port(passthrough, &server_env);
+    let requested_data_dir = server_env
+        .get("TOFU_DATA_DIR")
+        .filter(|value| !value.trim().is_empty() && storage_binding.is_none())
+        .map(|_| datapaths::runtime_base(&project, &server_env).join("data"));
     if let Some(option_err) =
         doctor::validate_forwarded_server_options(&project, passthrough, &server_env)
     {
@@ -90,35 +229,45 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
         } else {
             eprintln!("Cannot start Tofu: {option_err}");
         }
-        return 2;
+        return Err(2);
     }
 
     if ensure_mgr {
         if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
-            return emit_ensure_error(config, err);
+            return Err(emit_ensure_error(config, err));
         }
     }
 
-    let body = json!({
+    let mut body = json!({
         "projectPath": project_text,
         "source": config.source,
         "serverArgs": passthrough,
         "serverEnv": server_env,
     });
+    let endpoint = if let Some(binding) = storage_binding {
+        body["storageBindingSha256"] = json!(binding);
+        "/start-prepared"
+    } else {
+        "/start"
+    };
 
     let timeout = config
         .timeout_override
         .unwrap_or(DEFAULT_LIFECYCLE_TIMEOUT_SECS);
-    let resp = match http_client::post_json(
+    let mut resp = match http_client::post_json(
         &config.supervisor_host,
         config.supervisor_port,
-        "/start",
+        endpoint,
         &body,
         timeout,
     ) {
         Ok(resp) => resp,
-        Err(err) => return emit_manager_unavailable(config, "start", &err),
+        Err(err) => return Err(emit_manager_unavailable(config, "start", &err)),
     };
+    if storage_binding.is_some() && resp.status == 404 && resp.json["error"] == "not found" {
+        eprintln!("Source installation requires a native manager with prepared storage admission.");
+        return Err(1);
+    }
 
     let ok = resp.json.get("ok") == Some(&Value::Bool(true));
     if !ok {
@@ -133,85 +282,121 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
                 .unwrap_or("start failed");
             eprintln!("Tofu failed to start: {msg}");
         }
-        return 1;
+        return Err(1);
     }
 
-    let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
-        || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
     let wait_for_start = wait_explicit && wait_secs > 0.0;
+    // A fresh source installation without a port option takes the listener
+    // from the worker it confirmed, because its local PORT can be stale.
+    let requested_port = if storage_binding.is_some() && !already_running {
+        envpolicy::explicit_server_port(passthrough)
+    } else {
+        requested_port
+    };
+    verify_worker_target(
+        config,
+        &mut resp.json,
+        requested_data_dir.as_deref(),
+        requested_port,
+        already_running && !wait_for_start,
+    )?;
 
-    let mut final_status = if maintenance || !wait_for_start || start_is_ready(&resp.json) {
+    let mut final_status = if !wait_for_start || start_wait_is_complete(&resp.json) {
         resp.json
     } else {
-        poll_until_ready(config, &project_text, wait_secs, start_is_ready).unwrap_or(resp.json)
+        poll_until_ready(config, &project_text, wait_secs, start_wait_is_complete)
+            .unwrap_or(resp.json)
     };
-
-    if final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
-        || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true))
-    {
-        if config.json {
-            println!("{}", python_pretty(&final_status));
-        } else {
-            println!("Tofu start is queued behind offline storage maintenance.");
-            print_status_human(&final_status, true);
-        }
-        return 0;
+    let maintenance = waiting_for_maintenance(&final_status);
+    let ready = !maintenance && worker_is_ready(&final_status);
+    if ready && wait_for_start {
+        verify_worker_target(
+            config,
+            &mut final_status,
+            requested_data_dir.as_deref(),
+            requested_port,
+            true,
+        )?;
     }
-
-    let ready = !wait_for_start || start_is_ready(&final_status);
-    if status_is_ready(&final_status) && already_running {
-        if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
-            let actual_port = final_status
-                .get("port")
-                .and_then(Value::as_u64)
-                .and_then(|p| u16::try_from(p).ok());
-            if actual_port.is_some() && actual_port != Some(req_port) {
-                if config.json {
-                    let mut out = final_status.as_object().cloned().unwrap_or_else(Map::new);
-                    out.insert("ok".into(), json!(false));
-                    out.insert("requestedPort".into(), json!(req_port));
-                    out.insert(
-                        "error".into(),
-                        json!(format!(
-                            "already running on port {:?}; requested port {req_port} requires restart",
-                            actual_port
-                        )),
-                    );
-                    println!("{}", python_pretty(&Value::Object(out)));
-                } else {
-                    eprintln!(
-                        "Tofu is already ready at {}, but requested port {req_port} was not applied because start is idempotent.",
-                        service_url(&final_status).unwrap_or_else(|| format!("port {:?}", actual_port))
-                    );
-                    eprintln!("Apply the configuration with a human-approved restart: tofu ctl restart -- --port {req_port}");
-                }
-                return 1;
+    if let Some(binding) = storage_binding.filter(|_| ready) {
+        if final_status["workerStorageBindingSha256"].as_str() != Some(binding) {
+            let message = "The manager could not verify the ready worker's storage selection for this installation.";
+            if config.json {
+                final_status["ok"] = json!(false);
+                final_status["error"] = json!(message);
+                println!("{}", python_pretty(&final_status));
+            } else {
+                eprintln!("{message}");
+            }
+            return Err(1);
+        }
+    }
+    let success = !wait_for_start || ready;
+    if config.json {
+        if let Some(output) = final_status.as_object_mut() {
+            if !success {
+                output.insert("ok".into(), json!(false));
+            }
+            if maintenance {
+                output.insert("waitingForMaintenance".into(), json!(true));
             }
         }
-    }
-
-    if config.json {
-        if let Some(output) = final_status.as_object_mut().filter(|_| !ready) {
-            output.insert("ok".into(), json!(false));
-        }
         println!("{}", python_pretty(&final_status));
+    } else if maintenance {
+        if wait_for_start {
+            eprintln!(
+                "Tofu start is still queued behind offline storage maintenance after {wait_secs}s."
+            );
+        } else {
+            println!("Tofu start is queued behind offline storage maintenance.");
+        }
+        print_status_human(&final_status, true);
     } else if ready {
         let label = if already_running {
-            "already running"
+            "is already running"
         } else {
-            "started"
+            "is ready"
         };
-        println!(
-            "Tofu {label} (PID {:?}, port {:?}).",
+        if let (Some(pid), Some(port)) = (
             final_status.get("pid").and_then(Value::as_i64),
-            final_status.get("port").and_then(Value::as_u64)
-        );
+            final_status.get("port").and_then(Value::as_u64),
+        ) {
+            println!("Tofu {label} (PID {pid}, port {port}).");
+        } else {
+            println!("Tofu {label}.");
+        }
         if let Some(url) = service_url(&final_status) {
             println!("Open  : {url}");
         }
+    } else if !wait_for_start {
+        if let Some(message) = start_retry_message(&final_status) {
+            println!("Tofu start accepted. {message}");
+        } else if let Some(pid) = final_status
+            .get("launcherPid")
+            .and_then(Value::as_u64)
+            .filter(|pid| *pid > 0)
+        {
+            println!("Tofu start accepted (launcher PID {pid}).");
+        } else {
+            println!("Tofu start accepted.");
+        }
     } else {
-        eprintln!("Tofu was launched but did not become ready within {wait_secs:.0}s.");
+        if start_was_stopped(&final_status) {
+            eprintln!("Tofu was stopped before it became ready.");
+        } else if matches!(
+            final_status.get("observed").and_then(Value::as_str),
+            Some("conflict" | "crashloop")
+        ) {
+            eprintln!("Tofu start failed before readiness.");
+        } else if startup_is_stuck(&final_status) {
+            eprintln!("Tofu startup stalled before readiness.");
+        } else {
+            eprintln!("Tofu did not become ready within {wait_secs}s.");
+        }
+        if let Some(message) = start_retry_message(&final_status) {
+            eprintln!("{message}");
+        }
         if let Some(detail) = final_status
             .get("storageError")
             .and_then(Value::as_str)
@@ -223,11 +408,12 @@ pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[Stri
         }
         print_status_human(&final_status, true);
     }
-    if ready {
-        0
-    } else {
-        1
+    if !success {
+        return Err(1);
     }
+    Ok(ready
+        .then(|| ReadyWorker::from_status(&final_status))
+        .flatten())
 }
 
 pub(super) fn check_live_and_approve(
@@ -413,6 +599,31 @@ pub(super) fn cmd_stop(config: &CtlConfig, args: &[String]) -> i32 {
     }
 }
 
+fn restart_id(status: &Value) -> Option<&str> {
+    status["lastRestart"]["restartId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+}
+
+fn restart_worker_matches(status: &Value, expected_restart: &str) -> bool {
+    let receipt = &status["lastRestart"];
+    if restart_id(status) != Some(expected_restart) || receipt["outcome"] != "spawned" {
+        return false;
+    }
+    let Some(worker) = ReadyWorker::from_status(status) else {
+        return false;
+    };
+    receipt["workerPid"].as_u64() == Some(u64::from(worker.pid))
+        && receipt["workerProcessStartTime"]
+            .as_i64()
+            .filter(|time| *time > 0)
+            .is_none_or(|time| worker.process_start_time == Some(time))
+}
+
+fn waiting_for_maintenance(status: &Value) -> bool {
+    status["waitingForMaintenance"] == true || status["observed"] == "maintenance"
+}
+
 pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
     let mut deferred = false;
     let mut yes_flag = false;
@@ -557,6 +768,11 @@ pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[St
         }
     });
 
+    let requested_port = doctor::requested_server_port(passthrough, &server_env);
+    let requested_data_dir = server_env
+        .get("TOFU_DATA_DIR")
+        .filter(|value| !value.trim().is_empty())
+        .map(|_| datapaths::runtime_base(&project, &server_env).join("data"));
     let (endpoint, body) = if deferred {
         (
             "/restart-deferred",
@@ -654,36 +870,85 @@ pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[St
         return 1;
     }
 
-    let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
-        || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
-    if deferred || maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json)
-    {
+    if deferred || !wait_explicit || wait_secs <= 0.0 {
         if approval_id.is_some() {
-            approval::append_restart_outcome_log(&project, &config.source, true, "ready", "");
+            approval::append_restart_outcome_log(&project, &config.source, true, "accepted", "");
         }
         if config.json {
             println!("{}", python_pretty(&resp.json));
         } else if deferred {
             println!("Deferred worker restart accepted.");
-        } else if maintenance {
+        } else if waiting_for_maintenance(&resp.json) {
             println!("Tofu restart is queued behind offline storage maintenance.");
         } else {
-            println!(
-                "Tofu restarted (PID {:?}, port {:?}).",
-                resp.json.get("pid").and_then(Value::as_i64),
-                resp.json.get("port").and_then(Value::as_u64)
-            );
-            if let Some(url) = service_url(&resp.json) {
-                println!("Open: {url}");
-            }
+            println!("Tofu restart accepted.");
         }
         return 0;
     }
 
-    let final_status =
-        poll_until_ready(config, &project_text, wait_secs, status_is_ready).unwrap_or(resp.json);
-    let ready = status_is_ready(&final_status)
-        || final_status.get("observed").and_then(Value::as_str) == Some("maintenance");
+    let expected_restart = restart_id(&resp.json).map(str::to_owned);
+    let is_ready = |status: &Value| {
+        expected_restart
+            .as_deref()
+            .is_some_and(|id| restart_worker_matches(status, id))
+            && worker_is_ready(status)
+            && !waiting_for_maintenance(status)
+    };
+    let is_superseded = |status: &Value| {
+        restart_id(status).is_some_and(|id| Some(id) != expected_restart.as_deref())
+    };
+    let mut final_status = if expected_restart.is_none() || is_ready(&resp.json) {
+        resp.json
+    } else {
+        poll_until_ready(config, &project_text, wait_secs, |status| {
+            is_ready(status) || is_superseded(status) || start_was_stopped(status)
+        })
+        .unwrap_or(resp.json)
+    };
+    let ready = is_ready(&final_status);
+    if ready {
+        if let Err(code) = verify_worker_target(
+            config,
+            &mut final_status,
+            requested_data_dir.as_deref(),
+            requested_port,
+            true,
+        ) {
+            if approval_id.is_some() {
+                approval::append_restart_outcome_log(
+                    &project,
+                    &config.source,
+                    false,
+                    "new generation readiness",
+                    final_status["error"].as_str().unwrap_or_default(),
+                );
+            }
+            return code;
+        }
+    }
+    let error = if ready {
+        String::new()
+    } else if expected_restart.is_none() {
+        "The manager did not return an identity for this restart.".into()
+    } else if is_superseded(&final_status) {
+        "This restart was superseded by another restart.".into()
+    } else if start_was_stopped(&final_status) {
+        "Tofu was stopped while waiting for the restart.".into()
+    } else if waiting_for_maintenance(&final_status) {
+        final_status["waitingForMaintenance"] = json!(true);
+        format!(
+            "Tofu restart is still queued behind offline storage maintenance after {wait_secs}s."
+        )
+    } else if !expected_restart
+        .as_deref()
+        .is_some_and(|id| restart_worker_matches(&final_status, id))
+    {
+        format!("The manager did not confirm this restart's worker within {wait_secs}s.")
+    } else if status_is_ready(&final_status) {
+        format!("The restart worker's storage did not become ready within {wait_secs}s.")
+    } else {
+        format!("The restart worker did not become ready within {wait_secs}s.")
+    };
     if approval_id.is_some() {
         approval::append_restart_outcome_log(
             &project,
@@ -694,14 +959,14 @@ pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[St
             } else {
                 "new generation readiness"
             },
-            if ready {
-                ""
-            } else {
-                "new worker did not become ready before wait timeout"
-            },
+            &error,
         );
     }
     if config.json {
+        if !ready {
+            final_status["ok"] = json!(false);
+            final_status["error"] = json!(error);
+        }
         println!("{}", python_pretty(&final_status));
     } else if ready {
         println!(
@@ -709,10 +974,11 @@ pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[St
             final_status.get("pid").and_then(Value::as_i64),
             final_status.get("port").and_then(Value::as_u64)
         );
+        if let Some(url) = service_url(&final_status) {
+            println!("Open: {url}");
+        }
     } else {
-        eprintln!(
-            "Restart launched, but the new worker did not become ready within {wait_secs:.0}s."
-        );
+        eprintln!("{error}");
         print_status_human(&final_status, true);
     }
     if ready {

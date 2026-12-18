@@ -80,7 +80,7 @@ impl LifecycleManager {
         prepared: Option<Prepared>,
         reset_failed_storage: bool,
         prepare_engine: bool,
-        launch: Option<Composition>,
+        launch: Option<(Composition, Vec<String>)>,
     ) -> Object {
         s.state.insert("pendingRecoverySource".into(), json!(""));
         s.state.insert("pendingWorkerExitIntent".into(), json!({}));
@@ -92,15 +92,20 @@ impl LifecycleManager {
             prepared = s.replacement_inputs.clone();
         }
         let port = self.port(s);
-        let (mut env, execution_enabled) = if let Some(prepared) = &prepared {
-            (prepared.environment.clone(), false)
+        let (mut env, execution_enabled, argv) = if let Some(prepared) = &prepared {
+            (prepared.environment.clone(), false, None)
         } else {
             let launch = launch.map_or_else(
-                || self.composition(&Self::server_env_for_recovery(s), port),
-                Ok,
+                || {
+                    self.composition(&Self::server_env_for_recovery(s), port)
+                        .map(|composition| (composition, None))
+                },
+                |(composition, argv)| Ok((composition, Some(argv))),
             );
             match launch {
-                Ok(composition) => (composition.environment, composition.execution_enabled),
+                Ok((composition, argv)) => {
+                    (composition.environment, composition.execution_enabled, argv)
+                }
                 Err(error) => {
                     return self.replacement_failed(
                         s,
@@ -127,7 +132,7 @@ impl LifecycleManager {
         let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
         Self::remember_replacement_data_directory(s, &data_dir);
         let storage_selection = match self
-            .prepare_storage_selection(&mut env, Self::storage_selection_for_recovery(s))
+            .verify_recovery_storage_selection(&mut env, Self::storage_selection_for_recovery(s))
         {
             Ok(selection) => selection,
             Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
@@ -137,6 +142,22 @@ impl LifecycleManager {
             &storage_selection.fingerprint,
             Some(storage_selection.local_lease),
         );
+        if prepared.is_none() && storage_selection.local_lease {
+            if let Err(error) = self.storage.check_cold_storage_authority(&env, &data_dir) {
+                return self.refuse_recovery_storage_selection(s, source, &error);
+            }
+        }
+        // Automatic recovery and prepared replacements can also reach spawn
+        // without an admitted cold-start command. Validate before resident work.
+        let argv = match argv.map_or_else(
+            || server_binary::worker_argv(&env, port, &Self::server_args(s)),
+            Ok,
+        ) {
+            Ok(argv) => argv,
+            Err(error) => {
+                return self.replacement_failed(s, source, &error, prepared, reset_failed_storage)
+            }
+        };
         let _ = std::fs::create_dir_all(&self.logs_dir);
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -197,7 +218,10 @@ impl LifecycleManager {
         }
         let retry_inputs = prepared.clone();
         let prepared = match prepared {
-            Some(prepared) => prepared,
+            Some(mut prepared) => {
+                prepared.environment = env;
+                prepared
+            }
             None => match self.prepare_resident_services(
                 &env,
                 execution_enabled,
@@ -258,12 +282,6 @@ impl LifecycleManager {
         // and bytecode-cache preparation belonged to the retired interpreter
         // worker; report that truth instead of preparing a runtime nobody runs.
         s.state.insert("workerBytecodeCache".into(), json!({}));
-        let args: Vec<String> = s
-            .state
-            .get("serverArgs")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(value_text).collect())
-            .unwrap_or_default();
         let prepared_server = prepared.server.as_ref();
         let selected = if let Some(server) = prepared_server {
             server.verify().map(|()| server.binary.clone())
@@ -307,34 +325,17 @@ impl LifecycleManager {
             "sourceRevision": prepared_server.and_then(|server| server.source_revision.as_deref()),
             "releaseVerification": release_trust.status_projection(),
         }));
-        let argv = match server_binary::worker_argv(&env, port, &args) {
-            Ok(argv) => argv,
-            Err(error) => {
-                return self.replacement_failed(
-                    s,
-                    source,
-                    &error,
-                    retry_inputs,
-                    reset_failed_storage,
-                )
-            }
-        };
-        let log = match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.worker_log)
+        if let Err(error) =
+            crate::log_retention::maintain_stream_log(&self.worker_log, "server_console")
         {
-            Ok(log) => log,
-            Err(error) => {
-                return self.replacement_failed(
-                    s,
-                    source,
-                    &format!("cannot open worker log: {error}"),
-                    retry_inputs,
-                    reset_failed_storage,
-                )
-            }
-        };
+            return self.replacement_failed(
+                s,
+                source,
+                &format!("cannot open worker log: {error}"),
+                retry_inputs,
+                reset_failed_storage,
+            );
+        }
         let mut command = std::process::Command::new(&server_bin);
         command
             .args(&argv)
@@ -346,19 +347,8 @@ impl LifecycleManager {
             } else {
                 std::process::Stdio::null()
             })
-            .stdout(std::process::Stdio::from(match log.try_clone() {
-                Ok(clone) => clone,
-                Err(error) => {
-                    return self.replacement_failed(
-                        s,
-                        source,
-                        &format!("cannot open worker log: {error}"),
-                        retry_inputs,
-                        reset_failed_storage,
-                    )
-                }
-            }))
-            .stderr(std::process::Stdio::from(log));
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         crate::win32::configure_background_command(&mut command);
         #[cfg(unix)]
         unsafe {
@@ -382,6 +372,20 @@ impl LifecycleManager {
             }
         };
         let pid = child.id() as i64;
+        if let Some(stdout) = child.stdout.take() {
+            crate::resident::spawn_console_relay(
+                stdout,
+                self.worker_log.clone(),
+                crate::resident::CONSOLE_SOURCE_WORKER,
+            );
+        }
+        if let Some(stderr) = child.stderr.take() {
+            crate::resident::spawn_console_relay(
+                stderr,
+                self.worker_log.clone(),
+                crate::resident::CONSOLE_SOURCE_WORKER,
+            );
+        }
         #[cfg(windows)]
         {
             crate::win32::assign_to_process_job(&child);
@@ -403,9 +407,10 @@ impl LifecycleManager {
             };
             mlog!(Warning, "worker pid={} ({returncode}) was replaced by generation pid={pid} before its exit was recorded", previous.id());
         }
+        let process_start_time = procfs::start_ticks(pid);
         s.state.insert(
             "worker".into(),
-            json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
+            json!({"pid": pid, "host": hostname(), "processStartTime": process_start_time,
                    "processCwd": self.project.to_string_lossy(), "spawnedAt": now(),
                    "dataDirectory": data_dir.to_string_lossy(), "storageSelectionSha256": storage_selection.fingerprint,
                    "localStorageLease": storage_selection.local_lease}),
@@ -421,7 +426,7 @@ impl LifecycleManager {
             s,
             "spawned",
             &format!("worker pid={pid} spawned (source={source})"),
-            obj(json!({"workerPid": pid})),
+            obj(json!({"workerPid": pid, "workerProcessStartTime": process_start_time})),
         );
         Self::set_observed(s, "starting", "");
         self.save_logged(s);
@@ -441,6 +446,7 @@ impl LifecycleManager {
 mod tests {
     use super::*;
     use crate::envpolicy::Env;
+    use crate::manager::lifecycle_ops::StartPreparation;
     use crate::server_binary::PreparedServer;
     use std::fs::OpenOptions;
     use std::path::PathBuf;
@@ -449,6 +455,579 @@ mod tests {
     struct ScratchManager {
         dir: PathBuf,
         mgr: Arc<LifecycleManager>,
+    }
+
+    #[test]
+    fn installer_storage_mismatch_leaves_the_supervisor_stopped() {
+        let fx = ScratchManager::new("installer-storage-mismatch");
+        for connection in ["manager.json", "installer.json"] {
+            std::fs::write(
+                fx.dir.join(connection),
+                json!({"port": 18443, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            fx.dir.join(".env"),
+            "TOFU_DATA_LAYOUT=intree\nTOFU_STORAGE_CONNECTION_FILE=manager.json\n",
+        )
+        .unwrap();
+        let before = fx.mgr.state_snapshot();
+        for (data, connection) in [
+            (fx.dir.join("data"), "installer.json"),
+            (fx.dir.join("separate/data"), "manager.json"),
+        ] {
+            let mut installer = Env::from([
+                ("TOFU_DATA_DIR".into(), data.to_string_lossy().into_owned()),
+                ("TOFU_STORAGE_CONNECTION_FILE".into(), connection.into()),
+            ]);
+            let binding = crate::manager::bind_install_storage(&fx.dir, &mut installer).unwrap();
+            let result = fx.mgr.start_installation(
+                Some(&json!(["--port", "15642"])),
+                Some(&json!({"TOFU_DATA_DIR": fx.dir.join("data")})),
+                "source-install",
+                &binding,
+            );
+            assert_eq!(result["ok"], false);
+            assert!(result
+                .str_of("message")
+                .contains("storage selection differs"));
+            assert_eq!(fx.mgr.state_snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn installer_upgrades_the_proven_legacy_selection_of_an_admitted_launcher() {
+        use crate::manager::storage_selection::select_storage;
+        use sha2::{Digest, Sha256};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        let fx = ScratchManager::new("installer-legacy-selection");
+        std::fs::write(
+            fx.dir.join(".env"),
+            "TOFU_DATA_LAYOUT=intree\nTOFU_PERSONAL_STORAGE_BACKEND=tofudb\n",
+        )
+        .unwrap();
+        let mut environment =
+            Env::from([("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into())]);
+        let binding = crate::manager::bind_install_storage(&fx.dir, &mut environment).unwrap();
+        let selection = select_storage(&fx.dir, &mut environment).unwrap();
+        let legacy = hex::encode(Sha256::digest(
+            br#"{"version":1,"backend":"tofudb","connectionFile":null,"owner":1,"tenant":1}"#,
+        ));
+        assert_ne!(selection.fingerprint, legacy);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut launcher = Command::new("sh")
+            .args(["-c", "read _", "tofu-server"])
+            .current_dir(&fx.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i64::from(launcher.id());
+        {
+            let mut s = fx.mgr.lock();
+            s.state.insert("port".into(), json!(port));
+            s.state.insert(
+                "worker".into(),
+                json!({
+                    "pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
+                    "dataDirectory": fx.dir.join("data"), "storageSelectionSha256": legacy,
+                }),
+            );
+        }
+        let result = fx
+            .mgr
+            .start_installation(None, None, "source-install", &binding);
+        drop(launcher.stdin.take());
+        launcher.wait().unwrap();
+        assert!(result.truthy("alreadyRunning"), "{result:?}");
+        assert_eq!(result["launcherPid"], pid);
+        assert_eq!(
+            fx.mgr.state_snapshot()["worker"]["storageSelectionSha256"],
+            selection.fingerprint
+        );
+    }
+
+    #[test]
+    fn cold_start_refuses_bad_worker_options_before_admitting_launch_settings() {
+        let fx = ScratchManager::new("cold-worker-options");
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let before = fx.mgr.state_snapshot();
+        let mut installer = Env::from([(
+            "TOFU_DATA_DIR".into(),
+            fx.dir.join("data").to_string_lossy().into_owned(),
+        )]);
+        let binding = crate::manager::bind_install_storage(&fx.dir, &mut installer).unwrap();
+        for (args, env, expected) in [
+            (
+                json!(["--listen", "127.0.0.1:0"]),
+                json!({"PORT": port}),
+                "managed workers require a fixed port",
+            ),
+            (
+                json!(["--unknown-option"]),
+                json!({"PORT": port}),
+                "unsupported server argument: --unknown-option",
+            ),
+            (
+                json!([]),
+                json!({"PORT": port, "TOFU_TLS": "true"}),
+                "TOFU_TLS requests HTTPS",
+            ),
+        ] {
+            let result = fx.mgr.start(Some(&args), Some(&env), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            assert_eq!(fx.mgr.state_snapshot(), before);
+            let result =
+                fx.mgr
+                    .start_installation(Some(&args), Some(&env), "source-install", &binding);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            assert_eq!(fx.mgr.state_snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn cold_start_checks_the_selected_tofudb_control_before_runtime_preparation() {
+        let fx = ScratchManager::new("cold-local-authority");
+        let selected = fx.dir.join("selected/data");
+        let authority = selected.join("tofudb-authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::create_dir_all(fx.dir.join("contracts")).unwrap();
+        std::fs::write(
+            fx.dir.join("contracts/native_storage_connection_v2.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(fx.dir.join(".env"), format!(
+            "TOFU_DATA_LAYOUT=intree\nTOFU_PERSONAL_STORAGE_BACKEND=tofudb\nTOFU_SERVER_BINARY={}\n",
+            fx.dir.join("missing-server").display(),
+        )).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let forwarded = json!({"TOFU_DATA_DIR": selected, "PORT": port});
+
+        let control = authority.join("CONTROL");
+        for (contents, expected) in [
+            (None, "CONTROL file is missing"),
+            (Some(""), "CONTROL must be a nonempty regular file"),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&control, contents).unwrap();
+            }
+            let result = fx.mgr.start(None, Some(&forwarded), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            assert!(result
+                .str_of("message")
+                .contains(control.to_string_lossy().as_ref()));
+            let state = fx.mgr.state_snapshot();
+            assert_eq!(state["observed"], "conflict");
+            assert_eq!(state["consecutiveFailures"], 0);
+            assert!(state.obj_of("worker").is_empty());
+            assert!(!selected.join("projections").exists());
+        }
+
+        // Admission only checks the file shape. The engine owns its durable contents.
+        std::fs::write(control, "opaque control bytes").unwrap();
+        let result = fx.mgr.start(None, Some(&forwarded), "manual-start", true);
+        assert!(
+            result.str_of("message").contains("missing-server"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn external_storage_selection_binds_scope_across_document_refreshes() {
+        use crate::manager::storage_selection::select_storage;
+
+        let project = ScratchManager::new("external-scope");
+        let path = project.dir.as_path().join("authority.json");
+        let selection = |document: Value| {
+            std::fs::write(&path, document.to_string()).unwrap();
+            let mut environment = Env::from([
+                (
+                    "TOFU_STORAGE_CONNECTION_FILE".into(),
+                    "authority.json".into(),
+                ),
+                ("TOFUDB_OWNER_ID".into(), "7".into()),
+            ]);
+            select_storage(project.dir.as_path(), &mut environment)
+                .unwrap()
+                .fingerprint
+        };
+        let admitted = selection(json!({
+            "port": 18443, "tenantId": 1, "token": "a".repeat(32),
+        }));
+        let refreshed = selection(json!({
+            "host": "::1", "port": 18444, "owner_user_id": 7, "tenant_id": 1,
+            "backend": "tofudb", "protocol": "storage.v2", "token": "b".repeat(32),
+        }));
+        assert_eq!(refreshed, admitted);
+
+        let changed_tenant = selection(json!({
+            "port": 18444, "ownerId": 7, "tenantId": 2, "token": "b".repeat(32),
+        }));
+        assert_ne!(changed_tenant, admitted, "external tenant changed");
+
+        let without_tenant = selection(json!({
+            "port": 18444, "ownerId": 7, "token": "b".repeat(32),
+        }));
+        let changed_backend = selection(json!({
+            "port": 18444, "ownerId": 7,
+            "backend": "sqlite", "protocol": "storage.v1", "token": "b".repeat(32),
+        }));
+        assert_ne!(changed_backend, without_tenant, "external backend changed");
+    }
+
+    #[test]
+    fn recovery_rejects_a_changed_external_scope_after_manager_reload() {
+        let project = ScratchManager::new("recover-external-scope");
+        std::fs::write(
+            project.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_PROCESS_ROLE=api\nTOFUDB_OWNER_ID=7\nTOFU_STORAGE_CONNECTION_FILE=authority.json\nTOFU_SERVER_BINARY={}\n",
+                project.dir.join("missing-server").display(),
+            ),
+        )
+        .unwrap();
+        let write_connection = |tenant, port, token: &str| {
+            std::fs::write(
+                project.dir.join("authority.json"),
+                json!({"port": port, "tenantId": tenant, "token": token.repeat(32)}).to_string(),
+            )
+            .unwrap();
+        };
+        write_connection(1, 18443, "a");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let initial = project.mgr.start(
+            None,
+            Some(&json!({"PORT": port.to_string()})),
+            "manual-start",
+            true,
+        );
+        assert!(
+            initial.str_of("message").contains("runtime preparation"),
+            "{initial:?}"
+        );
+        let fingerprint =
+            project.mgr.state_snapshot()["replacementRetry"]["storageSelectionSha256"].clone();
+        assert!(fingerprint
+            .as_str()
+            .is_some_and(crate::certification::is_sha256));
+
+        write_connection(2, 18444, "b");
+        let resumed = LifecycleManager::new(&project.dir, project.dir.clone()).unwrap();
+        let recovery = resumed.start(None, None, "automatic-recovery", false);
+        assert!(
+            recovery
+                .str_of("message")
+                .contains("storage authority selection changed"),
+            "{recovery:?}"
+        );
+        let parked = resumed.state_snapshot();
+        assert_eq!(parked["observed"], "conflict");
+        assert_eq!(parked["consecutiveFailures"], 0);
+        assert_eq!(
+            parked["replacementRetry"]["storageSelectionSha256"],
+            fingerprint
+        );
+
+        write_connection(1, 18445, "c");
+        let refreshed = resumed.start(None, None, "automatic-recovery", false);
+        assert!(
+            refreshed.str_of("message").contains("runtime preparation"),
+            "{refreshed:?}"
+        );
+        assert_eq!(
+            resumed.state_snapshot()["replacementRetry"]["storageSelectionSha256"],
+            fingerprint
+        );
+
+        write_connection(2, 18444, "b");
+        {
+            let mut state = resumed.lock();
+            let environment = resumed
+                .verified_recovery_worker_environment(&state)
+                .unwrap_err();
+            assert!(environment.contains("storage authority selection changed"));
+            let prepared = Prepared {
+                environment: Env::from([
+                    (
+                        "TOFU_STORAGE_CONNECTION_FILE".into(),
+                        "authority.json".into(),
+                    ),
+                    ("TOFUDB_OWNER_ID".into(), "7".into()),
+                ]),
+                storage_plan: None,
+                execution_plan: None,
+                server: None,
+                runtime: None,
+            };
+            let result = resumed.start_locked(
+                &mut state,
+                None,
+                None,
+                "prepared-restart",
+                true,
+                StartPreparation {
+                    prepared: Some(prepared),
+                    admitted_storage_selection: Some(&fingerprint),
+                    ..StartPreparation::default()
+                },
+            );
+            assert!(
+                result
+                    .str_of("message")
+                    .contains("storage authority selection changed"),
+                "{result:?}"
+            );
+            assert_eq!(
+                state.state["replacementRetry"]["storageSelectionSha256"],
+                fingerprint
+            );
+        }
+        let explicit = resumed.start(None, None, "manual-start", true);
+        assert!(
+            explicit.str_of("message").contains("runtime preparation"),
+            "{explicit:?}"
+        );
+        assert_ne!(
+            resumed.state_snapshot()["replacementRetry"]["storageSelectionSha256"],
+            fingerprint
+        );
+    }
+
+    #[test]
+    fn cold_start_validates_an_external_connection_before_runtime_preparation() {
+        let fx = ScratchManager::new("invalid-external-connection");
+        let connection = fx.dir.join("authority.json");
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_PROCESS_ROLE=api\nTOFUDB_OWNER_ID=1\n\
+                 TOFU_STORAGE_CONNECTION_FILE=authority.json\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let overrides = json!({"PORT": port.to_string()});
+        let other_owner = json!({"port": port, "ownerId": 2, "token": "a".repeat(32)});
+        let short_token = json!({"port": port, "ownerId": 1, "token": "short"});
+
+        for (document, expected) in [
+            (None, "failed reading storage config"),
+            (Some("{".into()), "invalid storage config JSON"),
+            (
+                Some(json!({"port": port, "ownerId": "1", "token": "a".repeat(32)}).to_string()),
+                "requires positive owner_user_id/ownerId",
+            ),
+            (
+                Some(json!({"port": port, "ownerId": 1, "tenant_id": 2, "tenantId": 3, "token": "a".repeat(32)}).to_string()),
+                "tenant fields disagree",
+            ),
+            (Some(other_owner.to_string()), "owner does not match"),
+            (
+                Some(short_token.to_string()),
+                "secret must contain 32..256 bytes",
+            ),
+        ] {
+            if let Some(document) = document {
+                std::fs::write(&connection, document).unwrap();
+            }
+            let result = fx.mgr.start(None, Some(&overrides), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            let state = fx.mgr.state_snapshot();
+            assert_eq!(state["observed"], "conflict");
+            assert_eq!(state["consecutiveFailures"], 0);
+            assert!(state.obj_of("worker").is_empty());
+        }
+    }
+
+    #[test]
+    fn cold_start_refuses_foreign_instance_locks_before_staging_launch_settings() {
+        let fx = ScratchManager::new("start-foreign-lock");
+        let target = fx.dir.join("selected/data");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let overrides = json!({"TOFU_DATA_DIR": target, "PORT": port.to_string()});
+        let before = fx.mgr.state_snapshot();
+
+        for directory in [fx.dir.join("data"), target] {
+            let lock = directory.join(".server.lock");
+            std::fs::write(&lock, "123@another-host.invalid\n").unwrap();
+            let result = fx.mgr.start(None, Some(&overrides), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert_eq!(
+                result.get("observed"),
+                Some(&json!("conflict")),
+                "{result:?}"
+            );
+            assert!(result.str_of("message").contains("another-host.invalid"));
+            assert_eq!(fx.mgr.state_snapshot(), before);
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_start_refuses_a_live_worker_in_the_new_data_directory() {
+        use std::process::{Command, Stdio};
+
+        let fx = ScratchManager::new("start-occupied-data");
+        let target = fx.dir.join("selected/data");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut worker = Command::new("sh")
+            .args(["-c", "read _", "tofu-server"])
+            .current_dir(&fx.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = worker.id();
+        std::fs::write(
+            target.join(".server.lock"),
+            format!("{pid}@{}\n", hostname()),
+        )
+        .unwrap();
+        let overrides = json!({"TOFU_DATA_DIR": target, "PORT": port.to_string()});
+        let before = fx.mgr.state_snapshot();
+        let result = fx.mgr.start(None, Some(&overrides), "manual-start", true);
+        let mut installer_env = Env::from([(
+            "TOFU_DATA_DIR".into(),
+            target.to_string_lossy().into_owned(),
+        )]);
+        let binding = crate::manager::bind_install_storage(&fx.dir, &mut installer_env).unwrap();
+        let installation =
+            fx.mgr
+                .start_installation(None, Some(&overrides), "source-install", &binding);
+        drop(worker.stdin.take());
+        worker.wait().unwrap();
+
+        for refusal in [result, installation] {
+            assert_eq!(refusal["ok"], false);
+            assert_eq!(
+                refusal.get("observed"),
+                Some(&json!("conflict")),
+                "{refusal:?}"
+            );
+            assert!(refusal.str_of("message").contains(&format!("pid {pid}")));
+        }
+        assert_eq!(fx.mgr.state_snapshot(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn duplicate_start_preserves_the_admitted_configuration_before_the_instance_lock() {
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        let fx = ScratchManager::new("duplicate-start");
+        let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let original_port = reserved.local_addr().unwrap().port();
+        let other_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let other_port = other_listener.local_addr().unwrap().port();
+        drop(reserved);
+        let original_data = fx.dir.join("data");
+        let storage_selection = "a".repeat(64);
+        let original_args = json!(["--port", original_port.to_string()]);
+        let original_env = json!({"TOFU_DATA_DIR": original_data});
+
+        // The first generation is alive but blocked before publishing its lock.
+        let mut launcher = Command::new("sh")
+            .args(["-c", "read _", "tofu-server"])
+            .current_dir(&fx.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i64::from(launcher.id());
+        {
+            let mut s = fx.mgr.lock();
+            s.state.insert("desired".into(), json!("running"));
+            s.state.insert("observed".into(), json!("starting"));
+            s.state.insert("port".into(), json!(original_port));
+            s.state.insert("serverArgs".into(), original_args.clone());
+            s.state.insert("serverEnv".into(), original_env.clone());
+            s.state
+                .insert("serverEnvOverrides".into(), original_env.clone());
+            s.state.insert("worker".into(), json!({
+                "pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid).unwrap(),
+                "spawnedAt": now(), "dataDirectory": original_data,
+                "storageSelectionSha256": storage_selection,
+            }));
+        }
+
+        let result = fx.mgr.start(
+            Some(&json!(["--port", other_port.to_string()])),
+            Some(&json!({"TOFU_DATA_DIR": fx.dir.join("other/data")})),
+            "duplicate-start",
+            true,
+        );
+        let original_listener = TcpListener::bind(("127.0.0.1", original_port)).unwrap();
+        let conflict = fx.mgr.start(None, None, "duplicate-start", true);
+        drop(launcher.stdin.take());
+        launcher.wait().unwrap();
+
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["alreadyRunning"], true);
+        assert_eq!(result["launcherPid"], pid);
+        assert_eq!(result["port"], original_port);
+        let stored = crate::json::read_object(&fx.mgr.state_path);
+        assert_eq!(stored["serverArgs"], original_args);
+        assert_eq!(stored["serverEnv"], original_env);
+        assert_eq!(stored["serverEnvOverrides"], original_env);
+        assert_eq!(stored["worker"]["dataDirectory"], json!(original_data));
+        assert_eq!(
+            stored["worker"]["storageSelectionSha256"],
+            storage_selection
+        );
+        assert_eq!(conflict["ok"], false);
+        assert_eq!(conflict["observed"], "conflict");
+        assert_eq!(
+            conflict["port"],
+            original_listener.local_addr().unwrap().port()
+        );
     }
 
     impl ScratchManager {
@@ -713,6 +1292,11 @@ mod tests {
     fn external_connection_start_ignores_local_lease_and_preserves_retry_identity() {
         let fx = ScratchManager::new("external-connection-local-lease");
         let original = fx.dir.join("original.json");
+        std::fs::write(
+            &original,
+            json!({"port": 18443, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+        )
+        .unwrap();
         let data = fx.dir.join("data");
         let lock_file = OpenOptions::new()
             .create(true)
@@ -762,9 +1346,17 @@ mod tests {
             )),
             runtime: None,
         };
-        let start = fx
-            .mgr
-            .start_locked(&mut s, None, None, "manual-start", true, Some(prepared));
+        let start = fx.mgr.start_locked(
+            &mut s,
+            None,
+            None,
+            "manual-start",
+            true,
+            StartPreparation {
+                prepared: Some(prepared),
+                ..StartPreparation::default()
+            },
+        );
         assert!(start.i64_of("launcherPid").is_some(), "{start:?}");
         assert!(!start.truthy("waitingForMaintenance"), "{start:?}");
         assert_eq!(fx.mgr.storage.record()["state"], "stopped");
@@ -866,8 +1458,9 @@ mod tests {
     #[test]
     fn spawn_retains_prepared_retry_inputs_for_external_tofudb_when_lease_held() {
         let fx = ScratchManager::new("external-lease-defer");
-        std::fs::create_dir_all(fx.dir.join("data/tofudb-authority"))
-            .expect("create authority dir");
+        let authority = fx.dir.join("data/tofudb-authority");
+        std::fs::create_dir_all(&authority).expect("create authority dir");
+        std::fs::write(authority.join("CONTROL"), "fixture control").unwrap();
         std::fs::create_dir_all(fx.dir.join("contracts")).expect("create contracts dir");
         std::fs::write(
             fx.dir.join("contracts/native_storage_connection_v2.json"),

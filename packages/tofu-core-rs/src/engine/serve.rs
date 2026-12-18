@@ -850,7 +850,27 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
     }
 
-    let authority = load_storage_config(&config.storage_config)?;
+    // ToFu's supervisor selects the API and execution hosts' storage owner.
+    let expected_owner = if config.manager_pid.is_some()
+        && matches!(
+            std::env::var("TOFU_MANAGED_BY").as_deref(),
+            Ok("supervisor")
+        ) {
+        let configured_owner = std::env::var("TOFUDB_OWNER_ID").ok();
+        Some(
+            tofu_storage_client::parse_configured_scope_id(configured_owner.as_deref())
+                .ok_or("TOFUDB_OWNER_ID must be a positive integer")?,
+        )
+    } else {
+        None
+    };
+    let admitted_scope = expected_owner
+        .and_then(|_| std::env::var(tofu_storage_client::ADMITTED_STORAGE_SCOPE_ENV).ok());
+    let authority = load_storage_config(
+        &config.storage_config,
+        expected_owner,
+        admitted_scope.as_deref(),
+    )?;
     let config_dir = if config.data_root.join("config").is_dir() {
         config.data_root.join("config")
     } else {
@@ -1327,8 +1347,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        let _ = writeln!(out, "{readiness}");
-        let _ = out.flush();
+        if let Err(error) = writeln!(out, "{readiness}").and_then(|()| out.flush()) {
+            eprintln!("tofu-engine serve: failed writing readiness line: {error}");
+        }
     }
 
     let wake_hook_for_ctx: Arc<dyn Fn() + Send + Sync> = {

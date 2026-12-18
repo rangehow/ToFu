@@ -1,6 +1,8 @@
 //! Storage-independent native diagnostics scanner and `/api/v4/logs/diagnostics` handler.
 
 use super::*;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 pub(super) async fn handle_diagnostics(
     routes: &NativeRoutes,
@@ -130,7 +132,7 @@ pub(super) async fn handle_diagnostics(
     ))
 }
 
-const DIAG_POLICY_STREAMS: [(&str, &str); 23] = [
+const DIAG_POLICY_STREAMS: [(&str, &str); 24] = [
     ("app", "app.log"),
     ("access", "access.log"),
     ("error", "error.log"),
@@ -141,6 +143,7 @@ const DIAG_POLICY_STREAMS: [(&str, &str); 23] = [
     ("audit", "audit.log"),
     ("server_console", "server-console.log"),
     ("server_manager", "server-manager.log"),
+    ("native_storage_host", "native-storage-host.log"),
     ("supervisor_tofu", "supervisor_tofu.log"),
     ("supervisor_watchdog", "supervisor-watchdog.log"),
     ("watchdog", "watchdog.log"),
@@ -557,27 +560,50 @@ pub(super) fn diagnose_logs_native(
     let fallback_allowed =
         selectors.is_empty() && (requesting_user_id.is_empty() || include_all_users);
     let mut used_legacy = false;
-    if buckets.is_empty() && fallback_allowed && scan.remaining > 0 {
-        for file_path in diag_rotation_family(&root.join("error.log")) {
-            let Some(lines) = scan.read(&file_path) else {
-                break;
-            };
-            used_legacy = true;
-            for (level, logger, text, timestamp_ms) in replay_log_lines_slice(&lines) {
-                let ts = timestamp_ms as f64 / 1000.0;
-                if ts < cutoff {
-                    continue;
+    let mut used_managed = false;
+    if buckets.is_empty() && fallback_allowed && (scan.remaining > 0 || records > 0) {
+        // The fallback evidence pass owns the same bounded scan budget as the
+        // incident journal when a parsed journal rotation used it up: a large
+        // or stale journal must not hide the live Rust streams. A budget
+        // filled entirely by unparseable bytes keeps the original stop.
+        if scan.remaining == 0 {
+            scan.remaining = scan_limit;
+        }
+        for (fname, managed) in [
+            ("native-storage-host.log", true),
+            ("server-manager.log", true),
+            ("server-console.log", true),
+            ("error.log", false),
+        ] {
+            for file_path in diag_rotation_family(&root.join(fname)) {
+                let Some(lines) = scan.read(&file_path) else {
+                    break;
+                };
+                let mut stream_records = 0i64;
+                for (level, logger, text, timestamp_ms) in replay_log_lines_slice(&lines) {
+                    let ts = timestamp_ms as f64 / 1000.0;
+                    if ts <= 0.0 || ts < cutoff {
+                        continue;
+                    }
+                    let sample = bound_diag_text(&text, 2_000);
+                    let (fingerprint, template) = fingerprint_text(&level, &logger, &sample, None);
+                    let entry = Map::from_iter([
+                        ("level".to_owned(), Value::String(level)),
+                        ("logger".to_owned(), Value::String(logger)),
+                        ("template".to_owned(), Value::String(template)),
+                        ("sample".to_owned(), Value::String(sample)),
+                    ]);
+                    add_entry(&mut buckets, &fingerprint, &entry, ts, 1);
+                    records += 1;
+                    stream_records += 1;
                 }
-                let sample = bound_diag_text(&text, 2_000);
-                let (fingerprint, template) = fingerprint_text(&level, &logger, &sample, None);
-                let entry = Map::from_iter([
-                    ("level".to_owned(), Value::String(level)),
-                    ("logger".to_owned(), Value::String(logger)),
-                    ("template".to_owned(), Value::String(template)),
-                    ("sample".to_owned(), Value::String(sample)),
-                ]);
-                add_entry(&mut buckets, &fingerprint, &entry, ts, 1);
-                records += 1;
+                if stream_records > 0 {
+                    if managed {
+                        used_managed = true;
+                    } else {
+                        used_legacy = true;
+                    }
+                }
             }
         }
     }
@@ -744,8 +770,11 @@ pub(super) fn diagnose_logs_native(
     inv_insecure.truncate(24);
     let over_budget_bytes = inv_total.saturating_sub(budget_bytes);
 
-    let maintenance_val: Value = std::fs::read_to_string(data_dir.join("log-maintenance-last.json"))
-        .ok()
+    let maintenance_val: Value = read_regular_nofollow_to_string_bounded(
+        &data_dir.join("log-maintenance-last.json"),
+        MAX_FRAME_BODY_BYTES,
+    )
+    .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
         .map(|v| {
@@ -844,7 +873,13 @@ pub(super) fn diagnose_logs_native(
             "max_output_bytes": max_output_bytes,
         },
         "summary": {
-            "source": if used_legacy { "error_log_fallback" } else { "incident_journal" },
+            "source": if used_managed {
+                "managed_log_fallback"
+            } else if used_legacy {
+                "error_log_fallback"
+            } else {
+                "incident_journal"
+            },
             "storage_independent": true,
             "bytes_scanned": scan.scanned,
             "physical_checkpoints": records,
@@ -854,7 +889,7 @@ pub(super) fn diagnose_logs_native(
             "invalid_lines": invalid,
             "scan_truncated": scan.truncated,
             "scan_read_errors": scan.read_errors,
-            "correlation_occurrences": if used_legacy {
+            "correlation_occurrences": if used_legacy || used_managed {
                 Value::Null
             } else {
                 json!({
@@ -985,4 +1020,160 @@ pub(super) fn diagnose_logs_native(
     let sz2 = encoded_len(&report);
     report["output_bytes"] = Value::from(sz2);
     Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnose_maintenance_rejects_symlink_fifo_and_oversized() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let run = |data_dir: &Path| {
+            diagnose_logs_native(
+                log_dir.path(),
+                data_dir,
+                24.0,
+                20,
+                32 * 1024,
+                &Map::new(),
+                "1",
+                true,
+            )
+            .unwrap()
+        };
+
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_file = ok_dir.path().join("log-maintenance-last.json");
+        let valid_json = r#"{"timestamp":"2026-12-18T00:00:00Z","dry_run":true}"#;
+        std::fs::write(&ok_file, valid_json).unwrap();
+        let ok_report = run(ok_dir.path());
+        assert_eq!(
+            ok_report["maintenance"]["timestamp"],
+            json!("2026-12-18T00:00:00Z")
+        );
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&ok_file, sym_dir.path().join("log-maintenance-last.json"))
+                .unwrap();
+            assert_eq!(run(sym_dir.path())["maintenance"], json!({}));
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo = fifo_dir.path().join("log-maintenance-last.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let log_path = log_dir.path().to_path_buf();
+            let data_path = fifo_dir.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let report = diagnose_logs_native(
+                    &log_path,
+                    &data_path,
+                    24.0,
+                    20,
+                    32 * 1024,
+                    &Map::new(),
+                    "1",
+                    true,
+                )
+                .unwrap();
+                let _ = tx.send(report);
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(report) => assert_eq!(report["maintenance"], json!({})),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("diagnose_logs_native blocked on FIFO");
+                }
+            }
+        }
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let mut buf = valid_json.as_bytes().to_vec();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(big_dir.path().join("log-maintenance-last.json"), buf).unwrap();
+        assert_eq!(run(big_dir.path())["maintenance"], json!({}));
+    }
+
+    #[test]
+    fn diagnose_reads_managed_rust_streams_and_rolls_up_fingerprints() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+        let manager_ts = now.format("%Y-%m-%d %H:%M:%S,%3f");
+        let now_secs = now.timestamp();
+        let now_utc = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let manager = format!(
+            "{manager_ts} WARNING [server_manager] Build runtime generation: still running (8s elapsed, 2002s remaining).\n\
+             {manager_ts} WARNING [server_manager] Build runtime generation: still running (37s elapsed, 1973s remaining).\n"
+        );
+        std::fs::write(log_dir.path().join("server-manager.log"), manager).unwrap();
+
+        let console = format!(
+            "ts={now_secs} level=WARN event=server.timer_recovery report=\"service=tofu-server\"\n\
+             tofu-engine serve: attempt 33e46ecb-8503-454b-974e-7826d7e826e0 settled with error kind=quota detail=insufficient_quota\n\
+             {{\"level\":\"error\",\"message\":\"operation=turn.create_pair code=turn_in_progress retryable=false message=turn_in_progress\",\"source\":\"tofu-db\",\"target\":\"request_error\",\"timestamp\":\"{now_utc}\"}}\n"
+        );
+        std::fs::write(log_dir.path().join("server-console.log"), console).unwrap();
+
+        let native = format!(
+            "{{\"level\":\"error\",\"message\":\"operation=turn.create_pair code=turn_in_progress retryable=false message=turn_in_progress\",\"source\":\"tofu-db\",\"target\":\"request_error\",\"timestamp\":\"{now_utc}\"}}\n\
+             {{\"level\":\"info\",\"message\":\"step=published source=derive publication=1288 installed=1288\",\"source\":\"tofu-db\",\"target\":\"catalog_locations\",\"timestamp\":\"{now_utc}\"}}\n\
+             {now_utc} ERROR [native_storage_host] SQLite writer rollback failed; exiting for a supervised restart\n"
+        );
+        std::fs::write(log_dir.path().join("native-storage-host.log"), native).unwrap();
+
+        let report = diagnose_logs_native(
+            log_dir.path(),
+            data_dir.path(),
+            24.0,
+            20,
+            64 * 1024,
+            &Map::new(),
+            "1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["source"], "managed_log_fallback");
+        assert!(
+            report["summary"]["unique_fingerprints"].as_u64().unwrap() >= 4,
+            "{report}"
+        );
+        let incidents = report["incidents"].as_array().unwrap();
+        assert!(!incidents.is_empty());
+        let logger_of = |logger: &str| {
+            incidents
+                .iter()
+                .find(|item| item["logger"] == logger)
+                .unwrap_or_else(|| panic!("missing logger {logger} in {incidents:?}"))
+        };
+        let manager_item = logger_of("server_manager");
+        assert_eq!(manager_item["level"], "WARNING");
+        assert_eq!(manager_item["count"], 2);
+        assert!(manager_item["fingerprint"].as_str().unwrap().len() == 16);
+        let engine_item = logger_of("request_error");
+        assert_eq!(engine_item["level"], "ERROR");
+        let native_item = logger_of("native_storage_host");
+        assert_eq!(native_item["level"], "ERROR");
+        assert!(logger_of("catalog_locations")["level"] == "INFO");
+        assert!(report["inventory"]["largest_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["family"] == "native_storage_host"));
+    }
 }

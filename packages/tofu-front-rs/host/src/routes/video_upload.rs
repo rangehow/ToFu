@@ -249,7 +249,7 @@ impl StreamingMultipartSink {
                             continue;
                         }
                         let tmp_path = self.scratch_dir.join(format!("upload{ext}"));
-                        let file = tokio::fs::File::create(&tmp_path)
+                        let file = create_video_scratch_file(&tmp_path)
                             .await
                             .map_err(|e| format!("Failed to create video scratch file: {e}"))?;
                         self.state = MultipartState::StreamFile {
@@ -377,6 +377,31 @@ impl StreamingMultipartSink {
             }
         }
     }
+}
+
+async fn create_video_scratch_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        options
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
+    }
+    #[cfg(not(unix))]
+    {
+        if matches!(
+            tokio::fs::symlink_metadata(path).await,
+            Ok(meta) if meta.file_type().is_symlink()
+        ) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink at video scratch file path",
+            ));
+        }
+    }
+    options.open(path).await
 }
 
 fn cleanup_dir(dir: &Path) {
@@ -757,5 +782,51 @@ mod tests {
             Some("测试视频.mp4")
         );
         assert_eq!(parse_disposition_attr(header, "name"), None);
+    }
+
+    #[tokio::test]
+    async fn video_upload_refuses_preexisting_symlink_scratch_file() {
+        let boundary = "----tofu-video-test-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\nhello-video\r\n--{boundary}--\r\n"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().unwrap();
+            let outside_file = outside_dir.path().join("outside.mp4");
+            std::fs::write(&outside_file, b"keep-original").unwrap();
+
+            let scratch_dir = tempfile::tempdir().unwrap();
+            let link_path = scratch_dir.path().join("upload.mp4");
+            std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
+
+            let mut sink = StreamingMultipartSink::new(scratch_dir.path().to_path_buf(), boundary);
+            assert!(
+                sink.push_chunk(body.as_bytes()).await.is_err(),
+                "pre-existing symlink at scratch_dir/upload.mp4 must be rejected"
+            );
+            assert_eq!(std::fs::read(&outside_file).unwrap(), b"keep-original");
+            assert!(std::fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+
+        let clean_dir = tempfile::tempdir().unwrap();
+        let mut sink = StreamingMultipartSink::new(clean_dir.path().to_path_buf(), boundary);
+        sink.push_chunk(body.as_bytes()).await.unwrap();
+        let captured = sink.captured.expect("clean video upload captured");
+        assert_eq!(std::fs::read(&captured.tmp_path).unwrap(), b"hello-video");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&captured.tmp_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

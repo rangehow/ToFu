@@ -1,7 +1,5 @@
-//! `operations_pkg/_turns_lifecycle::_turn_recover` with private ports of
-//! what it computes inside the transaction: the restart verdict of
-//! `packages/tofu-turn-lifecycle/src` (resume options from the tool-round
-//! replay scan) and `packages/tofu-core-rs/src/tools_catalog`.
+//! Owner-scoped SQL Turn recovery. The transaction settles interrupted attempts
+//! and derives resume options from the replayable tool rounds.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -231,9 +229,10 @@ fn restart_settlement(projection: &Obj) -> Value {
     })
 }
 
-/// `_turn_recover`.
+/// Settle stale attempts for the requested owner while preserving live worker jobs.
 #[allow(clippy::too_many_lines)]
 pub fn turn_recover(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let now = now_ms();
     let max_rows = integer(payload, "max_rows", Some(8), Some(1), Some(500))?;
     let max_bytes = integer(payload, "max_bytes", Some(2_000_000), Some(1), Some(8 * 1024 * 1024))?;
@@ -248,9 +247,9 @@ pub fn turn_recover(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     };
     let include_conversation_attempts = payload.get("include_conversation_attempts") == Some(&Value::Bool(true));
     let mut sql = String::from(
-        "SELECT a.*,t.user_id,t.current_attempt_id,t.projection_json,t.projection_revision,t.projection_checkpoint_revision,t.projection_materialized_revision,t.projection_patch_count,t.projection_patch_bytes,cp.projection_bytes AS projection_checkpoint_bytes FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.current_attempt_id=a.attempt_id LEFT JOIN storage_turn_projection_checkpoints cp ON cp.turn_id=t.turn_id AND cp.conversation_id=t.conversation_id AND cp.user_id=t.user_id AND cp.attempt_id=t.current_attempt_id AND cp.projection_revision=t.projection_checkpoint_revision WHERE a.status IN ('pending','running')",
+        "SELECT a.*,t.user_id,t.current_attempt_id,t.projection_json,t.projection_revision,t.projection_checkpoint_revision,t.projection_materialized_revision,t.projection_patch_count,t.projection_patch_bytes,cp.projection_bytes AS projection_checkpoint_bytes FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.current_attempt_id=a.attempt_id LEFT JOIN storage_turn_projection_checkpoints cp ON cp.turn_id=t.turn_id AND cp.conversation_id=t.conversation_id AND cp.user_id=t.user_id AND cp.attempt_id=t.current_attempt_id AND cp.projection_revision=t.projection_checkpoint_revision WHERE t.user_id=? AND a.status IN ('pending','running')",
     );
-    let mut args = Vec::new();
+    let mut args = vec![SqlValue::Integer(owner)];
     if !include_conversation_attempts {
         sql.push_str(" AND (COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%' OR ");
         sql.push_str(super::core::FINISHED_ATTEMPT_SQL);

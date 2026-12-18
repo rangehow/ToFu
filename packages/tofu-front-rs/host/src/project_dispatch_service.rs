@@ -27,7 +27,9 @@
 //! - Timestamps are caller-supplied (`now_ms` may be overridden for replay,
 //!   defaulting to the host clock at the HTTP boundary only).
 
+mod dispatch_events;
 mod runtime;
+mod worker_stall;
 pub(crate) use runtime::{admit_dag, verify_dag_node};
 pub use runtime::{settle_dag_worker, WorkerCompletion};
 
@@ -1024,6 +1026,52 @@ pub enum WorkerProbe {
     },
 }
 
+/// Outcome of one coordinator wake attempt, recorded as the `outcome` field of
+/// the `coordinator.wake` lead-audit record (`docs/LOGGING.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorWakeOutcome {
+    Dispatched,
+    Steered,
+    Queued,
+    Noop,
+}
+
+impl CoordinatorWakeOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatched => "dispatched",
+            Self::Steered => "steered",
+            Self::Queued => "queued",
+            Self::Noop => "noop",
+        }
+    }
+}
+
+/// Record one coordinator wake attempt on the durable lead-audit stream
+/// (`coordinator.wake`, `docs/LOGGING.md`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_coordinator_wake_attempt(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    target_conv: &str,
+    wake_key: &str,
+    outcome: &str,
+    reason: &str,
+    error: Option<&str>,
+) {
+    dispatch_events::record_coordinator_wake(
+        &routes.logs_dir(),
+        owner,
+        project,
+        target_conv,
+        wake_key,
+        outcome,
+        reason,
+        error,
+    );
+}
+
 /// Forward-progress evidence beyond tool steps. A live attempt that thinks,
 /// generates or streams output advances `assistant_units` without ever calling
 /// a tool, which is what separates real work from a wedged turn that only
@@ -1083,8 +1131,8 @@ pub trait DispatchEffectPort: Send + Sync + 'static {
         _conversation: &str,
         _key: &str,
         _brief: &str,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<CoordinatorWakeOutcome, String> {
+        Ok(CoordinatorWakeOutcome::Noop)
     }
 
     /// Notify the active execution owner (`tofu-engine serve` or embedded
@@ -1371,21 +1419,52 @@ pub async fn apply_transition_effects(
                     report
                         .errors
                         .push("dispatch_effect_port_unavailable: coordinator wake".into());
+                    record_coordinator_wake_attempt(
+                        routes,
+                        user_id,
+                        project_path,
+                        &conversation_id,
+                        &key,
+                        "error",
+                        &reason,
+                        Some("dispatch_effect_port_unavailable"),
+                    );
                     return report;
                 };
                 let target = conversation_id.clone();
                 let project = project_path.to_owned();
+                let key_for_log = key.clone();
                 match crate::spawn_blocking(move || {
                     port.wake_coordinator(user_id, &project, &target, &key, &brief)
                 })
                 .await
                 {
-                    Ok(Ok(())) => {
+                    Ok(Ok(outcome)) => {
+                        record_coordinator_wake_attempt(
+                            routes,
+                            user_id,
+                            project_path,
+                            &conversation_id,
+                            &key_for_log,
+                            outcome.as_str(),
+                            &reason,
+                            None,
+                        );
                         routes.notify_conv_changed(user_id, &conversation_id, None, false);
                         report.wake = Some(reason);
                         report.wake_target = Some(conversation_id);
                     }
                     Ok(Err(error)) => {
+                        record_coordinator_wake_attempt(
+                            routes,
+                            user_id,
+                            project_path,
+                            &conversation_id,
+                            &key_for_log,
+                            "error",
+                            &reason,
+                            Some(&error),
+                        );
                         if is_permanent_coordinator_wake_error(&error) {
                             let fault = format!("coordinator wake (retired): {error}");
                             eprintln!(
@@ -1399,10 +1478,19 @@ pub async fn apply_transition_effects(
                         }
                     }
                     Err(error) => {
+                        let message = format!("coordinator wake task: {error}");
+                        record_coordinator_wake_attempt(
+                            routes,
+                            user_id,
+                            project_path,
+                            &conversation_id,
+                            &key_for_log,
+                            "error",
+                            &reason,
+                            Some(&message),
+                        );
                         report.has_retryable_errors = true;
-                        report
-                            .errors
-                            .push(format!("coordinator wake task: {error}"));
+                        report.errors.push(message);
                     }
                 }
             }
@@ -3552,6 +3640,8 @@ struct ProjectBoardAttentionItem {
     orphaned_dispatch: usize,
     ready_to_dispatch: usize,
     recheckable_external_wait: usize,
+    task_count: usize,
+    task_key_count: usize,
 }
 
 #[derive(Debug, Default)]
@@ -3730,6 +3820,10 @@ async fn inspect_board_revival_attention(
         else {
             continue;
         };
+        let task_key_count = head_rec
+            .pointer("/value/taskKeys")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         if !tasks.iter().any(|t| {
             matches!(
                 t.get("status").and_then(Value::as_str),
@@ -3780,6 +3874,8 @@ async fn inspect_board_revival_attention(
                 orphaned_dispatch: diag.orphaned_dispatch,
                 ready_to_dispatch: diag.ready_to_dispatch,
                 recheckable_external_wait: diag.external_resource,
+                task_count: tasks.len(),
+                task_key_count,
             });
         }
     }
@@ -3940,13 +4036,56 @@ async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i6
         .count()
 }
 
+/// Emit one `scheduler.task` durable lead-audit record for a due task.
+#[allow(clippy::too_many_arguments)]
+fn emit_scheduler_task_record(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+    task_type: &str,
+    occurrence: &str,
+    outcome: &str,
+    reason_code: &str,
+    success: bool,
+    reason: &str,
+    target_conv: Option<&str>,
+    wake_key: Option<&str>,
+    record_error: Option<&str>,
+) {
+    let mut fields = Map::new();
+    fields.insert("owner".into(), json!(owner));
+    fields.insert("task_id".into(), json!(task_id));
+    fields.insert("taskType".into(), json!(task_type));
+    fields.insert("occurrence".into(), json!(occurrence));
+    fields.insert("outcome".into(), json!(outcome));
+    fields.insert("reasonCode".into(), json!(reason_code));
+    fields.insert("success".into(), json!(success));
+    fields.insert("reason".into(), json!(reason));
+    fields.insert(
+        "targetConv".into(),
+        target_conv.map_or(Value::Null, |v| Value::String(v.to_owned())),
+    );
+    fields.insert(
+        "wakeKey".into(),
+        wake_key.map_or(Value::Null, |v| Value::String(v.to_owned())),
+    );
+    if let Some(error) = record_error {
+        fields.insert("recordError".into(), json!(error));
+    }
+    dispatch_events::record(
+        &routes.logs_dir(),
+        dispatch_events::SCHEDULER_TASK_KIND,
+        &fields,
+    );
+}
+
 /// Sweep due `scheduler.task.*` entries (Router Watchdog, Portfolio Review,
 /// built-in maintenance tasks, AND general user-scheduled
 /// `command`/`shell`/`agent`/`prompt`/`project_wake` cron and `once:` jobs)
 /// via the native storage scheduler (`scheduler.task.claim_due`), recording each
 /// execution via `scheduler.task.record_result` and `scheduler.task.update`.
 pub async fn sweep_due_router_scheduler_tasks(
-    routes: &NativeRoutes,
+    routes: &Arc<NativeRoutes>,
     user_id: i64,
     port: Arc<dyn DispatchEffectPort>,
 ) -> Result<usize, DispatchError> {
@@ -3961,7 +4100,7 @@ pub async fn sweep_due_router_scheduler_tasks(
 }
 
 pub(crate) async fn sweep_due_router_scheduler_tasks_at(
-    routes: &NativeRoutes,
+    routes: &Arc<NativeRoutes>,
     user_id: i64,
     port: Arc<dyn DispatchEffectPort>,
     now_iso: &str,
@@ -3989,7 +4128,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
     .into_owned();
 
     let mut eligible: Vec<&Value> = Vec::new();
-    let mut due_items: Vec<(&Value, bool)> = Vec::new();
+    let mut due_items: Vec<(&Value, bool, Option<String>)> = Vec::new();
     for task in tasks {
         let enabled = task.get("enabled") == Some(&Value::Bool(true))
             || task.get("enabled").and_then(Value::as_i64) == Some(1);
@@ -4035,7 +4174,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 if let Ok(due_ms) = raw_ms.trim().parse::<i64>() {
                     let run_count = task.get("run_count").and_then(Value::as_i64).unwrap_or(0);
                     if now_unix_ms >= due_ms && run_count == 0 {
-                        due_items.push((task, true));
+                        due_items.push((task, true, Some(schedule.to_owned())));
                     }
                     continue;
                 }
@@ -4058,15 +4197,45 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
             let Some(&task) = eligible.get(index) else {
                 continue;
             };
+            let occurrence = action
+                .get("occurrence")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             match action.get("kind").and_then(Value::as_str) {
-                Some("once_due") => due_items.push((task, true)),
-                Some("cron_due") => due_items.push((task, false)),
+                Some("once_due") => due_items.push((task, true, occurrence)),
+                Some("cron_due") => due_items.push((task, false, occurrence)),
                 Some("once_invalid") => {
                     if let Some(task_id) = task
                         .get("id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
+                        let task_type = task
+                            .get("task_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("agent");
+                        let mut fields = Map::new();
+                        fields.insert("owner".into(), json!(user_id));
+                        fields.insert("task_id".into(), json!(task_id));
+                        fields.insert("taskType".into(), json!(task_type));
+                        fields.insert(
+                            "occurrence".into(),
+                            json!(task.get("schedule").and_then(Value::as_str).unwrap_or("")),
+                        );
+                        fields.insert("outcome".into(), json!("skipped"));
+                        fields.insert("reasonCode".into(), json!("invalid_once_schedule"));
+                        fields.insert("success".into(), json!(false));
+                        fields.insert(
+                            "reason".into(),
+                            json!("Invalid one-time schedule; task disabled"),
+                        );
+                        fields.insert("targetConv".into(), Value::Null);
+                        fields.insert("wakeKey".into(), Value::Null);
+                        dispatch_events::record(
+                            &routes.logs_dir(),
+                            dispatch_events::SCHEDULER_TASK_KIND,
+                            &fields,
+                        );
                         let mut disable = Map::new();
                         disable.insert("task_id".into(), json!(task_id));
                         disable.insert("user_id".into(), json!(user_id));
@@ -4115,7 +4284,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
     }
 
     let mut executed = 0usize;
-    for (task, is_once) in due_items {
+    for (task, is_once, occurrence) in due_items {
         let Some(task_id) = task
             .get("id")
             .and_then(Value::as_str)
@@ -4250,6 +4419,18 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
             .or_else(|| task.get("run_count"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let occurrence_text = occurrence.clone().unwrap_or_else(|| {
+            task.get("schedule")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        });
+        let mut reason_code = "ok";
+        let mut outcome = "executed";
+        let mut skip_code = "skipped";
+        let mut wake_reason = "scheduled_wake";
+        let mut logged_target_conv: Option<String> = None;
+        let mut logged_wake_key: Option<String> = None;
 
         let mut claim_task = task.clone();
         if let Some(obj) = claim_task.as_object_mut() {
@@ -4262,9 +4443,37 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
             "native-front-host",
             &json!(tofu_scheduler::contract::DUE_CLAIM_INTERVAL_SECONDS),
         ) else {
+            emit_scheduler_task_record(
+                routes,
+                user_id,
+                task_id,
+                task_type,
+                &occurrence_text,
+                "claim-refused",
+                "claim_request_invalid",
+                false,
+                "Scheduler claim request could not be built",
+                None,
+                None,
+                None,
+            );
             continue;
         };
         let Some(claim_payload) = claim_val.as_object().cloned() else {
+            emit_scheduler_task_record(
+                routes,
+                user_id,
+                task_id,
+                task_type,
+                &occurrence_text,
+                "claim-refused",
+                "claim_payload_invalid",
+                false,
+                "Scheduler claim payload was not an object",
+                None,
+                None,
+                None,
+            );
             continue;
         };
         let claimed = match routes
@@ -4277,10 +4486,38 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     "tofu-front-host: scheduler.task.claim_due failed for {task_id}: {}",
                     error.message
                 );
+                emit_scheduler_task_record(
+                    routes,
+                    user_id,
+                    task_id,
+                    task_type,
+                    &occurrence_text,
+                    "claim-refused",
+                    "claim_command_failed",
+                    false,
+                    &error.message,
+                    None,
+                    None,
+                    None,
+                );
                 continue;
             }
         };
         if !claimed {
+            emit_scheduler_task_record(
+                routes,
+                user_id,
+                task_id,
+                task_type,
+                &occurrence_text,
+                "claim-refused",
+                "claim_not_granted",
+                false,
+                "",
+                None,
+                None,
+                None,
+            );
             continue;
         }
 
@@ -4300,15 +4537,23 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
         let mut exec_status = "ok";
         let mut did_execute = false;
         let (success, result_msg) = if task_type == "python" {
-            exec_status = "error";
+            exec_status = "skipped";
+            outcome = "skipped";
+            skip_code = "python_retired";
             (
                 false,
                 "Scheduled python tasks are retired; migrate to command, prompt, or agent"
                     .to_owned(),
             )
         } else if is_storage_backup {
-            // Built-in storage backup runs deterministically against storage authority,
-            // never through conversation/router chat dispatch.
+            // Built-in storage backup runs deterministically against storage
+            // authority, never through conversation/router chat dispatch.
+            // `system.backup` waits for one online-backup epoch's outcome, which
+            // the native contract bounds by the recovery point
+            // (`nativeOnlineBackup.scheduledWait: epoch-outcome-within-recovery-point`):
+            // hours, not one sweep tick. The claimed occurrence runs on its own
+            // task and records its own result, so the epoch's wait never holds
+            // this sweep or the other due tasks behind it.
             let backups_dir =
                 crate::routes::resolve_realpath_lexical(&routes.data_dir().join("backups"));
             let _ = std::fs::create_dir_all(&backups_dir);
@@ -4317,20 +4562,56 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 "destination_dir".to_owned(),
                 Value::String(backups_dir.to_string_lossy().into_owned()),
             );
-            exec_task_id = format!("sched-backup:{task_id}:{now_iso}");
-            match routes.command("system.backup", rpc_payload, None).await {
-                Ok(val) => {
-                    did_execute = true;
-                    executed += 1;
-                    let summary = tofu_scheduler::manager::format_storage_backup(&val)
-                        .unwrap_or_else(|_| "Storage backup completed".to_owned());
-                    (true, summary)
-                }
-                Err(error) => {
-                    exec_status = "error";
-                    (false, format!("storage backup failed: {}", error.message))
-                }
-            }
+            let backup_routes = Arc::clone(routes);
+            let backup_task_id = task_id.to_owned();
+            let backup_now_iso = now_iso.to_owned();
+            let backup_task_type = task_type.to_owned();
+            let backup_occurrence = occurrence_text.clone();
+            let backup_exec_task_id = format!("sched-backup:{task_id}:{now_iso}");
+            crate::spawn_task(async move {
+                let (success, result, exec_status, did_execute, reason_code) = match backup_routes
+                    .command("system.backup", rpc_payload, None)
+                    .await
+                {
+                    Ok(val) => {
+                        let summary = tofu_scheduler::manager::format_storage_backup(&val)
+                            .unwrap_or_else(|_| "Storage backup completed".to_owned());
+                        (true, summary, "ok", true, "storage_backup_completed")
+                    }
+                    Err(error) => (
+                        false,
+                        format!("storage backup failed: {}", error.message),
+                        "error",
+                        false,
+                        "storage_backup_failed",
+                    ),
+                };
+                record_scheduled_task_outcome(
+                    &backup_routes,
+                    user_id,
+                    &backup_task_id,
+                    &backup_now_iso,
+                    ScheduledTaskOutcome {
+                        success,
+                        result,
+                        exec_status,
+                        outcome: "executed",
+                        reason_code,
+                        task_type: backup_task_type,
+                        occurrence: backup_occurrence,
+                        target_conv: None,
+                        wake_key: None,
+                        exec_task_id: backup_exec_task_id,
+                        did_execute,
+                        exec_count,
+                        max_exec,
+                        is_once,
+                    },
+                )
+                .await;
+            });
+            executed += 1;
+            continue;
         } else if is_storage_reclaim {
             // Built-in storage reclaim rings the storage authority doorbell directly.
             exec_task_id = format!("sched-reclaim:{task_id}:{now_iso}");
@@ -4344,6 +4625,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 }
                 Err(error) => {
                     exec_status = "error";
+                    reason_code = "storage_reclaim_failed";
                     (false, format!("storage reclaim failed: {}", error.message))
                 }
             }
@@ -4364,6 +4646,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 executed += 1;
             } else {
                 exec_status = "error";
+                reason_code = "proactive_digest_failed";
             }
             (ok, summary)
         } else if is_proactive_quiet_release {
@@ -4375,6 +4658,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 executed += 1;
             } else {
                 exec_status = "error";
+                reason_code = "proactive_quiet_release_failed";
             }
             (ok, summary)
         } else if is_provider_probe_daily {
@@ -4385,6 +4669,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 executed += 1;
             } else {
                 exec_status = "error";
+                reason_code = "provider_probe_failed";
             }
             (ok, summary)
         } else if is_model_intelligence_daily {
@@ -4395,6 +4680,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 executed += 1;
             } else {
                 exec_status = "error";
+                reason_code = "model_intelligence_failed";
             }
             (ok, summary)
         } else if is_daily_optimizer {
@@ -4405,11 +4691,14 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 executed += 1;
             } else {
                 exec_status = "error";
+                reason_code = "daily_optimizer_failed";
             }
             (ok, summary)
         } else if matches!(task_type, "command" | "shell") && !is_watchdog && !is_portfolio {
             if command_text.is_empty() {
-                exec_status = "error";
+                exec_status = "skipped";
+                outcome = "skipped";
+                skip_code = "empty_command";
                 (false, "Scheduled command task has empty command".to_owned())
             } else {
                 exec_task_id = format!("sched-cmd:{task_id}:{now_iso}");
@@ -4420,6 +4709,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     executed += 1;
                 } else {
                     exec_status = "error";
+                    reason_code = "command_failed";
                 }
                 (ok, out)
             }
@@ -4427,6 +4717,8 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
             // Fail closed on unknown non-conversational task types instead of leaking
             // raw internal payloads into the Global Router chat.
             exec_status = "skipped";
+            outcome = "skipped";
+            skip_code = "unsupported_task_type";
             (
                 true,
                 format!(
@@ -4471,6 +4763,12 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
 
             if !condition_met {
                 exec_status = "skipped";
+                outcome = "skipped";
+                skip_code = if condition_note.starts_with("invalid condition_regex") {
+                    "condition_regex_invalid"
+                } else {
+                    "condition_not_met"
+                };
                 (true, condition_note)
             } else {
                 let explicit_target = task
@@ -4481,8 +4779,10 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let mut skip_reason: Option<String> = None;
+                let mut skip_reason_code: Option<&'static str> = None;
                 let mut structured_brief: Option<String> = None;
                 let (target_conv, wake_project) = if is_watchdog {
+                    wake_reason = "watchdog_review";
                     let norm = crate::routes::normalize_project_path(&watchdog_home);
                     let digest = crate::routes::sha256_hex(norm.as_bytes());
                     let mut q = Map::new();
@@ -4523,6 +4823,11 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                             .await;
                             let already_running = active_convs.contains(&id);
                             if already_queued || already_running {
+                                skip_reason_code = Some(if already_running {
+                                    "watchdog_review_running"
+                                } else {
+                                    "watchdog_review_queued"
+                                });
                                 skip_reason = Some(if already_running {
                                     "Watchdog review already running; skipped duplicate wake"
                                         .to_owned()
@@ -4540,11 +4845,63 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                     &active_convs,
                                 )
                                 .await;
+                                for project in &board_attention.projects {
+                                    let actionable = project.dangling_decision
+                                        + project.orphaned_dispatch
+                                        + project.ready_to_dispatch;
+                                    let recheckable = project.recheckable_external_wait;
+                                    let mut fields = Map::new();
+                                    fields.insert("owner".into(), json!(user_id));
+                                    fields
+                                        .insert("projectPath".into(), json!(project.project_path));
+                                    fields.insert(
+                                        "conversationId".into(),
+                                        json!(project.conversation_id),
+                                    );
+                                    fields.insert("actionable".into(), json!(actionable));
+                                    fields.insert("recheckable".into(), json!(recheckable));
+                                    fields.insert(
+                                        "revivable".into(),
+                                        json!(actionable + recheckable),
+                                    );
+                                    fields.insert(
+                                        "danglingDecision".into(),
+                                        json!(project.dangling_decision),
+                                    );
+                                    fields.insert(
+                                        "orphanedDispatch".into(),
+                                        json!(project.orphaned_dispatch),
+                                    );
+                                    fields.insert(
+                                        "readyToDispatch".into(),
+                                        json!(project.ready_to_dispatch),
+                                    );
+                                    fields.insert(
+                                        "recheckableExternalWait".into(),
+                                        json!(project.recheckable_external_wait),
+                                    );
+                                    fields.insert("taskCount".into(), json!(project.task_count));
+                                    fields.insert(
+                                        "taskKeyCount".into(),
+                                        json!(project.task_key_count),
+                                    );
+                                    fields.insert("openSignals".into(), json!(open_signals.total));
+                                    dispatch_events::record(
+                                        &routes.logs_dir(),
+                                        dispatch_events::WATCHDOG_REVIEW_KIND,
+                                        &fields,
+                                    );
+                                }
                                 let has_new_signals = open_signals.total > 0
                                     && !(last_reviewed_ms > 0
                                         && open_signals.newest_seen_ms > 0
                                         && open_signals.newest_seen_ms <= last_reviewed_ms);
                                 if !has_new_signals && !board_attention.has_attention() {
+                                    skip_reason_code = Some(if open_signals.total == 0 {
+                                        "watchdog_no_attention"
+                                    } else {
+                                        "watchdog_signals_already_reviewed"
+                                    });
                                     skip_reason = Some(if open_signals.total == 0 {
                                         "No open watchdog fault signals or actionable pending project boards; skipped LLM review wake"
                                             .to_owned()
@@ -4575,6 +4932,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                             }
                         }
                         None => {
+                            skip_reason_code = Some("watchdog_not_provisioned");
                             skip_reason = Some(
                                 "Watchdog conversation not provisioned; skipped review wake"
                                     .to_owned(),
@@ -4583,6 +4941,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                         }
                     }
                 } else if is_portfolio {
+                    wake_reason = "portfolio_review";
                     let gr_conv =
                         crate::routes::router::global_router_conversation_id(routes, user_id).await;
                     match gr_conv {
@@ -4597,12 +4956,14 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                             )
                             .await;
                             if already_queued {
+                                skip_reason_code = Some("portfolio_review_queued");
                                 skip_reason = Some(
                                     "Portfolio review already queued; skipped duplicate wake"
                                         .to_owned(),
                                 );
                                 (None, router_home.clone())
                             } else if active_opps == 0 {
+                                skip_reason_code = Some("portfolio_no_opportunities");
                                 skip_reason = Some(
                                     "No active portfolio opportunities; skipped LLM review wake"
                                         .to_owned(),
@@ -4618,6 +4979,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                         None => (None, router_home.clone()),
                     }
                 } else if is_commitment_due {
+                    wake_reason = "commitment_due";
                     let parsed_cmd = serde_json::from_str::<Value>(command_text).ok();
                     let conv_from_cmd = parsed_cmd
                         .as_ref()
@@ -4654,6 +5016,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     ));
                     (conv_from_cmd, resolved_project)
                 } else if let Some(target_id) = explicit_target {
+                    wake_reason = "scheduled_target";
                     // Preserve the target conversation's own workspace/projectPath so
                     // ordinary chats are never hijacked into `global_router_l0`.
                     let target_project =
@@ -4682,9 +5045,13 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
 
                 if let Some(reason) = skip_reason {
                     exec_status = "skipped";
+                    outcome = "skipped";
+                    reason_code = skip_reason_code.unwrap_or(skip_code);
                     (true, reason)
                 } else if !project_admits {
                     exec_status = "skipped";
+                    outcome = "skipped";
+                    reason_code = "project_paused_or_archived";
                     (
                         true,
                         format!(
@@ -4693,6 +5060,8 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     )
                 } else if let Some(router_conv) = target_conv {
                     let wake_key = format!("sched-wake:{task_id}:{now_iso}");
+                    logged_target_conv = Some(router_conv.clone());
+                    logged_wake_key = Some(wake_key.clone());
                     exec_task_id = wake_key.clone();
                     let brief = if let Some(structured) = structured_brief {
                         structured
@@ -4719,7 +5088,23 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     })
                     .await;
                     match wake_res {
-                        Ok(Ok(())) => {
+                        Ok(Ok(wake_outcome)) => {
+                            reason_code = match wake_outcome {
+                                CoordinatorWakeOutcome::Dispatched => "wake_dispatched",
+                                CoordinatorWakeOutcome::Steered => "wake_steered",
+                                CoordinatorWakeOutcome::Queued => "wake_queued",
+                                CoordinatorWakeOutcome::Noop => "wake_noop",
+                            };
+                            record_coordinator_wake_attempt(
+                                routes,
+                                user_id,
+                                &wake_project,
+                                &router_conv,
+                                &wake_key,
+                                wake_outcome.as_str(),
+                                wake_reason,
+                                None,
+                            );
                             routes.notify_conv_changed(user_id, &router_conv, None, false);
                             did_execute = true;
                             executed += 1;
@@ -4732,15 +5117,40 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                         }
                         Ok(Err(error)) => {
                             exec_status = "error";
+                            reason_code = "wake_failed";
+                            record_coordinator_wake_attempt(
+                                routes,
+                                user_id,
+                                &wake_project,
+                                &router_conv,
+                                &wake_key,
+                                "error",
+                                wake_reason,
+                                Some(&error),
+                            );
                             (false, format!("wake failed: {error}"))
                         }
                         Err(error) => {
                             exec_status = "error";
-                            (false, format!("wake task panicked: {error}"))
+                            reason_code = "wake_panicked";
+                            let message = format!("wake task panicked: {error}");
+                            record_coordinator_wake_attempt(
+                                routes,
+                                user_id,
+                                &wake_project,
+                                &router_conv,
+                                &wake_key,
+                                "error",
+                                wake_reason,
+                                Some(&message),
+                            );
+                            (false, message)
                         }
                     }
                 } else {
                     exec_status = "error";
+                    outcome = "skipped";
+                    reason_code = "no_target_conversation";
                     (
                         false,
                         "No target or global router conversation available".to_owned(),
@@ -4748,67 +5158,177 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 }
             }
         };
-        let mut record_payload = Map::new();
-        record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        record_payload.insert("user_id".to_owned(), Value::from(user_id));
-        record_payload.insert("now".to_owned(), Value::String(now_iso.to_owned()));
-        record_payload.insert("success".to_owned(), Value::Bool(success));
-        record_payload.insert("result".to_owned(), Value::String(result_msg));
-        let (record_payload, record_cmd_id) = scheduled_task_command_id(
-            "scheduler.task.record_result",
+        if exec_status == "skipped" {
+            outcome = "skipped";
+            if reason_code == "ok" {
+                reason_code = skip_code;
+            }
+        } else if did_execute {
+            outcome = "executed";
+        } else if exec_status == "error" && reason_code == "ok" {
+            reason_code = "failed";
+        }
+        record_scheduled_task_outcome(
+            routes,
             user_id,
-            "scheduler.result",
             task_id,
             now_iso,
-            record_payload,
-        );
-        let _ = routes
-            .command(
-                "scheduler.task.record_result",
-                record_payload,
-                Some(record_cmd_id),
-            )
-            .await;
-
-        let next_exec_count = exec_count + i64::from(did_execute);
-        let should_retire = is_once || (max_exec > 0 && next_exec_count >= max_exec);
-        let mut update_payload = Map::new();
-        update_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        update_payload.insert("user_id".to_owned(), Value::from(user_id));
-        update_payload.insert("updated_at".to_owned(), Value::String(now_iso.to_owned()));
-        update_payload.insert(
-            "last_execution_status".to_owned(),
-            Value::String(exec_status.to_owned()),
-        );
-        if !exec_task_id.is_empty() {
-            update_payload.insert(
-                "last_execution_task_id".to_owned(),
-                Value::String(exec_task_id),
-            );
-        }
-        if did_execute {
-            update_payload.insert(
-                "last_execution_at".to_owned(),
-                Value::String(now_iso.to_owned()),
-            );
-            update_payload.insert("execution_count".to_owned(), Value::from(next_exec_count));
-        }
-        if should_retire {
-            update_payload.insert("enabled".to_owned(), Value::Bool(false));
-        }
-        let (update_payload, update_cmd_id) = scheduled_task_command_id(
-            "scheduler.task.update",
-            user_id,
-            "scheduler.exec-meta",
-            task_id,
-            now_iso,
-            update_payload,
-        );
-        let _ = routes
-            .command("scheduler.task.update", update_payload, Some(update_cmd_id))
-            .await;
+            ScheduledTaskOutcome {
+                success,
+                result: result_msg,
+                exec_status,
+                outcome,
+                reason_code,
+                task_type: task_type.to_owned(),
+                occurrence: occurrence_text.clone(),
+                target_conv: logged_target_conv,
+                wake_key: logged_wake_key,
+                exec_task_id,
+                did_execute,
+                exec_count,
+                max_exec,
+                is_once,
+            },
+        )
+        .await;
     }
     Ok(executed)
+}
+
+/// One claimed scheduled occurrence's outcome, recorded exactly as the sweep
+/// records an inline execution: `scheduler.task.record_result` with the run
+/// result, then `scheduler.task.update` with the execution metadata.
+struct ScheduledTaskOutcome {
+    success: bool,
+    result: String,
+    exec_status: &'static str,
+    outcome: &'static str,
+    reason_code: &'static str,
+    task_type: String,
+    occurrence: String,
+    target_conv: Option<String>,
+    wake_key: Option<String>,
+    exec_task_id: String,
+    did_execute: bool,
+    exec_count: i64,
+    max_exec: i64,
+    is_once: bool,
+}
+
+async fn record_scheduled_task_outcome(
+    routes: &NativeRoutes,
+    user_id: i64,
+    task_id: &str,
+    now_iso: &str,
+    outcome: ScheduledTaskOutcome,
+) {
+    let ScheduledTaskOutcome {
+        success,
+        result,
+        exec_status,
+        outcome: base_outcome,
+        reason_code,
+        task_type,
+        occurrence,
+        target_conv,
+        wake_key,
+        exec_task_id,
+        did_execute,
+        exec_count,
+        max_exec,
+        is_once,
+    } = outcome;
+    let mut record_payload = Map::new();
+    record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    record_payload.insert("user_id".to_owned(), Value::from(user_id));
+    record_payload.insert("now".to_owned(), Value::String(now_iso.to_owned()));
+    record_payload.insert("success".to_owned(), Value::Bool(success));
+    record_payload.insert("result".to_owned(), Value::String(result.clone()));
+    let (record_payload, record_cmd_id) = scheduled_task_command_id(
+        "scheduler.task.record_result",
+        user_id,
+        "scheduler.result",
+        task_id,
+        now_iso,
+        record_payload,
+    );
+    let mut record_error: Option<String> = None;
+    if let Err(error) = routes
+        .command(
+            "scheduler.task.record_result",
+            record_payload,
+            Some(record_cmd_id),
+        )
+        .await
+    {
+        let message = format!("scheduler.task.record_result: {}", error.message);
+        eprintln!("tofu-front-host: {message} (task {task_id})");
+        record_error = Some(message);
+    }
+
+    let next_exec_count = exec_count + i64::from(did_execute);
+    let should_retire = is_once || (max_exec > 0 && next_exec_count >= max_exec);
+    let mut update_payload = Map::new();
+    update_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    update_payload.insert("user_id".to_owned(), Value::from(user_id));
+    update_payload.insert("updated_at".to_owned(), Value::String(now_iso.to_owned()));
+    update_payload.insert(
+        "last_execution_status".to_owned(),
+        Value::String(exec_status.to_owned()),
+    );
+    if !exec_task_id.is_empty() {
+        update_payload.insert(
+            "last_execution_task_id".to_owned(),
+            Value::String(exec_task_id),
+        );
+    }
+    if did_execute {
+        update_payload.insert(
+            "last_execution_at".to_owned(),
+            Value::String(now_iso.to_owned()),
+        );
+        update_payload.insert("execution_count".to_owned(), Value::from(next_exec_count));
+    }
+    if should_retire {
+        update_payload.insert("enabled".to_owned(), Value::Bool(false));
+    }
+    let (update_payload, update_cmd_id) = scheduled_task_command_id(
+        "scheduler.task.update",
+        user_id,
+        "scheduler.exec-meta",
+        task_id,
+        now_iso,
+        update_payload,
+    );
+    if let Err(error) = routes
+        .command("scheduler.task.update", update_payload, Some(update_cmd_id))
+        .await
+    {
+        let message = format!("scheduler.task.update: {}", error.message);
+        eprintln!("tofu-front-host: {message} (task {task_id})");
+        if record_error.is_none() {
+            record_error = Some(message);
+        }
+    }
+    let (outcome, reason_code) = if record_error.is_some() {
+        ("record-write-failed", "record_write_failed")
+    } else {
+        (base_outcome, reason_code)
+    };
+    emit_scheduler_task_record(
+        routes,
+        user_id,
+        task_id,
+        &task_type,
+        &occurrence,
+        outcome,
+        reason_code,
+        success,
+        &result,
+        target_conv.as_deref(),
+        wake_key.as_deref(),
+        record_error.as_deref(),
+    );
 }
 
 fn extract_active_owner_id(row: &Value) -> Option<u64> {
@@ -4939,6 +5459,19 @@ where
                 {
                     eprintln!(
                         "tofu-front-host: router scheduler sweep failed for owner {owner_id}: {}",
+                        error.message()
+                    );
+                }
+                if let Err(error) = worker_stall::sweep_stalled_worker_attempts(
+                    &routes,
+                    owner_id,
+                    port.clone(),
+                    now,
+                )
+                .await
+                {
+                    eprintln!(
+                        "tofu-front-host: stalled worker attempt sweep failed for owner {owner_id}: {}",
                         error.message()
                     );
                 }
@@ -5147,6 +5680,8 @@ mod tests {
         active_jobs: std::sync::Mutex<Vec<Value>>,
         commands: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
         model_routing: std::sync::Mutex<Option<Value>>,
+        claim_refused: std::sync::atomic::AtomicBool,
+        fail_scheduler_writes: std::sync::atomic::AtomicBool,
     }
 
     impl InMemoryDispatchStore {
@@ -5159,6 +5694,8 @@ mod tests {
                 active_jobs: Default::default(),
                 commands: Default::default(),
                 model_routing: Default::default(),
+                claim_refused: Default::default(),
+                fail_scheduler_writes: Default::default(),
             }
         }
     }
@@ -5319,17 +5856,157 @@ mod tests {
                     }));
                     Ok(json!({"ok": true, "revision": rev}))
                 }
-                "scheduler.task.claim_due" => Ok(json!({"claimed": true})),
-                "scheduler.task.record_result" | "scheduler.task.update" => Ok(json!({"ok": true})),
+                "scheduler.task.claim_due" => Ok(json!({
+                    "claimed": !self
+                        .claim_refused
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                })),
+                "scheduler.task.record_result" | "scheduler.task.update" => {
+                    if self
+                        .fail_scheduler_writes
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        Err(RouteStorageError::new(
+                            "database_conflict",
+                            "injected scheduler write failure",
+                            true,
+                            None,
+                            None,
+                        ))
+                    } else {
+                        Ok(json!({"ok": true}))
+                    }
+                }
                 _ => Ok(json!({"ok": true})),
             }
         }
+    }
+
+    /// Delegates to the in-memory store, but a `system.backup` request never
+    /// answers: it stands for a native online-backup epoch still running.
+    struct PendingBackupStore {
+        inner: Arc<InMemoryDispatchStore>,
+    }
+
+    impl crate::routes::ApiStoragePort for PendingBackupStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            self.inner.query(operation, payload)
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            self.inner.command(operation, payload, command_id)
+        }
+
+        fn command_async<'a>(
+            &'a self,
+            operation: &'a str,
+            payload: &'a Map<String, Value>,
+            command_id: Option<&'a str>,
+        ) -> Option<
+            std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Value, crate::routes::RouteStorageError>,
+                        > + Send
+                        + 'a,
+                >,
+            >,
+        > {
+            if operation == "system.backup" {
+                // Record that the request was issued, then stay unanswered.
+                self.inner.command(operation, payload, command_id).ok();
+                return Some(Box::pin(std::future::pending()));
+            }
+            None
+        }
+    }
+
+    /// The scheduled storage backup's `system.backup` request waits for one
+    /// online-backup epoch's outcome, which the native contract bounds by the
+    /// recovery point (`nativeOnlineBackup.scheduledWait`): hours, not one
+    /// sweep tick. The claimed occurrence therefore runs on its own task: the
+    /// sweep returns while the request is still waiting, the request is
+    /// dispatched, and the occurrence records its result only when it answers.
+    #[tokio::test]
+    async fn scheduler_sweep_does_not_hold_the_loop_for_a_running_backup_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = 9_i64;
+        let inner = Arc::new(InMemoryDispatchStore::new());
+        *inner.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-storage-backup",
+            "user_id": owner,
+            "system_key": "storage-backup",
+            "name": "Storage Backup",
+            "schedule": "* * * * *",
+            "task_type": "storage_backup",
+            "command": "storage.system.backup",
+            "enabled": true
+        })];
+        let store: Arc<dyn crate::routes::ApiStoragePort> = Arc::new(PendingBackupStore {
+            inner: Arc::clone(&inner),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let started = std::time::Instant::now();
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port,
+            "2026-12-10T02:00:05",
+            1_796_897_100_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the sweep must return while the backup epoch is still running"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if inner
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(op, _)| op == "system.backup")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the claimed backup occurrence never issued system.backup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !inner.commands.lock().unwrap().iter().any(|(op, payload)| {
+                op == "scheduler.task.record_result"
+                    && payload.get("task_id").and_then(Value::as_str)
+                        == Some("system-9-storage-backup")
+            }),
+            "an unanswered system.backup request must not record an outcome"
+        );
     }
 
     struct RecordingPort {
         spawned: std::sync::Mutex<Vec<String>>,
         wakes: std::sync::Mutex<Vec<(String, String, String)>>,
         wake_error: Option<String>,
+        wake_outcome: std::sync::Mutex<CoordinatorWakeOutcome>,
     }
 
     impl DispatchEffectPort for RecordingPort {
@@ -5340,7 +6017,7 @@ mod tests {
             conversation: &str,
             _key: &str,
             brief: &str,
-        ) -> Result<(), String> {
+        ) -> Result<CoordinatorWakeOutcome, String> {
             self.wakes.lock().unwrap().push((
                 project.to_owned(),
                 conversation.to_owned(),
@@ -5349,7 +6026,7 @@ mod tests {
             if let Some(err) = &self.wake_error {
                 return Err(err.clone());
             }
-            Ok(())
+            Ok(*self.wake_outcome.lock().unwrap())
         }
 
         fn abort_worker(
@@ -5446,6 +6123,7 @@ mod tests {
             spawned: Default::default(),
             wakes: Default::default(),
             wake_error: Some("Project coordinator has no selected model".into()),
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
         });
         let snapshot = load_snapshot(&routes, owner, project).await.unwrap();
         let report =
@@ -5577,6 +6255,7 @@ mod tests {
             spawned: Default::default(),
             wakes: Default::default(),
             wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
         });
         let executed = sweep_due_router_scheduler_tasks_at(
             &routes,
@@ -5819,6 +6498,7 @@ mod tests {
             spawned: Default::default(),
             wakes: Default::default(),
             wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
         });
 
         let executed = sweep_due_router_scheduler_tasks_at(
@@ -6030,6 +6710,7 @@ mod tests {
             spawned: Default::default(),
             wakes: Default::default(),
             wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
         });
         let _ = sweep_due_router_scheduler_tasks_at(
             &routes,
@@ -6055,8 +6736,29 @@ mod tests {
                 "unexpected wake brief: {:?}",
                 wakes[0].2
             );
+        }
 
-            // Verify storage_backup and storage_reclaim ran native storage commands directly.
+        // Verify storage_backup and storage_reclaim ran native storage commands
+        // directly. The backup waits for its epoch on its own task, so wait for
+        // the occurrence it dispatched to issue the command.
+        let wait = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if store
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(op, _)| op == "system.backup")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < wait,
+                "the claimed storage backup occurrence never issued system.backup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
             let cmds = store.commands.lock().unwrap();
             assert!(cmds.iter().any(|(op, _)| op == "system.backup"));
             assert!(cmds.iter().any(|(op, _)| op == "system.reclaim"));
@@ -6260,6 +6962,11 @@ mod tests {
                                     "title": "Unsupported cluster tier",
                                     "status": "pending",
                                     "blocker": { "kind": "needs_external_resource", "resource": "H200", "check": "nvidia-smi", "unavailable": true, "limit": "Hardware not provisioned" }
+                                },
+                                {
+                                    "title": "Owner chooses arming flag",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_external_resource", "resource": "Owner 选择 arming 旗标", "check": "owner 在本对话的答复", "ownerAction": "在本对话回答：选 `--pad fixed` 还是 `--pad-width N`" }
                                 }
                             ]
                         }
@@ -6292,7 +6999,7 @@ mod tests {
             .count();
         assert_eq!(
             wd_wakes_after_clean_board, wd_wakes_before_clean_board,
-            "live owner decisions and terminal limits must NOT wake Watchdog"
+            "live owner decisions, terminal limits, and owner-reply waits mislabeled as external resources must NOT wake Watchdog"
         );
 
         // Seed an idle project with dangling_decision + orphaned pending dispatch + actionable external wait.
@@ -6341,6 +7048,11 @@ mod tests {
                                     "title": "Wait for GPU slot",
                                     "status": "pending",
                                     "blocker": { "kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi free > 40GB" }
+                                },
+                                {
+                                    "title": "Owner chooses arming flag",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_external_resource", "resource": "Owner 选择 arming 旗标", "check": "owner 在本对话的答复", "ownerAction": "在本对话回答：选 `--pad fixed` 还是 `--pad-width N`" }
                                 }
                             ]
                         }
@@ -7677,5 +8389,259 @@ mod tests {
             !alive,
             "scheduler shell timeout left grandchild pid {grandchild_pid} alive"
         );
+    }
+
+    fn read_dispatch_lead_audit_records(logs_dir: &std::path::Path) -> Vec<Value> {
+        let dir = logs_dir.join("lead-audit");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("lead-audit-") || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            for line in text.lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    rows.push(value);
+                }
+            }
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_emits_structured_records_for_idle_busy_noop_claim_and_write_failures()
+    {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-sched-records-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let logs_dir = data_dir.join("logs");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let owner = 9i64;
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &data_dir.join("router").join(owner.to_string()),
+        );
+        let watchdog_home =
+            crate::routes::resolve_realpath_lexical(&router_home.join(".tofu-watchdog"));
+        let router_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&router_home.to_string_lossy()).as_bytes(),
+        );
+        let wd_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&watchdog_home.to_string_lossy()).as_bytes(),
+        );
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.insert(("project.coordination.binding.v1".into(), format!("{owner}:{router_digest}")), (1, json!({"conversationId": "coordinator-global", "projectPath": router_home.to_string_lossy()})));
+            recs.insert(("project.coordination.binding.v1".into(), format!("{owner}:{wd_digest}")), (1, json!({"conversationId": "coordinator-watchdog", "projectPath": watchdog_home.to_string_lossy()})));
+        }
+        let stalled_project = "/tmp/wd_records_stalled";
+        let stalled_binding_key = format!(
+            "{owner}:{}",
+            crate::routes::sha256_hex(stalled_project.as_bytes())
+        );
+        store.records.lock().unwrap().insert(
+            ("project.coordination.binding.v1".into(), stalled_binding_key),
+            (1, json!({"user_id": owner, "projectPath": stalled_project, "conversationId": "coord-stalled", "availability": "available"})),
+        );
+        let head_key =
+            tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, stalled_project);
+        store.records.lock().unwrap().insert(
+            ("project.coordinator.progress.v1".into(), head_key),
+            (1, json!({
+                "taskKeys": ["k1", "k2", "k3", "k4"],
+                "board": {"revision": 1, "updatedAt": 1_796_897_300_000i64, "summary": "Stranded rows", "tasks": [
+                    {"title": "Dangling", "status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "fabricated-qid", "question": "Pick"}},
+                    {"title": "Orphaned", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-dead-99"}},
+                    {"title": "GPU wait", "status": "pending", "blocker": {"kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi free > 40GB"}},
+                    {"title": "Owner choice", "status": "pending", "blocker": {"kind": "needs_external_resource", "resource": "Owner choice", "check": "owner 在本对话的答复", "ownerAction": "在本对话回答：选 A 还是 B"}}
+                ]}
+            })),
+        );
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-router-watchdog-review", "user_id": owner, "system_key": "router-watchdog-review",
+            "name": "Watchdog review", "schedule": "* * * * *", "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review", "enabled": true
+        })];
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:11:00",
+            1_796_897_460_000,
+        )
+        .await
+        .unwrap();
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let executed = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("executed watchdog record");
+        assert_eq!(
+            executed["task_id"],
+            json!("system-9-router-watchdog-review")
+        );
+        assert_eq!(executed["taskType"], json!("router_watchdog_review"));
+        assert_eq!(executed["occurrence"], json!("2026-12-10T10:11"));
+        assert_eq!(executed["outcome"], json!("executed"));
+        assert_eq!(executed["reasonCode"], json!("wake_dispatched"));
+        assert_eq!(executed["targetConv"], json!("coordinator-watchdog"));
+        let executed_key = executed["wakeKey"].as_str().expect("wakeKey");
+        assert!(executed_key.starts_with("sched-wake:system-9-router-watchdog-review:"));
+        let review = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "watchdog.review")
+            .expect("watchdog.review record");
+        assert_eq!(review["projectPath"], json!(stalled_project));
+        assert_eq!(review["conversationId"], json!("coord-stalled"));
+        assert_eq!(review["actionable"], json!(2));
+        assert_eq!(review["recheckable"], json!(1));
+        assert_eq!(review["revivable"], json!(3));
+        assert_eq!(review["danglingDecision"], json!(1));
+        assert_eq!(review["orphanedDispatch"], json!(1));
+        assert_eq!(review["readyToDispatch"], json!(0));
+        assert_eq!(review["recheckableExternalWait"], json!(1));
+        assert_eq!(review["taskCount"], json!(4));
+        assert_eq!(review["taskKeyCount"], json!(4));
+        assert_eq!(review["openSignals"], json!(0));
+        let wake = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "coordinator.wake")
+            .expect("dispatched wake record");
+        assert_eq!(wake["outcome"], json!("dispatched"));
+        assert_eq!(wake["targetConv"], json!("coordinator-watchdog"));
+        assert_eq!(wake["wakeKey"], json!(executed_key));
+        assert_eq!(wake["reason"], json!("watchdog_review"));
+
+        store.active_jobs.lock().unwrap().push(json!({
+            "taskId": "conversation-attempt:stalled-busy-1",
+            "taskKind": "conversation-attempt",
+            "status": "running",
+            "payload": {"conversationId": "coord-stalled"},
+        }));
+        let review_count_before = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .count();
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:12:00",
+            1_796_897_520_000,
+        )
+        .await
+        .unwrap();
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let skipped = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("skipped record");
+        assert_eq!(skipped["outcome"], json!("skipped"));
+        assert_eq!(skipped["reasonCode"], json!("watchdog_no_attention"));
+        assert_eq!(skipped["targetConv"], Value::Null);
+        assert_eq!(skipped["wakeKey"], Value::Null);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["kind"] == "watchdog.review")
+                .count(),
+            review_count_before
+        );
+
+        store.active_jobs.lock().unwrap().clear();
+        *port.wake_outcome.lock().unwrap() = CoordinatorWakeOutcome::Noop;
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:13:00",
+            1_796_897_580_000,
+        )
+        .await
+        .unwrap();
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let noop_task = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(noop_task["outcome"], json!("executed"));
+        assert_eq!(noop_task["reasonCode"], json!("wake_noop"));
+        let noop_wake = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "coordinator.wake")
+            .unwrap();
+        assert_eq!(noop_wake["outcome"], json!("noop"));
+        assert_eq!(noop_wake["targetConv"], json!("coordinator-watchdog"));
+        assert_eq!(noop_wake["reason"], json!("watchdog_review"));
+
+        store
+            .claim_refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:14:00",
+            1_796_897_640_000,
+        )
+        .await
+        .unwrap();
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let refused = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(refused["outcome"], json!("claim-refused"));
+        assert_eq!(refused["reasonCode"], json!("claim_not_granted"));
+
+        store
+            .claim_refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store
+            .fail_scheduler_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *port.wake_outcome.lock().unwrap() = CoordinatorWakeOutcome::Dispatched;
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:00",
+            1_796_897_700_000,
+        )
+        .await
+        .unwrap();
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let failed = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(failed["outcome"], json!("record-write-failed"));
+        assert_eq!(failed["reasonCode"], json!("record_write_failed"));
+        assert!(failed["recordError"]
+            .as_str()
+            .is_some_and(|e| e.contains("scheduler.task.record_result")));
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

@@ -15,9 +15,10 @@
 mod binding;
 mod headless;
 pub use binding::{
-    claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
-    dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_all_task_events,
-    read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
+    claim_horizon, claim_next_worker_job, complete_worker_job, coordination_owner_source,
+    create_successor_attempt, dispatch_attempt_worker, heartbeat_worker_job,
+    list_compaction_archives, read_all_task_events, read_attempt, read_checkpoint_archive,
+    read_resume_source_plan, read_turn_record, resolve_owner_request_source,
     retire_attempt_interrupted, start_attempt, verify_worker_claim_state, CheckpointArchive,
     PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
     WorkerClaim,

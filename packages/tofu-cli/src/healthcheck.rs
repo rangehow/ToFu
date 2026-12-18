@@ -82,7 +82,7 @@ fn parse_wait(raw: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)> {
+fn default_healthcheck_args(project: PathBuf) -> HealthcheckArgs {
     let sup_host = std::env::var("TOFU_SUPERVISOR_HOST")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -93,8 +93,8 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
         .and_then(|s| envpolicy::valid_port(&s))
         .unwrap_or(15001);
 
-    let mut parsed = HealthcheckArgs {
-        project: crate::resolve_project_root(None),
+    HealthcheckArgs {
+        project,
         runtime: false,
         strict_runtime_flags: false,
         port: None,
@@ -105,8 +105,11 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
         require_browser: false,
         json: false,
         timeout_override: None,
-    };
+    }
+}
 
+fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)> {
+    let mut parsed = default_healthcheck_args(crate::resolve_project_root(None));
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -494,7 +497,25 @@ fn ready_runtime_storage(health: &Object) -> Option<&Object> {
         .filter(|storage| storage.get("ready") == Some(&Value::Bool(true)))
 }
 
-fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
+fn supervised_runtime_pid(status: &Value) -> Option<u64> {
+    if status.get("running").and_then(Value::as_bool) != Some(true)
+        || matches!(
+            status.get("observed").and_then(Value::as_str),
+            Some("conflict" | "stopping")
+        )
+    {
+        return None;
+    }
+    status
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+}
+
+fn run_runtime_mode(
+    args: &HealthcheckArgs,
+    installed_worker: Option<crate::ctl::ReadyWorker>,
+) -> i32 {
     let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
     let ambient = envpolicy::process_environment();
     let mut warnings: Vec<String> = Vec::new();
@@ -520,7 +541,11 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         .as_ref()
         .and_then(|resp| doctor::local_project_status(&project, resp));
     let managed_port = local_status.and_then(doctor::reported_worker_port);
-    let port = if let Some(p) = args.port.or(managed_port) {
+    let selected_port = installed_worker
+        .map(|worker| worker.port)
+        .or(args.port)
+        .or(managed_port);
+    let port = if let Some(p) = selected_port {
         p
     } else {
         let raw_port = ambient
@@ -537,8 +562,19 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             }
         }
     };
-    let selected_status = local_status.filter(|_| managed_port == Some(port));
-    let worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, selected_status);
+    let installed_pid = installed_worker.map(|worker| u64::from(worker.pid));
+    let selected_status = local_status.filter(|status| {
+        managed_port == Some(port)
+            && installed_pid.is_none_or(|pid| supervised_runtime_pid(status) == Some(pid))
+    });
+    // Older supervisors that only report a port can still supply diagnostics
+    // paths. Apply identity checks when the selected status describes a worker.
+    let check_worker_identity = installed_worker.is_some()
+        || selected_status
+            .is_some_and(|status| status.get("running").is_some() || status.get("pid").is_some());
+    let mut expected_pid =
+        installed_pid.or_else(|| selected_status.and_then(supervised_runtime_pid));
+    let mut worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, selected_status);
     let wait_secs = args.wait_secs.unwrap_or(0.0);
 
     let prefer_tls = ambient
@@ -555,6 +591,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     let deadline = (wait_secs > 0.0).then(|| Instant::now() + Duration::from_secs_f64(wait_secs));
     let mut last_health = None;
     let mut last_error = String::new();
+    let mut identity_error = None;
 
     'startup: loop {
         for &scheme in &schemes {
@@ -570,6 +607,62 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             }
             match probe::get_json_over(port, "/api/health", timeout, scheme) {
                 Ok((200, health)) => {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break 'startup;
+                    }
+                    let health_pid = health
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .filter(|pid| *pid > 0);
+                    if check_worker_identity
+                        && (expected_pid.is_none() || expected_pid != health_pid)
+                    {
+                        if let Some(deadline) = deadline.filter(|_| installed_worker.is_none()) {
+                            let refresh_deadline = deadline
+                                .min(Instant::now() + Duration::from_secs_f64(probe_timeout));
+                            if let Ok(response) = doctor::supervisor_project_status_before(
+                                &project,
+                                &args.supervisor_host,
+                                args.supervisor_port,
+                                refresh_deadline,
+                            ) {
+                                if let Some(status) =
+                                    doctor::local_project_status(&project, &response)
+                                {
+                                    let selected = (doctor::reported_worker_port(status)
+                                        == Some(port))
+                                    .then_some(status);
+                                    expected_pid = selected.and_then(supervised_runtime_pid);
+                                    worker_data_dir =
+                                        doctor::diagnostic_data_dir(&project, &dotenv, selected);
+                                }
+                            }
+                        }
+                        if expected_pid.is_none() || expected_pid != health_pid {
+                            let worker = if installed_worker.is_some() {
+                                "the worker confirmed by startup"
+                            } else {
+                                "the supervisor's worker"
+                            };
+                            let detail = match expected_pid {
+                                Some(expected) => format!(
+                                    "health response PID does not match {worker} (expected {expected}, got {})",
+                                    health_pid.map_or_else(|| "no PID".to_owned(), |pid| pid.to_string())
+                                ),
+                                None => format!("the supervisor has no verified running worker on port {port}"),
+                            };
+                            last_health = None;
+                            identity_error = Some(detail);
+                            if installed_worker.is_some() {
+                                break 'startup;
+                            }
+                            break;
+                        }
+                    }
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break 'startup;
+                    }
+                    identity_error = None;
                     let ready = ready_runtime_storage(&health).is_some();
                     last_health = Some((scheme, health));
                     if ready {
@@ -606,7 +699,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         } else {
             String::new()
         };
-        let msg = format!("server not answering {targets}{wait_suffix}");
+        let msg = identity_error
+            .clone()
+            .unwrap_or_else(|| format!("server not answering {targets}{wait_suffix}"));
         errors.push(msg.clone());
         if args.json {
             println!(
@@ -616,7 +711,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
                     "port": port,
                     "reachable": false,
                     "healthy": false,
-                    "error": last_error,
+                    "error": identity_error.unwrap_or(last_error),
                     "errors": errors,
                     "warnings": warnings,
                 }))
@@ -624,7 +719,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         } else {
             println!("Runtime Probe — server on port {port}");
             println!("  [FAIL] {msg}");
-            println!("  RESULT: server unreachable");
+            println!("  RESULT: runtime probe failed");
         }
         return 1;
     };
@@ -719,6 +814,20 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
 
     let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
     let lease = lockstatus::read_storage_lease_status(&worker_data_dir);
+    let worker_changed = installed_worker.filter(|worker| {
+        worker.process_start_time.is_some_and(|expected| {
+            tofu_manager::procfs::start_ticks(i64::from(worker.pid)) != Some(expected)
+        })
+    });
+    let worker_error = worker_changed.map(|worker| {
+        format!(
+            "the worker confirmed at startup changed during runtime verification (PID {})",
+            worker.pid
+        )
+    });
+    if let Some(error) = &worker_error {
+        errors.push(error.clone());
+    }
     let healthy = errors.is_empty();
 
     if args.json {
@@ -757,6 +866,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             "  [{}] {index_msg}",
             if index_ok { "OK]  " } else { "FAIL]" }
         );
+        if let Some(error) = worker_error {
+            println!("  [FAIL] {error}");
+        }
         println!("  [{}] {key_msg}", if has_key { "OK]  " } else { "WARN]" });
         println!(
             "  [{}] {browser_msg}",
@@ -1122,6 +1234,16 @@ fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
     }
 }
 
+/// Verify the worker confirmed by the source install's startup wait.
+pub(crate) fn check_installed_worker(project: &Path, worker: crate::ctl::ReadyWorker) -> i32 {
+    let args = HealthcheckArgs {
+        runtime: true,
+        wait_secs: Some(15.0),
+        ..default_healthcheck_args(project.to_path_buf())
+    };
+    run_runtime_mode(&args, Some(worker))
+}
+
 /// Entrypoint for `tofu healthcheck ...`.
 pub fn run(args: &[String]) -> i32 {
     let parsed = match parse_args(args) {
@@ -1133,7 +1255,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     if parsed.runtime {
-        run_runtime_mode(&parsed)
+        run_runtime_mode(&parsed, None)
     } else {
         run_checkout_healthcheck(&parsed)
     }

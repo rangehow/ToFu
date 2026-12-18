@@ -2,7 +2,7 @@
 //!
 //! With `TOFU_STORAGE_CONNECTION_FILE` present, the server opens exactly one
 //! loopback `StorageV2Client` through the front host's own owner
-//! (`open_storage_client`), sharing it across credential validation,
+//! (`open_storage_client_for_admission`), sharing it across credential validation,
 //! conversation SSE and the native domain routes. That client never selects or
 //! switches a backend; the selected authority remains the sole durable owner.
 //!
@@ -18,9 +18,9 @@ use serde_json::{Map, Value};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::{ApiStoragePort, RouteStorageError};
 use tofu_front_host::storage_auth::{
-    open_storage_client, AuthError, CredentialValidator, StorageAuth,
+    open_storage_client_for_admission, AuthError, CredentialValidator, StorageAuth,
 };
-use tofu_storage_client::StorageV2Client;
+use tofu_storage_client::{StorageV2Client, ADMITTED_STORAGE_SCOPE_ENV};
 
 use crate::config::ServerConfig;
 
@@ -75,8 +75,13 @@ pub fn open(config: &ServerConfig) -> Result<OpenedStorage, StorageError> {
             client: None,
         });
     };
-    let client = open_storage_client(&storage.connection_file, storage.owner_id)
-        .map_err(|error| StorageError::Connection(error.to_string()))?;
+    let admitted_scope = std::env::var(ADMITTED_STORAGE_SCOPE_ENV).ok();
+    let client = open_storage_client_for_admission(
+        &storage.connection_file,
+        storage.owner_id,
+        admitted_scope.as_deref(),
+    )
+    .map_err(|error| StorageError::Connection(error.to_string()))?;
     Ok(OpenedStorage {
         mode: StorageMode::NativeClient,
         client: Some(client),

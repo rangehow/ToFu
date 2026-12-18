@@ -9,6 +9,7 @@ use crate::native_engine;
 use crate::resident::{ServiceError, NATIVE_SERVICE_STOP_SECONDS};
 use crate::resource_policy::{configured_storage_connection, deployment_storage_backend};
 use serde_json::{json, Value};
+use tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV;
 
 impl LifecycleManager {
     // ── resident services ──────────────────────────────────────────────
@@ -145,6 +146,8 @@ impl LifecycleManager {
         reset_failed: bool,
     ) -> Result<Env, SpawnError> {
         let mut env = prepared.environment.clone();
+        // This path is a launch binding issued by this manager, never forwarded.
+        env.remove(MANAGED_EXECUTION_STATE_FILE_ENV);
         let storage_changes = self
             .storage
             .needs_replacement(prepared.storage_plan.as_ref(), reset_failed);
@@ -189,8 +192,9 @@ impl LifecycleManager {
             env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), connection);
         }
         if let Some(plan) = &prepared.execution_plan {
-            self.execution.ensure(plan, &env).map_err(failed)?;
+            let state_file = self.execution.ensure(plan, &env).map_err(failed)?;
             env.insert("TOFU_PROCESS_ROLE".into(), "api".into());
+            env.insert(MANAGED_EXECUTION_STATE_FILE_ENV.into(), state_file);
         }
         Ok(env)
     }
@@ -287,6 +291,36 @@ mod tests {
     }
 
     #[test]
+    fn worker_without_a_manager_resident_does_not_inherit_a_state_file_binding() {
+        let fx = ScratchManager::new("no-execution-control");
+        let prepared = Prepared {
+            environment: Env::from([
+                ("TOFU_PROCESS_ROLE".into(), "api".into()),
+                (
+                    MANAGED_EXECUTION_STATE_FILE_ENV.into(),
+                    "/foreign/execution-service.json".into(),
+                ),
+            ]),
+            storage_plan: None,
+            execution_plan: None,
+            server: None,
+            runtime: None,
+        };
+        let mut state = fx.mgr.lock();
+        let Ok(env) = fx
+            .mgr
+            .ensure_resident_services(&mut state, &prepared, false)
+        else {
+            panic!("preparation without resident hosts must succeed");
+        };
+        assert_eq!(
+            env.get("TOFU_PROCESS_ROLE").map(String::as_str),
+            Some("api")
+        );
+        assert!(!env.contains_key(MANAGED_EXECUTION_STATE_FILE_ENV));
+    }
+
+    #[test]
     fn storage_retention_active_clears_stale_state_when_no_ready_host_exists() {
         let fx = ScratchManager::new("retention");
         let mut s = fx.mgr.lock();
@@ -305,21 +339,45 @@ mod tests {
 
     #[test]
     fn external_selection_allows_refreshing_the_connection_document() {
+        use sha2::Digest;
+
         let fx = ScratchManager::new("connection-refresh");
         let file = fx.dir.join("connection.json");
-        std::fs::write(&file, r#"{"token":"first-fixture-token"}"#).unwrap();
+        std::fs::write(
+            &file,
+            json!({"port": 18443, "tenantId": 1, "token": "a".repeat(32)}).to_string(),
+        )
+        .unwrap();
         let mut env = Env::from([(
             "TOFU_STORAGE_CONNECTION_FILE".into(),
             "connection.json".into(),
         )]);
+        assert!(fx
+            .mgr
+            .verify_recovery_storage_selection(&mut env, None)
+            .unwrap_err()
+            .contains("no admitted scope"));
         let selection = fx.mgr.prepare_storage_selection(&mut env, None).unwrap();
         assert!(!selection.local_lease);
         let admitted = json!(selection.fingerprint);
-        std::fs::write(&file, r#"{"token":"next-fixture-token"}"#).unwrap();
+        let old_path_only = json!(hex::encode(sha2::Sha256::digest(
+            json!({"backend": null, "connectionFile": file, "owner": 1, "tenant": null, "version": 1})
+                .to_string().as_bytes()
+        )));
+        assert!(fx
+            .mgr
+            .verify_recovery_storage_selection(&mut env, Some(&old_path_only))
+            .is_err());
+        std::fs::write(
+            &file,
+            json!({"port": 18444, "ownerId": 1, "tenantId": 1, "token": "b".repeat(32)})
+                .to_string(),
+        )
+        .unwrap();
         env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into());
         let refreshed = fx
             .mgr
-            .prepare_storage_selection(&mut env, Some(&admitted))
+            .verify_recovery_storage_selection(&mut env, Some(&admitted))
             .unwrap();
         assert!(!refreshed.local_lease);
         assert_eq!(admitted, json!(refreshed.fingerprint));
@@ -552,7 +610,9 @@ exec -a "$0" /bin/bash -c '
 
         let fx = ScratchManager::new("preflight-drift");
         let runtime = dummy_runtime(&fx.dir);
-        fs::create_dir_all(fx.dir.join("data/tofudb-authority")).unwrap();
+        let authority = fx.dir.join("data/tofudb-authority");
+        fs::create_dir_all(&authority).unwrap();
+        fs::write(authority.join("CONTROL"), "fixture control").unwrap();
         fs::create_dir_all(fx.dir.join("contracts")).unwrap();
         fs::write(
             fx.dir.join("contracts/native_storage_connection_v2.json"),

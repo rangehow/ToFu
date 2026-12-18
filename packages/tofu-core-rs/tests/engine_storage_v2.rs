@@ -120,6 +120,101 @@ fn event(seq: u64) -> Value {
 }
 
 #[test]
+fn owner_request_source_reads_the_parent_human_turn_not_the_reply_turn() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.operation.as_str() {
+        "turn.get" => {
+            let turn_id = seen.payload["turn_id"].as_str().unwrap_or("");
+            Action::Ok(if turn_id == "owner-turn" {
+                json!({
+                    "turnId": "owner-turn",
+                    "conversationId": "conv",
+                    "actor": "human",
+                    "user_id": 7,
+                    "projection": {
+                        "role": "user",
+                        "content": "fix the welcome icons",
+                        "origin": {"initiator": "human"}
+                    }
+                })
+            } else {
+                json!({
+                    "turnId": turn_id,
+                    "conversationId": "conv",
+                    "actor": "assistant",
+                    "parentTurnId": "owner-turn",
+                    "projection": {}
+                })
+            })
+        }
+        _ => Action::Ok(json!({})),
+    });
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        daemon.port,
+        b"0123456789abcdef0123456789abcdef",
+        7,
+        Some(1),
+    ))
+    .unwrap();
+    let reply = json!({
+        "turnId": "reply-turn",
+        "conversationId": "conv",
+        "actor": "assistant",
+        "parentTurnId": "owner-turn",
+        "projection": {}
+    });
+    let source =
+        tofu_core_rs::engine::storage_v2::resolve_owner_request_source(&client, 7, "conv", &reply)
+            .expect("owner request source");
+    assert_eq!(source["turnId"], "owner-turn");
+    assert!(source.get("steerId").is_none());
+    let seen = daemon.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "turn.get");
+    assert_eq!(seen[0].payload["conversation_id"], "conv");
+    assert_eq!(seen[0].payload["turn_id"], "owner-turn");
+
+    // A nonhuman notice parent without a delivered human steer produces no owner source.
+    let notice_daemon = FakeDaemon::start(|seen, _| match seen.operation.as_str() {
+        "turn.get" => Action::Ok(json!({
+            "turnId": "notice-turn",
+            "conversationId": "conv",
+            "actor": "virtual_user",
+            "projection": {
+                "role": "user",
+                "content": "[Watchdog Notice]",
+                "origin": {"initiator": "proactive"}
+            }
+        })),
+        _ => Action::Ok(json!({})),
+    });
+    let notice_client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        notice_daemon.port,
+        b"0123456789abcdef0123456789abcdef",
+        7,
+        Some(1),
+    ))
+    .unwrap();
+    let notice_reply = json!({
+        "turnId": "notice-reply",
+        "conversationId": "conv",
+        "actor": "assistant",
+        "parentTurnId": "notice-turn",
+        "projection": {}
+    });
+    assert!(
+        tofu_core_rs::engine::storage_v2::resolve_owner_request_source(
+            &notice_client,
+            7,
+            "conv",
+            &notice_reply
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn terminal_and_full_host_projection_are_one_command_and_refusal_is_not_ack() {
     let daemon = FakeDaemon::start(|_, index| {
         Action::Ok(json!({"applied": index > 1, "task_event_count": 1}))
@@ -608,5 +703,109 @@ mod real_authority {
         assert!(store
             .record_events(&[json!({"type": "round_start", "roundNum": 2})])
             .is_err());
+    }
+
+    #[test]
+    fn real_storage_adopts_already_committed_event_after_lost_response() {
+        let daemon = Daemon::start();
+        let client = daemon.client();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let pair = command(
+            &client,
+            "turn.create_pair",
+            json!({
+                "conversation_id": "adopt-conv",
+                "user_id": 7,
+                "command_id": "create-adopt-pair",
+                "input_projection": {"content": "start"},
+                "config": {"model": "fixture"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "adopt",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            }),
+            "create-adopt-pair",
+        );
+        let attempt = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+        command(
+            &client,
+            "turn.attempt.bind",
+            json!({"attempt_id": attempt, "task_id": "task-adopt", "user_id": 7}),
+            "bind-adopt",
+        );
+        let identity = StorageIdentity {
+            owner_user_id: 7,
+            conversation_id: "adopt-conv".into(),
+            task_id: "task-adopt".into(),
+            turn_id: turn_id.clone(),
+            attempt_id: attempt.clone(),
+        };
+        let head = client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": "adopt-conv",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let base_revision = head["projectionRevision"].as_u64().unwrap();
+        let new_store = || {
+            StorageV2DurableStore::new(
+                client.clone(),
+                identity.clone(),
+                CheckpointArchive {
+                    archive_id: "adopt-ckpt".into(),
+                    created_at_ms: now,
+                },
+                Arc::new(Projection(AtomicU64::new(100), base_revision)),
+                Arc::new(Requeue::default()),
+            )
+            .unwrap()
+        };
+        let first = new_store();
+        let event = json!({"type": "round_start", "roundNum": 1, "seq": 1});
+        first.record_events(std::slice::from_ref(&event)).unwrap();
+        let committed = first.read_turn().unwrap()["projectionRevision"]
+            .as_u64()
+            .unwrap();
+        // Simulate a response lost after the commit: a fresh binding (empty
+        // pending map) resumes at the pre-commit revision and replays the
+        // identical event. The durable task row proves it already committed.
+        let resumed = new_store();
+        resumed.record_events(std::slice::from_ref(&event)).unwrap();
+        assert_eq!(
+            resumed
+                .read_task_events(0, 10)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            resumed.read_turn().unwrap()["projectionRevision"],
+            json!(committed)
+        );
+        // Adoption resyncs the revision cursor so later events continue past
+        // the committed row.
+        resumed
+            .record_events(&[json!({"type": "round_start", "roundNum": 2, "seq": 2})])
+            .unwrap();
+        assert_eq!(
+            resumed.read_turn().unwrap()["projectionRevision"],
+            json!(committed + 1)
+        );
     }
 }

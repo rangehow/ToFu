@@ -164,6 +164,12 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   refusal.
 - The 15-second Tick (`spawn_sweeper`) retires stale redline cards and
   re-queues stalled DAG workers.
+- Every wake attempt returns its delivery outcome (`dispatched`/`steered`/
+  `queued`/`noop`) and appends one `coordinator.wake` record to the durable
+  lead-audit stream; the scheduler sweep appends one `scheduler.task` record
+  per due task and one `watchdog.review` record per reviewed project board with
+  the same counts the brief uses (docs/LOGGING.md, "Durable lead-audit
+  stream").
 - **Unified pure-Rust role tool surface and prompt assembly** (2026-12-08):
   - *Problem*: After Python retirement, `tofu-engine serve` (`execute_job.rs`)
     and `tofu-server` (`execution_host/storage.rs`) diverged: neither advertised
@@ -548,6 +554,7 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   - *Problem*: Live Watchdog only surfaced `phase == "ready_to_dispatch"` and `in_progress` stalls, silently skipping idle leads trapped by fabricated/dangling `needs_owner_decision.questionId` values, zombie `pending` `active_dispatch` blockers, or actionable `needs_external_resource` waits (e.g. GPU contention); meanwhile the periodic `router_watchdog_review` gate in `packages/tofu-front-rs/host/src/project_dispatch_service.rs` skipped waking Watchdog whenever `open_signals.total == 0`, even when idle project boards needed autonomous revival or external-condition rechecks.
   - *Decision*: Extended `packages/tofu-channels-router/src/router/watchdog.rs` and `packages/tofu-channels-router/src/router/role_policy.rs` to cross-check `needs_owner_decision.questionId` against live open questions, surface `dangling_decision_pending`, `orphaned_pending_dispatch`, `recheckable_external_wait`, and `terminal_limit_pending` in board evidence, trigger `board_stalled = true` on dangling decisions and orphaned pending dispatches, and expose a pure-structural `needs_external_recheck` flag (zero magic timeout constants — idle lead with a settled turn and unverified actionable external wait, excluding `terminal_limit`). Added `inspect_board_revival_attention` to `project_dispatch_service.rs` so the periodic `router_watchdog_review` schedule wakes Watchdog with an exact per-project breakdown whenever any active, non-paused, idle project board has `dangling_decision`, `orphaned_dispatch`, `ready_to_dispatch`, or `recheckable_external_wait` rows, while ignoring live owner decisions, terminal limits, busy leads, and paused/archived projects.
   - *Alternatives considered*: Introducing a dedicated Watchdog external-wait timeout knob or separate polling daemon (rejected: violates Standing Principles 4 and 5 — reusing the existing periodic Watchdog review and pure structural state transitions keeps zero tuning hyperparameters and zero duplicate scheduling loops); automatically waking leads for `unavailable: true` terminal limits (rejected: limits are terminal boundaries, never waits, and belong archived via `prune_limits: true`).
+  - *Clarified 2026-12-18*: `recheckable_external_wait` requires an autonomously probeable `check`. A `needs_external_resource` whose `check`/`ownerAction` requires the owner's own reply or choice in this conversation is an owner decision (`owner_decision`), never revivable, so it neither appears in the Watchdog brief nor wakes the lead; the contract requires such rows to be emitted as `needs_owner_decision` with a live `ask_human` `questionId` and `question`. See `docs/PROJECT_COORDINATION.md` ("Honest recheckability for owner-reply waits").
 
 ## Verification
 

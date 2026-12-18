@@ -886,6 +886,8 @@ const BROWSER_API_ROUND_USAGE_FIELDS: &[&str] = &[
     "reasoning_tokens",
     "thinking_tokens",
     "total_tokens",
+    "stream_elapsed_ms",
+    "ttft_ms",
     "_dispatch",
     "_subscription_quota",
     "trace_id",
@@ -3565,6 +3567,8 @@ mod tests {
                 "round": 1,
                 "usage": {
                     "input_tokens": 100,
+                    "stream_elapsed_ms": 1250,
+                    "ttft_ms": 400,
                     "secret_field": 999,
                     "_dispatch": {"key": "k1", "model": "m1", "api_key_raw": "secret"},
                 },
@@ -3620,6 +3624,8 @@ mod tests {
         assert!(browser["timingTrace"].get("internalDebug").is_none());
         assert!(browser["timingTrace"].get("spans").is_none());
         assert_eq!(browser["apiRounds"][0]["usage"]["input_tokens"], 100);
+        assert_eq!(browser["apiRounds"][0]["usage"]["stream_elapsed_ms"], 1250);
+        assert_eq!(browser["apiRounds"][0]["usage"]["ttft_ms"], 400);
         assert!(browser["apiRounds"][0]["usage"]
             .get("secret_field")
             .is_none());

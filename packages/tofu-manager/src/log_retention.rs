@@ -3,9 +3,9 @@
 //!
 //! Responsibility: enforce 0700 log directories, 0600 direct regular log files
 //! (never following symlinks), locked append (`append_bytes_locked`), and
-//! bounded complete-line copy-truncate rotation for `server-console.log` and
-//! `server-manager.log` while never dropping backups closed during the current
-//! local day.
+//! bounded complete-line copy-truncate rotation for `server-console.log`,
+//! `server-manager.log` and `native-storage-host.log` while never dropping
+//! backups closed during the current local day.
 //!
 //! Entry points: [`maintain_manager_logs`], [`ensure_private_log_directory`],
 //! [`ensure_private_log_file`], [`append_bytes_locked`],
@@ -33,6 +33,8 @@ const SERVER_CONSOLE_DEFAULT_MAX_BYTES: u64 = 32 * MIB;
 const SERVER_CONSOLE_DEFAULT_BACKUPS: usize = 3;
 const SERVER_MANAGER_DEFAULT_MAX_BYTES: u64 = 8 * MIB;
 const SERVER_MANAGER_DEFAULT_BACKUPS: usize = 3;
+const NATIVE_STORAGE_HOST_DEFAULT_MAX_BYTES: u64 = 32 * MIB;
+const NATIVE_STORAGE_HOST_DEFAULT_BACKUPS: usize = 3;
 
 const MIN_STREAM_MAX_BYTES: u64 = MIB;
 const MAX_STREAM_MAX_BYTES: u64 = GIB;
@@ -80,6 +82,10 @@ fn stream_defaults(name: &str) -> Option<(u64, usize)> {
         "server_manager" => Some((
             SERVER_MANAGER_DEFAULT_MAX_BYTES,
             SERVER_MANAGER_DEFAULT_BACKUPS,
+        )),
+        "native_storage_host" => Some((
+            NATIVE_STORAGE_HOST_DEFAULT_MAX_BYTES,
+            NATIVE_STORAGE_HOST_DEFAULT_BACKUPS,
         )),
         _ => None,
     }
@@ -467,19 +473,34 @@ fn direct_regular_file(path: &Path) -> Option<fs::Metadata> {
     Some(info)
 }
 
-fn shift_numbered_backups(path: &Path, backups: usize, now: f64) {
+fn shift_numbered_backups(path: &Path, backups: usize, now: f64) -> io::Result<()> {
     let slots = numbered_backup_slots(path, backups, now);
     let oldest = numbered_backup_path(path, slots);
     if direct_regular_file(&oldest).is_some() {
-        let _ = fs::remove_file(&oldest);
+        fs::remove_file(&oldest).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("remove oldest log backup {}: {error}", oldest.display()),
+            )
+        })?;
     }
     for index in (1..slots).rev() {
         let source = numbered_backup_path(path, index);
         let target = numbered_backup_path(path, index + 1);
         if direct_regular_file(&source).is_some() {
-            let _ = fs::rename(&source, &target);
+            fs::rename(&source, &target).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "rename log backup {} to {}: {error}",
+                        source.display(),
+                        target.display()
+                    ),
+                )
+            })?;
         }
     }
+    Ok(())
 }
 
 /// Exact port of `lib.logging_pkg.log_retention._bounded_complete_tail_range`.
@@ -616,7 +637,7 @@ pub fn copytruncate_if_oversize(
 
     let (tail_start, tail_end) =
         bounded_complete_tail_range(source_fd.as_raw_fd(), opened_size, ceiling)?;
-    shift_numbered_backups(path, backups, now);
+    shift_numbered_backups(path, backups, now)?;
 
     let (mut temp_file, temp_path) = create_temp_rotation_file(directory, &file_name)?;
     let copy_result = (|| -> io::Result<()> {
@@ -702,7 +723,7 @@ pub fn copytruncate_if_oversize(
         }
         let start = size.saturating_sub(ceiling);
         source.seek(SeekFrom::Start(start))?;
-        shift_numbered_backups(path, backups, now);
+        shift_numbered_backups(path, backups, now)?;
         let (mut temp_file, temp_path) = create_temp_rotation_file(directory, &file_name)?;
         let copy_res = (|| -> io::Result<()> {
             let mut remaining = size.saturating_sub(start);
@@ -738,6 +759,22 @@ pub fn copytruncate_if_oversize(
     res
 }
 
+/// Ensure one managed stream is a private regular log and bounded by its
+/// stream policy. `copytruncate` keeps prior generations and never truncates
+/// evidence at spawn; returns whether a rotation happened.
+pub fn maintain_stream_log(path: &Path, stream_name: &str) -> io::Result<bool> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_log_directory(parent)?;
+    }
+    ensure_private_log_file(path, true)?;
+    copytruncate_if_oversize(
+        path,
+        stream_max_bytes(stream_name),
+        stream_backup_count(stream_name),
+        crate::timing::now(),
+    )
+}
+
 /// Exact port of `LifecycleManager._maintain_process_logs` on the manager's two streams.
 ///
 /// Returns nonfatal warning messages for any stream whose maintenance failed.
@@ -753,6 +790,7 @@ pub fn maintain_manager_logs(logs_dir: &Path) -> Vec<String> {
     for (name, filename) in [
         ("server_console", "server-console.log"),
         ("server_manager", "server-manager.log"),
+        ("native_storage_host", "native-storage-host.log"),
     ] {
         let path = logs_dir.join(filename);
         let outcome = (|| -> io::Result<()> {

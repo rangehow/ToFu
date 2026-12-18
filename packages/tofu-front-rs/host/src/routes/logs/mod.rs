@@ -9,7 +9,8 @@
 //! - `POST` `/api/v4/logs/client` (private browser relay with durable append)
 //! - `POST` `/api/v4/logs/clean` (pure 7-pass log-noise cleaning pipeline)
 //! - `GET` / `HEAD` `/api/v4/logs/diagnostics` (admin, storage-independent
-//!   `incident.jsonl` + bounded legacy `error.log` fallback + inventory + maintenance)
+//!   `incident.jsonl` + bounded managed-stream fallback (native-storage-host.log,
+//!   server-manager.log, server-console.log, legacy error.log) + inventory + maintenance)
 //! - `POST` `/api/v4/messages/cost` (pure single cost engine via `pricing::compute_cost`)
 //! - `POST` `/api/v4/messages/cost/batch` (batch cost calculation up to 5,000 items)
 //! - `POST` `/api/v4/logs/compress` (validates empty text natively; non-empty falls through to LLM)

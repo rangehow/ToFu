@@ -682,8 +682,9 @@ trace runs event ID → delivery command ID (`channel-event-…`,
 `channel-owner-…`) → turn and task → outbox item (its origin turn) →
 intent IDs → platform message ID; every log line carries those IDs and
 never message content, locators or credentials. The tool-call log shows
-`channel_send`'s text and attachments only by size and sha256 (the channel
-handler declares them content arguments at registration, docs/LOGGING.md).
+`channel_send`'s text and attachments only by size and sha256 (the
+[logging contract](LOGGING.md#adding-a-diagnostic) forbids logging bodies,
+prompts and raw content, and requires sizes, counts and hashes instead).
 No new store and no sampling knob.
 
 ### P15. Backward compatibility

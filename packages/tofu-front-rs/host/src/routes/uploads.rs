@@ -14,7 +14,9 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use tofu_core_utils::json_store::{open_regular_nofollow, write_private_bytes_atomic};
 use tofu_storage_client::contract::PAPER_VLM_TASK_NAMESPACE;
 
 /// Compact durable metadata for a VLM PDF parse task. Extracted PDF text is
@@ -225,19 +227,12 @@ pub(crate) async fn persist_and_register_vlm_task(
             "Invalid VLM task owner or identifier",
         )
     })?;
-    let parent = text_path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid VLM task path")
-    })?;
-    tokio::fs::create_dir_all(parent).await?;
-    let tmp_path = parent.join(format!(".{task_id}.tmp"));
-    if let Err(err) = tokio::fs::write(&tmp_path, text.as_bytes()).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(err);
-    }
-    if let Err(err) = tokio::fs::rename(&tmp_path, &text_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(err);
-    }
+    let text_path_for_write = text_path.clone();
+    crate::spawn_blocking(move || {
+        write_private_bytes_atomic(&text_path_for_write, text.as_bytes())
+    })
+    .await
+    .map_err(|err| std::io::Error::other(format!("VLM task write task failed: {err}")))??;
 
     let task = VlmParseTask {
         task_id: task_id.clone(),
@@ -284,7 +279,15 @@ async fn read_vlm_task_text(task: &VlmParseTask) -> std::io::Result<String> {
             "VLM task artifact path outside owner scope",
         ));
     }
-    tokio::fs::read_to_string(&task.text_path).await
+    let text_path = task.text_path.clone();
+    crate::spawn_blocking(move || {
+        let mut file = open_regular_nofollow(&text_path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    })
+    .await
+    .map_err(|err| std::io::Error::other(format!("VLM task read task failed: {err}")))?
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -935,5 +938,108 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         }
+    }
+
+    #[tokio::test]
+    async fn vlm_task_text_rejects_symlink_and_fifo_and_allows_over_8mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = outside_dir.path().join("outside.txt");
+        std::fs::write(&outside_file, "keep-secret").unwrap();
+
+        let owner_dir = dir
+            .path()
+            .join("papers")
+            .join("vlm_tasks")
+            .join("owner_101");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+
+        let make_task = |task_id: &str| VlmParseTask {
+            task_id: task_id.to_owned(),
+            owner_user_id: 101,
+            filename: "doc.pdf".to_owned(),
+            status: "done".to_owned(),
+            pages: 1,
+            text_path: owner_dir.join(format!("{task_id}.txt")),
+            created_at: 0.0,
+        };
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let store = Arc::new(InMemoryRecordStorage::new());
+            let routes = NativeRoutes::with_store(store).with_uploads_dir(dir.path());
+            let write_link = owner_dir.join("task-sym-write.txt");
+            std::os::unix::fs::symlink(&outside_file, &write_link).unwrap();
+            let err = persist_and_register_vlm_task(
+                &routes,
+                "task-sym-write".to_owned(),
+                101,
+                "doc.pdf".to_owned(),
+                "done".to_owned(),
+                1,
+                "overwrite".to_owned(),
+                0.0,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(std::fs::symlink_metadata(&write_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                std::fs::read_to_string(&outside_file).unwrap(),
+                "keep-secret"
+            );
+            let stray_tmp: Vec<_> = std::fs::read_dir(&owner_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(stray_tmp.is_empty(), "stray tmp files left: {stray_tmp:?}");
+
+            let read_link = owner_dir.join("task-sym-read.txt");
+            std::os::unix::fs::symlink(&outside_file, &read_link).unwrap();
+            assert!(
+                read_vlm_task_text(&make_task("task-sym-read"))
+                    .await
+                    .is_err(),
+                "read_vlm_task_text must reject symlink"
+            );
+
+            let fifo_path = owner_dir.join("task-fifo.txt");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let fifo_task = make_task("task-fifo");
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                read_vlm_task_text(&fifo_task),
+            )
+            .await
+            {
+                Ok(res) => assert!(res.is_err(), "read_vlm_task_text must reject FIFO"),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo_path);
+                    panic!("read_vlm_task_text blocked on FIFO");
+                }
+            }
+        }
+
+        // Regular OCR spill larger than MAX_FRAME_BODY_BYTES (8 MiB) must remain readable.
+        let large_len = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1;
+        let large_path = owner_dir.join("task-large.txt");
+        let large_text = "x".repeat(large_len);
+        std::fs::write(&large_path, &large_text).unwrap();
+        let read_back = read_vlm_task_text(&make_task("task-large")).await.unwrap();
+        assert_eq!(read_back.len(), large_len);
     }
 }

@@ -293,7 +293,7 @@ pub(super) fn poll_until_ready(
     config: &CtlConfig,
     project_text: &str,
     wait_secs: f64,
-    is_ready: fn(&Value) -> bool,
+    is_complete: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
     let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
     let query = format!(
@@ -302,20 +302,30 @@ pub(super) fn poll_until_ready(
     );
     let mut last: Option<Value> = None;
     loop {
-        if let Ok(resp) = http_client::get_json(
+        let now = Instant::now();
+        if now >= deadline {
+            return last;
+        }
+        let probe_deadline =
+            deadline.min(now + Duration::from_secs_f64(DEFAULT_STATUS_TIMEOUT_SECS));
+        let response = http_client::get_json_before(
             &config.supervisor_host,
             config.supervisor_port,
             &query,
-            DEFAULT_STATUS_TIMEOUT_SECS,
-        ) {
-            if resp.status == 200 {
+            probe_deadline,
+        );
+        if Instant::now() >= deadline {
+            return last;
+        }
+        if let Ok(resp) = response {
+            if resp.status == 200 && resp.json.is_object() {
                 let observed = resp
                     .json
                     .get("observed")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let done = is_ready(&resp.json)
-                    || matches!(observed, "maintenance" | "conflict" | "crashloop")
+                let done = is_complete(&resp.json)
+                    || matches!(observed, "conflict" | "crashloop")
                     || startup_is_stuck(&resp.json);
                 last = Some(resp.json);
                 if done {
@@ -323,10 +333,8 @@ pub(super) fn poll_until_ready(
                 }
             }
         }
-        if Instant::now() >= deadline {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(250)));
     }
 }
 

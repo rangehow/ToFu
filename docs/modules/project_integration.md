@@ -182,7 +182,11 @@ On the same hourly cadence, `tofu-manager` performs fail-closed retention for:
   empty), already-merged (`HEAD` ancestry), inactive (no live process `cwd`, no
   in-progress Git operation, no active integration lease/intent, not a `.spare-*`
   slot) worktrees without `--force`, and prunes metadata for disappeared
-  directories (`git worktree prune --expire=now`).
+  directories (`git worktree prune --expire=now`). Managed `worker/asgn-*`
+  worktrees are also protected while their authoritative
+  `project.worker.assignment.v1` record is active (non-terminal or unsettled
+  attempt); if the storage connection is present but unreadable or the record
+  cannot be proved settled, they are kept fail-closed.
 
 `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) surfaces read-only worktree
 accumulation (`gitWorktrees`) and stale `static/vite/assets/` (`frontendAssets`)
@@ -533,6 +537,18 @@ returning. A detached writer receives a checkpoint branch at the same commit.
 The tool requires a clean writer worktree with its changes committed. A newer
 submission from the same owner must contain the pending commit. A later Git
 commit needs its own checkpoint.
+
+A pending record's owner is the conversation that owns the work, guarded
+together with its `ownerUserId`. For a Worker branch that is the Worker
+conversation id (`worker_conversation_id` on the authoritative assignment
+record), which is the `conversation_id` `integration_checkpoint` submits.
+`review_project_work(action="accept", land=true)` resolves that same Worker
+conversation from the assignment record instead of submitting the assignment
+id, and the queue itself canonicalizes an `asgn-*` assignment id to the Worker
+conversation id. `queue-landing --owner` may therefore name either the Worker
+conversation or its assignment id, and a checkpointed Worker branch lands
+without rewriting the record's owner fields. A different owner or user id is
+still refused with `the pending landing belongs to a different owner`.
 
 In production, configure `TOFU_INTEGRATION_CHECKOUT` on `tofu-server` with the
 dedicated linked checkout. Startup binds the queue there and uses the server's

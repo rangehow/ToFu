@@ -211,6 +211,15 @@ pending tasks assigned to it or waiting on it as idle. A queued or active
 Worker clears those flags on the next read. The board keeps the same task
 keys, assignment IDs and dependency revisions throughout.
 
+SQL Sidecar exposes the Worker assignment namespace through an owner-scoped
+capability. Owner-prefixed records use their key and any stored owner as
+ownership evidence. Legacy unprefixed records require an explicit matching
+owner. The authority scopes records before pagination and checks ownership
+and the version when applying a conditional change. Resident reconciliation
+uses the same records, checks the owner's dispatchable Turns and the
+conversation queue before settling an orphan, then records the parent wake
+after delivery.
+
 ### Commitments on the task board (owner request 2026-11-08)
 
 A commitment is a durable board obligation with an owner, a due/attention
@@ -456,6 +465,30 @@ classification).
   authoritative liveness with zero magic thresholds); adding per-project fan-out caps (violates
   Standing Principle 3, `ResourceClass::Unlimited`).
 
+### Deferred (`suspended`) worker jobs are not live execution (2026-12-18)
+
+- **Problem:** A delegated worker attempt that returns `terminal_committed=false`
+  (`execute_job.rs`) leaves its Turn `running` in storage and parks its worker job via
+  `worker_job.defer` (`status: "suspended"`, queued at a future `available_at_ms`).
+  `reconcile_orphaned_delegated_workers` treated every `worker_job.active.list` row —
+  including `suspended` — as live execution, so an assignment whose deferred job kept
+  bouncing in takeover retirement stayed `running` with no settlement, no
+  `parent_notified_status`, and no parent wake. Live `logs/server-console.log` showed 22
+  `deferring worker job` lines across 2026-12-13..18; several corresponding attempts were
+  only later retired as `interrupted`, and some assignments settled days after their
+  deferral.
+- **Decision:** `reconcile_orphaned_delegated_workers` ignores `status == "suspended"`
+  jobs when building its live task/conversation sets (`job_is_deferred_suspension`).
+  `running` (claimed executor) and `queued` (fresh dispatch awaiting its first claim)
+  rows still prove live or pending execution. A suspended job therefore falls through to
+  the existing deterministic settlement path (`turn.attempt.get` classification +
+  `settle_delegated_worker_attempt`), which stamps `parent_notified_status` and enqueues
+  the idempotent parent wake; repeating the sweep duplicates nothing. No new timers or
+  thresholds.
+- **Alternatives rejected:** Treating a suspended job as live until a timeout (violates
+  Standing Principle 5); adding a second reconciliation loop instead of reusing the
+  assignment settlement owner.
+
 ### Office facts & real-time sync consistency (2026-12-15)
 
 - **Problem:** Four state-projection bugs broke truth parity between live Workers and the Office game views:
@@ -480,6 +513,12 @@ classification).
 - **Alternatives considered:**
   - *Mutating or rejecting `needs_owner_decision.questionId` only at write time*: rejected as insufficient on its own because existing persisted boards and subsequently resolved/deleted questions can still drift; read-time cross-checking against authoritative live open questions catches both legacy and newly resolved dangling references deterministically.
   - *Adding per-task staleness timers or polling intervals to auto-retry external waits*: rejected because magic timeout thresholds violate Standing Principle 5; autonomous recheck runs purely on structural state transitions (`idle` + settled turn + unverified actionable external wait) through Watchdog's existing periodic review schedule.
+
+### Honest recheckability for owner-reply waits (2026-12-18)
+
+- **Problem:** A live root-project Coordinator row declared `needs_external_resource` with `check: "owner 在本对话的答复"` and `ownerAction` asking the owner to choose `--pad fixed` vs `--pad-width N`. Because `classify_pending_wait_kind` treated every non-`unavailable` external-resource row as `external_resource` (revivable), the periodic Watchdog review listed it as `1 recheckable_external_wait` every 30 minutes and woke the lead into read-only no-op probes; no autonomous recheck could ever satisfy a wait whose only closing condition is the owner's reply.
+- **Decision:** The wait is an owner decision by contract: `needs_owner_decision` with a live `ask_human` `questionId` and plain-language `question` is the only correct blocker, never `needs_external_resource`. `packages/tofu-turn-lifecycle/src/progress.rs` now classifies a `needs_external_resource` whose `check`/`ownerAction` requires the owner's reply in this conversation as `owner_decision` (not revivable), so `task_is_actionable_external_wait`, `progressWaitDiagnostics.externalResource`/`actionableReviveCount`, `recheckableWaitTaskKeys`, `inspect_board_revival_attention`, and the Watchdog brief (`packages/tofu-front-rs/host/src/project_dispatch_service.rs`) stop listing it and no longer wake the lead; `packages/tofu-channels-router/src/router/watchdog.rs` applies the same exclusion when reading raw board blockers. A genuinely recheckable external wait (e.g. `check: "nvidia-smi free > 40GB"`) remains `external_resource` and revivable. Contract descriptions in `contracts/project_coordination_v1.schema.json` state the rule explicitly.
+- **Alternatives considered:** Rejecting the mislabeled blocker only at write time (rejected as insufficient: the existing persisted row would still loop Watchdog every review, and the read-time classifier must stay the single source of truth); adding a recheck counter, TTL, or backoff for external waits (rejected: violates Standing Principle 5).
 
 ## Invariants
 

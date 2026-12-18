@@ -8,6 +8,7 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use tofu_core_utils::json_store::write_private_bytes_atomic;
 
 use super::bindings::*;
 use super::delegation_history::*;
@@ -205,14 +206,9 @@ pub(super) fn write_watchdog_heartbeat_in_dir(
         "enabled": enabled,
         "staleAfter": stale_after,
     });
-    let _ = std::fs::create_dir_all(&logs_dir);
     let target = logs_dir.join(format!("watchdog-heartbeat-{owner_id}.json"));
-    let suffix = random_hex(6).unwrap_or_else(|_| format!("{}", now_millis()));
-    let tmp = logs_dir.join(format!(".watchdog-heartbeat-{owner_id}-{suffix}.json"));
     if let Ok(bytes) = serde_json::to_vec(&record) {
-        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &target).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = write_private_bytes_atomic(&target, &bytes);
     }
 }
 
@@ -527,5 +523,78 @@ pub(super) async fn handle_portfolio_review(
     match build_portfolio_state(routes, owner_id).await {
         Ok(state) => v4_json_response(method, StatusCode::OK, &state, request_id),
         Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_review_heartbeat_refuses_symlink_and_leaves_no_stray_tmp() {
+        let logs_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = outside_dir.path().join("outside.json");
+        std::fs::write(&outside_file, "keep-outside").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = logs_dir.path().join("watchdog-heartbeat-7.json");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            write_watchdog_heartbeat_in_dir(
+                logs_dir.path().to_path_buf(),
+                7,
+                WATCHDOG_DEFAULT_SCHEDULE.to_owned(),
+                true,
+            );
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "watchdog heartbeat must refuse to replace symlink target"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside_file).unwrap(),
+                "keep-outside"
+            );
+        }
+
+        // Replacing a directory fails on rename and must leave no stray temp files.
+        std::fs::create_dir(logs_dir.path().join("watchdog-heartbeat-8.json")).unwrap();
+        write_watchdog_heartbeat_in_dir(
+            logs_dir.path().to_path_buf(),
+            8,
+            WATCHDOG_DEFAULT_SCHEDULE.to_owned(),
+            false,
+        );
+
+        write_watchdog_heartbeat_in_dir(
+            logs_dir.path().to_path_buf(),
+            9,
+            WATCHDOG_DEFAULT_SCHEDULE.to_owned(),
+            true,
+        );
+        let written = logs_dir.path().join("watchdog-heartbeat-9.json");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&written).unwrap()).unwrap();
+        assert_eq!(parsed["owner"], json!(9));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&written)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let stray: Vec<_> = std::fs::read_dir(logs_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(stray.is_empty(), "stray temporary files left: {stray:?}");
     }
 }

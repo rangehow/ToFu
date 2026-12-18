@@ -40,6 +40,31 @@ hands the API/resident executor an authenticated connection document. A
 distributed PostgreSQL deployment uses an external connection document and
 `tofu-sql-authority pg-migrate` for schema setup.
 
+The client and manager preflight use the same connection document parser.
+An omitted host defaults to loopback, and a legacy TofuDB document may omit
+the backend and use the configured owner when both owner fields are absent.
+Declared host and backend values must be strings. Declared owner IDs must be
+positive integers. When a document includes both spellings of an owner or
+tenant field, their values must agree. The API worker and manager-supervised
+execution host use the same configured `TOFUDB_OWNER_ID` for that check and
+for compatible legacy documents. A directly launched execution engine reads
+its owner from its connection document.
+
+External storage admission binds the connection-file path and the validated
+backend, owner and tenant. Replacing the endpoint or credentials at that
+path keeps the same admission. A scope change requires an explicit start
+or restart. The API and supervised execution hosts check the binding when
+opening the document, including after launch preparation. A recovery record
+written before scope binding cannot authorize automatic recovery of an
+external connection. An explicit start or restart records its current scope.
+
+In personal open mode backed by TofuDB, the HTTP auth gate binds its local
+administrator to the selected authority's owner. This allows the startup
+probe and the application to read owner-scoped records when the authority is
+assigned an owner other than the default. The personal principal has no
+logical tenant. Private and multi-user requests use their credential's
+explicit owner and tenant through the same gate.
+
 ## Settings database panel
 
 Settings → Database reads the selected backend, readiness, migration state and
@@ -447,6 +472,12 @@ Boot recovery freezes its attempt-creation cutoff and drains bounded
 and a strictly decreasing remainder are required; a failure is retryable and
 explicit. Recovery settles interruptions and never starts paid model work.
 New live tasks stay outside the sweep.
+
+Each recovery transaction carries a positive owner ID. SQL Sidecar advertises
+`ownerScopedTurnRecovery` for writable authorities. The storage client
+requires that capability and binds the command to its configured owner, and
+the SQL transaction filters the attempt selection by that owner. The boot
+sweep preserves queued or running conversation worker jobs.
 
 The manager drains the native engine by closing its recorded stdin pipe, then
 joins the exact child incarnation. A nonzero exit remains a failed close on

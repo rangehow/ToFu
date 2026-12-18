@@ -18,7 +18,9 @@ hex.workspace = true
 serde_json = { workspace = true }
 libc = "0.2"
 sha2.workspace = true
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-process-identity = { path = "../tofu-process-identity" }
+tofu-storage-client = { path = "../tofu-storage-client" }
 # Loopback readiness of a worker served over TLS (TOFU_TLS=1); ring keeps the
 # build free of a C toolchain dependency beyond what the workspace already locks.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

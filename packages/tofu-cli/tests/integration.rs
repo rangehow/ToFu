@@ -302,6 +302,154 @@ fn external_storage_install_and_preflight_require_no_local_engine() {
 }
 
 #[test]
+fn source_install_checks_the_worker_port_and_storage_confirmed_by_start() {
+    let fixture = TempDir::new("source-install-ready-worker");
+    let project = fs::canonicalize(fixture.path()).unwrap();
+    write_source_install_checkout(&project);
+    fs::write(
+        project.join("external.json"),
+        json!({"port": 1, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let serving_pid = 22222;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let Some(req) = read_http_request(&stream) else {
+                            continue;
+                        };
+                        let (content_type, body) = if req.path == "/api/health" {
+                            (
+                                "application/json",
+                                json!({
+                                    "ok": true, "pid": serving_pid,
+                                    "storage": {"ready": true, "backend": "tofudb"},
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("text/html", "<html>Tofu</html>".to_owned())
+                        };
+                        let reply = format!(
+                            "HTTP/1.0 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("worker listener: {err}"),
+                }
+            }
+        }
+    });
+    let ready_pid = Arc::new(AtomicU64::new(11111));
+    let ready_start_time = Arc::new(AtomicU64::new(0));
+    let ready_storage_matches = Arc::new(AtomicBool::new(true));
+    let supervisor = MockHttpServer::start({
+        let project = project.clone();
+        let ready_pid = Arc::clone(&ready_pid);
+        let ready_start_time = Arc::clone(&ready_start_time);
+        let ready_storage_matches = Arc::clone(&ready_storage_matches);
+        let admitted_binding = Mutex::new(Value::Null);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => (200, json!({"ok": true, "projects": [project]})),
+            ("POST", "/start-prepared") => {
+                let binding = req.body["storageBindingSha256"].clone();
+                assert_eq!(binding.as_str().unwrap().len(), 64);
+                *admitted_binding.lock().unwrap() = binding;
+                (200, json!({"ok": true, "observed": "starting"}))
+            }
+            ("GET", "/status") if req.query.get("probe").is_some_and(|probe| probe == "1") => {
+                let binding = if ready_storage_matches.load(Ordering::SeqCst) {
+                    admitted_binding.lock().unwrap().clone()
+                } else {
+                    json!("0".repeat(64))
+                };
+                (
+                    200,
+                    json!({
+                        "ok": true, "projectPath": project, "observed": "running", "running": true,
+                        "ready": true, "liveness": true, "storageReady": true,
+                        "pid": ready_pid.load(Ordering::SeqCst), "port": port,
+                        "processStartTime": ready_start_time.load(Ordering::SeqCst),
+                        "workerStorageBindingSha256": binding,
+                    }),
+                )
+            }
+            ("GET", "/status") => (
+                200,
+                json!({
+                    "ok": true, "projectPath": project, "running": true, "observed": "running",
+                    "pid": serving_pid, "port": port,
+                }),
+            ),
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let install = |configured_port| {
+        fs::write(
+            project.join(".env"),
+            format!("PORT={configured_port}\nTOFU_STORAGE_CONNECTION_FILE=external.json\n"),
+        )
+        .unwrap();
+        Command::new(tofu_bin())
+            .args(["install", "source", "--project"])
+            .arg(&project)
+            .current_dir(&project)
+            .env_remove("PORT")
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .env("HOME", project.join("install-home"))
+            .env("TOFU_SUPERVISOR_HOST", "127.0.0.1")
+            .env("TOFU_SUPERVISOR_PORT", supervisor.port.to_string())
+            .output()
+            .unwrap()
+    };
+
+    let mismatched = install(port);
+    assert_eq!(mismatched.status.code(), Some(1), "{mismatched:?}");
+    let text = String::from_utf8_lossy(&mismatched.stdout);
+    assert!(text.contains("expected 11111"), "{text}");
+
+    let (_socket, configured_port) = offline_port();
+    ready_pid.store(serving_pid, Ordering::SeqCst);
+    let on_reported_port = install(configured_port);
+    ready_storage_matches.store(false, Ordering::SeqCst);
+    let changed_storage = install(configured_port);
+    ready_storage_matches.store(true, Ordering::SeqCst);
+    ready_start_time.store(1, Ordering::SeqCst);
+    let changed_worker = install(configured_port);
+    ready_pid.store(0, Ordering::SeqCst);
+    let missing_worker = install(configured_port);
+    stop.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    assert!(on_reported_port.status.success(), "{on_reported_port:?}");
+    assert_eq!(
+        changed_storage.status.code(),
+        Some(1),
+        "{changed_storage:?}"
+    );
+    assert!(String::from_utf8_lossy(&changed_storage.stderr)
+        .contains("could not verify the ready worker's storage selection"));
+    assert_eq!(changed_worker.status.code(), Some(1), "{changed_worker:?}");
+    assert!(String::from_utf8_lossy(&changed_worker.stdout)
+        .contains("changed during runtime verification"));
+    assert_eq!(missing_worker.status.code(), Some(1), "{missing_worker:?}");
+    assert!(String::from_utf8_lossy(&missing_worker.stderr).contains("ready worker's PID and port"));
+}
+
+#[test]
 fn source_install_auto_layout_uses_per_user_data_when_checkout_has_only_control_files() {
     let fixture = TempDir::new("source-install-auto-layout");
     let project = fixture.path();
@@ -449,8 +597,36 @@ printf 'native' > "$3/store-format.v1"
         );
     }
     let authority = project.join("data/tofudb-authority");
-    assert_eq!(fs::read(authority.join("CONTROL")).unwrap(), b"owned store");
+    let control = authority.join("CONTROL");
+    let format = authority.join("store-format.v1");
+    assert_eq!(fs::read(&control).unwrap(), b"owned store");
     assert!(!project.join("data/native-storage-connection.json").exists());
+
+    // Authorities that predate the format watermark still have their own CONTROL.
+    fs::rename(&format, project.join("saved-format")).unwrap();
+    let legacy = source();
+    assert!(
+        legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy.stderr)
+    );
+    assert_eq!(fs::read(&control).unwrap(), b"owned store");
+    assert!(!format.exists());
+
+    // A populated directory without CONTROL requires recovery, not initialization.
+    let saved_control = project.join("saved-control");
+    fs::rename(&control, &saved_control).unwrap();
+    fs::write(authority.join("active.wal"), b"existing wal").unwrap();
+    let incomplete = source();
+    assert_eq!(incomplete.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("CONTROL file is missing"));
+    assert_eq!(fs::read(&saved_control).unwrap(), b"owned store");
+    assert_eq!(
+        fs::read(authority.join("active.wal")).unwrap(),
+        b"existing wal"
+    );
+    assert!(!control.exists());
+    assert!(!format.exists());
 }
 
 #[test]
@@ -847,6 +1023,21 @@ fn init_fake_project(dir: &Path) {
     fs::create_dir_all(dir.join("data")).unwrap();
     fs::create_dir_all(dir.join("logs")).unwrap();
     fs::write(dir.join("data/.keep"), b"").unwrap();
+}
+
+#[path = "../../tofu-manager/src/source_identity.rs"]
+mod manager_source_identity;
+
+fn init_fake_manager_source_checkout(dir: &Path) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let paths = manager_source_identity::inputs(&root).unwrap();
+    for path in &paths {
+        let target = dir.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(root.join(path), target).unwrap();
+    }
+    assert!(manager_source_identity::has_checkout(dir));
+    manager_source_identity::fingerprint(dir, &paths).unwrap()
 }
 
 #[test]
@@ -1662,6 +1853,555 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
 }
 
 #[test]
+fn ctl_start_verifies_the_requested_listener_port() {
+    let project = TempDir::new("start-native-listener");
+    init_fake_project(project.path());
+    let starting_new = Arc::new(AtomicBool::new(false));
+    let omit_port = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::start({
+        let starting_new = Arc::clone(&starting_new);
+        let omit_port = Arc::clone(&omit_port);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/start") if starting_new.load(Ordering::SeqCst) => (
+                200,
+                json!({"ok": true, "launcherPid": 8080, "observed": "starting"}),
+            ),
+            ("POST", "/start") => (
+                200,
+                json!({"ok": true, "alreadyRunning": true, "observed": "starting",
+                             "launcherPid": 8080, "port": 15888}),
+            ),
+            ("GET", "/status") => {
+                let mut status = json!({
+                    "ok": true, "observed": "running", "running": true, "liveness": true,
+                    "ready": true, "storageReady": true, "pid": 8081,
+                });
+                if !omit_port.load(Ordering::SeqCst) {
+                    status["port"] = json!(15888);
+                }
+                (200, status)
+            }
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let start = |options: &[&str], args: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["ctl", "start", "--json", "--project"])
+            .arg(project.path())
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(options)
+            .arg("--")
+            .args(args)
+            .env_remove("TOFU_DATA_DIR")
+            .env_remove("PORT")
+            .env_remove("TOFU_TLS")
+            .env_remove("TLS_CERTFILE")
+            .env_remove("TLS_KEYFILE")
+            .output()
+            .unwrap()
+    };
+
+    let valid = ["--port", "15432", "--listen", "[::1]:15888", "--workers=1"];
+    let output = start(&["--no-wait"], &valid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["serverArgs"], json!(valid));
+
+    for options in [&["--no-wait"][..], &["--wait", "2"][..]] {
+        let output = start(options, &["--listen", "127.0.0.1:15999"]);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{result}");
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["requestedPort"], 15999);
+        assert_eq!(result["port"], 15888);
+    }
+    assert_eq!(
+        server.requests().len(),
+        3,
+        "a known mismatch should finish before polling"
+    );
+
+    let output = start(&[], &["--listen", "127.0.0.1:0"]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result["error"].as_str().unwrap().contains("fixed port"));
+    assert_eq!(server.requests().len(), 3);
+
+    starting_new.store(true, Ordering::SeqCst);
+    let output = start(&["--wait", "2"], &["--port", "15999"]);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{result}");
+    assert_eq!(result["requestedPort"], 15999);
+    assert_eq!(result["port"], 15888);
+    assert!(start(&["--wait", "2"], &["--port", "15888"])
+        .status
+        .success());
+
+    omit_port.store(true, Ordering::SeqCst);
+    let output = start(&["--wait", "2"], &["--port", "15888"]);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{result}");
+    assert!(result["error"].as_str().unwrap().contains("did not report"));
+    assert!(start(&["--no-wait"], &["--port", "15888"]).status.success());
+}
+
+#[test]
+fn ctl_start_verifies_an_explicit_worker_data_directory() {
+    let project = TempDir::new("start-data-directory");
+    init_fake_project(project.path());
+    let project_path = fs::canonicalize(project.path()).unwrap();
+    let original = project_path.join("original/data");
+    let requested = project_path.join("requested/data");
+    fs::create_dir_all(&original).unwrap();
+    let starting_new_worker = Arc::new(AtomicBool::new(false));
+    let omit_directory = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::start({
+        let original = original.clone();
+        let starting_new_worker = Arc::clone(&starting_new_worker);
+        let omit_directory = Arc::clone(&omit_directory);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/start") if starting_new_worker.load(Ordering::SeqCst) => (
+                200,
+                json!({"ok": true, "launcherPid": 1001, "observed": "starting"}),
+            ),
+            ("POST", "/start") => (
+                200,
+                json!({
+                    "ok": true, "alreadyRunning": true, "observed": "starting",
+                    "workerDataDir": original, "launcherPid": 1001,
+                }),
+            ),
+            ("GET", "/status") => {
+                let mut status = json!({
+                    "ok": true, "observed": "running", "running": true, "liveness": true,
+                    "ready": true, "storageReady": true, "pid": 1002, "port": 15999,
+                });
+                if !omit_directory.load(Ordering::SeqCst) {
+                    status["workerDataDir"] = json!(original);
+                }
+                (200, status)
+            }
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let start = |args: &[&str], directory: Option<&str>| {
+        let mut command = Command::new(tofu_bin());
+        command
+            .args(["ctl", "start", "--json", "--project"])
+            .arg(&project_path)
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(args)
+            .env_remove("TOFU_DATA_DIR");
+        if let Some(directory) = directory {
+            command.env("TOFU_DATA_DIR", directory);
+        }
+        let output = command.output().unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), status)
+    };
+
+    for args in [&["--no-wait"][..], &["--wait", "2"][..]] {
+        let (code, status) = start(args, Some("requested/data"));
+        assert_eq!(code, Some(1), "{status}");
+        assert_eq!(status["ok"], false);
+        assert_eq!(status["workerDataDir"], json!(original));
+        assert_eq!(status["requestedWorkerDataDir"], json!(requested));
+    }
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "known mismatches should finish before polling"
+    );
+    assert_eq!(start(&["--wait", "2"], None).0, Some(0));
+    assert_eq!(start(&["--wait", "2"], Some("original/data")).0, Some(0));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(project_path.join("original"), project_path.join("alias"))
+            .unwrap();
+        assert_eq!(start(&["--wait", "2"], Some("alias/data")).0, Some(0));
+    }
+
+    starting_new_worker.store(true, Ordering::SeqCst);
+    let (code, status) = start(&["--wait", "2"], Some("requested/data"));
+    assert_eq!(code, Some(1), "{status}");
+    assert_eq!(status["requestedWorkerDataDir"], json!(requested));
+    assert_eq!(status["workerDataDir"], json!(original));
+
+    omit_directory.store(true, Ordering::SeqCst);
+    let (code, status) = start(&["--wait", "2"], Some("original/data"));
+    assert_eq!(code, Some(1), "{status}");
+    assert!(status["error"].as_str().unwrap().contains("did not report"));
+    assert_eq!(start(&["--no-wait"], Some("original/data")).0, Some(0));
+}
+
+#[test]
+fn ctl_restart_wait_follows_maintenance_through_worker_and_storage_readiness() {
+    let project = TempDir::new("restart-maintenance");
+    init_fake_project(project.path());
+    let polls = Arc::new(AtomicU64::new(0));
+    let server_polls = Arc::clone(&polls);
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/restart") => (
+            200,
+            json!({
+                "ok": true, "observed": "maintenance", "waitingForMaintenance": true,
+                "lastRestart": {"restartId": "restart:requested", "outcome": "deferred"},
+            }),
+        ),
+        ("GET", "/status") => {
+            assert_eq!(req.query["probe"], "1");
+            let poll = server_polls.fetch_add(1, Ordering::SeqCst);
+            let receipt = if poll == 0 {
+                json!({"restartId": "restart:requested", "outcome": "deferred"})
+            } else {
+                json!({
+                    "restartId": "restart:requested", "outcome": "spawned",
+                    "workerPid": 2002, "workerProcessStartTime": 120,
+                })
+            };
+            (
+                200,
+                json!({
+                    "ok": true, "observed": "running", "running": true, "liveness": true,
+                    "ready": true, "storageReady": poll != 1, "lastRestart": receipt,
+                    "pid": if poll == 0 { 1001 } else { 2002 },
+                    "processStartTime": if poll == 0 { 100 } else { 120 },
+                    "port": 15999,
+                }),
+            )
+        }
+        _ => (404, json!({"ok": false})),
+    });
+
+    let restart = |timing: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["ctl", "restart", "--json", "--project"])
+            .arg(project.path())
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(timing)
+            .env_remove("PORT")
+            .env_remove("TOFU_DATA_DIR")
+            .output()
+            .unwrap()
+    };
+    let accepted = restart(&["--no-wait"]);
+    let status: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert!(accepted.status.success(), "{status}");
+    assert_eq!(status["waitingForMaintenance"], true, "{status}");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    let output = restart(&["--wait", "3"]);
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{status}");
+    assert_eq!(status["pid"], 2002, "{status}");
+    assert_eq!(status["storageReady"], true);
+    assert!(polls.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn ctl_restart_wait_rejects_unconfirmed_readiness() {
+    let project = TempDir::new("restart-readiness-proof");
+    init_fake_project(project.path());
+    let requested_dir = project.path().join("requested/data");
+    fs::create_dir_all(&requested_dir).unwrap();
+    let requested_dir = fs::canonicalize(requested_dir).unwrap();
+    let ready = json!({
+        "ok": true, "observed": "running", "running": true, "liveness": true,
+        "ready": true, "storageReady": true, "lastRestart": {
+            "restartId": "restart:requested", "outcome": "spawned",
+            "workerPid": 2002, "workerProcessStartTime": 120,
+        },
+        "pid": 2002, "processStartTime": 120, "port": 15999, "workerDataDir": requested_dir,
+    });
+
+    for (case, expected_error) in [
+        ("unverified-storage", "storage"),
+        ("superseded", "superseded"),
+        ("reused-pid", "worker"),
+        ("malformed-status", "worker"),
+        ("missing-restart", "identity"),
+        ("wrong-port", "Requested port"),
+        ("wrong-directory", "Requested data directory"),
+    ] {
+        let mut report = ready.clone();
+        match case {
+            "unverified-storage" => report["storageReady"] = json!(false),
+            "superseded" => report["lastRestart"]["restartId"] = json!("restart:other"),
+            "reused-pid" => report["processStartTime"] = json!(125),
+            "malformed-status" => report = json!("temporarily missing status"),
+            "missing-restart" => {}
+            "wrong-port" => report["port"] = json!(15888),
+            "wrong-directory" => report["workerDataDir"] = json!(project.path().join("data")),
+            _ => unreachable!(),
+        }
+        let server =
+            MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/restart") if case == "missing-restart" => (200, json!({"ok": true})),
+                ("POST", "/restart") => (
+                    200,
+                    json!({
+                        "ok": true, "launcherPid": 2002,
+                        "lastRestart": {
+                            "restartId": "restart:requested", "outcome": "spawned",
+                            "workerPid": 2002, "workerProcessStartTime": 120,
+                        },
+                    }),
+                ),
+                ("GET", "/status") => (200, report.clone()),
+                _ => (404, json!({"ok": false})),
+            });
+        let output = Command::new(tofu_bin())
+            .args(["ctl", "restart", "--json", "--wait", "1", "--project"])
+            .arg(project.path())
+            .args([
+                "--supervisor-port",
+                &server.port.to_string(),
+                "--",
+                "--port",
+                "15999",
+            ])
+            .env("TOFU_DATA_DIR", &requested_dir)
+            .env_remove("PORT")
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{case}: {status}");
+        assert_eq!(status["ok"], false);
+        assert!(
+            status["error"].as_str().unwrap().contains(expected_error),
+            "{case}: {status}"
+        );
+    }
+}
+
+#[test]
+fn ctl_start_wait_distinguishes_queued_maintenance_from_readiness() {
+    let project = TempDir::new("start-maintenance");
+    init_fake_project(project.path());
+    let polls = Arc::new(AtomicU64::new(0));
+    let release_lease = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::start({
+        let polls = Arc::clone(&polls);
+        let release_lease = Arc::clone(&release_lease);
+        move |req| {
+            let pending = json!({
+                "ok": true, "desired": "running", "observed": "maintenance",
+                "running": false, "storageLease": {"held": true, "kind": "offline_maintenance"}
+            });
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/start") => {
+                    let mut admitted = pending;
+                    admitted["waitingForMaintenance"] = json!(true);
+                    (200, admitted)
+                }
+                ("GET", "/status") => {
+                    let n = polls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 || !release_lease.load(Ordering::SeqCst) {
+                        return (200, pending);
+                    }
+                    (
+                        200,
+                        json!({
+                            "ok": true, "observed": "running", "running": true,
+                            "liveness": true, "ready": true, "storageReady": n >= 2
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false})),
+            }
+        }
+    });
+    let start = |wait: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["ctl", "start", "--json", "--project"])
+            .arg(project.path())
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(wait)
+            .output()
+            .unwrap()
+    };
+
+    let queued = start(&["--no-wait"]);
+    assert!(queued.status.success());
+    let payload: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    assert_eq!(payload["waitingForMaintenance"], true);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    let timed_out = start(&["--wait", "0.5"]);
+    let payload: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(timed_out.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["observed"], "maintenance");
+    assert_eq!(payload["waitingForMaintenance"], true);
+    assert_eq!(payload["storageLease"]["kind"], "offline_maintenance");
+    assert!(polls.load(Ordering::SeqCst) > 0);
+
+    polls.store(0, Ordering::SeqCst);
+    release_lease.store(true, Ordering::SeqCst);
+    let resumed = start(&["--wait", "5"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let payload: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(payload["ready"], true);
+    assert_eq!(payload["storageReady"], true);
+    assert!(polls.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn ctl_start_wait_rejects_readiness_after_its_deadline() {
+    let project = TempDir::new("start-wait-deadline");
+    init_fake_project(project.path());
+
+    for slow_first_response in [true, false] {
+        let polls = Arc::new(AtomicU64::new(0));
+        let server = MockHttpServer::start({
+            let polls = Arc::clone(&polls);
+            move |req| match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/start") => (200, json!({"ok": true, "observed": "starting"})),
+                ("GET", "/status") => {
+                    let n = polls.fetch_add(1, Ordering::SeqCst);
+                    if slow_first_response {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let ready = slow_first_response || n > 0;
+                    (
+                        200,
+                        json!({
+                            "ok": true, "observed": "running", "running": true,
+                            "liveness": true, "ready": true, "storageReady": ready,
+                            "storageError": if ready { "" } else { "authority is still starting" }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false})),
+            }
+        });
+        let result = Command::new(tofu_bin())
+            .args(["ctl", "start", "--wait", "0.2", "--json", "--project"])
+            .arg(project.path())
+            .args([
+                "--supervisor-host",
+                "127.0.0.1",
+                "--supervisor-port",
+                &server.port.to_string(),
+            ])
+            .output()
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{payload}");
+        assert_eq!(payload["ok"], false);
+        if slow_first_response {
+            assert_eq!(payload["observed"], "starting");
+        } else {
+            assert_eq!(payload["storageReady"], false);
+            assert_eq!(payload["storageError"], "authority is still starting");
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn ctl_start_reports_a_launcher_or_scheduled_retry_without_claiming_readiness() {
+    let project = TempDir::new("start-admission");
+    init_fake_project(project.path());
+    let retry_reason = "native storage authority is missing";
+    for retrying in [false, true] {
+        let server = MockHttpServer::start(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/start") => {
+                    if retrying {
+                        (
+                            200,
+                            json!({
+                                "ok": true, "retrying": true, "launcherPid": null,
+                                "message": format!("replacement start failed; the manager retries in 2s: {retry_reason}")
+                            }),
+                        )
+                    } else {
+                        (200, json!({"ok": true, "launcherPid": 8080}))
+                    }
+                }
+                ("GET", "/status") => (503, json!({"ok": false})),
+                _ => (404, json!({"ok": false})),
+            }
+        });
+        let start = |args: &[&str]| {
+            Command::new(tofu_bin())
+                .args(["ctl", "start", "--project"])
+                .arg(project.path())
+                .args(["--supervisor-host", "127.0.0.1", "--supervisor-port"])
+                .arg(server.port.to_string())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        let accepted = start(&["--no-wait"]);
+        assert!(accepted.status.success(), "{accepted:?}");
+        let stdout = String::from_utf8_lossy(&accepted.stdout);
+        assert!(stdout.contains("Tofu start accepted"), "{stdout}");
+        if retrying {
+            assert!(stdout.contains(retry_reason), "{stdout}");
+            let expired = start(&["--wait", "0.2"]);
+            assert_eq!(expired.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&expired.stderr);
+            assert!(stderr.contains(retry_reason), "{stderr}");
+        } else {
+            assert!(stdout.contains("launcher PID 8080"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn ctl_start_wait_finishes_when_the_manager_confirms_the_start_was_stopped() {
+    let project = TempDir::new("start-stopped");
+    init_fake_project(project.path());
+    let polls = Arc::new(AtomicU64::new(0));
+    let server = MockHttpServer::start({
+        let polls = Arc::clone(&polls);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/start") => (200, json!({"ok": true, "launcherPid": 8080})),
+            ("GET", "/status") => {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        200,
+                        json!({
+                            "ok": true, "desired": "stopped", "observed": "stopped", "running": false
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "ok": true, "desired": "running", "observed": "running", "running": true,
+                            "pid": 9090, "liveness": true, "ready": true, "storageReady": true
+                        }),
+                    )
+                }
+            }
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let result = Command::new(tofu_bin())
+        .args(["ctl", "start", "--wait", "3", "--json", "--project"])
+        .arg(project.path())
+        .args(["--supervisor-host", "127.0.0.1", "--supervisor-port"])
+        .arg(server.port.to_string())
+        .output()
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["observed"], "stopped");
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn help_and_human_output_and_invalid_cli_arguments() {
     let help = Command::new(tofu_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());
@@ -1801,36 +2541,9 @@ fn ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built() {
 
     let project_dir = TempDir::new("ctl-ensure-unbuilt");
     init_fake_project(project_dir.path());
-    // Populate the minimal `tofu-manager` source-checkout inputs so
-    // `checkout_source_fingerprint` computes a disk fingerprint.
-    fs::create_dir_all(project_dir.path().join("packages/tofu-manager/src")).unwrap();
-    fs::create_dir_all(project_dir.path().join("contracts")).unwrap();
-    fs::write(project_dir.path().join("Cargo.lock"), "# lock\n").unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/Cargo.toml"),
-        "[package]\nname = \"tofu-manager\"\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/build.rs"),
-        "fn main() {}\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/src/lib.rs"),
-        "// unbuilt edit\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("contracts/resource_policy_v1.json"),
-        "{}\n",
-    )
-    .unwrap();
-    fs::write(project_dir.path().join("contracts/storage_v2.json"), "{}\n").unwrap();
-
+    let expected_fp = init_fake_manager_source_checkout(project_dir.path());
     let canonical = fs::canonicalize(project_dir.path()).unwrap();
     let project_str = canonical.to_string_lossy().into_owned();
-    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
     let old_fp = "2".repeat(64);
     assert_ne!(expected_fp, old_fp);
 
@@ -1960,34 +2673,9 @@ fn ctl_ensure_names_itself_as_the_reload_requester() {
 
     let project_dir = TempDir::new("ctl-ensure-requester");
     init_fake_project(project_dir.path());
-    fs::create_dir_all(project_dir.path().join("packages/tofu-manager/src")).unwrap();
-    fs::create_dir_all(project_dir.path().join("contracts")).unwrap();
-    fs::write(project_dir.path().join("Cargo.lock"), "# lock\n").unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/Cargo.toml"),
-        "[package]\nname = \"tofu-manager\"\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/build.rs"),
-        "fn main() {}\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/src/lib.rs"),
-        "// unbuilt edit\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("contracts/resource_policy_v1.json"),
-        "{}\n",
-    )
-    .unwrap();
-    fs::write(project_dir.path().join("contracts/storage_v2.json"), "{}\n").unwrap();
-
+    let expected_fp = init_fake_manager_source_checkout(project_dir.path());
     let canonical = fs::canonicalize(project_dir.path()).unwrap();
     let project_str = canonical.to_string_lossy().into_owned();
-    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
     let old_fp = "3".repeat(64);
     assert_ne!(expected_fp, old_fp);
 
@@ -2463,12 +3151,17 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let (_other_socket, other_port) = offline_port();
     let supervisor_matches = Arc::new(AtomicBool::new(true));
     let supervisor_matches_bg = Arc::clone(&supervisor_matches);
+    let serving_pid = 8080;
+    let supervisor_pid = Arc::new(AtomicU64::new(serving_pid));
+    let supervisor_pid_bg = Arc::clone(&supervisor_pid);
     let supervisor = MockHttpServer::start(move |req| match req.path.as_str() {
         "/status" => (
             200,
             json!({
                 "ok": true,
                 "projectPath": managed_project,
+                "running": supervisor_pid_bg.load(Ordering::SeqCst) > 0,
+                "pid": supervisor_pid_bg.load(Ordering::SeqCst),
                 "serverEnv": {"TOFU_DATA_DIR": "managed/data"},
                 "port": if supervisor_matches_bg.load(Ordering::SeqCst) { port } else { other_port },
             }),
@@ -2484,6 +3177,9 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let recover_after_health_bg = Arc::clone(&recover_after_health);
     let private = Arc::new(AtomicBool::new(false));
     let private_bg = Arc::clone(&private);
+    let publish_new_worker = Arc::new(AtomicBool::new(false));
+    let publish_new_worker_bg = Arc::clone(&publish_new_worker);
+    let supervisor_pid_for_health = Arc::clone(&supervisor_pid);
     let handle = std::thread::spawn(move || {
         while !stop_bg.load(Ordering::SeqCst) {
             match listener.accept() {
@@ -2497,8 +3193,12 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
                                 if recover_after_health_bg.swap(false, Ordering::SeqCst) {
                                     storage_ok_bg.store(true, Ordering::SeqCst);
                                 }
+                                if publish_new_worker_bg.swap(false, Ordering::SeqCst) {
+                                    supervisor_pid_for_health.store(serving_pid, Ordering::SeqCst);
+                                }
                                 let payload = json!({
                                     "ok": true,
+                                    "pid": serving_pid,
                                     "version": "0.19.4",
                                     "bootId": "abc123def456",
                                     "storage": {
@@ -2568,6 +3268,38 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     assert_eq!(payload["storageReady"], json!(true));
     assert_eq!(payload["indexHtmlOk"], json!(true));
 
+    let check_managed = |wait: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["healthcheck", "--runtime", "--json", "--project"])
+            .arg(&project_str)
+            .args(["--supervisor-host", "127.0.0.1", "--supervisor-port"])
+            .arg(supervisor.port.to_string())
+            .args(wait)
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .output()
+            .unwrap()
+    };
+    supervisor_pid.store(7070, Ordering::SeqCst);
+    let wrong_worker = check_managed(&[]);
+    let payload: Value = serde_json::from_slice(&wrong_worker.stdout).unwrap();
+    assert_eq!(wrong_worker.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["healthy"], false);
+    assert!(payload["storageReady"].is_null());
+    assert!(payload["error"].as_str().unwrap().contains("expected 7070"));
+
+    supervisor_pid.store(0, Ordering::SeqCst);
+    let no_worker = check_managed(&[]);
+    let payload: Value = serde_json::from_slice(&no_worker.stdout).unwrap();
+    assert_eq!(no_worker.status.code(), Some(1), "{payload}");
+    assert!(payload["storageReady"].is_null());
+
+    publish_new_worker.store(true, Ordering::SeqCst);
+    let confirmed = check_managed(&["--wait", "3"]);
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    let payload: Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+    assert_eq!(payload["storageReady"], true);
+
+    supervisor_pid.store(7070, Ordering::SeqCst);
     supervisor_matches.store(false, Ordering::SeqCst);
     private.store(true, Ordering::SeqCst);
     let locked = Command::new(tofu_bin())

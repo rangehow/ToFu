@@ -29,7 +29,7 @@ pub(crate) struct SqlConnector {
 }
 
 impl SqlConnector {
-    pub(crate) fn new(config: &ClientConfig) -> StorageResult<Self> {
+    pub(crate) fn token_for_config(config: &ClientConfig) -> StorageResult<&str> {
         let token = std::str::from_utf8(&config.secret).map_err(|_| {
             StorageError::new("database_protocol_error", "SQL Sidecar token must be UTF-8")
         })?;
@@ -42,6 +42,11 @@ impl SqlConnector {
                 "Tenant-scoped SQL Sidecar sessions are unavailable",
             ));
         }
+        Ok(token)
+    }
+
+    pub(crate) fn new(config: &ClientConfig) -> StorageResult<Self> {
+        let token = Self::token_for_config(config)?;
         Ok(Self {
             host: config.host.clone(),
             port: config.port,
@@ -75,6 +80,7 @@ impl SessionConnector for SqlConnector {
             swarm_status_reads: false,
             project_integration: false,
             assignment_publication: false,
+            worker_assignments: false,
             coordinator_report_publication: false,
             coordinator_board_write: false,
             coordinator_deadline_delivery: false,
@@ -85,6 +91,7 @@ impl SessionConnector for SqlConnector {
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
+            turn_recovery_owner_scope: false,
             settled_turn_edit: false,
             conversation_attempt_bounds: false,
             conversation_attempt_events: false,
@@ -161,6 +168,8 @@ impl SessionConnector for SqlConnector {
             session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication =
             session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
+        session.worker_assignments = native_exec
+            && health[tofu_contracts::worker_assignment::SQL_OWNER_SCOPED_CAPABILITY] == 1;
         session.coordinator_report_publication = native_exec
             && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
@@ -184,6 +193,9 @@ impl SessionConnector for SqlConnector {
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.turn_recovery_owner_scope = native_exec
+            && health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_TURN_RECOVERY_CAPABILITY]
+                == 1;
         session.settled_turn_edit = native_exec
             && session.worker_owner_scope
             && health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY]
@@ -283,6 +295,7 @@ pub(super) struct SqlSession {
     pub(super) swarm_status_reads: bool,
     pub(super) project_integration: bool,
     pub(super) assignment_publication: bool,
+    pub(super) worker_assignments: bool,
     pub(super) coordinator_report_publication: bool,
     pub(super) coordinator_board_write: bool,
     pub(super) coordinator_deadline_delivery: bool,
@@ -293,6 +306,7 @@ pub(super) struct SqlSession {
     pub(super) router_report_notice: bool,
     pub(super) automation_execution: bool,
     pub(super) turn_event_owner_scope: bool,
+    pub(super) turn_recovery_owner_scope: bool,
     pub(super) settled_turn_edit: bool,
     pub(super) conversation_attempt_bounds: bool,
     pub(super) conversation_attempt_events: bool,

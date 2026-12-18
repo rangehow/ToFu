@@ -21,7 +21,7 @@ use crate::healthcheck;
 use crate::login_url;
 use crate::prepare;
 use crate::support_bundle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use config::*;
 use ensure::*;
@@ -31,8 +31,23 @@ use recovery::*;
 use status::*;
 
 pub use config::{collect_forwarded_server_env, CtlConfig};
+pub(crate) use lifecycle::ReadyWorker;
 pub use recovery::render_recovery_crontab;
 pub use status::{cmd_doctor_like, read_tail_lines};
+
+pub(crate) fn start_source_installation(
+    project: &Path,
+    port: Option<u16>,
+    storage_binding: &str,
+) -> Result<ReadyWorker, String> {
+    let mut config = CtlConfig::from_environment();
+    config.project = project.to_path_buf();
+    let args = ["--ensure".into(), "--wait".into(), "120".into()];
+    let passthrough = port.map_or_else(Vec::new, |port| vec!["--port".into(), port.to_string()]);
+    cmd_start(&config, &args, &passthrough, Some(storage_binding))
+        .map_err(|_| "The native manager did not report a ready application".to_owned())?
+        .ok_or_else(|| "The native manager did not report the ready worker's PID and port".into())
+}
 
 /// Entrypoint for `tofu ctl ...`.
 pub fn run(args: &[String]) -> i32 {
@@ -220,7 +235,9 @@ pub fn run(args: &[String]) -> i32 {
 
     match action.as_str() {
         "status" => cmd_status(&config, &action_args),
-        "start" => cmd_start(&config, &action_args, &passthrough_args),
+        "start" => cmd_start(&config, &action_args, &passthrough_args, None)
+            .err()
+            .unwrap_or(0),
         "stop" => cmd_stop(&config, &action_args),
         "restart" => cmd_restart(&config, &action_args, &passthrough_args),
         "reload" => cmd_reload(&config, &action_args),

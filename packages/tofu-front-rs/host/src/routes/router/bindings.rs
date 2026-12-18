@@ -14,7 +14,7 @@ use super::PAGE_ROWS;
 
 pub(super) const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 
-pub(in crate::routes) const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+pub(in crate::routes) use tofu_contracts::worker_assignment::NAMESPACE as WORKER_ASSIGNMENT_NAMESPACE;
 pub(super) const DISPATCH_CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v1";
 pub(super) const DISPATCH_LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 

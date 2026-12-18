@@ -22,6 +22,8 @@ use crate::params;
 use crate::payload::{expected_version, integer, required_text, required_text_512, Payload};
 use crate::session::{Session, SqlValue};
 
+mod worker_assignments;
+
 /// `generated_checkpoint_storage_contract.SPEC['namespaces']`.
 const NATIVE_CHECKPOINT_NAMESPACES: [&str; 3] = [
     "native_sql_checkpoint_headers_v1",
@@ -391,12 +393,19 @@ pub(crate) fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpRe
         return protocol("Reserved storage namespace");
     }
     let key = required_text_512(payload, "key")?;
+    let assignment = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?;
+    if assignment.as_ref().is_some_and(|owner| !owner.accepts_key(&key)) {
+        return Ok(Value::Null);
+    }
     let row = session.fetch_one(
         "SELECT value_json, version, updated_at_ms FROM storage_records WHERE namespace = ? AND record_key = ?",
         &params![&namespace, &key],
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
     let mut value = load_record_value(&namespace, row.get("value_json"))?;
+    if assignment.is_some_and(|owner| !owner.owns(&key, &value)) {
+        return Ok(Value::Null);
+    }
     if namespace == "task_results" {
         if let Some(object) = value.as_object_mut() {
             assemble_task_segments(session, &key, object)?;
@@ -463,12 +472,14 @@ fn record_list_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if !boundary.is_empty() {
         parameters.push(SqlValue::from(if after.is_empty() { &before } else { &after }));
     }
+    let assignment_scope = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?
+        .map_or_else(String::new, |owner| owner.list_predicate(session, &mut parameters));
     parameters.push(SqlValue::from(limit));
     let scope = "namespace = ? AND record_key LIKE ? ESCAPE '\\' ";
     let value_column = if include_value { "value_json, " } else { "" };
     let rows = session.fetch_all(
         &format!(
-            "SELECT record_key, {value_column}version, updated_at_ms FROM storage_records WHERE {scope}{boundary} \
+            "SELECT record_key, {value_column}version, updated_at_ms FROM storage_records WHERE {scope}{boundary}{assignment_scope} \
              ORDER BY {ordered_key} {direction} LIMIT ?"
         ),
         &parameters,
@@ -983,6 +994,10 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     }
     let key = required_text_512(payload, "key")?;
     let mut value = payload.get("value").cloned().unwrap_or(Value::Null);
+    let assignment = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?;
+    if assignment.as_ref().is_some_and(|owner| !owner.owns(&key, &value)) {
+        return fail("database_forbidden", "Worker assignment escaped its owner scope");
+    }
     if namespace == "task_results" {
         if crate::ops::workflows::text_role::is_task_id(&key) {
             return protocol("Orchestration role records require the workflow authority");
@@ -999,10 +1014,17 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     if namespace == "task_results" {
         guard_child_record(session, &key, Some(&value))?;
     }
-    let current = session.fetch_one(
-        "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?",
-        &params![&namespace, &key],
-    )?;
+    let select_current = if assignment.is_some() {
+        "SELECT version, value_json FROM storage_records WHERE namespace = ? AND record_key = ?"
+    } else {
+        "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?"
+    };
+    let current = session.fetch_one(select_current, &params![&namespace, &key])?;
+    if let (Some(owner), Some(row)) = (&assignment, &current) {
+        if !owner.owns(&key, &load(row.get("value_json"))?) {
+            return fail("database_forbidden", "Worker assignment escaped its owner scope");
+        }
+    }
     let expected = expected_version(payload)?;
     let actual = match current {
         Some(row) => row.int("version")?,
@@ -1102,6 +1124,12 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
     let key = required_text_512(payload, "key")?;
     if namespace == "desktop.node.v1" {
         session.lock_key("record", &format!("{namespace}:{key}"));
+    }
+    if namespace == tofu_contracts::worker_assignment::NAMESPACE {
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        if record_get_owned(session, payload)?.is_null() {
+            return Ok(json!({"deleted":false}));
+        }
     }
     let expected = expected_version(payload)?;
     if let Some(expected_value) = payload.get("expected_value") {

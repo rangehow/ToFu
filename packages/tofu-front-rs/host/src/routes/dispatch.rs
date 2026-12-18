@@ -15,6 +15,8 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 const MIN_ATTEMPTS: i64 = 5;
 const MIN_SUCCESS_RATE: f64 = 0.5;
@@ -351,8 +353,10 @@ pub(crate) async fn handle(
             let today = today_iso_local();
             let mut providers = Map::new();
             let key_stats_path = routes.config_dir().join("key_stats.json");
-            if let Ok(Ok(text)) =
-                crate::spawn_blocking(move || std::fs::read_to_string(key_stats_path)).await
+            if let Ok(Ok(text)) = crate::spawn_blocking(move || {
+                read_regular_nofollow_to_string_bounded(&key_stats_path, MAX_FRAME_BODY_BYTES)
+            })
+            .await
             {
                 if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) {
                     if root.get("day").and_then(Value::as_str) == Some(today.as_str()) {
@@ -528,5 +532,107 @@ mod tests {
         .await
         .expect("key-stats handled");
         assert_eq!(stats_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dispatch_key_stats_rejects_symlink_fifo_and_oversized() {
+        let store = Arc::new(LedgerStore {
+            records: Mutex::new(HashMap::new()),
+        });
+        let ctx = owner_ctx(7);
+        let today = today_iso_local();
+        let valid_json = json!({
+            "day": today,
+            "stats": {
+                "owner:7:openai::k1": { "success": 5, "failure": 0 }
+            }
+        })
+        .to_string();
+
+        let fetch_providers = |data_dir: &std::path::Path| {
+            let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir);
+            let ctx = ctx.clone();
+            async move {
+                let resp = handle(
+                    &routes,
+                    &Method::GET,
+                    "/api/v4/dispatch/key-stats",
+                    &HeaderMap::new(),
+                    &[],
+                    Some(&ctx),
+                    "req-dispatch-nofollow",
+                )
+                .await
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                body["data"]["providers"].as_object().unwrap().clone()
+            }
+        };
+
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_cfg = ok_dir.path().join("config");
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let ok_file = ok_cfg.join("key_stats.json");
+        std::fs::write(&ok_file, &valid_json).unwrap();
+        assert!(fetch_providers(ok_dir.path())
+            .await
+            .contains_key("owner:7:openai"));
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_cfg = sym_dir.path().join("config");
+            std::fs::create_dir_all(&sym_cfg).unwrap();
+            std::os::unix::fs::symlink(&ok_file, sym_cfg.join("key_stats.json")).unwrap();
+            assert!(
+                fetch_providers(sym_dir.path()).await.is_empty(),
+                "symlink key_stats.json must be ignored"
+            );
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_cfg = fifo_dir.path().join("config");
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let fifo = fifo_cfg.join("key_stats.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                fetch_providers(fifo_dir.path()),
+            )
+            .await
+            {
+                Ok(map) => assert!(map.is_empty(), "FIFO key_stats.json must be ignored"),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("dispatch key-stats blocked on FIFO");
+                }
+            }
+        }
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let big_cfg = big_dir.path().join("config");
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        let mut buf = valid_json.into_bytes();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(big_cfg.join("key_stats.json"), buf).unwrap();
+        assert!(
+            fetch_providers(big_dir.path()).await.is_empty(),
+            "oversized key_stats.json must be ignored"
+        );
     }
 }

@@ -561,7 +561,8 @@ pub struct Layer4TailInput<'a> {
     pub workspace: Option<&'a Path>,
     pub owner_user_id: u64,
     pub role: SessionRole,
-    pub turn: Option<&'a Value>,
+    /// Resolved owner request source (`turnId` or `steerId`), never the reply Turn.
+    pub owner_request: Option<&'a Value>,
     pub config: &'a Map<String, Value>,
     pub last_user_text: Option<&'a str>,
     pub memory_enabled: bool,
@@ -580,7 +581,7 @@ pub struct Layer4TailInput<'a> {
 pub fn assemble_layer4_turn_context(input: Layer4TailInput<'_>) -> Option<Message> {
     let mut tail_notes: Vec<String> = Vec::new();
 
-    if let Some(coord_note) = compose_coordination_turn_note(input.role, input.turn) {
+    if let Some(coord_note) = compose_coordination_turn_note(input.role, input.owner_request) {
         tail_notes.push(coord_note);
     }
     if let Some(proj) = input.lifecycle_projection {
@@ -3041,7 +3042,7 @@ impl AgentRunner {
                     .then_some(self.config.workspace.as_path()),
                 owner_user_id: self.config.owner_user_id,
                 role: SessionRole::Unspecified,
-                turn: None,
+                owner_request: None,
                 config: &empty_cfg,
                 last_user_text,
                 memory_enabled: true,
@@ -3936,7 +3937,7 @@ mod tests {
                 workspace: None,
                 owner_user_id: 1,
                 role: SessionRole::Unspecified,
-                turn: None,
+                owner_request: None,
                 config: &cfg,
                 last_user_text: None,
                 memory_enabled: false,
@@ -3970,7 +3971,7 @@ mod tests {
             workspace: None,
             owner_user_id: 1,
             role: SessionRole::Unspecified,
-            turn: None,
+            owner_request: None,
             config: &cfg,
             last_user_text: None,
             memory_enabled: false,

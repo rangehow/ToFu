@@ -15,6 +15,46 @@ use tofu_core_rs::engine::storage_v2::{
 use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
 use tofu_storage_client::StorageV2Client;
 
+#[test]
+fn sqlite_api_boot_recovers_a_pending_turn_from_the_previous_process() {
+    let root = scratch("sqlite-api-boot-turn-recovery");
+    let sql = Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1", "port":sql.authority.port, "token":TOKEN,
+        "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+    });
+    let client = connect_authority(&root, &connection);
+    let conversation = "boot-orphan";
+    sql.seed(
+        "conversation.create",
+        json!({"user_id":1,"conv_id":conversation}),
+        "create-boot-orphan",
+    );
+    let turn = sql.seed(
+        "turn.create_pair",
+        json!({
+            "user_id":1, "conversation_id":conversation, "command_id":"create-orphan-turn",
+            "expected_conversation_revision":0, "input_projection":{"content":"Resume later."},
+        }),
+        "create-orphan-turn",
+    );
+    let read_turn = || {
+        client
+            .query(
+                "turn.get",
+                json!({"conversation_id":conversation,"turn_id":turn["turn"]["turnId"]})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(read_turn()["status"], "pending");
+    let _server = launch_server(&root, &connection, false);
+    let recovered = read_turn();
+    assert_eq!(recovered["status"], "interrupted", "{recovered}");
+}
+
 pub(super) fn wait_for_resident_ready(
     resident: &mut RunningServer,
     state_path: &Path,
@@ -48,6 +88,113 @@ pub(super) fn wait_for_resident_ready(
     assert_eq!(state["pid"], event["pid"]);
     assert_eq!(state["state"], "ready");
     assert!(resident.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn sqlite_resident_recovers_an_orphaned_assignment_and_protects_queued_work() {
+    use tofu_contracts::worker_assignment::NAMESPACE;
+    let root = scratch("sqlite-resident-assignment-recovery");
+    let sql = Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1", "port":sql.authority.port, "token":TOKEN,
+        "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+    });
+    let client = connect_authority(&root, &connection);
+    for conversation in ["assignment-parent", "orphaned-worker", "queued-worker"] {
+        sql.seed(
+            "conversation.create",
+            json!({"user_id":1,"conv_id":conversation}),
+            conversation,
+        );
+    }
+    let birth = sql.seed(
+        "turn.create_pair",
+        json!({
+            "user_id":1, "conversation_id":"orphaned-worker","command_id":"orphaned-worker-turn",
+            "expected_conversation_revision":0,"input_projection":{"content":"Finish later."},
+        }),
+        "orphaned-worker-turn",
+    );
+    let attempt = &birth["attempt"]["attemptId"];
+    sql.seed(
+        "queue.enqueue",
+        json!({
+            "user_id":1,"conv_id":"queued-worker","queue_id":"worker-still-queued",
+            "kind":"peer_msg","priority":tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
+            "message":{"text":"Queued worker turn"},"config":{}
+        }),
+        "worker-still-queued",
+    );
+    for (key, id, worker, attempt_id) in [
+        (
+            "asgn-orphan",
+            "asgn-orphan",
+            "orphaned-worker",
+            attempt.as_str().unwrap(),
+        ),
+        ("1:asgn-live", "asgn-live", "queued-worker", ""),
+    ] {
+        sql.seed(
+            "record.put",
+            json!({
+                "user_id":1,"namespace":NAMESPACE,"key":key,"expected_version":0,
+                "value":{"owner":1,"assignment_id":id,"worker_conversation_id":worker,
+                    "parent_conversation_id":"assignment-parent","status":"running",
+                    "attempt_id":attempt_id},
+            }),
+            key,
+        );
+    }
+    let assignment = |key: &str| {
+        client
+            .query(
+                "record.get",
+                json!({"namespace":NAMESPACE,"key":key}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()["value"]
+            .clone()
+    };
+    assert_eq!(assignment("asgn-orphan")["status"], "running");
+    let state = root.join("data/execution-service.json");
+    let log_path = root.join("assignment-resident.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", "http://127.0.0.1:9/v1")
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+        address: "127.0.0.1:0".parse().unwrap(),
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log_path);
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let recovered = assignment("asgn-orphan");
+        if recovered["parent_notified_status"] == "cancelled" {
+            assert_eq!(recovered["status"], "cancelled");
+            assert_eq!(recovered["settled_attempt_id"], *attempt);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "assignment was not recovered and acknowledged: {recovered}\n{}",
+            std::fs::read_to_string(&log_path).unwrap_or_default(),
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(assignment("1:asgn-live")["status"], "running");
 }
 
 pub(super) fn wait_for_resident_attempt(

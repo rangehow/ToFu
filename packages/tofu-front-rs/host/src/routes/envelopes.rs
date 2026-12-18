@@ -902,6 +902,11 @@ pub(crate) fn v4_problem_with_extensions(
             .headers_mut()
             .insert(HeaderName::from_static("x-request-id"), val);
     }
+    response.extensions_mut().insert(crate::ResponseErrorMeta {
+        code: code.to_owned(),
+        kind: "http".to_owned(),
+        message: detail.to_owned(),
+    });
     response
 }
 
@@ -1050,6 +1055,27 @@ pub(crate) fn v4_internal_error(
     )
 }
 
+/// Attach the real server-side cause to an error response without changing the
+/// public body. The log record keeps the cause; the wire body stays redacted.
+pub(crate) fn attach_error_cause(
+    mut response: Response<BoxBody>,
+    code: Option<&str>,
+    kind: &str,
+    message: impl Into<String>,
+) -> Response<BoxBody> {
+    let mut meta = response
+        .extensions_mut()
+        .remove::<crate::ResponseErrorMeta>()
+        .unwrap_or_default();
+    if let Some(code) = code {
+        meta.code = code.to_owned();
+    }
+    meta.kind = kind.to_owned();
+    meta.message = message.into();
+    response.extensions_mut().insert(meta);
+    response
+}
+
 pub(crate) fn v4_service_unavailable(
     method: &Method,
     detail: &str,
@@ -1132,6 +1158,11 @@ pub(crate) fn v4_storage_problem(
     request_id: &str,
     db_safe: bool,
 ) -> Response<BoxBody> {
+    let cause = if error.message.trim().is_empty() {
+        error.code.clone()
+    } else {
+        format!("{}: {}", error.code, error.message)
+    };
     let status = error.http_status();
     if status == StatusCode::CONFLICT {
         let detail = if db_safe {
@@ -1139,12 +1170,13 @@ pub(crate) fn v4_storage_problem(
         } else {
             "The resource changed concurrently; retry the request."
         };
-        return v4_problem(
+        let response = v4_problem(
             method, status, "conflict", "Conflict", detail, instance, request_id,
         );
+        return attach_error_cause(response, None, "storage", cause);
     }
     if db_safe && status == StatusCode::SERVICE_UNAVAILABLE {
-        return v4_problem(
+        let response = v4_problem(
             method,
             status,
             "service_unavailable",
@@ -1153,8 +1185,9 @@ pub(crate) fn v4_storage_problem(
             instance,
             request_id,
         );
+        return attach_error_cause(response, None, "storage", cause);
     }
-    v4_problem(
+    let response = v4_problem(
         method,
         status,
         "storage_unavailable",
@@ -1162,7 +1195,8 @@ pub(crate) fn v4_storage_problem(
         "The storage authority could not complete this request.",
         instance,
         request_id,
-    )
+    );
+    attach_error_cause(response, None, "storage", cause)
 }
 
 // ── Request JSON body parsing (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs`) ───────
@@ -1494,7 +1528,17 @@ pub(crate) fn native_storage_error_response(
     }
     let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
     bytes.push(b'\n');
-    json_bytes_response(method, status, bytes, None, &extra_headers)
+    let cause = if error.message.trim().is_empty() {
+        error.code.clone()
+    } else {
+        format!("{}: {}", error.code, error.message)
+    };
+    attach_error_cause(
+        json_bytes_response(method, status, bytes, None, &extra_headers),
+        None,
+        "storage",
+        cause,
+    )
 }
 
 /// Evaluate `If-None-Match` against `bare_tag` (the unquoted token).

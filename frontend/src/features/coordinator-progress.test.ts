@@ -4,7 +4,9 @@ import {
   analyzePrunableTasks, coordinatorTaskLimit, coordinatorTaskStatus, createCoordinatorProgress,
   type CoordinatorProgressActions, type CoordinatorProgressPorts,
 } from './coordinator-progress';
-import { coordinatorProgressHeadline, coordinatorProgressTally, coordinatorProgressText } from './coordinator-progress-summary';
+import {
+  classifyPendingTask, coordinatorProgressHeadline, coordinatorProgressTally, coordinatorProgressText,
+} from './coordinator-progress-summary';
 import type {
   CoordinatorProgressBoard, CoordinatorProgressState, CoordinatorProgressTranslation,
 } from '../api/project-coordination.generated';
@@ -592,6 +594,205 @@ it('separates orphaned in_progress tasks with failure reasons from live workers 
   expect(rows[2].querySelector('.coordinator-progress-task-orphaned')?.textContent).toBe(
     'coordinatorProgress.status.orphaned · coordinatorProgress.orphanReason.restarted',
   );
+});
+
+it('never reports an unlinked unverified in_progress row as orphaned; only positive orphan evidence counts as lost', () => {
+  const KEY_UNLINKED = '1'.repeat(32);
+  const KEY_ORPHANED = '2'.repeat(32);
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    revision: 31,
+    summary: 'One unlinked task, one lost worker.',
+    tasks: [
+      { title: 'Unlinked in-progress work', status: 'in_progress' },
+      { title: 'Lost active-dispatch worker', status: 'in_progress',
+        blocker: { kind: 'active_dispatch', assignmentId: 'asgn-dead-9' } },
+    ],
+  };
+  const evidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    // What the backend projects for an in_progress row with no linked
+    // assignment and no typed wait: phase unverified (unverifiedTaskKeys),
+    // live false, never phase orphaned / orphanedTaskKeys.
+    { taskKey: KEY_UNLINKED, status: 'in_progress', phase: 'unverified', live: false },
+    // Genuine orphan: linked assignment with no live Worker job.
+    { taskKey: KEY_ORPHANED, status: 'in_progress', phase: 'orphaned', live: false,
+      waitKind: 'orphaned_dispatch', assignmentId: 'asgn-dead-9', conversationId: 'w-dead',
+      failureReason: 'no_live_worker' },
+  ];
+  const keys = [KEY_UNLINKED, KEY_ORPHANED];
+
+  expect(classifyPendingTask(current.tasks[0], evidence[0])).toBeUndefined();
+  expect(classifyPendingTask(current.tasks[1], evidence[1])).toBe('orphaned_dispatch');
+
+  expect(coordinatorProgressTally(current, evidence, keys)).toEqual({
+    active: 1, stalled: 1, orphaned: 1, pending: 0, waiting: 0, finished: 0, total: 2,
+  });
+  expect(coordinatorProgressHeadline(current, evidence, keys)).toBe(
+    'coordinatorProgress.sidebar.active:{"count":1} · coordinatorProgress.sidebar.orphaned:{"count":1}',
+  );
+
+  const breakdown = analyzePrunableTasks(current.tasks, keys, new Map(evidence.map(e => [e.taskKey, e])));
+  expect(breakdown).toMatchObject({ total: 1, completed: 0, cancelled: 0, limits: 0, orphaned: 1, stale: 0 });
+  expect(breakdown.items.map(i => [i.category, i.title])).toEqual([
+    ['orphaned', 'Lost active-dispatch worker'],
+  ]);
+
+  const card = createCoordinatorProgress(ports());
+  card.render(
+    { kind: 'board', board: current, taskKeys: keys, progressEvidence: evidence, projectPath: '/repo/liveness' },
+    { ...actions(), prune: vi.fn() },
+  );
+  expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe(
+    'coordinatorProgress.sidebar.active:{"count":1} · coordinatorProgress.sidebar.orphaned:{"count":1}',
+  );
+  const rows = [...card.el.querySelectorAll<HTMLLIElement>('.coordinator-progress-task')];
+  const byTitle = new Map(rows.map(row => [row.querySelector('.coordinator-progress-task-title')?.textContent, row]));
+  const unlinked = byTitle.get('Unlinked in-progress work')!;
+  expect(unlinked.dataset.status).toBe('in_progress');
+  expect(unlinked.dataset.orphaned).toBeUndefined();
+  expect(unlinked.dataset.stalled).toBeUndefined();
+  expect(unlinked.querySelector('.coordinator-progress-task-orphaned')).toBeNull();
+  expect(unlinked.textContent).not.toContain('coordinatorProgress.status.orphaned');
+  const orphaned = byTitle.get('Lost active-dispatch worker')!;
+  expect(orphaned.dataset.orphaned).toBe('true');
+  expect(orphaned.querySelector('.coordinator-progress-task-orphaned')?.textContent).toBe(
+    'coordinatorProgress.status.orphaned · coordinatorProgress.orphanReason.no_live_worker',
+  );
+  const chips = [...card.el.querySelectorAll<HTMLElement>('.coordinator-progress-hygiene-chip')];
+  expect(chips.map(c => [c.dataset.hygieneKind, c.textContent])).toEqual([
+    ['orphaned', 'coordinatorProgress.pruneCount.orphaned:{"count":1}'],
+  ]);
+  const preview = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-prune-preview')!;
+  preview.open = true; preview.dispatchEvent(new Event('toggle'));
+  expect([...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent))
+    .toEqual(['Lost active-dispatch worker']);
+
+  // Owner-facing Chinese copy: orphan keys must not reach the unlinked row.
+  const zh = JSON.parse(readFileSync('frontend/src/i18n/locales/zh.json', 'utf8'));
+  const zhText = (key: string, params: Record<string, unknown> = {}) =>
+    (zh[key] as string).replace(/\{(\w+)\}/g, (_, name: string) => String(params[name] ?? ''));
+  expect(zhText('coordinatorProgress.sidebar.orphaned', { count: 1 })).toBe('1 项待重派');
+  expect(zhText('coordinatorProgress.pruneCount.orphaned', { count: 1 })).toBe('失联待清理 1');
+  expect(zhText('coordinatorProgress.status.orphaned')).toBe('已挂起/待重派');
+  expect(unlinked.textContent).not.toContain(zhText('coordinatorProgress.status.orphaned'));
+  expect(unlinked.textContent).not.toContain('失联');
+});
+
+it('derives the tally from server stalled/orphaned/unverified task keys, not local evidence rows', () => {
+  const K_STALLED_BY_SERVER = 'a'.repeat(32), K_STALLED_BY_SERVER_2 = 'b'.repeat(32),
+    K_LOCAL_ORPHAN = 'c'.repeat(32), K_SERVER_ORPHAN = 'd'.repeat(32), K_SERVER_ORPHAN_2 = 'e'.repeat(32);
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    tasks: [
+      { title: 'Evidence says live, server says stalled', status: 'in_progress' },
+      { title: 'Evidence says active, server says stalled', status: 'in_progress' },
+      { title: 'Evidence says orphaned, server says unverified', status: 'in_progress' },
+      { title: 'Evidence says active, server says orphaned', status: 'in_progress' },
+      { title: 'Evidence says live, server says orphaned', status: 'in_progress' },
+    ],
+  };
+  const keys = [
+    K_STALLED_BY_SERVER, K_STALLED_BY_SERVER_2, K_LOCAL_ORPHAN, K_SERVER_ORPHAN, K_SERVER_ORPHAN_2,
+  ];
+  const evidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: K_STALLED_BY_SERVER, status: 'in_progress', phase: 'active', live: true },
+    { taskKey: K_STALLED_BY_SERVER_2, status: 'in_progress', phase: 'active' },
+    { taskKey: K_LOCAL_ORPHAN, status: 'in_progress', phase: 'orphaned', live: false, waitKind: 'orphaned_dispatch' },
+    { taskKey: K_SERVER_ORPHAN, status: 'in_progress', phase: 'active' },
+    { taskKey: K_SERVER_ORPHAN_2, status: 'in_progress', phase: 'active', live: true },
+  ];
+  const buckets = {
+    stalledTaskKeys: [K_STALLED_BY_SERVER, K_STALLED_BY_SERVER_2, K_SERVER_ORPHAN, K_SERVER_ORPHAN_2],
+    orphanedTaskKeys: [K_SERVER_ORPHAN, K_SERVER_ORPHAN_2],
+    unverifiedTaskKeys: [K_LOCAL_ORPHAN],
+  };
+
+  // Backend buckets are the single authority: 4 stalled (2 orphaned), 1 unverified stays active.
+  expect(coordinatorProgressTally(current, evidence, keys, buckets)).toEqual({
+    active: 1, stalled: 4, orphaned: 2, pending: 0, waiting: 0, finished: 0, total: 5,
+  });
+  expect(coordinatorProgressHeadline(current, evidence, keys, 'board', buckets)).toBe(
+    'coordinatorProgress.sidebar.active:{"count":1} · coordinatorProgress.sidebar.orphaned:{"count":2}'
+    + ' · coordinatorProgress.sidebar.stalled:{"count":2}',
+  );
+
+  const card = createCoordinatorProgress(ports());
+  card.render({
+    kind: 'board', board: current, taskKeys: keys, progressEvidence: evidence,
+    ...buckets,
+  }, actions());
+  expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe(
+    'coordinatorProgress.sidebar.active:{"count":1} · coordinatorProgress.sidebar.orphaned:{"count":2}'
+    + ' · coordinatorProgress.sidebar.stalled:{"count":2}',
+  );
+});
+
+it('derives the prune preview orphan list from server orphanedTaskKeys, not local evidence flags', () => {
+  const K_LOCAL_ONLY = '1'.repeat(32), K_SERVER_ORPHAN = '2'.repeat(32), K_PENDING_ORPHAN = '3'.repeat(32);
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    revision: 41,
+    summary: 'Prune authority check',
+    tasks: [
+      { title: 'Local orphan flag, server says no', status: 'in_progress' },
+      { title: 'Server orphan, evidence says active', status: 'in_progress' },
+      { title: 'Server orphan pending dispatch', status: 'pending',
+        blocker: { kind: 'active_dispatch', assignmentId: 'asgn-dead-3' } },
+    ],
+  };
+  const keys = [K_LOCAL_ONLY, K_SERVER_ORPHAN, K_PENDING_ORPHAN];
+  const evidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: K_LOCAL_ONLY, status: 'in_progress', phase: 'orphaned', live: false,
+      waitKind: 'orphaned_dispatch' },
+    { taskKey: K_SERVER_ORPHAN, status: 'in_progress', phase: 'active', live: true },
+    { taskKey: K_PENDING_ORPHAN, status: 'pending', phase: 'orphaned', live: false,
+      waitKind: 'orphaned_dispatch', assignmentId: 'asgn-dead-3' },
+  ];
+  const orphanedTaskKeys = [K_SERVER_ORPHAN, K_PENDING_ORPHAN];
+
+  const breakdown = analyzePrunableTasks(
+    current.tasks, keys, new Map(evidence.map(e => [e.taskKey, e])), undefined, orphanedTaskKeys,
+  );
+  expect(breakdown).toMatchObject({ total: 2, completed: 0, cancelled: 0, limits: 0, orphaned: 2, stale: 1 });
+  expect(breakdown.items.map(i => [i.category, i.title])).toEqual([
+    ['orphaned', 'Server orphan, evidence says active'],
+    ['orphaned', 'Server orphan pending dispatch'],
+  ]);
+
+  const card = createCoordinatorProgress(ports());
+  card.render({
+    kind: 'board', board: current, taskKeys: keys, progressEvidence: evidence,
+    orphanedTaskKeys, projectPath: '/repo/prune-authority',
+  }, { ...actions(), prune: vi.fn() });
+  const chips = [...card.el.querySelectorAll<HTMLElement>('.coordinator-progress-hygiene-chip')];
+  expect(chips.map(c => [c.dataset.hygieneKind, c.textContent])).toEqual([
+    ['orphaned', 'coordinatorProgress.pruneCount.orphaned:{"count":2}'],
+    ['stale', 'coordinatorProgress.pruneCount.stale:{"count":1}'],
+  ]);
+  const preview = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-prune-preview')!;
+  preview.open = true; preview.dispatchEvent(new Event('toggle'));
+  expect([...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent))
+    .toEqual(['Server orphan, evidence says active', 'Server orphan pending dispatch']);
+});
+
+it('classifies next_action rows like classify_pending_wait_kind: generic or idle are unclassified', () => {
+  const nextAction = (action: string): CoordinatorProgressBoard['tasks'][number] => ({
+    title: `Next: ${action}`, status: 'pending', blocker: { kind: 'next_action', action },
+  });
+  // NON_ACTION_WORDS in packages/tofu-turn-lifecycle/src/progress.rs.
+  for (const action of ['continue later', 'Monitor', 'follow up', 'Review the work', 'wait', 'stay on it']) {
+    expect(classifyPendingTask(nextAction(action))).toBe('unclassified');
+  }
+  for (const action of ['Run eval suite', 'Dispatch worker', '续跑任务', '']) {
+    expect(classifyPendingTask(nextAction(action))).toBe('ready_to_dispatch');
+  }
+  // Evidence phase idle is unclassified even for a concrete action.
+  const idle: NonNullable<CoordinatorProgressState['progressEvidence']>[number] = {
+    taskKey: KEY_A, status: 'pending', phase: 'idle', live: false,
+  };
+  expect(classifyPendingTask(nextAction('Run eval suite'), idle)).toBe('unclassified');
+  const ready: typeof idle = { taskKey: KEY_A, status: 'pending', phase: 'ready_to_dispatch', live: false };
+  expect(classifyPendingTask(nextAction('Run eval suite'), ready)).toBe('ready_to_dispatch');
 });
 
 it('defers mounting 350 collapsed finished rows until the finished disclosure is opened', () => {

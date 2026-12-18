@@ -14,8 +14,76 @@ use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_front_host::{RequestErrorLog, RequestErrorRecord};
+
+/// Bounded queue capacity for HTTP error records handed off from request
+/// threads (log invariant 1: bounded non-blocking queue, durable I/O off-thread).
+const REQUEST_ERROR_QUEUE_CAPACITY: usize = 1024;
+
+/// Non-blocking sender that hands HTTP error records to the existing logger
+/// receiver. Queue-full drops are counted and reported on the next accepted
+/// record (one recovery checkpoint, never one log per drop).
+struct RequestErrorLogger {
+    tx: tokio::sync::mpsc::Sender<RequestErrorRecord>,
+    dropped: AtomicU64,
+}
+
+impl RequestErrorLog for RequestErrorLogger {
+    fn record(&self, mut record: RequestErrorRecord) {
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            record.dropped_since_last = dropped;
+        }
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(record)) = self.tx.try_send(record)
+        {
+            self.dropped.fetch_add(
+                record.dropped_since_last.saturating_add(1),
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+/// Build the HTTP error-record sender and its receiver future. The receiver
+/// writes one structured line per record through the existing [`Logger`].
+pub fn request_error_log(
+    logger: Arc<Logger>,
+) -> (
+    Arc<dyn RequestErrorLog>,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(REQUEST_ERROR_QUEUE_CAPACITY);
+    let sink = Arc::new(RequestErrorLogger {
+        tx,
+        dropped: AtomicU64::new(0),
+    });
+    let receiver = async move {
+        while let Some(record) = rx.recv().await {
+            let level = if record.status >= 500 {
+                LogLevel::Error
+            } else {
+                LogLevel::Warn
+            };
+            let mut fields = vec![
+                ("request_id", record.request_id),
+                ("method", record.method),
+                ("route", record.route),
+                ("status", record.status.to_string()),
+                ("error_code", record.error_code),
+                ("error_kind", record.error_kind),
+                ("error_message", record.error_message),
+            ];
+            if record.dropped_since_last > 0 {
+                fields.push(("dropped_since_last", record.dropped_since_last.to_string()));
+            }
+            logger.event(level, "http.request_error", &fields);
+        }
+    };
+    (sink, receiver)
+}
 
 /// Supported verbosity levels, ordered from most to least verbose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -56,6 +124,7 @@ impl std::fmt::Display for LogLevel {
 struct FileSink {
     path: PathBuf,
     file: Mutex<std::fs::File>,
+    write_failed: AtomicBool,
 }
 
 /// One process logger. Cloneable through `Arc`.
@@ -73,6 +142,7 @@ impl Logger {
             Some(path) => Some(FileSink {
                 path: path.to_path_buf(),
                 file: Mutex::new(open_log_file_nofollow(path)?),
+                write_failed: AtomicBool::new(false),
             }),
             None => None,
         };
@@ -102,9 +172,21 @@ impl Logger {
         line.push('\n');
         let _ = std::io::stderr().write_all(line.as_bytes());
         if let Some(sink) = &self.file {
-            if let Ok(mut file) = sink.file.lock() {
-                let _ = file.write_all(line.as_bytes());
-                let _ = file.flush();
+            let result = match sink.file.lock() {
+                Ok(mut file) => file.write_all(line.as_bytes()).and_then(|()| file.flush()),
+                Err(_) => Err(std::io::Error::other("log file lock poisoned")),
+            };
+            match result {
+                Ok(()) => sink.write_failed.store(false, Ordering::Relaxed),
+                Err(error) => {
+                    if !sink.write_failed.swap(true, Ordering::Relaxed) {
+                        let diagnostic = file_write_failure_line(&sink.path, &error);
+                        let _ = std::io::stderr().write_all(diagnostic.as_bytes());
+                        if !diagnostic.ends_with('\n') {
+                            let _ = std::io::stderr().write_all(b"\n");
+                        }
+                    }
+                }
             }
         }
     }
@@ -136,6 +218,13 @@ impl std::fmt::Debug for Logger {
             .field("file", &self.file.as_ref().map(|sink| &sink.path))
             .finish()
     }
+}
+
+pub(crate) fn file_write_failure_line(path: &Path, error: &std::io::Error) -> String {
+    format!(
+        "event=log.write_failed path={} error={error}",
+        path.display()
+    )
 }
 
 fn open_log_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
@@ -206,6 +295,17 @@ fn quote_if_needed(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_write_failure_line_names_path_and_error() {
+        let line = file_write_failure_line(
+            Path::new("/tmp/logs/app.log"),
+            &std::io::Error::new(std::io::ErrorKind::StorageFull, "no space"),
+        );
+        assert!(line.contains("event=log.write_failed"), "{line}");
+        assert!(line.contains("path=/tmp/logs/app.log"), "{line}");
+        assert!(line.contains("error=no space"), "{line}");
+    }
 
     #[test]
     fn levels_parse_and_order() {

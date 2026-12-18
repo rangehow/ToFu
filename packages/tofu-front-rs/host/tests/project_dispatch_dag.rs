@@ -380,9 +380,9 @@ impl DispatchEffectPort for RecordingEffects {
         _conversation: &str,
         key: &str,
         _brief: &str,
-    ) -> Result<(), String> {
+    ) -> Result<tofu_front_host::project_dispatch_service::CoordinatorWakeOutcome, String> {
         self.record("wake", key);
-        Ok(())
+        Ok(tofu_front_host::project_dispatch_service::CoordinatorWakeOutcome::Dispatched)
     }
 
     fn spawn_worker(

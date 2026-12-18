@@ -1022,21 +1022,29 @@ fn build_identity_json(binary: &Path) -> Result<Object, String> {
 
 fn append_audit_event(project: &Path, event: &str, details: Value) {
     let log_dir = project.join("logs");
-    let _ = fs::create_dir_all(&log_dir);
     let audit_path = log_dir.join("audit.log");
-    let mut map = details.as_object().cloned().unwrap_or_default();
-    let ts = utc_iso8601(now(), true).replace("+00:00", "Z");
-    map.insert("timestamp".into(), json!(ts));
-    map.insert("event".into(), json!(event));
-    if let Ok(mut line) = serde_json::to_string(&Value::Object(map)) {
+    let attempt = (|| -> Result<(), String> {
+        fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+        let mut map = details.as_object().cloned().unwrap_or_default();
+        let ts = utc_iso8601(now(), true).replace("+00:00", "Z");
+        map.insert("timestamp".into(), json!(ts));
+        map.insert("event".into(), json!(event));
+        let mut line = serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?;
         line.push('\n');
-        if let Ok(mut file) = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(audit_path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+            .open(&audit_path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())
+    })();
+    if let Err(error) = attempt {
+        crate::mlog!(
+            Warning,
+            "audit log append failed path={} event={event}: {error}",
+            audit_path.display()
+        );
     }
 }
 
@@ -1375,6 +1383,68 @@ pub fn engine_source_root(project: &Path, environment: &Env) -> PathBuf {
         .map(Path::new)
         .unwrap_or(project);
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Physical state of the selected authority before TofuDB opens it.
+pub enum TofuDbAuthorityState {
+    Missing,
+    Empty,
+    Initialized,
+}
+
+/// Inspect the existing authority without opening it or interpreting CONTROL.
+/// Stores created before the format watermark still have a CONTROL file.
+pub fn inspect_tofudb_authority(authority: &Path) -> Result<TofuDbAuthorityState, String> {
+    match fs::symlink_metadata(authority) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "native storage authority must be a directory: {}",
+                authority.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TofuDbAuthorityState::Missing)
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect native storage authority {}: {error}",
+                authority.display()
+            ))
+        }
+    }
+    let control = authority.join("CONTROL");
+    match fs::metadata(&control) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
+            Ok(TofuDbAuthorityState::Initialized)
+        }
+        Ok(_) => Err(format!(
+            "native storage CONTROL must be a nonempty regular file: {}",
+            control.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let entry = fs::read_dir(authority)
+                .and_then(|mut entries| entries.next().transpose())
+                .map_err(|error| {
+                    format!(
+                        "cannot inspect native storage authority {}: {error}",
+                        authority.display()
+                    )
+                })?;
+            if entry.is_none() {
+                Ok(TofuDbAuthorityState::Empty)
+            } else {
+                Err(format!(
+                    "native storage CONTROL file is missing: {}",
+                    control.display()
+                ))
+            }
+        }
+        Err(error) => Err(format!(
+            "cannot inspect native storage CONTROL {}: {error}",
+            control.display()
+        )),
+    }
 }
 
 /// Resolve an explicit relative override against its deployment checkout.

@@ -3351,6 +3351,7 @@ fn execute_conversation_attempt(
         resumed_committed_thinking: String::new(),
         is_quiescing: Some(&is_quiescing_probe),
         on_resumable_boundary: Some(&on_resumable_boundary),
+        background_wake: None,
     };
 
     let pause_cancel = cancel.clone();
@@ -3537,6 +3538,23 @@ fn execute_conversation_attempt(
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                // The paired input Turn (`parentTurnId`) owns the owner request;
+                // never offer this assistant reply Turn's own id as source_turn_id.
+                let owner_request = matches!(
+                    session_role,
+                    super::super::tools::SessionRole::GlobalRouterL0
+                        | super::super::tools::SessionRole::AttendedCoordinator
+                        | super::super::tools::SessionRole::ProjectCoordinatorL1
+                )
+                .then(|| {
+                    super::super::storage_v2::resolve_owner_request_source(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        &turn,
+                    )
+                })
+                .flatten();
                 let memory_enabled = super::super::tools::surface::bool_toggle(
                     &attempt_config,
                     "memoryEnabled",
@@ -3574,7 +3592,7 @@ fn execute_conversation_attempt(
                 // the Turn's cached model-routing authority), owner memories,
                 // watchdog advisories, and coordinator mailbox concurrently.
                 let (
-                    (working_view, messages),
+                    ((working_view, messages), wake_batch),
                     stable_ctx_opt,
                     res_ctx_opt,
                     preloaded_memories,
@@ -3603,34 +3621,38 @@ fn execute_conversation_attempt(
                             None
                         };
                         if let Some((view_scope, view)) = working_view {
-                            (Some(view_scope), Ok(view))
+                            ((Some(view_scope), Ok(view)), None)
                         } else if let Some(admission) = &consultation {
-                            (None, Ok(vec![Message::text(Role::User, admission.brief)]))
+                            ((None, Ok(vec![Message::text(Role::User, admission.brief)])), None)
                         } else if let Some(worker) = &file_worker {
-                            (None, Ok(vec![Message::text(Role::User, worker.brief())]))
+                            ((None, Ok(vec![Message::text(Role::User, worker.brief())])), None)
                         } else {
-                            (
-                                None,
-                                load_initial_messages(
-                                    &ctx.client,
-                                    ctx.owner_user_id,
-                                    conversation_id,
-                                    &turn,
-                                    &attempt_config,
-                                )
-                                .and_then(|mut messages| {
-                                    #[cfg(target_os = "linux")]
-                                    super::super::tools::command_background_wake::add_receipt_messages(
-                                        &ctx.client,
-                                        conversation_id,
-                                        &attempt,
-                                        &attempt_config,
-                                        &mut messages,
-                                    )
-                                    .map_err(|error| error.message)?;
-                                    Ok(messages)
-                                }),
+                            let mut wake_batch: Option<
+                                super::super::tools::command_background_wake::WakeBatch,
+                            > = None;
+                            let loaded = load_initial_messages(
+                                &ctx.client,
+                                ctx.owner_user_id,
+                                conversation_id,
+                                &turn,
+                                &attempt_config,
                             )
+                            .and_then(|mut messages| {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    wake_batch =
+                                        super::super::tools::command_background_wake::add_receipt_messages(
+                                            &ctx.client,
+                                            conversation_id,
+                                            &attempt,
+                                            &attempt_config,
+                                            &mut messages,
+                                        )
+                                        .map_err(|error| error.message)?;
+                                }
+                                Ok(messages)
+                            });
+                            ((None, loaded), wake_batch)
                         }
                     });
                     let stable_h = scope.spawn(|| {
@@ -3697,7 +3719,7 @@ fn execute_conversation_attempt(
                     });
                     (
                         msg_h.join().unwrap_or_else(|_| {
-                            (None, Err("initial message load panicked".into()))
+                            ((None, Err("initial message load panicked".into())), None)
                         }),
                         stable_h.join().ok().flatten(),
                         res_h.join().ok().flatten(),
@@ -3837,7 +3859,7 @@ fn execute_conversation_attempt(
                                         workspace: workspace_opt,
                                         owner_user_id: ctx.owner_user_id,
                                         role: session_role,
-                                        turn: Some(&turn),
+                                        owner_request: owner_request.as_ref(),
                                         config: &attempt_config,
                                         last_user_text: last_user_text.as_deref(),
                                         memory_enabled,
@@ -3899,7 +3921,23 @@ fn execute_conversation_attempt(
                                 proj_thinking_depth,
                             )
                             .with_planner(planner_turn)
-                            .with_initial_evidence_ledger(initial_evidence_ledger),
+                            .with_initial_evidence_ledger(initial_evidence_ledger)
+                            .with_background_command_injects({
+                                let injects = wake_batch.as_ref().map(|batch| {
+                                    vec![json!({
+                                        "blockId": super::super::tools::command_background_wake::wake_injection_block_id(
+                                            &identity.attempt_id,
+                                            &batch.receipts,
+                                        ),
+                                        "round": 1,
+                                        "count": batch.receipts.len(),
+                                        "previews": batch.receipts.iter()
+                                            .map(|receipt| receipt.preview.clone())
+                                            .collect::<Vec<_>>(),
+                                    })]
+                                });
+                                injects.unwrap_or_default()
+                            }),
                         );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
@@ -4035,6 +4073,7 @@ fn execute_conversation_attempt(
                                 let use_ledger =
                                     working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
+                                    background_wake: wake_batch.map(std::sync::Arc::new),
                                     scheduled_summary: scheduled_scope.as_ref().map(|scope| {
                                         scope as &dyn super::super::context::ScheduledSummarySource
                                     }),
@@ -4139,8 +4178,23 @@ fn execute_conversation_attempt(
                 // the worker job while the Turn remains unsettled — defer the
                 // job so lease takeover / `recover_crashed_running_attempt` can
                 // cleanly retire it once storage is reachable.
-                eprintln!(
-                    "tofu-engine serve: attempt {attempt_id} returned with terminal_committed=false; deferring worker job {task_id} instead of orphaning live Turn"
+                let deferred_assignment_id = attempt_config
+                    .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                    .and_then(|scope| scope.get("assignmentId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                super::super::tools::coordination_runtime::emit_worker_settlement_trace(
+                    &super::super::tools::coordination_runtime::worker_settlement_trace(
+                        "worker.deferred",
+                        ctx.owner_user_id,
+                        deferred_assignment_id,
+                        attempt_id,
+                        conversation_id,
+                        turn_id,
+                        task_id,
+                        "suspended",
+                        false,
+                    ),
                 );
                 ctx.registry.set_status(task_id, "deferred");
                 integration::defer_claimed_effect(ctx, &job, &claim);
@@ -8109,6 +8163,309 @@ pub(super) mod settlement_and_queue_tests {
             )
             .unwrap();
         assert_eq!(job2_after["status"], json!("cancelled"), "{job2_after}");
+
+        drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn deferred_worker_job_with_terminal_commit_failure_settles_assignment_and_wakes_coordinator_once(
+    ) {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 44u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-deferred-wake-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let proj = root_path.join("repo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let outbox_hits = Arc::new(AtomicUsize::new(0));
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::clone(&wake_hits),
+            Arc::clone(&outbox_hits),
+        );
+
+        let coord_conv = "coordinator-deferred-wake";
+        let worker_conv = "worker-deferred-wake";
+        let ts = now_unix_ms();
+        for (conv, role) in [
+            (coord_conv, "project_coordinator_l1"),
+            (worker_conv, "task_worker_l2"),
+        ] {
+            client
+                .command(
+                    "conversation.create",
+                    json!({
+                        "conv_id": conv,
+                        "user_id": owner,
+                        "title": conv,
+                        "created_at": ts,
+                        "updated_at": ts,
+                        "settings": {
+                            "model": "test-model",
+                            "projectPath": proj_str,
+                            "sessionRole": role,
+                        },
+                    })
+                    .as_object(),
+                    Some(&format!("create:{conv}")),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let assignment_id = "asgn-deferred-wake-1";
+        let scope = json!({
+            "assignmentId": assignment_id,
+            "parentConversationId": coord_conv,
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Deferred worker wake",
+        });
+        let pair = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": worker_conv,
+                    "user_id": owner,
+                    "command_id": "seed-deferred-worker-turn",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": true,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_lane_idle": true,
+                    "input_projection": {
+                        "role": "user",
+                        "content": "# Delegated Assignment (asgn-deferred-wake-1)",
+                        "_isVirtualUser": true,
+                    },
+                    "config": {
+                        "model": "test-model",
+                        "_delegatedWorkerScope": scope,
+                    },
+                })
+                .as_object(),
+                Some("seed-deferred-worker-turn"),
+                None,
+            )
+            .unwrap();
+        let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let task_id = format!("conversation-attempt:{attempt_id}");
+
+        let job = claim_next_worker_job(
+            &client,
+            &ctx.worker_id,
+            &["conversation-attempt"],
+            now_unix_ms(),
+            30_000,
+            "claim-deferred-wake",
+        )
+        .unwrap();
+        assert_eq!(job["taskId"].as_str(), Some(task_id.as_str()), "{job}");
+        let claim = WorkerClaim::from_job_document(&job, &ctx.worker_id).unwrap();
+        start_attempt_with_project_grant(
+            &client,
+            owner,
+            &attempt_id,
+            &task_id,
+            &claim,
+            None,
+            false,
+            false,
+            "start-deferred-wake",
+        )
+        .unwrap();
+
+        client
+            .command(
+                "record.put",
+                json!({
+                    "namespace": "project.worker.assignment.v1",
+                    "key": format!("{owner}:{assignment_id}"),
+                    "user_id": owner,
+                    "value": {
+                        "owner": owner,
+                        "assignment_id": assignment_id,
+                        "parent_conversation_id": coord_conv,
+                        "worker_conversation_id": worker_conv,
+                        "project_path": proj_str,
+                        "workspace": proj_str,
+                        "title": "Deferred worker wake",
+                        "status": "running",
+                        "attempt_id": attempt_id,
+                        "task_id": task_id,
+                    },
+                })
+                .as_object(),
+                Some("seed-deferred-assignment"),
+                None,
+            )
+            .unwrap();
+
+        // Exact `terminal_committed=false` exit: the attempt is started and left
+        // running while the claimed worker job is deferred (suspended).
+        integration::defer_claimed_effect(&ctx, &job, &claim);
+        let deferred_job = client
+            .query(
+                "worker_job.get",
+                json!({"task_id": task_id, "user_id": owner}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            deferred_job["status"],
+            json!("suspended"),
+            "terminal_committed=false must park the worker job as suspended: {deferred_job}"
+        );
+
+        let coord_wake_artifacts = |client: &StorageV2Client| -> usize {
+            let jobs = client
+                .query(
+                    "worker_job.active.list",
+                    json!({"user_id": owner, "task_kinds": ["conversation-attempt"]}).as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let coord_jobs = jobs
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row["conversationId"] == coord_conv)
+                        .count()
+                })
+                .unwrap_or(0);
+            let queued = client
+                .query(
+                    "queue.list",
+                    json!({"user_id": owner, "conv_id": coord_conv}).as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let queue_items = queued.as_array().map(Vec::len).unwrap_or(0);
+            let conv = client
+                .query(
+                    "conversation.get",
+                    json!({
+                        "conv_id": coord_conv,
+                        "user_id": owner,
+                        "derive_messages": true,
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let notices = conv["messages"]
+                .as_array()
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .filter(|m| {
+                            m["content"]
+                                .as_str()
+                                .is_some_and(|c| c.contains("[Worker Settlement Notice"))
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            coord_jobs + queue_items + notices
+        };
+
+        assert_eq!(
+            coord_wake_artifacts(&client),
+            0,
+            "coordinator must have no wake before the sweep"
+        );
+
+        let read_assignment = |client: &StorageV2Client| -> (Value, u64) {
+            let row = client
+                .query(
+                    "record.get",
+                    json!({
+                        "namespace": "project.worker.assignment.v1",
+                        "key": format!("{owner}:{assignment_id}"),
+                        "user_id": owner,
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                row["value"].is_object(),
+                "assignment record must exist: {row}"
+            );
+            (row["value"].clone(), row["version"].as_u64().unwrap_or(0))
+        };
+
+        sweep_idle_queues_and_dispatchables(&ctx);
+
+        let (settled_doc, settled_version) = read_assignment(&client);
+        assert_eq!(settled_doc["status"], json!("failed"), "{settled_doc}");
+        assert_eq!(
+            settled_doc["settled_attempt_id"],
+            json!(attempt_id),
+            "{settled_doc}"
+        );
+        assert_eq!(
+            settled_doc["parent_notified_status"],
+            json!("failed"),
+            "sweep must stamp parent_notified_status after the wake is enqueued: {settled_doc}"
+        );
+        assert_eq!(
+            settled_doc["parent_notified_attempt_id"],
+            json!(attempt_id),
+            "{settled_doc}"
+        );
+        assert!(
+            coord_wake_artifacts(&client) >= 1,
+            "coordinator wake turn or queue item must exist after settlement"
+        );
+        let wake_after_first = coord_wake_artifacts(&client);
+
+        // Repeating the sweep must not enqueue a duplicate wake or rewrite the row.
+        sweep_idle_queues_and_dispatchables(&ctx);
+        let (doc_after_second, version_after_second) = read_assignment(&client);
+        assert_eq!(
+            version_after_second, settled_version,
+            "second sweep must not rewrite the settled assignment"
+        );
+        assert_eq!(doc_after_second["parent_notified_status"], json!("failed"));
+        assert_eq!(
+            coord_wake_artifacts(&client),
+            wake_after_first,
+            "repeating the sweep must not duplicate the coordinator wake"
+        );
 
         drop(ctx);
         drop(client);

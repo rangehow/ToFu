@@ -53,6 +53,32 @@ impl SqlSession {
                 "SQL Sidecar can register an owned local paper source only",
             ));
         }
+        let assignment_kind =
+            if operation == "turn.attempt.dispatchable.list"
+                || payload.get("namespace").and_then(Value::as_str)
+                    == Some(tofu_contracts::worker_assignment::NAMESPACE)
+            {
+                let kind = match operation {
+                "record.get" | "record.list" | "turn.attempt.dispatchable.list"
+                    if self.worker_assignments => "query",
+                "record.put" | "record.delete" if self.worker_assignments => "command",
+                _ => return Ok(refusal(
+                    "database_unsupported",
+                    "SQL Sidecar has no verified Worker assignment transport for this operation",
+                )),
+            };
+                if payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                    || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+                {
+                    return Ok(refusal(
+                        "database_forbidden",
+                        "Worker assignment request escaped the configured owner",
+                    ));
+                }
+                Some(kind)
+            } else {
+                None
+            };
         let auth = try_scope!(self.evaluate_account_auth(operation, payload, command_id));
         let watches = try_scope!(self.evaluate_watch_scope(operation, payload, command_id));
         let orch = try_scope!(self.evaluate_orchestration_chat(operation, payload));
@@ -80,8 +106,10 @@ impl SqlSession {
         let compaction =
             try_scope!(self.evaluate_compaction_and_receipts(operation, payload, command_id));
 
-        let kind = if compaction.background_receipt.is_some() {
-            compaction.background_receipt
+        let kind = if assignment_kind.is_some() {
+            assignment_kind
+        } else if compaction.conversation_queue_kind.is_some() {
+            compaction.conversation_queue_kind
         } else if coord_tail.automation_kind.is_some() {
             coord_tail.automation_kind
         } else if compaction.scheduled_compaction.is_some() {
@@ -171,6 +199,7 @@ impl SqlSession {
             || research.discovery_ideate
             || research.discovery_seeds
             || self.is_turn_attempt_command(operation, payload, guidance.managed_late_guidance)
+            || (self.turn_recovery_owner_scope && operation == "turn.recover")
             || is_knowledge_command(operation, payload)
         {
             Some("command")
@@ -311,6 +340,7 @@ impl SqlSession {
             self.evaluate_manual_compaction_record(operation, payload);
         if (manual_record && !self.manual_compaction)
             || (operation == "record.put"
+                && assignment_kind.is_none()
                 && scheduled_compaction.is_none()
                 && mailbox_transport.is_none()
                 && device_wait_kind.is_none()
@@ -390,6 +420,7 @@ impl SqlSession {
                 || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && assignment_kind.is_none()
                 && scheduled_compaction.is_none()
                 && automation_kind.is_none()
                 && mailbox_transport.is_none()

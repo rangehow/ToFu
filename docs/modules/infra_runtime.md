@@ -59,6 +59,40 @@ entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override and
 itself"). The server writes `<data root>/.server.lock`; a second live holder is
 refused unless `TOFU_SKIP_LOCK=1`.
 
+During cold startup, a listener may appear between the manager's empty
+listener-PID scan and its TCP probe. A successful connection triggers a fresh
+PID scan in that case. A listener with verified identity for the launched
+worker lets startup continue until the instance lock and readiness checks
+pass. A foreign listener or one whose owner remains unknown reports a
+conflict.
+
+A repeated start before the launched worker publishes its instance lock
+reuses the recorded port and data directory. The worker's launch arguments
+and environment stay in effect while startup finishes.
+
+When starting with a different data directory, the manager checks both the
+current and requested instance locks before saving launch settings or preparing
+storage. A running worker in the requested directory or a lock belonging to
+another host causes a conflict response.
+
+A new cold start validates the final native listener, TLS settings, and server
+arguments before saving launch settings or waiting on the storage lease. The
+same checked command reaches the worker spawn. Recovery and prepared
+replacements validate stored options before preparing artifacts or resident
+services.
+
+For a managed local TofuDB launch, cold startup checks that the selected
+authority directory contains a nonempty regular `CONTROL` file before runtime
+or artifact preparation. The resident plan checks the same directory again
+when it prepares the launch. TofuDB verifies the control contents and
+performs recovery when it opens the authority.
+
+`tofu ctl start -- --listen IP:PORT` forwards the native listener to the
+manager. CLI preflight uses the manager's command validation and the same
+port precedence when reporting a listener change requested on an already
+running worker. The legacy `--workers=1` option maps to the single native
+serving process.
+
 ## Readiness liveness contract
 
 `/api/health` is a pure liveness/identity endpoint. `/api/ready` (and
@@ -103,6 +137,14 @@ front door (`NativeRoutes::with_live_attempts`, composed by
   read exactly as the manager reads it and bounded to 1.5 s against the route's
   own 2 s backstop.
 
+The supervisor passes the absolute execution service record to the API worker
+when it provides the resident host. The API worker uses that record for
+resident control even when the supervisor's writable runtime directory, the
+worker's data directory and the source checkout are different. A worker keeps
+its selected path while the record is temporarily unavailable. Resolving it
+again from the project or the worker's data directory could attach to another
+host and left custom-runtime workers unable to reach their own host.
+
 The body carries `state: "measured"` with `quiet`/`quiescent`/`in_flight` when a
 source answered, and `state: "unknown"` with those three `null`, a `source` and
 the `reason` when none could (no attached source, no record, a record that is
@@ -110,8 +152,20 @@ not `ready`, a dead incarnation, a failed control call, a probe past its
 deadline). `ok` stays `true`: the process is answering, about what it measured.
 The contract is authored in `contracts/api_v1.paths.yaml`; readers must treat
 anything but a measured zero as not-idle, which is what
-`LocalKernelPolicy.keepRunning`, `tofu-manager`'s gate and
-`HttpLocalKernelActivity` do.
+`LocalKernelPolicy.keepRunning` and `HttpLocalKernelActivity` do.
+
+For a split worker, the supervisor takes its attempt count from resident
+control. In a single-process deployment it can also use a measured
+`engine_registry` count from the worker. This requires an absent manager
+resident record and a live worker whose PID and process start match the
+verified project lock and the listening sockets. On platforms where the
+manager cannot confirm socket ownership, it keeps the existing wait.
+The restart receipt identifies a verified in-process count as
+`frontDoorProofAtRelease: "worker-registry"`. An idle registry releases
+the hold on its first sample. A positive count keeps the hold, and an
+unconfirmed registry stays unknown. This restores the standalone path
+without trusting the legacy constant or substituting the front door's
+report for a separate execution owner.
 
 ## Restart
 

@@ -42,6 +42,7 @@ pub(super) fn conversation_lifecycle_write(operation: &str) -> bool {
             | "conversation.clone"
             | "conversation.metadata.update"
             | "conversation.settings.update"
+            | "turn.recover"
     )
 }
 

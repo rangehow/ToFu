@@ -1347,6 +1347,28 @@ impl ActiveTurnRegistry {
         }))
     }
 
+    /// Runtime-derived actor for a control frame addressing `task_id`: the
+    /// registered Turn's conversation and turn ids plus the control-frame tool.
+    pub fn cancel_actor_for_task(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        tool: &str,
+    ) -> crate::engine::cancel_cause::CancelActor {
+        let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        match guard
+            .get(task_id)
+            .filter(|entry| entry.owner_user_id == owner_user_id)
+        {
+            Some(entry) => crate::engine::cancel_cause::CancelActor::new(
+                entry.conversation_id.clone(),
+                entry.turn_id.clone(),
+                tool,
+            ),
+            None => crate::engine::cancel_cause::CancelActor::new("", "", tool),
+        }
+    }
+
     /// Owner-scoped `task_abort`: triggers `CancelToken::cancel` and returns
     /// `{"aborting": true, "status": <observed status>}` (or `None` if absent/foreign).
     pub fn abort_owned(&self, owner_user_id: u64, task_id: &str, reason: &str) -> Option<Value> {

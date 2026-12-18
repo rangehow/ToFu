@@ -15,6 +15,7 @@ pub const CONVERSATION_JOB_KIND: &str = "conversation-attempt";
 pub const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
 pub const USAGE_RECOVERY_CONFIRMATION_FIELD: &str = "usageRecovery";
 pub const OWNER_SCOPED_SETTLED_EDIT_CAPABILITY: &str = "ownerScopedSettledTurnEdit";
+pub const OWNER_SCOPED_TURN_RECOVERY_CAPABILITY: &str = "ownerScopedTurnRecovery";
 
 /// A projection edit must preserve the confirmation committed when the Turn was created.
 pub fn retain_usage_recovery_confirmation(

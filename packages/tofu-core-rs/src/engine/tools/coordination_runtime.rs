@@ -19,6 +19,7 @@ use super::storage_tools::{format_utc_iso8601, storage_err_run, StorageToolConte
 use super::tool_role_policy::{human_gate_refusal, SessionRole};
 use crate::engine::cancel::CancelToken;
 use crate::engine::cancel_cause::{self, CancelActor, CancelRecord};
+use crate::engine::process_recovery::bounded_receipt_command_id;
 use crate::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use crate::engine::types::ToolRun;
 
@@ -27,7 +28,7 @@ use crate::engine::types::ToolRun;
 pub type ChannelOutboxWake = Arc<dyn Fn(u64) + Send + Sync>;
 
 pub const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
-pub const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+pub use tofu_contracts::worker_assignment::NAMESPACE as WORKER_ASSIGNMENT_NAMESPACE;
 pub const REVIEW_LOOP_NAMESPACE: &str = "project.review_loops.v1";
 pub const PROJECT_MAILBOX_NAMESPACE: &str = "project.conversation_messages.v1";
 pub const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
@@ -210,6 +211,38 @@ pub(super) fn record_list_all(
     Ok(out)
 }
 
+/// Strip a logical `record.put` command id down to a receipt identity bound to
+/// the exact canonical request payload (docs/STORAGE.md "Commands, queries and
+/// idempotency"). Coordination snapshots embed fresh timestamps and recomputed
+/// fields, so reusing a logical scope alone as the storage `command_id` makes
+/// every legitimate retry a different request under the same receipt slot and
+/// storage rejects it as `command_id was reused for a different request`.
+/// Hashing the payload preserves replay for an identical request while giving
+/// a recomputed request its own receipt.
+fn content_addressed_record_put_command_id(
+    owner: u64,
+    logical_command_id: &str,
+    payload: &Value,
+) -> String {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner));
+    envelope.insert("payload".to_owned(), payload.clone());
+    let mut envelope = Value::Object(envelope);
+    envelope.sort_all_objects();
+    let digest = sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let candidate = format!("{logical_command_id}:{}", &digest[..16]);
+    bounded_receipt_command_id(
+        "record-put",
+        owner,
+        candidate,
+        &[logical_command_id, &digest],
+    )
+}
+
 pub(super) fn record_put(
     client: &StorageV2Client,
     owner: u64,
@@ -228,8 +261,9 @@ pub(super) fn record_put(
     if let Some(ver) = expected_version {
         payload["expected_version"] = json!(ver);
     }
+    let command_id = content_addressed_record_put_command_id(owner, cmd_id, &payload);
     client
-        .command("record.put", payload.as_object(), Some(cmd_id), None)
+        .command("record.put", payload.as_object(), Some(&command_id), None)
         .map_err(|e| e.diagnostic())
 }
 
@@ -1274,6 +1308,28 @@ fn land_targets(doc: &Value) -> Result<LandTargets, String> {
     })
 }
 
+/// Canonical landing-queue owner for a Worker branch: the Worker conversation
+/// that ran the assignment and recorded its checkpoint.
+///
+/// The authoritative assignment record stores `worker_conversation_id`;
+/// records written before that field existed still resolve to the Worker
+/// conversation derived from the assignment id, matching how
+/// `delegate_project_work` creates Workers.
+fn worker_landing_owner(doc: &Value, assignment_id: &str) -> String {
+    let recorded = doc["worker_conversation_id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    if !recorded.is_empty() {
+        return recorded.to_owned();
+    }
+    if assignment_id.is_empty() {
+        "worker-landing".to_owned()
+    } else {
+        tofu_contracts::worker_assignment::worker_conversation_id(assignment_id)
+    }
+}
+
 /// What a land attempt actually did. `landed` is the only field callers may
 /// treat as "the work is on the canonical branch now".
 #[derive(Debug)]
@@ -1317,18 +1373,15 @@ fn land_worker_branch(
     project_path: &Path,
     branch: &str,
     assignment_id: &str,
+    owner: &str,
+    user_id: i64,
 ) -> Result<LandOutcome, LandFailure> {
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let owner_tag = if assignment_id.is_empty() {
-        "worker-landing"
-    } else {
-        assignment_id
-    };
 
     match tofu_project::git_landing_engine::queue::LandingQueue::open(project_path, env.clone()) {
         Ok(queue) => {
             let receipt = queue
-                .land_branch(branch, owner_tag, 1)
+                .land_branch(branch, owner, user_id)
                 .map_err(|err| LandFailure {
                     error: "merge_failed",
                     detail: err.to_string(),
@@ -2195,7 +2248,7 @@ pub(super) fn tool_delegate_project_work(
     };
     let assignment_id = short_id("asgn", &seed);
     let assignment_key = worker_assignment_key(cc.storage.owner_user_id, &assignment_id);
-    let worker_conv_id = format!("worker-{}", &sha256_hex(assignment_id.as_bytes())[..16]);
+    let worker_conv_id = tofu_contracts::worker_assignment::worker_conversation_id(&assignment_id);
 
     // Idempotency replay check: if this exact assignment already exists, return it.
     if idempotency.is_some() {
@@ -4134,7 +4187,7 @@ pub fn settle_delegated_worker_turn(
 }
 
 fn is_terminal_assignment_status(status: Option<&str>) -> bool {
-    matches!(status, Some("completed" | "failed" | "cancelled"))
+    tofu_contracts::worker_assignment::is_terminal_status(status)
 }
 
 fn worker_restart_handoff_command_id(
@@ -4266,6 +4319,137 @@ fn needs_parent_wake(doc: &Value) -> bool {
         return true;
     }
     !(notified_attempt == settled_attempt || matches!(status, "completed" | "cancelled"))
+}
+
+/// One structured, correlatable worker-settlement trace record. The deferral
+/// emission (`serve/execute_job.rs`) and the later settlement/orphan
+/// classification share this exact field set and the same correlation ids so a
+/// deferred attempt can be followed from `worker.deferred` to `worker.settled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSettlementTrace {
+    pub event: &'static str,
+    pub owner: u64,
+    pub assignment_id: String,
+    pub attempt_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub task_id: String,
+    pub target_state: String,
+    pub wake_queued: bool,
+}
+
+impl WorkerSettlementTrace {
+    pub fn record(&self) -> Value {
+        json!({
+            "event": self.event,
+            "owner": self.owner,
+            "assignment_id": self.assignment_id,
+            "attempt_id": self.attempt_id,
+            "conversation_id": self.conversation_id,
+            "turn_id": self.turn_id,
+            "task_id": self.task_id,
+            "target_state": self.target_state,
+            "wake_queued": self.wake_queued,
+        })
+    }
+
+    /// Stable `key=value` engine log line; no new log subsystem, just fields.
+    pub fn log_line(&self) -> String {
+        format!(
+            "event={} owner={} assignment_id={} attempt_id={} conversation_id={} turn_id={} task_id={} target_state={} wake_queued={}",
+            self.event,
+            self.owner,
+            self.assignment_id,
+            self.attempt_id,
+            self.conversation_id,
+            self.turn_id,
+            self.task_id,
+            self.target_state,
+            if self.wake_queued { "yes" } else { "no" },
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn worker_settlement_trace(
+    event: &'static str,
+    owner: u64,
+    assignment_id: &str,
+    attempt_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    task_id: &str,
+    target_state: &str,
+    wake_queued: bool,
+) -> WorkerSettlementTrace {
+    WorkerSettlementTrace {
+        event,
+        owner,
+        assignment_id: assignment_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        task_id: task_id.to_owned(),
+        target_state: target_state.to_owned(),
+        wake_queued,
+    }
+}
+
+pub fn emit_worker_settlement_trace(trace: &WorkerSettlementTrace) {
+    eprintln!("tofu-engine serve: {}", trace.log_line());
+}
+
+#[cfg(test)]
+mod settlement_trace_tests {
+    use super::*;
+
+    #[test]
+    fn worker_settlement_trace_carries_correlation_fields_for_deferral_and_settlement() {
+        let deferred = worker_settlement_trace(
+            "worker.deferred",
+            7,
+            "asgn-1",
+            "att-1",
+            "conv-worker",
+            "turn-1",
+            "conversation-attempt:att-1",
+            "suspended",
+            false,
+        );
+        let settled = worker_settlement_trace(
+            "worker.settled",
+            7,
+            "asgn-1",
+            "att-1",
+            "conv-worker",
+            "turn-1",
+            "conversation-attempt:att-1",
+            "failed",
+            true,
+        );
+        for trace in [&deferred, &settled] {
+            let rec = trace.record();
+            assert_eq!(rec["assignment_id"], json!("asgn-1"));
+            assert_eq!(rec["attempt_id"], json!("att-1"));
+            assert_eq!(rec["conversation_id"], json!("conv-worker"));
+            assert_eq!(rec["turn_id"], json!("turn-1"));
+            assert_eq!(rec["task_id"], json!("conversation-attempt:att-1"));
+            assert_eq!(rec["owner"], json!(7));
+        }
+        assert_eq!(deferred.record()["target_state"], json!("suspended"));
+        assert_eq!(deferred.record()["wake_queued"], json!(false));
+        assert_eq!(settled.record()["target_state"], json!("failed"));
+        assert_eq!(settled.record()["wake_queued"], json!(true));
+        let line = settled.log_line();
+        assert!(line.contains("event=worker.settled"), "{line}");
+        assert!(line.contains("assignment_id=asgn-1"), "{line}");
+        assert!(line.contains("attempt_id=att-1"), "{line}");
+        assert!(line.contains("conversation_id=conv-worker"), "{line}");
+        assert!(line.contains("turn_id=turn-1"), "{line}");
+        assert!(line.contains("target_state=failed"), "{line}");
+        assert!(line.contains("wake_queued=yes"), "{line}");
+        assert!(deferred.log_line().contains("wake_queued=no"));
+    }
 }
 
 struct ParentWakeContext<'a> {
@@ -4572,12 +4756,16 @@ pub fn settle_delegated_worker_attempt(
     let mut proj_for_cleanup = scope["projectPath"].as_str().unwrap_or("").to_owned();
     let mut just_settled = true;
     let mut settled_record: Option<(String, Value, Option<u64>)> = None;
+    let mut trace_turn_id = String::new();
+    let mut trace_task_id = String::new();
 
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
         if let Some(p) = doc["project_path"].as_str().filter(|s| !s.is_empty()) {
             proj_for_cleanup = p.to_owned();
         }
+        trace_turn_id = doc["turn_id"].as_str().unwrap_or("").to_owned();
+        trace_task_id = doc["task_id"].as_str().unwrap_or("").to_owned();
         cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
         if resolved_attempt_key.is_none() {
             resolved_attempt_key = doc
@@ -4740,7 +4928,19 @@ pub fn settle_delegated_worker_attempt(
         auto_launched_deps: &auto_launched_deps,
         blocked_deps: &blocked_deps,
     };
-    let _ = send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record);
+    let wake_queued =
+        send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record).is_some();
+    emit_worker_settlement_trace(&worker_settlement_trace(
+        "worker.settled",
+        owner,
+        assignment_id,
+        attempt_token,
+        worker_conv_id,
+        &trace_turn_id,
+        &trace_task_id,
+        mapped_status,
+        wake_queued,
+    ));
 }
 
 /// Inspect the bound Coordinator's current `project.coordinator.progress.v1`
@@ -5111,6 +5311,15 @@ fn assignment_scope_from_doc(doc: &Value, assignment_id: &str, parent_conv_id: &
     })
 }
 
+/// True for a worker job parked in the deferred/suspended state by
+/// `worker_job.defer` (`status == "suspended"`). Such a row sits in the queued
+/// index for a future retry, but no executor currently owns it.
+fn job_is_deferred_suspension(job: &Value) -> bool {
+    job.get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.eq_ignore_ascii_case("suspended"))
+}
+
 /// Deterministic Board <-> Live Worker liveness reconciliation.
 ///
 /// Scans all owned `project.worker.assignment.v1` records (including legacy
@@ -5141,6 +5350,16 @@ pub fn reconcile_orphaned_delegated_workers(
     let mut live_tasks: HashSet<String> = HashSet::new();
     let mut live_convs: HashSet<String> = HashSet::new();
     for job in &active_jobs {
+        // A `suspended` job was parked by `worker_job.defer` after its execution
+        // returned without committing a terminal state (`terminal_committed=false`
+        // in `execute_job`) or without completing takeover retirement. It has no
+        // executor: speaking for it as "live" would mask the unsettled delegated
+        // assignment from reconciliation forever while the deferred job bounces.
+        // Only `running` (claimed executor) and `queued` (fresh dispatch awaiting
+        // its first claim) rows prove live or pending execution.
+        if job_is_deferred_suspension(job) {
+            continue;
+        }
         if let Some(tid) = job["taskId"]
             .as_str()
             .or_else(|| job["task_id"].as_str())
@@ -5776,7 +5995,12 @@ pub(super) fn list_owned_assignments(
         }
     }
     // Read fallback for legacy unprefixed `asgn-*` records.
-    if let Ok(legacy) = record_list_all(client, owner, WORKER_ASSIGNMENT_NAMESPACE, Some("asgn-")) {
+    if let Ok(legacy) = record_list_all(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        Some(tofu_contracts::worker_assignment::LEGACY_KEY_PREFIX),
+    ) {
         for row in legacy {
             let key = row["key"].as_str().unwrap_or("").to_owned();
             let val = row["value"].clone();
@@ -6530,7 +6754,32 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                         is_error: true,
                     };
                 }
-                match land_worker_branch(proj_path, &targets.branch, &assignment_id) {
+                let owner = worker_landing_owner(&doc, &assignment_id);
+                let user_id = match i64::try_from(cc.storage.owner_user_id) {
+                    Ok(id) if id > 0 => id,
+                    _ => {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "ok": false,
+                                "error": "owner_user_out_of_range",
+                                "detail": format!(
+                                    "owner user id {} cannot own a landing queue record",
+                                    cc.storage.owner_user_id
+                                ),
+                                "assignment_id": assignment_id,
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
+                    }
+                };
+                match land_worker_branch(
+                    proj_path,
+                    &targets.branch,
+                    &assignment_id,
+                    &owner,
+                    user_id,
+                ) {
                     Ok(outcome) => {
                         if !outcome.landed && !dirty_in_worktree.is_empty() {
                             return ToolRun::Finished {
@@ -7206,13 +7455,20 @@ pub(super) fn append_owner_delegation_audit(
     );
     if let Some(root) = cc.data_root {
         let history_path = root.join("lifecycle_approvals.delegated-history.jsonl");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&history_path)
-        {
+        let written = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let _ = writeln!(file, "{record}");
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&history_path)?;
+            writeln!(file, "{record}")?;
+            file.flush()
+        })();
+        if let Err(error) = written {
+            eprintln!(
+                "tofu-engine serve: delegated history append failed path={} action={action}: {error}",
+                history_path.display()
+            );
         }
     }
 }
@@ -7854,20 +8110,33 @@ pub(super) fn tool_control_conversation(cc: &CoordinationContext<'_>, args: &Val
             super::conversation_supervision::tool_conversation_intervene(cc, args)
         }
         "stop" | "abort" => {
-            let reason = args
-                .get("reason")
+            let raw_cause = args
+                .get("cause")
                 .and_then(Value::as_str)
-                .unwrap_or("control_conversation_stop");
+                .or_else(|| args.get("reason").and_then(Value::as_str));
+            let (reason_kind, note) = cancel_cause::control_cause_and_note(raw_cause);
+            let actor = cc.actor("control_conversation");
+            let record = CancelRecord::new(reason_kind, actor.clone(), note.clone());
+            let reason = record.encode();
+            let trace = cancel_cause::TurnControlRecord::new(
+                cc.storage.owner_user_id,
+                action,
+                conv_id,
+                actor,
+                reason_kind,
+                note,
+            );
+            eprintln!("tofu-engine serve: {}", trace.log_line());
             match cancel_conversation_execution(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 conv_id,
                 cc.registry,
-                reason,
+                &reason,
                 &cc.storage.cmd_id(&format!("ctrl-stop:{conv_id}")),
             ) {
                 Ok(res) => ToolRun::Finished {
-                    output: json!({"ok": true, "action": "stop", "result": res}).to_string(),
+                    output: json!({"ok": true, "action": action, "cancel_cause": reason_kind, "result": res}).to_string(),
                     is_error: false,
                 },
                 Err(err) => ToolRun::Finished {
@@ -9192,7 +9461,7 @@ fn spawn_review_loop_reviewer(
     let seed = format!("review-worker:{owner}:{coordinator_id}:{loop_id}:r{round_number}:{label}");
     let assignment_id = short_id("asgn", &seed);
     let assignment_key = worker_assignment_key(owner, &assignment_id);
-    let worker_conv_id = format!("worker-{}", &sha256_hex(assignment_id.as_bytes())[..16]);
+    let worker_conv_id = tofu_contracts::worker_assignment::worker_conversation_id(&assignment_id);
 
     if let Ok(Some((_, existing, _))) = find_assignment(client, owner, &assignment_id) {
         let existing_conv = existing["worker_conversation_id"]
@@ -10213,8 +10482,14 @@ mod land_worker_branch_tests {
         let base = head(&dir);
         git(&dir, &["branch", "worker/asgn-no-commits", &base]);
 
-        let outcome = land_worker_branch(&dir, "worker/asgn-no-commits", "asgn-no-commits")
-            .expect("a no-op land is not an error, it is a report");
+        let outcome = land_worker_branch(
+            &dir,
+            "worker/asgn-no-commits",
+            "asgn-no-commits",
+            "asgn-no-commits",
+            1,
+        )
+        .expect("a no-op land is not an error, it is a report");
 
         assert!(!outcome.landed, "a base-tip branch must never be a landing");
         assert_eq!(outcome.landed_sha, None);
@@ -10251,8 +10526,14 @@ mod land_worker_branch_tests {
         assert_eq!(head(&dir), base, "the canonical checkout is back at base");
         assert_ne!(tip, base);
 
-        let outcome = land_worker_branch(&dir, "worker/asgn-one-commit", "asgn-one-commit")
-            .expect("a real merge must land");
+        let outcome = land_worker_branch(
+            &dir,
+            "worker/asgn-one-commit",
+            "asgn-one-commit",
+            "asgn-one-commit",
+            1,
+        )
+        .expect("a real merge must land");
 
         assert!(outcome.landed);
         let landed_sha = outcome.landed_sha.clone().expect("landed_sha");
@@ -10306,8 +10587,14 @@ mod land_worker_branch_tests {
         let dir = repo.path.clone();
         let base = head(&dir);
 
-        let fail = land_worker_branch(&dir, "worker/asgn-never-created", "asgn-never-created")
-            .expect_err("an unknown branch must fail");
+        let fail = land_worker_branch(
+            &dir,
+            "worker/asgn-never-created",
+            "asgn-never-created",
+            "asgn-never-created",
+            1,
+        )
+        .expect_err("an unknown branch must fail");
 
         assert_eq!(fail.error, "branch_tip_unavailable");
         assert!(
@@ -10332,13 +10619,25 @@ mod land_worker_branch_tests {
         git(&dir, &["commit", "-m", "worker commit"]);
         git(&dir, &["checkout", "main"]);
 
-        let first = land_worker_branch(&dir, "worker/asgn-reaccept", "asgn-reaccept")
-            .expect("first land succeeds");
+        let first = land_worker_branch(
+            &dir,
+            "worker/asgn-reaccept",
+            "asgn-reaccept",
+            "asgn-reaccept",
+            1,
+        )
+        .expect("first land succeeds");
         assert!(first.landed);
         let landed_head = head(&dir);
 
-        let second = land_worker_branch(&dir, "worker/asgn-reaccept", "asgn-reaccept")
-            .expect("re-accept is a report, not an error");
+        let second = land_worker_branch(
+            &dir,
+            "worker/asgn-reaccept",
+            "asgn-reaccept",
+            "asgn-reaccept",
+            1,
+        )
+        .expect("re-accept is a report, not an error");
         assert!(
             !second.landed,
             "already-contained work is not a new landing"
@@ -10382,8 +10681,9 @@ mod land_worker_branch_tests {
         );
 
         // The honest path refuses to call the same state a landing.
-        let honest = land_worker_branch(&dir, "worker/asgn-legacy", "asgn-legacy")
-            .expect("honest path reports instead of failing");
+        let honest =
+            land_worker_branch(&dir, "worker/asgn-legacy", "asgn-legacy", "asgn-legacy", 1)
+                .expect("honest path reports instead of failing");
         assert!(!honest.landed);
         assert_ne!(honest.landed_sha, Some(base));
     }
@@ -10401,6 +10701,101 @@ mod land_worker_branch_tests {
             "a missing path is not a git repo: {}",
             path.display()
         );
+    }
+
+    /// The Worker's `integration_checkpoint` records its own conversation as
+    /// the landing-queue owner, while the Coordinator's accept+land path holds
+    /// the assignment id. Resolving the authoritative assignment record's
+    /// `worker_conversation_id` lands the same checkpoint without record
+    /// surgery, keeps the owner fields stable, and still refuses a foreign
+    /// owner and a foreign user id.
+    #[test]
+    fn a_checkpointed_worker_branch_lands_from_the_authoritative_assignment_record() {
+        let repo = scratch_repo("checkpointed");
+        let dir = repo.path.clone();
+        let worktree = scratch_dir("checkpointed-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                "worker/asgn-checkpointed",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let worktree = worktree.canonicalize().unwrap();
+        std::fs::write(worktree.join("work.txt"), "worker output\n").unwrap();
+        git(&worktree, &["add", "work.txt"]);
+        git(&worktree, &["commit", "-m", "worker commit"]);
+
+        let assignment_id = "asgn-checkpointed";
+        let worker_conv = tofu_contracts::worker_assignment::worker_conversation_id(assignment_id);
+        let owner_user: i64 = 7;
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let checked = tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
+            &worktree,
+            &worker_conv,
+            owner_user,
+            env.clone(),
+        )
+        .expect("the worker checkpoint is queued");
+        assert_eq!(checked["owner"], json!(worker_conv));
+        assert_eq!(checked["ownerUserId"], json!(owner_user));
+
+        let doc = json!({
+            "assignment_id": assignment_id,
+            "worker_conversation_id": worker_conv,
+            "project_path": dir.to_string_lossy(),
+            "branch": "worker/asgn-checkpointed",
+        });
+        let targets = land_targets(&doc).expect("the assignment names its branch");
+        let owner = worker_landing_owner(&doc, assignment_id);
+        assert_eq!(owner, worker_conv);
+        assert_eq!(
+            worker_landing_owner(&json!({}), assignment_id),
+            worker_conv,
+            "a record without the field falls back to the derived Worker conversation"
+        );
+        assert_eq!(
+            worker_landing_owner(
+                &json!({"worker_conversation_id": "worker-custom"}),
+                "asgn-x"
+            ),
+            "worker-custom"
+        );
+
+        let queue = tofu_project::git_landing_engine::queue::LandingQueue::open(&dir, env)
+            .expect("the queue document was bootstrapped by the checkpoint");
+        let submitted = queue
+            .submit(&targets.branch, &owner, owner_user)
+            .expect("the land owner matches the checkpointed owner");
+        assert_eq!(submitted["owner"], json!(worker_conv));
+        assert_eq!(submitted["ownerUserId"], json!(owner_user));
+        let foreign_owner = queue
+            .submit(&targets.branch, "worker-foreign", owner_user)
+            .expect_err("a foreign owner must still be refused");
+        assert!(
+            foreign_owner.to_string().contains("different owner"),
+            "{foreign_owner}"
+        );
+        let foreign_user = queue
+            .submit(&targets.branch, &owner, owner_user + 1)
+            .expect_err("a foreign user id must still be refused");
+        assert!(
+            foreign_user.to_string().contains("different owner"),
+            "{foreign_user}"
+        );
+
+        let outcome = land_worker_branch(&dir, &targets.branch, assignment_id, &owner, owner_user)
+            .expect("the Coordinator lands the Worker's checkpoint");
+        assert!(outcome.landed, "landing must publish the checkpoint");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.txt")).unwrap(),
+            "worker output\n"
+        );
+        let _ = std::fs::remove_dir_all(&worktree);
     }
 
     #[test]
@@ -10423,8 +10818,14 @@ mod land_worker_branch_tests {
                 "HEAD",
             ],
         );
-        let outcome = land_worker_branch(&dir, "worker/asgn-clean-merged", "asgn-clean-merged")
-            .expect("already-merged is Ok");
+        let outcome = land_worker_branch(
+            &dir,
+            "worker/asgn-clean-merged",
+            "asgn-clean-merged",
+            "asgn-clean-merged",
+            1,
+        )
+        .expect("already-merged is Ok");
         assert!(!outcome.landed);
         assert!(outcome.already_merged);
         let cleaned = cleanup_settled_worker_worktree_if_merged(
@@ -10896,6 +11297,75 @@ mod supply_and_liveness_tests {
             &format!("seed:{key}"),
         )
         .expect("seed assignment");
+    }
+
+    /// A logical `record.put` retry whose snapshot payload was recomputed
+    /// (timestamps/fields changed) must get a distinct receipt instead of
+    /// colliding with the previous request on the same command id.
+    #[test]
+    fn record_put_reuses_logical_id_only_for_identical_payload() {
+        let db = IsolatedDb::start("record-put-content-addressed");
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("storage client");
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let key = format!("{OWNER_ID}:asgn-cmd-1");
+        let logical = "worker-settle:asgn-cmd-1:att-1:completed";
+        let first = json!({
+            "owner": OWNER_ID,
+            "assignment_id": "asgn-cmd-1",
+            "status": "running",
+            "updated_at_ms": 1,
+        });
+        let r1 = record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            first.clone(),
+            None,
+            logical,
+        )
+        .expect("first put");
+        assert_eq!(r1["version"], json!(1));
+
+        // An identical replay under the same logical id returns the committed receipt.
+        let replay = record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            first,
+            None,
+            logical,
+        )
+        .expect("identical replay");
+        assert_eq!(replay["version"], json!(1));
+
+        // A retried logical operation with a recomputed payload must not be
+        // rejected as `command_id was reused for a different request`.
+        let second = json!({
+            "owner": OWNER_ID,
+            "assignment_id": "asgn-cmd-1",
+            "status": "completed",
+            "updated_at_ms": 2,
+        });
+        let r2 = record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            second,
+            Some(1),
+            logical,
+        )
+        .expect("recomputed payload must use a distinct receipt");
+        assert_eq!(r2["version"], json!(2));
     }
 
     fn make_unit(
@@ -12727,7 +13197,7 @@ mod supply_and_liveness_tests {
             assert_eq!(ver, live_ver, "{label}");
         }
 
-        // 3. Valid handoff emits a canonical `:{16-hex}` command_id and updates atomically; repeat is a no-op.
+        // 3. Valid handoff emits a content-addressed command_id and updates atomically; repeat is a no-op.
         proxy.take_recorded();
         record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, "att-3", "att-4");
         let puts: Vec<_> = proxy
@@ -12742,10 +13212,19 @@ mod supply_and_liveness_tests {
         assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
         let suffix = cmd
             .strip_prefix("worker-restart-handoff:asgn-live:att-4:")
-            .unwrap_or_else(|| panic!("expected :16-hex suffix on handoff cmd, got {cmd}"));
-        assert_eq!(suffix.len(), 16, "expected 16-hex suffix, got {cmd}");
-        assert!(suffix
+            .unwrap_or_else(|| panic!("expected handoff prefix on cmd, got {cmd}"));
+        let (identity_hex, payload_hex) = suffix
+            .split_once(':')
+            .unwrap_or_else(|| panic!("expected identity + payload digest, got {cmd}"));
+        assert_eq!(
+            identity_hex.len(),
+            16,
+            "expected identity digest, got {cmd}"
+        );
+        assert_eq!(payload_hex.len(), 16, "expected payload digest, got {cmd}");
+        assert!(identity_hex
             .bytes()
+            .chain(payload_hex.bytes())
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         let (_, handed, handed_ver) = find_assignment(&client, OWNER_ID, "asgn-live")
             .unwrap()
@@ -12798,7 +13277,7 @@ mod supply_and_liveness_tests {
         assert_eq!(pending_doc["status"], json!("running"));
         assert_eq!(pending_doc["attempt_id"], json!("att-new"));
 
-        // 5. Oversized and control-character successor IDs use the `worker-restart-handoff:{owner}:{64-hex}` fallback.
+        // 5. Oversized and control-character successor IDs use the bounded `worker-restart-handoff:{owner}:{64-hex}` identity plus the payload digest.
         let long_succ = "s".repeat(240);
         for (aid, succ) in [
             ("asgn-long", long_succ.as_str()),
@@ -12836,9 +13315,14 @@ mod supply_and_liveness_tests {
             let hex_part = fb
                 .strip_prefix(&expected_prefix)
                 .unwrap_or_else(|| panic!("{aid}: expected fallback prefix, got {fb}"));
-            assert_eq!(hex_part.len(), 64, "{aid}: {fb}");
-            assert!(hex_part
+            let (identity_hex, payload_hex) = hex_part
+                .split_once(':')
+                .unwrap_or_else(|| panic!("{aid}: expected identity + payload digest, got {fb}"));
+            assert_eq!(identity_hex.len(), 64, "{aid}: {fb}");
+            assert_eq!(payload_hex.len(), 16, "{aid}: {fb}");
+            assert!(identity_hex
                 .bytes()
+                .chain(payload_hex.bytes())
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
             let (_, stored, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
             assert_eq!(stored["attempt_id"], json!(succ));

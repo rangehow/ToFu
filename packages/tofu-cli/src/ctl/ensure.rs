@@ -1,9 +1,11 @@
 use crate::dispatch;
 use crate::http_client::{self};
 use serde_json::{json, Value};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -92,6 +94,84 @@ pub(super) fn lifecycle_request_id(
         requester.as_str(),
         std::process::id()
     )
+}
+
+/// Held across the spawn-to-ready window only. Concurrent `tofu ctl ensure`
+/// calls contend on this advisory file lock so at most one supervisor is
+/// launched per project; the loser waits for the winner's `/health` instead.
+struct LaunchLock {
+    file: File,
+}
+
+impl Drop for LaunchLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: `self.file` is an open descriptor owned by this lock.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+        #[cfg(windows)]
+        let _ = tofu_manager::win32::unlock_file(&self.file);
+    }
+}
+
+const ENSURE_LAUNCH_LOCK_FILE: &str = ".manager-launch.lock";
+
+fn try_acquire_launch_lock(project: &Path) -> Option<LaunchLock> {
+    let lock_dir = project.join("data");
+    std::fs::create_dir_all(&lock_dir).ok()?;
+    let lock_path = lock_dir.join(ENSURE_LAUNCH_LOCK_FILE);
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(&lock_path).ok()?;
+    #[cfg(unix)]
+    let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    #[cfg(windows)]
+    let acquired = tofu_manager::win32::lock_file(&file, true, true).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let acquired = true;
+    acquired.then_some(LaunchLock { file })
+}
+
+enum LaunchSlot {
+    Existing(Value),
+    Launch(LaunchLock),
+}
+
+/// Single-flight gate before spawning: take the launch lock, recheck health
+/// immediately before returning the spawn slot, and if another ensure holds
+/// the lock, wait for its manager to become healthy until `deadline`.
+fn wait_for_launch_slot(
+    config: &CtlConfig,
+    project: &Path,
+    project_text: &str,
+    expected_fp: &str,
+    deadline: Instant,
+) -> Result<LaunchSlot, EnsureError> {
+    loop {
+        if let Some(launch_lock) = try_acquire_launch_lock(project) {
+            if let Some(health) = probe_manager_health_for_project(config, project_text)? {
+                if health_matches_generation(&health, expected_fp) {
+                    return Ok(LaunchSlot::Existing(health));
+                }
+            }
+            return Ok(LaunchSlot::Launch(launch_lock));
+        }
+        if let Some(health) = probe_manager_health_for_project(config, project_text)? {
+            if health_matches_generation(&health, expected_fp) {
+                return Ok(LaunchSlot::Existing(health));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(EnsureError::Unavailable(format!(
+                "another `tofu ctl ensure` is still launching the manager on http://{}:{}",
+                config.supervisor_host, config.supervisor_port
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 pub(super) fn ensure_manager_ready(
@@ -200,6 +280,12 @@ pub(super) fn ensure_manager_ready(
         )));
     }
 
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
+    let _launch_lock =
+        match wait_for_launch_slot(config, &project, &project_text, &expected_fp, deadline)? {
+            LaunchSlot::Existing(health) => return Ok(health),
+            LaunchSlot::Launch(launch_lock) => launch_lock,
+        };
     let manager_bin = resolve_manager_launcher(&project)?;
     let log_dir = project.join("logs");
     let _ = log_retention::ensure_private_log_directory(&log_dir);
@@ -263,7 +349,6 @@ pub(super) fn ensure_manager_ready(
         ))
     })?;
 
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
     let mut early_exit: Option<std::process::ExitStatus> = None;
     while Instant::now() < deadline {
         if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
@@ -478,5 +563,83 @@ pub(super) fn cmd_reload(config: &CtlConfig, args: &[String]) -> i32 {
         0
     } else {
         1
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn scratch_project(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let dir =
+            std::env::temp_dir().join(format!("tofu-ensure-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn serve_health_once(listener: TcpListener, projects: String, fp: String) {
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let body = format!(
+                    "{{\"ok\":true,\"projects\":[\"{projects}\"],\"sourceFingerprint\":\"{fp}\"}}"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_ensure_launch_lock_is_single_flight() {
+        let project = scratch_project("lock");
+        let first = try_acquire_launch_lock(&project).expect("first ensure takes the lock");
+        let contender_project = project.clone();
+        let second = std::thread::spawn(move || try_acquire_launch_lock(&contender_project));
+        assert!(second.join().unwrap().is_none());
+        drop(first);
+        assert!(try_acquire_launch_lock(&project).is_some());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn second_ensure_returns_the_first_launches_health_instead_of_spawning_again() {
+        let project = scratch_project("slot");
+        let held = try_acquire_launch_lock(&project).expect("another ensure is launching");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let project_text = project.to_string_lossy().into_owned();
+        let expected_fp = "f".repeat(64);
+        serve_health_once(listener, project_text.clone(), expected_fp.clone());
+        let config = CtlConfig {
+            project: project.clone(),
+            supervisor_host: "127.0.0.1".into(),
+            supervisor_port: port,
+            json: false,
+            source: "tofu-ctl".into(),
+            timeout_override: None,
+            check_inherited_env: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let slot = wait_for_launch_slot(&config, &project, &project_text, &expected_fp, deadline)
+            .expect("waiter observes the healthy manager");
+        match slot {
+            LaunchSlot::Existing(health) => {
+                assert_eq!(health["ok"], Value::Bool(true));
+                assert_eq!(health["sourceFingerprint"], Value::String(expected_fp));
+            }
+            LaunchSlot::Launch(_) => panic!("concurrent ensure must not get a spawn slot"),
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&project);
     }
 }

@@ -59,6 +59,24 @@ impl fmt::Display for ProbeFailure {
     }
 }
 
+/// Turn a loopback socket I/O error into a probe failure. On Linux a receive or
+/// send timeout arrives as `EAGAIN`/`WouldBlock` (`Resource temporarily
+/// unavailable (os error 11)`); surfacing that raw OS text reads as a program
+/// bug instead of what it is: the peer did not answer within the probe budget.
+fn io_failure(error: &std::io::Error, timeout: Duration) -> ProbeFailure {
+    let timed_out = matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) || matches!(error.raw_os_error(), Some(11 | 110 | 10060));
+    if timed_out {
+        return ProbeFailure::unreached(format!(
+            "probe timed out after {:.2}s without an answer from the loopback peer",
+            timeout.as_secs_f64()
+        ));
+    }
+    ProbeFailure::unreached(error.to_string())
+}
+
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
@@ -234,12 +252,13 @@ fn get_status_over_proof(
     scheme: &str,
 ) -> Result<u16, ProbeFailure> {
     let mut stream = connect_stream(port, timeout, scheme)?;
+    let duration = Duration::from_secs_f64(timeout.max(0.05));
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
+        .map_err(|e| io_failure(&e, duration))?;
     let mut raw = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -267,7 +286,7 @@ fn get_status_over_proof(
                     )));
                 }
             }
-            Err(error) => return Err(ProbeFailure::unreached(error.to_string())),
+            Err(error) => return Err(io_failure(&error, duration)),
         }
     }
     Err(ProbeFailure::unreached(
@@ -294,16 +313,16 @@ fn connect_stream(
                 detail: error.to_string(),
             }
         } else {
-            ProbeFailure::unreached(error.to_string())
+            io_failure(&error, duration)
         }
     })?;
     let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(duration))
-        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
+        .map_err(|e| io_failure(&e, duration))?;
     stream
         .set_write_timeout(Some(duration))
-        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
+        .map_err(|e| io_failure(&e, duration))?;
     if scheme == "https" {
         let connection = rustls::ClientConnection::new(
             tls_config().map_err(ProbeFailure::unreached)?,
@@ -324,7 +343,7 @@ fn get_body_over(
     limit: usize,
 ) -> Result<(u16, Vec<u8>), ProbeFailure> {
     let mut stream = connect_stream(port, timeout, scheme)?;
-    read_response(&mut *stream, port, path, accept, limit)
+    read_response(&mut *stream, port, path, accept, limit, timeout)
 }
 
 fn read_response(
@@ -333,13 +352,15 @@ fn read_response(
     path: &str,
     accept: &str,
     limit: usize,
+    timeout: f64,
 ) -> Result<(u16, Vec<u8>), ProbeFailure> {
+    let duration = Duration::from_secs_f64(timeout.max(0.05));
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| ProbeFailure::unreached(e.to_string()))?;
+        .map_err(|e| io_failure(&e, duration))?;
     let mut raw = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -357,7 +378,7 @@ fn read_response(
                     )));
                 }
             }
-            Err(error) => return Err(ProbeFailure::unreached(error.to_string())),
+            Err(error) => return Err(io_failure(&error, duration)),
         }
     }
     let header_end = raw
@@ -831,5 +852,51 @@ mod tests {
             result["readinessError"],
             json!("application readiness failed: lifecycle=booting, storage=opening, HTTP 200")
         );
+    }
+
+    #[test]
+    fn would_block_io_error_is_classified_as_a_timeout_not_raw_os_error() {
+        let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let failure = io_failure(&error, Duration::from_secs(2));
+        assert!(matches!(failure, ProbeFailure::Unreached { .. }));
+        assert!(!failure.is_refused());
+        let detail = failure.to_string();
+        assert!(detail.contains("timed out"), "{detail}");
+        assert!(!detail.contains("os error"), "{detail}");
+        assert!(
+            !detail.contains("Resource temporarily unavailable"),
+            "{detail}"
+        );
+        let timed_out = io_failure(
+            &std::io::Error::from(std::io::ErrorKind::TimedOut),
+            Duration::from_secs(2),
+        );
+        assert!(timed_out.to_string().contains("timed out"), "{timed_out}");
+    }
+
+    #[test]
+    fn real_read_timeout_is_classified_as_a_timeout_not_raw_os_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(stream);
+            }
+        });
+        let failure = get_json_proof(port, "/api/ready", 0.05).unwrap_err();
+        let detail = failure.to_string();
+        assert!(
+            matches!(failure, ProbeFailure::Unreached { .. }),
+            "{detail}"
+        );
+        assert!(!failure.is_refused(), "{detail}");
+        assert!(detail.contains("timed out"), "{detail}");
+        assert!(!detail.contains("os error"), "{detail}");
+        assert!(
+            !detail.contains("Resource temporarily unavailable"),
+            "{detail}"
+        );
+        hold.join().unwrap();
     }
 }

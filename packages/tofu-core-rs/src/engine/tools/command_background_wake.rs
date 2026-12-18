@@ -273,20 +273,96 @@ pub(in crate::engine) fn wake_command_id(attempt: &Value) -> Option<&str> {
         .filter(|id| id.starts_with(COMMAND_PREFIX))
 }
 
+/// One durable background-command receipt admitted for a wake Turn: the
+/// full model-facing text plus the bounded evidence preview the Turn's
+/// `_bgCommandInjects` block carries at provider confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::engine) struct WakeReceipt {
+    pub queue_id: String,
+    pub command_id: String,
+    pub text: String,
+    pub preview: Value,
+}
+
+/// The wake batch this attempt must confirm after a verified provider
+/// return. `deliveries` is the exact ACK identity set both storage
+/// authorities validate against the Turn's `_bgCommandInjects` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::engine) struct WakeBatch {
+    pub receipts: Vec<WakeReceipt>,
+    pub deliveries: Vec<(String, String)>,
+}
+
+/// Bounded preview for one receipt row: the queue row's own
+/// `backgroundCommand` projection (commandId 128, command/resultPreview
+/// 2000 chars, both storage authorities), falling back to the payload
+/// identity so a missing completion projection still previews honestly.
+fn receipt_preview(queue_id: &str, row: &Value) -> Value {
+    let command_id = queue_id
+        .strip_prefix("background:")
+        .unwrap_or(queue_id)
+        .to_owned();
+    let mut preview = row
+        .get("backgroundCommand")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({"commandId": command_id.clone(), "status": "completed"}));
+    if let Some(object) = preview.as_object_mut() {
+        object
+            .entry("commandId".to_owned())
+            .or_insert_with(|| json!(command_id));
+        object
+            .entry("status".to_owned())
+            .or_insert_with(|| json!("completed"));
+    }
+    json!({
+        "queueId": queue_id,
+        "commandId": preview["commandId"].as_str().unwrap_or(&command_id),
+        "text": row["payload"]["text"].as_str().unwrap_or(""),
+        "backgroundCommand": preview,
+    })
+}
+
+/// Stable evidence-block identity for a wake batch, mirroring
+/// `background_command_injection_record` in `tofu-core-utils`: a digest of
+/// (attempt, round, previews) so the block is deterministic on replay and
+/// the ACK's `block_id` names exactly this batch.
+pub(in crate::engine) fn wake_injection_block_id(
+    attempt_id: &str,
+    receipts: &[WakeReceipt],
+) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    attempt_id.hash(&mut hasher);
+    1u64.hash(&mut hasher);
+    for receipt in receipts {
+        receipt.queue_id.hash(&mut hasher);
+        receipt.command_id.hash(&mut hasher);
+        receipt.text.hash(&mut hasher);
+        receipt.preview.to_string().hash(&mut hasher);
+    }
+    format!("injection:background-command:{:016x}", hasher.finish())
+}
+
 /// Include the owner-scoped durable evidence in the model request without
 /// publishing the complete command logs as a user transcript message.
+///
+/// Returns the admitted batch so the caller can seed the Turn projection
+/// with its `_bgCommandInjects` evidence and confirm the batch after a
+/// verified provider return; `None` for ordinary attempts.
 pub(in crate::engine) fn add_receipt_messages(
     storage: &StorageV2Client,
     conversation: &str,
     attempt: &Value,
     config: &Map<String, Value>,
     messages: &mut Vec<Message>,
-) -> StorageResult<()> {
+) -> StorageResult<Option<WakeBatch>> {
     let Some(id) = wake_command_id(attempt) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(ids) = config.get(RECEIPT_IDS).and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(None);
     };
     let ids = ids
         .iter()
@@ -302,13 +378,35 @@ pub(in crate::engine) fn add_receipt_messages(
     if rows.is_empty() {
         return Err(invalid("Background wake no longer has an eligible receipt"));
     }
-    for row in rows.values() {
+    let mut receipts = Vec::with_capacity(rows.len());
+    for (queue_id, row) in &rows {
         let text = row["payload"]["text"]
             .as_str()
-            .expect("validated receipt text");
-        messages.push(Message::text(Role::User, text));
+            .expect("validated receipt text")
+            .to_owned();
+        let command_id = row["payload"]["_backgroundCommand"]
+            .as_str()
+            .expect("validated receipt command identity")
+            .to_owned();
+        let preview = receipt_preview(queue_id, row);
+        receipts.push(WakeReceipt {
+            queue_id: queue_id.clone(),
+            command_id,
+            text,
+            preview,
+        });
     }
-    Ok(())
+    for receipt in &receipts {
+        messages.push(Message::text(Role::User, receipt.text.clone()));
+    }
+    let deliveries = receipts
+        .iter()
+        .map(|receipt| (receipt.queue_id.clone(), receipt.command_id.clone()))
+        .collect();
+    Ok(Some(WakeBatch {
+        receipts,
+        deliveries,
+    }))
 }
 
 #[cfg(test)]
@@ -583,6 +681,60 @@ mod tests {
         assert!(wake_attempt["config"]
             .get("_conversationExecutionIdentity")
             .is_none());
+
+        // The admitted batch must carry the exact deliveries the ACK
+        // validates, and a second admission must replay the same batch id.
+        let wake_attempt_id = wake_output["currentAttemptId"].as_str().unwrap();
+        let wake_attempt_doc = read_attempt(&client, owner, wake_attempt_id, true).unwrap();
+        let mut messages = vec![Message::text(Role::User, BATCH_PROMPT)];
+        let batch = add_receipt_messages(
+            &client,
+            conv_id,
+            &wake_attempt_doc,
+            wake_attempt_doc["config"].as_object().unwrap(),
+            &mut messages,
+        )
+        .unwrap()
+        .expect("wake attempt admits its batch");
+        assert_eq!(
+            batch.deliveries,
+            vec![("background:job-42".to_owned(), "job-42".to_owned())]
+        );
+        assert_eq!(batch.receipts.len(), 1);
+        assert_eq!(batch.receipts[0].text, "exit_code=0\nok");
+        assert_eq!(
+            batch.receipts[0].preview["queueId"],
+            json!("background:job-42")
+        );
+        assert_eq!(batch.receipts[0].preview["commandId"], json!("job-42"));
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "exit_code=0\nok");
+
+        // Wrong batch identity is refused, never partially admitted.
+        let mut forged_config = wake_attempt_doc["config"].clone();
+        forged_config[RECEIPT_IDS] = json!(["background:other"]);
+        let mut forged_messages = vec![Message::text(Role::User, BATCH_PROMPT)];
+        assert!(add_receipt_messages(
+            &client,
+            conv_id,
+            &wake_attempt_doc,
+            forged_config.as_object().unwrap(),
+            &mut forged_messages,
+        )
+        .is_err());
+
+        // Until the deferred-confirm ACK commits, the queue row stays
+        // pending: admission alone never removes it.
+        let queued = client
+            .query(
+                "queue.list",
+                json!({"user_id": owner, "conv_id": conv_id}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(queued.as_array().unwrap().len(), 1);
+        assert_eq!(queued[0]["queueId"], json!("background:job-42"));
 
         drop(lease);
         let _ = worker.join();

@@ -1060,16 +1060,42 @@ pub(crate) fn relay_console_reader<R: Read>(
 }
 
 /// Start the detached relay thread for one piped child stream.
+pub(crate) fn console_relay_failure_line(
+    log_path: &Path,
+    source: &str,
+    stage: &str,
+    error: &std::io::Error,
+) -> String {
+    format!(
+        "console relay source={source} stage={stage} path={} error={error}",
+        log_path.display()
+    )
+}
+
 pub(crate) fn spawn_console_relay<R: Read + Send + 'static>(
     reader: R,
     log_path: PathBuf,
     source: &'static str,
 ) {
-    let _ = std::thread::Builder::new()
+    let thread_path = log_path.clone();
+    if let Err(error) = std::thread::Builder::new()
         .name(format!("console-relay-{source}"))
         .spawn(move || {
-            let _ = relay_console_reader(reader, &log_path, source);
-        });
+            if let Err(error) = relay_console_reader(reader, &log_path, source) {
+                crate::mlog!(
+                    Warning,
+                    "{}",
+                    console_relay_failure_line(&log_path, source, "read", &error)
+                );
+            }
+        })
+    {
+        crate::mlog!(
+            Warning,
+            "{}",
+            console_relay_failure_line(&thread_path, source, "spawn", &error)
+        );
+    }
 }
 
 /// Fork a resident host child, allow the parent to atomically publish its
@@ -4035,6 +4061,19 @@ exec -a "$0" /bin/bash -c '
         assert!(has_manager_prefix(lines[1].as_bytes()), "{written:?}");
         assert!(lines[1].ends_with(" INFO [tofu-server] [weird] raw-two"));
         assert_eq!(lines[2], stamped.trim_end_matches('\n'));
+        let failure = console_relay_failure_line(
+            &log,
+            CONSOLE_SOURCE_ENGINE,
+            "read",
+            &std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"),
+        );
+        assert!(failure.contains("source=tofu-engine"), "{failure}");
+        assert!(failure.contains("stage=read"), "{failure}");
+        assert!(
+            failure.contains(&format!("path={}", log.display())),
+            "{failure}"
+        );
+        assert!(failure.contains("error=pipe closed"), "{failure}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

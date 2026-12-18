@@ -1022,21 +1022,29 @@ fn build_identity_json(binary: &Path) -> Result<Object, String> {
 
 fn append_audit_event(project: &Path, event: &str, details: Value) {
     let log_dir = project.join("logs");
-    let _ = fs::create_dir_all(&log_dir);
     let audit_path = log_dir.join("audit.log");
-    let mut map = details.as_object().cloned().unwrap_or_default();
-    let ts = utc_iso8601(now(), true).replace("+00:00", "Z");
-    map.insert("timestamp".into(), json!(ts));
-    map.insert("event".into(), json!(event));
-    if let Ok(mut line) = serde_json::to_string(&Value::Object(map)) {
+    let attempt = (|| -> Result<(), String> {
+        fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+        let mut map = details.as_object().cloned().unwrap_or_default();
+        let ts = utc_iso8601(now(), true).replace("+00:00", "Z");
+        map.insert("timestamp".into(), json!(ts));
+        map.insert("event".into(), json!(event));
+        let mut line = serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?;
         line.push('\n');
-        if let Ok(mut file) = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(audit_path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+            .open(&audit_path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())
+    })();
+    if let Err(error) = attempt {
+        crate::mlog!(
+            Warning,
+            "audit log append failed path={} event={event}: {error}",
+            audit_path.display()
+        );
     }
 }
 

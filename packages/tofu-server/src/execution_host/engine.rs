@@ -857,6 +857,7 @@ mod tests {
             pending_terminal: None,
             pending_steer_acks: Vec::new(),
             pending_steer_requeues: Vec::new(),
+            pending_background_acks: Vec::new(),
             control_errors: Vec::new(),
             finish_reason: Some("stop".into()),
             content: "ok".into(),

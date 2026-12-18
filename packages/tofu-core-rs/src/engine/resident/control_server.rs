@@ -437,6 +437,53 @@ impl ResidentControlHandler {
     }
 }
 
+fn emit_turn_control(
+    _registry: &ActiveTurnRegistry,
+    request: &ControlRequest,
+    method: &str,
+    reason_kind: &str,
+    note: &str,
+    actor: crate::engine::cancel_cause::CancelActor,
+) {
+    let trace = crate::engine::cancel_cause::TurnControlRecord::new(
+        request.owner_id,
+        method,
+        request.task_id.clone(),
+        actor,
+        reason_kind,
+        note,
+    );
+    eprintln!("tofu-engine serve: {}", trace.log_line());
+    let _ = trace.record();
+}
+
+fn control_frame_cancel_reason(
+    registry: &ActiveTurnRegistry,
+    request: &ControlRequest,
+    method: &str,
+    raw_reason: Option<&str>,
+) -> String {
+    use crate::engine::abort::{abort_cause, AbortInitiator};
+    use crate::engine::cancel_cause::{control_cause_and_note, CancelRecord};
+    let actor = registry.cancel_actor_for_task(
+        request.owner_id,
+        &request.task_id,
+        &format!("command_control:{method}"),
+    );
+    let raw = raw_reason.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = raw {
+        let lookup = abort_cause(raw);
+        if !lookup.unregistered && lookup.cause.initiator != AbortInitiator::Person {
+            emit_turn_control(registry, request, method, raw, "", actor);
+            return raw.to_owned();
+        }
+    }
+    let (kind, note) = control_cause_and_note(raw);
+    let record = CancelRecord::new(kind, actor.clone(), note.clone());
+    emit_turn_control(registry, request, method, kind, &note, actor);
+    record.encode()
+}
+
 impl ControlHandler for ResidentControlHandler {
     fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String> {
         if matches!(
@@ -594,14 +641,16 @@ impl ControlHandler for ResidentControlHandler {
                 }))
             }
             "abort" => {
-                let reason = request
+                let raw_reason = request
                     .params
                     .get("reason")
                     .and_then(Value::as_str)
-                    .unwrap_or("user_abort");
+                    .or(Some("user_abort"));
+                let reason =
+                    control_frame_cancel_reason(&self.registry, request, "abort", raw_reason);
                 Ok(self
                     .registry
-                    .abort_owned(request.owner_id, &request.task_id, reason)
+                    .abort_owned(request.owner_id, &request.task_id, &reason)
                     .unwrap_or(Value::Null))
             }
             "steer" => {
@@ -623,12 +672,25 @@ impl ControlHandler for ResidentControlHandler {
                         )
                     });
                 let block_id = format!("{STEER_BLOCK_PREFIX}{command_id}");
-                let author = request
+                let author = match request
                     .params
                     .get("author")
                     .filter(|value| value.is_object())
                     .cloned()
-                    .unwrap_or_else(|| json!({"actor": "human", "text": text}));
+                {
+                    Some(author) => author,
+                    None => {
+                        let mut fallback = json!({"actor": "virtual_user", "text": text});
+                        tofu_contracts::turn_steer::normalize_steer_author(&mut fallback, text);
+                        fallback
+                    }
+                };
+                let actor = self.registry.cancel_actor_for_task(
+                    request.owner_id,
+                    &request.task_id,
+                    "command_control:steer",
+                );
+                emit_turn_control(&self.registry, request, "steer", "steer", "", actor);
                 let mut record = json!({
                     "blockId": block_id,
                     "commandId": command_id,
@@ -661,14 +723,30 @@ impl ControlHandler for ResidentControlHandler {
                 .registry
                 .task_view_owned(request.owner_id, &request.task_id)
                 .unwrap_or(Value::Null)),
-            "task_abort" => Ok(self
-                .registry
-                .abort_owned(request.owner_id, &request.task_id, "user_abort")
-                .unwrap_or(Value::Null)),
-            "interrupt" => Ok(self
-                .registry
-                .interrupt_owned(request.owner_id, &request.task_id, "user_abort")
-                .unwrap_or(Value::Null)),
+            "task_abort" => {
+                let reason = control_frame_cancel_reason(
+                    &self.registry,
+                    request,
+                    "task_abort",
+                    Some("user_abort"),
+                );
+                Ok(self
+                    .registry
+                    .abort_owned(request.owner_id, &request.task_id, &reason)
+                    .unwrap_or(Value::Null))
+            }
+            "interrupt" => {
+                let reason = control_frame_cancel_reason(
+                    &self.registry,
+                    request,
+                    "interrupt",
+                    Some("user_abort"),
+                );
+                Ok(self
+                    .registry
+                    .interrupt_owned(request.owner_id, &request.task_id, &reason)
+                    .unwrap_or(Value::Null))
+            }
             "background" => {
                 let round = request
                     .params

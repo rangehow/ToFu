@@ -292,3 +292,19 @@ fn native_storage_host_stream_rotates_keeping_prior_generation() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+#[test]
+fn backup_shift_errors_surface_and_preserve_active_log() {
+    let dir = temp_dir("shift-fail");
+    let path = dir.join("server-console.log");
+    fs::write(&path, "a".repeat(400) + "\n").unwrap();
+    fs::write(dir.join("server-console.log.1"), "b".repeat(100) + "\n").unwrap();
+    let blocker = dir.join("server-console.log.2");
+    fs::create_dir(&blocker).unwrap();
+    fs::write(blocker.join("keep"), b"x").unwrap();
+    let error = copytruncate_if_oversize(&path, 100, 2, crate::timing::now()).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("server-console.log.1"), "{message}");
+    assert!(message.contains("server-console.log.2"), "{message}");
+    assert_eq!(fs::metadata(&path).unwrap().len(), 401);
+    let _ = fs::remove_dir_all(&dir);
+}

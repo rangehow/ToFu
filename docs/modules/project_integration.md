@@ -534,6 +534,18 @@ The tool requires a clean writer worktree with its changes committed. A newer
 submission from the same owner must contain the pending commit. A later Git
 commit needs its own checkpoint.
 
+A pending record's owner is the conversation that owns the work, guarded
+together with its `ownerUserId`. For a Worker branch that is the Worker
+conversation id (`worker_conversation_id` on the authoritative assignment
+record), which is the `conversation_id` `integration_checkpoint` submits.
+`review_project_work(action="accept", land=true)` resolves that same Worker
+conversation from the assignment record instead of submitting the assignment
+id, and the queue itself canonicalizes an `asgn-*` assignment id to the Worker
+conversation id. `queue-landing --owner` may therefore name either the Worker
+conversation or its assignment id, and a checkpointed Worker branch lands
+without rewriting the record's owner fields. A different owner or user id is
+still refused with `the pending landing belongs to a different owner`.
+
 In production, configure `TOFU_INTEGRATION_CHECKOUT` on `tofu-server` with the
 dedicated linked checkout. Startup binds the queue there and uses the server's
 selected storage authority. The integration branch must already be checked out

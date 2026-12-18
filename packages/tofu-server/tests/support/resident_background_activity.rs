@@ -1,5 +1,5 @@
-//! Public activity reads against the actual resident command-control handler,
-//! and the front door's quiescence answer read from the same resident engine.
+//! Public activity, task list and quiescence reads against the actual resident
+//! command-control handler and the API worker's local task registry.
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use tofu_core_rs::engine::cancel::CancelToken;
@@ -180,6 +180,93 @@ fn split_task_list_distinguishes_an_unavailable_resident_from_an_empty_snapshot(
         json_response(&list(), 503)["code"],
         "execution_host_unavailable"
     );
+}
+
+#[test]
+fn task_list_matches_direction_and_language_before_limit_in_both_modes() {
+    const DIRECTION: &str = "Rust & SQLite+缓存";
+    const ENCODED_DIRECTION: &str = "Rust+%26+SQLite%2B%E7%BC%93%E5%AD%98";
+    let authority = fake_authority();
+    let registry = ActiveTurnRegistry::new();
+    let _remote = registry
+        .register(ActiveTurnRegistration {
+            owner_user_id: 1,
+            task_id: "resident-conversation-task".into(),
+            conversation_id: "resident-conversation".into(),
+            turn_id: "resident-turn".into(),
+            attempt_id: "resident-attempt".into(),
+            status: "running".into(),
+            cancel: CancelToken::new(),
+            pid: None,
+        })
+        .unwrap();
+    let control = CommandControlServer::start(
+        "task-list-filter-fixture",
+        ResidentControlHandler::new(registry.clone()),
+        None,
+    )
+    .unwrap();
+    for split in [false, true] {
+        let root = scratch(if split {
+            "task-filter-split"
+        } else {
+            "task-filter-standalone"
+        });
+        if split {
+            publish_service_record(&root, control.endpoint());
+        }
+        let server = start_server_at_connection(
+            root,
+            json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
+            |_, command| {
+                command
+                    .env_remove(tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV)
+                    .env_remove("TOFU_PROJECT_PATH")
+                    .env_remove("TOFU_PROCESS_ROLE")
+                    .env_remove("TOFU_NATIVE_PROVIDER_API_KEY")
+                    .env("TOFU_NATIVE_PROVIDER_BASE_URL", "http://127.0.0.1:9/v1");
+                if split {
+                    command.env("TOFU_PROCESS_ROLE", "api");
+                }
+            },
+        );
+        for (task_id, direction, lang) in [
+            ("matching-one", DIRECTION, Some("zh")),
+            ("matching-two", DIRECTION, Some("zh")),
+            ("other-language", DIRECTION, Some("en")),
+            ("other-direction", "rust & SQLite+缓存", Some("zh")),
+            ("no-language", DIRECTION, None),
+        ] {
+            let body = json!({
+                "kind": "research", "taskId": task_id, "direction": direction, "lang": lang
+            });
+            let started = request_with_body(
+                server.address,
+                "POST",
+                "/api/v4/tasks/start",
+                None,
+                &body.to_string(),
+            );
+            assert_eq!(json_response(&started, 200)["data"]["taskId"], task_id);
+        }
+        let list = |query: &str| {
+            let response = get(server.address, &format!("/api/v4/tasks?{query}"));
+            json_response(&response, 200)["data"].clone()
+        };
+        assert_eq!(list("")["total"], if split { 6 } else { 5 });
+        let limited = list(&format!(
+            "kind=research&direction={ENCODED_DIRECTION}&lang=zh&limit=1"
+        ));
+        assert_eq!(limited["total"], 2, "split={split}: {limited}");
+        let tasks = limited["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{limited}");
+        assert_eq!(tasks[0]["meta"]["direction"], DIRECTION);
+        assert_eq!(tasks[0]["meta"]["lang"], "zh");
+        assert_eq!(list(&format!("direction={ENCODED_DIRECTION}"))["total"], 4);
+        assert_eq!(list("lang=zh")["total"], 3);
+        assert_eq!(list("lang=ZH"), json!({"tasks": [], "total": 0}));
+        assert_eq!(list("status=not-a-task-status&lang=zh")["total"], 0);
+    }
 }
 
 /// The front door must report the resident engine's own count, and must say

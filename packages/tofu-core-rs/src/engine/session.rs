@@ -1784,8 +1784,10 @@ impl Loop<'_> {
                 if delta_handle.is_none() {
                     // Thread creation refused by the OS (`docs/RESOURCE_CONTROL.md`):
                     // restore emitter and fall back to inline synchronous commits.
-                    let (emitter, _, _) = delta_shared.take_emitter_and_trace();
-                    self.emitter = emitter;
+                    match delta_shared.take_emitter_and_trace() {
+                        Ok((emitter, _, _)) => self.emitter = emitter,
+                        Err(error) => self.trace.control_errors.push(error),
+                    }
                 }
                 let has_async_flusher = delta_handle.is_some();
                 let mut saw_mutating = false;
@@ -1956,12 +1958,16 @@ impl Loop<'_> {
                 if let Some(handle) = delta_handle {
                     delta_shared.close();
                     let _ = handle.join();
-                    let (emitter, trace_events, delta_sync) = delta_shared.take_emitter_and_trace();
-                    self.emitter = emitter;
-                    if !self.runtime.omit_trace_history {
-                        self.trace.events.extend(trace_events);
+                    match delta_shared.take_emitter_and_trace() {
+                        Ok((emitter, trace_events, delta_sync)) => {
+                            self.emitter = emitter;
+                            if !self.runtime.omit_trace_history {
+                                self.trace.events.extend(trace_events);
+                            }
+                            self.merge_delta_sync(delta_sync);
+                        }
+                        Err(error) => self.trace.control_errors.push(error),
                     }
-                    self.merge_delta_sync(delta_sync);
                 }
                 let keep_spec = matches!(
                     outcome,
@@ -3376,7 +3382,13 @@ impl Loop<'_> {
         let mut prepared_files = HashMap::new();
         let tool_round_nums_ref = &tool_round_nums;
         let parsed_args_ref = &parsed_args_cache;
-        let waves = partition_causal_waves(admitted, &effective_calls, tools);
+        let waves = match partition_causal_waves(admitted, &effective_calls, tools) {
+            Ok(waves) => waves,
+            Err(error) => {
+                self.tool_settlement_error.get_or_insert(error);
+                return;
+            }
+        };
         let is_quiescing = self.runtime.is_quiescing;
         let mut runs: Vec<(usize, ExecutionEffect, ToolRun)> = Vec::new();
         for wave in waves {
@@ -3576,7 +3588,13 @@ impl Loop<'_> {
         }
         let mut round_meta_notes: Vec<String> = Vec::new();
         for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
-            let (effect, run) = slot.expect("every call is planned");
+            let (effect, run) = match planned_tool_slot(slot, index) {
+                Ok(planned) => planned,
+                Err(error) => {
+                    self.tool_settlement_error.get_or_insert(error);
+                    break;
+                }
+            };
             let effect = prepared_files.remove(&index).unwrap_or(effect);
             round_meta_notes.extend(self.settle_tool(
                 round,
@@ -4470,7 +4488,20 @@ impl Loop<'_> {
         self.trace.finish_reason = Some(finish_reason.to_string());
         let fields =
             json!({"finishReason": finish_reason, "model": self.fallback.model_for_request(false)});
-        let done = serde_json::from_value(fields).expect("DoneEvent fields");
+        let done = match parse_done_event_fields(fields) {
+            Ok(done) => done,
+            Err(error) => {
+                self.trace.control_errors.push(error.clone());
+                self.tool_settlement_error.get_or_insert(error);
+                match parse_done_event_fields(json!({"finishReason": finish_reason})) {
+                    Ok(done) => done,
+                    Err(fallback_error) => {
+                        self.trace.control_errors.push(fallback_error);
+                        return;
+                    }
+                }
+            }
+        };
         let projection = self.projection("done");
         self.commit_terminal(TerminalCandidate::done(done, projection));
     }
@@ -4495,8 +4526,24 @@ impl Loop<'_> {
         let mut envelope = Map::new();
         envelope.insert("kind".into(), Value::from(kind));
         envelope.insert("detail".into(), Value::from(redacted_detail));
-        let fields = json!({"finishReason": finish_reason, "error": Value::Object(envelope)});
-        let done = serde_json::from_value(fields).expect("DoneEvent fields");
+        let fields =
+            json!({"finishReason": finish_reason, "error": Value::Object(envelope.clone())});
+        let done = match parse_done_event_fields(fields) {
+            Ok(done) => done,
+            Err(error) => {
+                self.trace.control_errors.push(error.clone());
+                self.tool_settlement_error.get_or_insert(error);
+                match parse_done_event_fields(
+                    json!({"finishReason": finish_reason, "error": Value::Object(envelope)}),
+                ) {
+                    Ok(done) => done,
+                    Err(fallback_error) => {
+                        self.trace.control_errors.push(fallback_error);
+                        return;
+                    }
+                }
+            }
+        };
         let mut projection = self.projection("error");
         if self.deadline_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
@@ -5152,6 +5199,52 @@ fn live_event_stream(
     })
 }
 
+/// Typed failure for malformed internal session state (never panic on a
+/// missing/invalid slot; the caller settles it through the storage-failure path).
+fn session_shape_error(label: &str, detail: &str) -> StoreError {
+    StoreError {
+        code: "invalid_session_state".to_owned(),
+        message: format!("session {label}: {detail}"),
+        transient: false,
+        not_dispatched: false,
+    }
+}
+
+/// Every admitted tool call must own a planned settlement slot.
+fn planned_tool_slot(
+    slot: Option<(ExecutionEffect, ToolRun)>,
+    index: usize,
+) -> Result<(ExecutionEffect, ToolRun), StoreError> {
+    slot.ok_or_else(|| {
+        session_shape_error(
+            "tool planning",
+            &format!("call index {index} has no planned settlement slot"),
+        )
+    })
+}
+
+/// Parse the constructed `done` event fields into the generated contract type
+/// or report a typed error instead of panicking on a malformed shape.
+fn parse_done_event_fields(
+    fields: Value,
+) -> Result<tofu_contracts::generated_events_v1::DoneEvent, StoreError> {
+    serde_json::from_value(fields)
+        .map_err(|error| session_shape_error("done event", &error.to_string()))
+}
+
+/// Push into the currently open causal wave; an open wave with no backing
+/// vector is malformed state, reported as a typed error.
+fn push_open_wave<T>(waves: &mut Vec<Vec<T>>, item: T) -> Result<(), StoreError> {
+    let wave = waves.last_mut().ok_or_else(|| {
+        session_shape_error(
+            "causal wave partition",
+            "open wave missing before pushing an admitted call",
+        )
+    })?;
+    wave.push(item);
+    Ok(())
+}
+
 /// Partition admitted tool calls into ordered causal waves:
 /// - Consecutive `ReadOnly` calls execute concurrently in one wave.
 /// - Consecutive file-mutating calls targeting disjoint normalized paths
@@ -5163,7 +5256,7 @@ fn partition_causal_waves<'a>(
     admitted: Vec<AdmittedCall<'a>>,
     effective_calls: &[ToolCall],
     tools: &dyn ToolPort,
-) -> Vec<Vec<AdmittedCall<'a>>> {
+) -> Result<Vec<Vec<AdmittedCall<'a>>>, StoreError> {
     let mut waves: Vec<Vec<AdmittedCall<'a>>> = Vec::new();
     let mut open_kind: Option<OpenWaveKind> = None;
 
@@ -5188,7 +5281,7 @@ fn partition_causal_waves<'a>(
         match access {
             CausalAccess::ReadOnly => match open_kind {
                 Some(OpenWaveKind::ReadOnly) => {
-                    waves.last_mut().expect("open wave exists").push(item);
+                    push_open_wave(&mut waves, item)?;
                 }
                 _ => {
                     waves.push(vec![item]);
@@ -5198,7 +5291,7 @@ fn partition_causal_waves<'a>(
             CausalAccess::FilePaths(paths) => match &mut open_kind {
                 Some(OpenWaveKind::FileWrites(claimed)) if claimed.is_disjoint(&paths) => {
                     claimed.extend(paths);
-                    waves.last_mut().expect("open wave exists").push(item);
+                    push_open_wave(&mut waves, item)?;
                 }
                 _ => {
                     waves.push(vec![item]);
@@ -5211,7 +5304,7 @@ fn partition_causal_waves<'a>(
             }
         }
     }
-    waves
+    Ok(waves)
 }
 
 /// `ToolResultEnvelope.to_model_text` for an error: compact sorted JSON of
@@ -5399,15 +5492,17 @@ impl StreamingDeltaShared {
         self.cond.notify_all();
     }
 
-    fn take_emitter_and_trace(&self) -> (Emitter, Vec<Value>, DeltaSync) {
+    fn take_emitter_and_trace(&self) -> Result<(Emitter, Vec<Value>, DeltaSync), StoreError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let emitter = state
-            .emitter
-            .take()
-            .expect("streaming delta flusher emitter must remain owned");
+        let emitter = state.emitter.take().ok_or_else(|| {
+            session_shape_error(
+                "streaming delta",
+                "emitter ownership is missing at the drain barrier",
+            )
+        })?;
         let trace = std::mem::take(&mut state.trace_events);
         let sync = Self::take_sync_locked(&mut state);
-        (emitter, trace, sync)
+        Ok((emitter, trace, sync))
     }
 
     fn run_flusher(&self, store: &dyn DurableStore, sink: &dyn EventSink, cancel: &CancelToken) {
@@ -5464,10 +5559,17 @@ impl StreamingDeltaShared {
                 if fields.is_empty() {
                     continue;
                 }
-                let emitter = state
-                    .emitter
-                    .as_mut()
-                    .expect("emitter verified present above");
+                let Some(emitter) = state.emitter.as_mut() else {
+                    if !state.pending_content.is_empty() || !state.pending_thinking.is_empty() {
+                        state.dropped_uncommitted = true;
+                    }
+                    state.pending_content.clear();
+                    state.pending_thinking.clear();
+                    state.flushing = false;
+                    state.exited = true;
+                    self.cond.notify_all();
+                    return;
+                };
                 match emitter.emit("delta", Value::Object(fields)) {
                     Ok(admitted) => {
                         if state.capture_trace {
@@ -6586,7 +6688,7 @@ mod streaming_delta_tests {
                 )
             })
             .collect();
-        let waves = partition_causal_waves(admitted, &calls, &McpHintPort);
+        let waves = partition_causal_waves(admitted, &calls, &McpHintPort).unwrap();
         assert_eq!(
             waves.len(),
             3,
@@ -10001,5 +10103,56 @@ mod smart_429_failover_tests {
                 Some(super::super::abort::PLANNED_RESTART)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod session_shape_guard_tests {
+    use super::*;
+
+    #[test]
+    fn missing_planned_tool_slot_returns_typed_error_instead_of_panicking() {
+        let error = planned_tool_slot(None, 3).expect_err("missing slot must be typed error");
+        assert_eq!(error.code, "invalid_session_state");
+        assert!(!error.transient);
+        assert!(error.message.contains("call index 3"));
+    }
+
+    #[test]
+    fn malformed_done_event_fields_return_typed_error_instead_of_panicking() {
+        let error = parse_done_event_fields(json!({"finishReason": 42}))
+            .expect_err("non-string finishReason must be a typed error");
+        assert_eq!(error.code, "invalid_session_state");
+        assert!(error.message.contains("done event"));
+        let valid = parse_done_event_fields(json!({"finishReason": "stop", "model": "m"}))
+            .expect("valid fields still parse");
+        assert_eq!(valid.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(valid.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn push_into_missing_open_wave_returns_typed_error_instead_of_panicking() {
+        let mut waves: Vec<Vec<u32>> = Vec::new();
+        let error = push_open_wave(&mut waves, 1).expect_err("missing open wave is typed error");
+        assert_eq!(error.code, "invalid_session_state");
+        assert!(!error.transient);
+        waves.push(Vec::new());
+        push_open_wave(&mut waves, 1).expect("open wave accepts the item");
+        assert_eq!(waves, vec![vec![1]]);
+    }
+
+    #[test]
+    fn second_emitter_take_returns_typed_error_instead_of_panicking() {
+        let shared = StreamingDeltaShared::new(Emitter::new("task-1", "attempt-1"), false);
+        assert!(
+            shared.take_emitter_and_trace().is_ok(),
+            "first take owns the emitter"
+        );
+        let error = match shared.take_emitter_and_trace() {
+            Err(error) => error,
+            Ok(_) => panic!("second take must be a typed error"),
+        };
+        assert_eq!(error.code, "invalid_session_state");
+        assert!(error.message.contains("emitter ownership"));
     }
 }

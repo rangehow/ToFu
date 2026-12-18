@@ -1063,8 +1063,8 @@ and its wait at the FIFO head for a pump (from acceptance, the previous
 batch's settlement or its repair, whichever is later, to dispatch). A claimed
 run counts as one batch.
 `flush(on_release=...)` reports their sum over the batches one barrier awaited
-as `BarrierCost`; the barrier retains only those records, never the batches.
-[Logging](LOGGING.md) defines the `[EventBarrier] released` fields.
+as `BarrierCost`; the barrier retains only those records, never the batches,
+and `docs/LOGGING.md` defines no log stream for them.
 
 Alternatives considered: keeping the broadcast and only ignoring empty
 wake-ups still wakes every parked pump on every event; a dedicated starter

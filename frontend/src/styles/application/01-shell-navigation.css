@@ -448,7 +448,7 @@ html[data-rail] .folder-quickadd{display:none}
  * composer inside the position:relative .chat-wrapper. Hidden by default;
  * JS toggles .visible via the #chatContainer scroll listener when the reader
  * is scrolled up away from the latest message. */
-.scroll-to-bottom-btn{position:absolute;left:50%;bottom:calc(var(--input-area-h, var(--chat-bottom-clearance)) + var(--space-3));transform:translateX(-50%) translateY(6px);z-index:9;display:flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;border-radius:50%;border:1px solid var(--border-control);background:var(--surface-elevated);color:var(--text-secondary);box-shadow:var(--shadow-popover);cursor:pointer;opacity:0;pointer-events:none;visibility:hidden;transition:opacity .18s ease,transform .18s ease}
+.scroll-to-bottom-btn{position:absolute;left:50%;bottom:calc(var(--input-area-h, var(--chat-bottom-clearance)) + var(--space-3));transform:translateX(-50%) translateY(6px);z-index:9;display:flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;border-radius:50%;border:1px solid var(--border-control);background:var(--surface-elevated);color:var(--text-secondary);box-shadow:var(--shadow-popover);cursor:pointer;opacity:0;pointer-events:none;visibility:hidden;transition:opacity .18s ease,transform .18s ease;contain:layout style}
 .scroll-to-bottom-btn:hover{color:var(--text-primary);border-color:var(--accent)}
 .scroll-to-bottom-btn>svg{display:block}
 .scroll-to-bottom-btn.visible{opacity:1;pointer-events:auto;visibility:visible;transform:translateX(-50%) translateY(0)}

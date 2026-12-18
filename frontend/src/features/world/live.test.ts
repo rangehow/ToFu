@@ -8,6 +8,7 @@ import { createWorldLive, type PushChannel, type PushFrame, type PushPort } from
 import { LEAD, PROJECT, REPORTER, memberRunning, reporterBusy, reporterIdle, teamPage } from './testing/recorded';
 
 const reads: string[] = [];
+const teamReads: Array<{ path: string; source: string }> = [];
 let teamValue = teamPage(memberRunning, reporterBusy);
 /** The office facts snapshot; by default an older server without GET /api/v4/router/office. */
 const notFound = async (): Promise<RouterOfficeFacts> => { throw Object.assign(new Error('not found'), { status: 404 }); };
@@ -21,6 +22,7 @@ let activityReader: (() => Promise<unknown>) | null = null;
 let activityCalls = 0;
 let summaryCalls = 0;
 let foldersCalls = 0;
+let foldersReader: (() => Promise<Array<Record<string, unknown>>>) | null = null;
 let conversationsCalls = 0;
 let reportsReader: (() => Promise<unknown>) | null = null;
 let coordinationCalls = 0;
@@ -49,7 +51,7 @@ vi.mock('../../api/endpoint-registry/folders', () => ({
   createFoldersEndpoints: () => ({
     list: async () => {
       foldersCalls += 1;
-      return [{ id: 'f', name: 'tofu', projectPath: PROJECT, projectPaths: [PROJECT] }];
+      return foldersReader ? foldersReader() : [{ id: 'f', name: 'tofu', projectPath: PROJECT, projectPaths: [PROJECT] }];
     },
   }),
 }));
@@ -71,20 +73,21 @@ vi.mock('../../api/endpoint-registry/project', () => ({
         : Promise.reject(Object.assign(new Error('404'), { status: 404 }));
     },
     coordination: async () => { coordinationCalls += 1; return { availability: 'available', conversationId: LEAD }; },
-    workerConversations: async () => { reads.push('team'); return teamValue; },
-    coordinationAssignments: async (_path: string, _command?: string, options?: { assignmentId?: string }) => {
-      reads.push(options?.assignmentId ? `row:${options.assignmentId}` : 'assignments'); return { assignments: [] };
+    workerConversations: async (path: string) => { reads.push('team'); teamReads.push({ path, source: 'team' }); return teamValue; },
+    coordinationAssignments: async (path: string, _command?: string, options?: { assignmentId?: string }) => {
+      const source = options?.assignmentId ? `row:${options.assignmentId}` : 'assignments';
+      reads.push(source); teamReads.push({ path, source }); return { assignments: [] };
     },
     routerOffice: () => { officeReads += 1; return officeSnapshot(); },
-    coordinatorProgress: async () => { reads.push('progress'); return null; },
-    coordinatorReports: async () => {
-      reads.push('reports');
+    coordinatorProgress: async (path: string) => { reads.push('progress'); teamReads.push({ path, source: 'progress' }); return null; },
+    coordinatorReports: async (path: string) => {
+      reads.push('reports'); teamReads.push({ path, source: 'reports' });
       return reportsReader ? reportsReader() : null;
     },
   }),
 }));
 vi.mock('../../api/conversation-sync.generated', () => ({
-  conversationSyncApi: { snapshot: async () => { reads.push('questions'); return { turns: [] }; } },
+  conversationSyncApi: { snapshot: async (leadId: string) => { reads.push('questions'); teamReads.push({ path: leadId, source: 'questions' }); return { turns: [] }; } },
 }));
 
 function pushPort(initialConnected = true) {
@@ -133,10 +136,10 @@ async function started() {
 
 describe('live office reads follow push hints, never a timer', () => {
   beforeEach(() => {
-    vi.useFakeTimers(); reads.length = 0; hidden = false; teamValue = teamPage(memberRunning, reporterBusy);
+    vi.useFakeTimers(); reads.length = 0; teamReads.length = 0; hidden = false; teamValue = teamPage(memberRunning, reporterBusy);
     officeSnapshot = notFound; officeReads = 0; routerProjectsPage = null; coordinationSummaryReader = null;
     payrollReader = null; payrollCalls = 0; activityReader = null; activityCalls = 0;
-    summaryCalls = 0; foldersCalls = 0; conversationsCalls = 0; reportsReader = null; coordinationCalls = 0;
+    summaryCalls = 0; foldersCalls = 0; foldersReader = null; conversationsCalls = 0; reportsReader = null; coordinationCalls = 0;
     delete (globalThis as Record<string, unknown>).__tofuSharedBgActivity;
   });
   afterEach(() => {
@@ -632,6 +635,190 @@ describe('live office reads follow push hints, never a timer', () => {
     live.resume!(() => {});
     await vi.advanceTimersByTimeAsync(0);
     expect(payrollCalls).toBe(1);
+    live.stop();
+  });
+
+  it('recovers idle summary-seeded teams via one summary request in place while refreshing hydrated slots only', async () => {
+    officeSnapshot = async () => ({ ...(stream.snapshot as unknown as RouterOfficeFacts), facts: [] });
+    const projects = ['/proj/1', '/proj/2', '/proj/3'];
+    foldersReader = async () => projects.map((projectPath, index) => ({
+      id: `f-${index + 1}`, name: `proj-${index + 1}`, order: index, projectPath, projectPaths: [projectPath],
+    }));
+    let version = 1;
+    let failSummary = false;
+    const makeSummary = (ver: number) => ({
+      router: null,
+      watchdog: null,
+      projects: projects.map((projectPath, index) => ({
+        kind: 'project' as const,
+        projectPath,
+        conversationId: `lead-${index + 1}`,
+        bindingRevision: 1,
+        availability: 'available' as const,
+        busy: false,
+        activeWorkers: 0,
+        deskStatuses: [],
+        trophies: [],
+        latestReport: {
+          turnId: `sum-${index + 1}-${ver}`,
+          ordinal: ver,
+          title: `Summary ${index + 1} v${ver}`,
+          kind: 'progress' as const,
+          createdAt: ver * 100,
+          unread: ver > 1,
+        },
+        progress: {
+          board: { revision: ver, updatedAt: ver * 100, summary: `Board ${index + 1} v${ver}`, tasks: [] },
+        },
+        openQuestionsCount: 0,
+        openQuestions: [],
+      })),
+    });
+    coordinationSummaryReader = async () => {
+      if (failSummary) throw Object.assign(new Error('unavailable'), { status: 500 });
+      return makeSummary(version);
+    };
+
+    const push = pushPort(true);
+    const live = createWorldLive(() => {}, push.port);
+    await live.start();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(summaryCalls).toBe(1);
+    expect(teamReads).toEqual([]);
+    expect(live.state.teams).toHaveLength(3);
+    const [team1, team2, team3] = live.state.teams;
+    expect(team2.reports.summaryOnly).toBe(true);
+    expect(team2.reports.value?.latest?.title).toBe('Summary 2 v1');
+
+    // 1. resume() after onReconnect while parked -> 1 summary request, 0 per-team GETs, in-place update.
+    version = 2;
+    let summaryBefore = summaryCalls;
+    live.park!();
+    push.reconnect();
+    live.resume!(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summaryCalls).toBe(summaryBefore + 1);
+    expect(teamReads).toEqual([]);
+    expect(live.state.teams).toEqual([team1, team2, team3]);
+    expect(team1.reports.value?.latest?.title).toBe('Summary 1 v2');
+    expect(team2.progress.value?.board?.summary).toBe('Board 2 v2');
+    expect(team3.reports.value?.latest?.title).toBe('Summary 3 v2');
+
+    // 2. resume() with hadMissed -> 1 summary request, 0 per-team GETs, in-place update.
+    version = 3;
+    summaryBefore = summaryCalls;
+    hidden = true;
+    push.emit('project', { kind: 'coordinator_progress', projectKey: '/proj/2' });
+    live.park!();
+    hidden = false;
+    live.resume!(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summaryCalls).toBe(summaryBefore + 1);
+    expect(teamReads).toEqual([]);
+    expect(team2.reports.value?.latest?.title).toBe('Summary 2 v3');
+    expect(team3.reports.summaryOnly).toBe(true);
+
+    // 3. onVisibility after missed event -> 1 summary request, 0 per-team GETs, in-place update.
+    version = 4;
+    summaryBefore = summaryCalls;
+    hidden = true;
+    push.emit('project', { kind: 'coordinator_report', projectKey: '/proj/3' });
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summaryCalls).toBe(summaryBefore + 1);
+    expect(teamReads).toEqual([]);
+    expect(team3.reports.value?.latest?.title).toBe('Summary 3 v4');
+
+    // 4. Hydrate team 1 via ensureTeamDetails; active onReconnect refreshes team 1 only, preserves hydrated slot, and updates teams 2 & 3 via summary.
+    reportsReader = async () => ({
+      projectPath: '/proj/1',
+      conversationId: 'lead-1',
+      bindingRevision: 1,
+      unread: true,
+      latest: { turnId: 'full-1', ordinal: 10, title: 'Full report 1', kind: 'progress', createdAt: 999, content: 'full body' },
+    });
+    live.ensureTeamDetails?.('/proj/1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(team1.reports.summaryOnly).toBe(false);
+    expect(team1.reports.value?.latest?.content).toBe('full body');
+
+    teamReads.length = 0;
+    version = 5;
+    summaryBefore = summaryCalls;
+    push.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summaryCalls).toBe(summaryBefore + 1);
+    expect(teamReads.filter(r => r.path !== '/proj/1')).toEqual([]);
+    expect(teamReads.map(r => r.source).sort()).toEqual(['assignments', 'progress', 'reports', 'team']);
+    expect(team1.reports.summaryOnly).toBe(false);
+    expect(team1.reports.value?.latest?.content).toBe('full body');
+    expect(team2.reports.value?.latest?.title).toBe('Summary 2 v5');
+    expect(team3.reports.value?.latest?.title).toBe('Summary 3 v5');
+
+    // 5. Deduplicates discovery with summaryDirty on resume() and keeps partially hydrated slots intact.
+    push.emit('project', { kind: 'coordinator_report', projectKey: '/proj/2' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(team2.reports.summaryOnly).toBe(false);
+    failSummary = true;
+    push.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    failSummary = false;
+
+    teamReads.length = 0;
+    version = 6;
+    summaryBefore = summaryCalls;
+    live.park!();
+    push.reconnect();
+    live.resume!(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(summaryCalls).toBe(summaryBefore + 1);
+    expect(teamReads.filter(r => r.path === '/proj/1').map(r => r.source).sort()).toEqual(['assignments', 'progress', 'reports', 'team']);
+    expect(teamReads.filter(r => r.path === '/proj/2').map(r => r.source)).toEqual(['reports']);
+    expect(teamReads.filter(r => r.path === '/proj/3')).toEqual([]);
+    expect(team2.reports.summaryOnly).toBe(false);
+    expect(team2.reports.value?.latest?.content).toBe('full body');
+    expect(team2.progress.summaryOnly).toBe(true);
+    expect(team2.progress.value?.board?.summary).toBe('Board 2 v6');
+    expect(team3.reports.value?.latest?.title).toBe('Summary 3 v6');
+
+    live.stop();
+  });
+
+  it('refreshes legacy routerProjects initial and hydrated slots on recovery without duplicate fetches', async () => {
+    officeSnapshot = async () => ({ ...(stream.snapshot as unknown as RouterOfficeFacts), facts: [] });
+    routerProjectsPage = async () => ({
+      projects: [{
+        projectPath: PROJECT,
+        coordinatorConversationId: LEAD,
+        bindingRevision: 1,
+        availability: 'available',
+        activeWorkers: 0,
+        activeRequests: 0,
+        lastReport: { turnId: 'r1', title: 'Initial', kind: 'progress', createdAt: 1, unread: true },
+        boardRevision: 0,
+        openCommitments: 0,
+        openQuestions: 0,
+      }],
+      nextCursor: null,
+    });
+    const push = pushPort(true);
+    const live = createWorldLive(() => {}, push.port);
+    await live.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toEqual(['reports']);
+
+    push.emit('project', { kind: 'coordinator_progress', projectKey: PROJECT });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toEqual(['reports', 'progress']);
+
+    reads.length = 0;
+    const summaryBefore = summaryCalls;
+    push.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.sort()).toEqual(['progress', 'reports']);
+    expect(summaryCalls).toBe(summaryBefore);
     live.stop();
   });
 });

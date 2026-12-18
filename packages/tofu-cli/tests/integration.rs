@@ -4211,6 +4211,150 @@ fn ctl_prepare_frontend_help_invalid_parts_and_fresh_artifact() {
 }
 
 #[test]
+fn managed_prepare_frontend_validates_the_attested_bundle_and_never_rebuilds() {
+    let dir = TempDir::new("managed-frontend-preflight");
+    let project = dir.path();
+    write_fresh_frontend(project);
+    // Declare the `.ts` authoring source so the shipped bundle is genuinely
+    // stale against the checkout (the trigger that a restart rebuilt on).
+    fs::write(
+        project.join("frontend/authoring-inputs.json"),
+        r#"{"configPaths":[],"sourceSuffixes":[".ts"],"entries":{"main":"frontend/src/main.ts"}}"#,
+    )
+    .unwrap();
+    let manifest_path = project.join("static/vite/manifest.json");
+    let original_manifest = fs::read(&manifest_path).unwrap();
+
+    // A builder that WOULD rewrite static/vite if the preflight invoked it.
+    fs::create_dir_all(project.join("scripts")).unwrap();
+    fs::create_dir_all(project.join("node_modules/vite")).unwrap();
+    fs::write(project.join("node_modules/vite/package.json"), "{}").unwrap();
+    fs::write(
+        project.join("scripts/build_frontend.mjs"),
+        "import fs from 'node:fs';\nfs.appendFileSync(process.env.BUILDER_MARKER, 'invoked\\n');\n",
+    )
+    .unwrap();
+    // Change an authoring input so the published bundle is stale against HEAD:
+    // the trigger that used to make a plain restart silently rebuild static/vite.
+    fs::write(
+        project.join("frontend/src/main.ts"),
+        "export const changed = 1;\n",
+    )
+    .unwrap();
+    let fresh_digest = tofu_cli::frontend_artifact::authoring_digest(project).unwrap();
+    let marker = project.join("builder-invoked");
+    // The builder writes a fresh manifest (matching the current authoring
+    // digest) plus a marker, so a preflight that invokes it both changes the
+    // served bundle and proves the rebuild happened.
+    fs::write(
+        project.join("scripts/build_frontend.mjs"),
+        format!(
+            "import fs from 'node:fs';\n\
+             fs.appendFileSync('{}', 'invoked\\n');\n\
+             fs.writeFileSync('{}', JSON.stringify({{'frontend/src/main.ts':{{isEntry:true,file:'assets/main.js',tofuAuthoringSha256:'{}'}}}}));\n",
+            marker.display(),
+            manifest_path.display(),
+            fresh_digest,
+        ),
+    )
+    .unwrap();
+
+    let manifest_sha = tofu_manager::certification::sha256_file(&manifest_path).unwrap();
+    let slot = project.join("data/releases/slot-published");
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(
+        slot.join("deploy-receipt.json"),
+        json!({
+            "schema": "tofu.deploy-receipt/v2",
+            "state": "published",
+            "releaseSha256": "slot-published",
+            "frontend": { "manifestSha256": manifest_sha },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("slot-published", project.join("data/releases/current")).unwrap();
+
+    let run = |managed: bool| {
+        let mut command = Command::new(tofu_bin());
+        command
+            .args([
+                "ctl",
+                "--project",
+                project.to_str().unwrap(),
+                "prepare-frontend",
+                "--parts",
+                "frontend",
+            ])
+            .env_clear()
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .env("TOFU_PROJECT_PATH", project)
+            .env("BUILDER_MARKER", &marker)
+            .env("TMPDIR", std::env::temp_dir())
+            .env("PATH", "/usr/bin:/bin");
+        if managed {
+            command.env("TOFU_MANAGED_BY", "supervisor-preflight");
+        }
+        command.output().unwrap()
+    };
+
+    // Manager-driven preflight: the receipt matches the shipped graph, so the
+    // stale authoring inputs are NOT rebuilt against the attested bundle.
+    let managed = run(true);
+    assert!(
+        managed.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&managed.stdout),
+        String::from_utf8_lossy(&managed.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "managed restart preflight must not invoke the Vite builder"
+    );
+    assert_eq!(
+        fs::read(&manifest_path).unwrap(),
+        original_manifest,
+        "static/vite/manifest.json must not be modified by a restart"
+    );
+
+    // A deploy receipt that records a different graph must be refused by name,
+    // never repaired by a restart, and must name the unverified receipt recovery.
+    let mismatch_slot = project.join("data/releases/slot-mismatch");
+    fs::create_dir_all(&mismatch_slot).unwrap();
+    fs::write(
+        mismatch_slot.join("deploy-receipt.json"),
+        json!({
+            "schema": "tofu.deploy-receipt/v2",
+            "state": "published",
+            "releaseSha256": "slot-mismatch",
+            "frontend": { "manifestSha256": "b".repeat(64) },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(project.join("data/releases/current")).unwrap();
+    std::os::unix::fs::symlink("slot-mismatch", project.join("data/releases/current")).unwrap();
+    let refused = run(true);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("frontend-bundle-mismatch"), "{stderr}");
+    assert!(stderr.contains("refuses to rebuild"), "{stderr}");
+    assert!(stderr.contains("reverify --release-dir"), "{stderr}");
+    assert!(!marker.exists(), "a mismatched receipt must not be rebuilt");
+    assert_eq!(fs::read(&manifest_path).unwrap(), original_manifest);
+
+    // Non-managed repair (manual prepare-frontend / source install) still builds.
+    let manual = run(false);
+    assert!(
+        manual.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&manual.stdout),
+        String::from_utf8_lossy(&manual.stderr)
+    );
+    assert!(marker.exists(), "manual preflight keeps its repair path");
+}
+
+#[test]
 fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
     let dir = TempDir::new("inspect-api");
     init_fake_project(dir.path());

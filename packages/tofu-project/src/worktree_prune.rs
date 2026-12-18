@@ -461,6 +461,20 @@ fn storage_connection_file(
     main_checkout: &Path,
     env: Option<&HashMap<String, String>>,
 ) -> Option<PathBuf> {
+    let explicit = env
+        .and_then(|map| map.get("TOFU_STORAGE_CONNECTION_FILE").cloned())
+        .or_else(|| std::env::var("TOFU_STORAGE_CONNECTION_FILE").ok());
+    if let Some(raw) = explicit.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(raw);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            main_checkout.join(path)
+        };
+        if fs::symlink_metadata(&resolved).is_ok() {
+            return Some(resolved);
+        }
+    }
     for data_root in data_root_candidates(main_checkout, env) {
         for name in ["native-storage-connection.json", "storage-connection.json"] {
             let path = data_root.join(name);
@@ -501,10 +515,9 @@ fn probe_worker_assignments(
             .collect()
     };
     let Some(connection_file) = storage_connection_file(main_checkout, env) else {
-        for id in ids {
-            states.insert(id, WorkerAssignmentState::Settled);
-        }
-        return states;
+        // No connection file means assignment liveness cannot be proven:
+        // fail closed (Protected) instead of treating assignments as Settled.
+        return all_unavailable(&ids);
     };
     let Ok(config) = tofu_storage_client::read_connection_file(&connection_file) else {
         return all_unavailable(&ids);
@@ -2936,6 +2949,81 @@ mod tests {
         dir
     }
 
+    /// Publish a loopback connection file whose storage peer answers every
+    /// `record.get` with a settled worker-assignment record.
+    fn write_settled_storage_connection(path: &Path) {
+        use std::net::{TcpListener, TcpStream};
+
+        use tofu_contracts::storage_protocol::{read_frame, write_frame, Message, Response};
+
+        fn response(
+            request: &tofu_contracts::storage_protocol::Request,
+            payload: Vec<u8>,
+        ) -> Message {
+            Message::Response(Response {
+                correlation_id: request.correlation_id,
+                schema_id: request.schema_id,
+                payload,
+                status: 0,
+                error_code: None,
+                error_message: None,
+                retryable: false,
+            })
+        }
+
+        fn serve(stream: TcpStream) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
+                return;
+            };
+            let ack = Message::Response(Response {
+                correlation_id: hello.correlation_id,
+                schema_id: hello.schema_ids[0],
+                payload: Vec::new(),
+                status: 0,
+                error_code: None,
+                error_message: None,
+                retryable: false,
+            });
+            if write_frame(&mut writer, &ack).is_err() {
+                return;
+            }
+            while let Ok(Message::Request(request)) = read_frame(&mut reader) {
+                let payload = serde_json::to_vec(&json!({
+                    "value": {
+                        "status": "completed",
+                        "attempt_id": "att-settled",
+                        "settled_attempt_id": "att-settled"
+                    }
+                }))
+                .unwrap();
+                if write_frame(&mut writer, &response(&request, payload)).is_err() {
+                    return;
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || serve(stream));
+            }
+        });
+        fs::write(
+            path,
+            serde_json::to_vec(&json!({
+                "host": "127.0.0.1",
+                "port": port,
+                "owner_user_id": 1,
+                "token": "0123456789abcdef0123456789abcdef"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[cfg(unix)]
     fn run_fs_probe_without_blocking<T, F>(label: &str, fifo: &Path, f: F) -> T
     where
@@ -3366,6 +3454,7 @@ mod tests {
             "TOFU_DATA_DIR".into(),
             data_dir.to_string_lossy().into_owned(),
         );
+        write_settled_storage_connection(&data_dir.join("native-storage-connection.json"));
 
         // 1. Clean worker/asgn-* under TOFU_DATA_DIR/worktrees -> removed + branch deleted on land.
         let clean_wt = wt_root.join("asgn-clean");
@@ -4353,6 +4442,68 @@ mod tests {
             "protected:worker_assignment_liveness_unavailable:keep"
         );
         assert!(active_wt.is_dir());
+    }
+
+    #[test]
+    fn prune_worktrees_without_storage_connection_fails_closed_protecting_worker_worktree() {
+        let repo = init_repo();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let wt_root = root.join("data/worktrees");
+        fs::create_dir_all(&wt_root).unwrap();
+        let worker_wt = wt_root.join("asgn-no-connection");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-no-connection",
+                worker_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        assert!(!root.join("data/native-storage-connection.json").exists());
+        assert!(!root.join("data/storage-connection.json").exists());
+
+        // No connection file anywhere -> assignment liveness is Unavailable, so
+        // the clean merged worker worktree must be Protected, never reclaimed.
+        let env = HashMap::new();
+        let dry =
+            prune_worktrees(root, PruneWorktreesOptions { apply: false }, Some(&env)).unwrap();
+        assert_eq!(
+            decision_for(&dry, &worker_wt),
+            "protected:worker_assignment_liveness_unavailable:keep"
+        );
+        let applied =
+            prune_worktrees(root, PruneWorktreesOptions { apply: true }, Some(&env)).unwrap();
+        assert_eq!(applied.removed, 0, "{applied:?}");
+        assert_eq!(
+            decision_for(&applied, &worker_wt),
+            "protected:worker_assignment_liveness_unavailable:keep"
+        );
+        assert!(worker_wt.is_dir());
+    }
+
+    #[test]
+    fn storage_connection_file_prefers_explicit_env_over_data_roots() {
+        let repo = init_repo();
+        let root = repo.path();
+        let explicit = root.join("external/native-connection.json");
+        fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+        fs::write(&explicit, b"{}").unwrap();
+        let mut env = HashMap::new();
+        env.insert(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            explicit.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            storage_connection_file(root, Some(&env)),
+            Some(explicit.clone())
+        );
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data/native-storage-connection.json"), b"{}").unwrap();
+        assert_eq!(storage_connection_file(root, Some(&env)), Some(explicit));
     }
 
     #[test]

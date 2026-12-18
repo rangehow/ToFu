@@ -3468,7 +3468,7 @@ mod attended_usage_tests {
 }
 
 #[cfg(all(test, unix))]
-mod restart_successor_reconcile_tests {
+pub(in crate::engine::serve) mod mock_storage_tests {
     use super::*;
     use std::io::BufReader;
     use std::net::{TcpListener, TcpStream};
@@ -3480,18 +3480,18 @@ mod restart_successor_reconcile_tests {
     const OWNER: u64 = 7;
 
     #[derive(Debug, Clone)]
-    struct RecordedRequest {
-        operation: String,
-        command_id: Option<String>,
-        payload: Value,
+    pub(in crate::engine::serve) struct RecordedRequest {
+        pub(in crate::engine::serve) operation: String,
+        pub(in crate::engine::serve) command_id: Option<String>,
+        pub(in crate::engine::serve) payload: Value,
     }
 
-    enum MockReply {
+    pub(in crate::engine::serve) enum MockReply {
         Ok(Value),
         Err(&'static str, &'static str),
     }
 
-    struct MockStorage {
+    pub(in crate::engine::serve) struct MockStorage {
         ctx: Option<ServeContext>,
         recorded: Arc<Mutex<Vec<RecordedRequest>>>,
         stop: Arc<AtomicBool>,
@@ -3501,7 +3501,7 @@ mod restart_successor_reconcile_tests {
     }
 
     impl MockStorage {
-        fn start<F>(tag: &str, handler: F) -> Self
+        pub(in crate::engine::serve) fn start<F>(tag: &str, handler: F) -> Self
         where
             F: Fn(&RecordedRequest, usize) -> MockReply + Send + Sync + 'static,
         {
@@ -3621,11 +3621,11 @@ mod restart_successor_reconcile_tests {
             }
         }
 
-        fn ctx(&self) -> &ServeContext {
+        pub(in crate::engine::serve) fn ctx(&self) -> &ServeContext {
             self.ctx.as_ref().expect("mock ctx alive")
         }
 
-        fn calls(&self, operation: &str) -> Vec<RecordedRequest> {
+        pub(in crate::engine::serve) fn calls(&self, operation: &str) -> Vec<RecordedRequest> {
             self.recorded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

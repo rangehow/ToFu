@@ -345,6 +345,11 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     assert_eq!(snap.running_tofu_db_sha, Some("9".repeat(64)));
     assert_ne!(snap.tofu_db_sha, snap.running_tofu_db_sha);
     assert!(snap.frontend_bundle_present && snap.live_frontend_ok && !snap.live_frontend_degraded);
+    assert_eq!(
+        snap.disk_frontend_manifest_sha.as_deref(),
+        Some(sha256_bytes(manifest_body.as_bytes()).as_str())
+    );
+    assert_eq!(snap.release_slot_frontend_manifest_sha, None);
 }
 
 #[test]
@@ -3407,5 +3412,217 @@ esac
         )
         .unwrap();
         assert_eq!(receipt_doc["state"], "restarting");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_snapshots_prev_frontend_on_reuse_and_archives_before_poll_digest() {
+    let head = "1".repeat(40);
+    let v1_manifest = br#"{"main":{"file":"assets/v1.js"}}"#;
+    let v2_manifest = br#"{"main":{"file":"assets/v2.js"}}"#;
+
+    let setup_slot = |root: &Path, prev_name: &str, new_name: &str| {
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let vite = root.join("static/vite");
+        write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+        write_file_atomically(&vite.join("assets/v1.js"), b"v1-payload");
+
+        let prev_slot = root.join("data/releases").join(prev_name);
+        fs::create_dir_all(&prev_slot).unwrap();
+        fs::write(prev_slot.join("tofu-server"), b"server-bytes").unwrap();
+        fs::write(prev_slot.join("tofu-engine"), b"server-bytes").unwrap();
+        fs::write(prev_slot.join("tofu-sql-authority"), b"sql-bytes").unwrap();
+        std::os::unix::fs::symlink(&prev_slot, root.join("data/releases/current")).unwrap();
+
+        let new_slot = root.join("data/releases").join(new_name);
+        fs::create_dir_all(&new_slot).unwrap();
+        let noop_script = root.join("noop.sh");
+        write_executable_script(&noop_script, "#!/bin/sh\nexit 0\n");
+        let flip_script = root.join("release_flip.sh");
+        write_executable_script(
+            &flip_script,
+            &format!(
+                "#!/bin/sh\nln -sfn '{}' '{}'\n",
+                new_slot.display(),
+                root.join("data/releases/current").display()
+            ),
+        );
+        (scratch, vite, new_slot, noop_script, flip_script)
+    };
+
+    let make_plan = |frontend: bool| ShipPlan {
+        mode: ShipMode::Incremental,
+        build: BuildSelection {
+            frontend,
+            ..Default::default()
+        },
+        changed_files: Vec::new(),
+        reasons: vec!["test".into()],
+        activate_manager: false,
+    };
+
+    // 1. Reused frontend (`plan.build.frontend == false`): `scratch/prev-frontend` and
+    //    `release_dir/frontend` must both exist before `restart_script` runs and remain after.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (scratch, _vite, new_slot, noop_script, flip_script) =
+            setup_slot(root, &"a".repeat(64), &"b".repeat(64));
+        let restart_script = root.join("check_restart.sh");
+        write_executable_script(
+            &restart_script,
+            &format!(
+                "#!/bin/sh\ntest -f '{}/manifest.json' || exit 41\ntest -f '{}/frontend/manifest.json' || exit 42\n",
+                frontend_snapshot_path(&scratch).display(),
+                new_slot.display()
+            ),
+        );
+        let head_same = head.clone();
+        let hooks = PublishHooks {
+            read_head: Box::new(move |_| Ok(head_same)),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v1_manifest, "assets/v1.js"))),
+            verify_bytes: Box::new(|_, _, _, _, _| {
+                Ok(ByteBindingProof {
+                    verified: true,
+                    literals_checked: 1,
+                    verification_scope: "own".into(),
+                })
+            }),
+            poll_digest: Box::new(|_, _, _| Ok((6060, "boot-reuse".into()))),
+            ..PublishHooks::default()
+        };
+        let dead = DeadLoopbackEndpoint::spawn();
+        let url = dead.url();
+        build_and_activate_release_with(
+            root,
+            &make_plan(false),
+            &head,
+            &url,
+            &url,
+            &scratch,
+            &noop_script,
+            &flip_script,
+            &restart_script,
+            &noop_script,
+            true,
+            hooks,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(frontend_snapshot_path(&scratch).join("manifest.json")).unwrap(),
+            v1_manifest
+        );
+        assert_eq!(
+            fs::read(new_slot.join("frontend/manifest.json")).unwrap(),
+            v1_manifest
+        );
+    }
+
+    // 2. When `poll_digest` fails, `release_dir/frontend` is already populated (while
+    //    `FrontendSnapshotGuard` still restores `static/vite` when frontend was rebuilt).
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (scratch, vite, new_slot, noop_script, flip_script) =
+            setup_slot(root, &"c".repeat(64), &"d".repeat(64));
+        let head_same = head.clone();
+        let hooks = PublishHooks {
+            build_frontend: Box::new(|_, r, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2-payload");
+                Ok(2)
+            }),
+            read_head: Box::new(move |_| Ok(head_same)),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            verify_bytes: Box::new(|_, _, _, _, _| {
+                Ok(ByteBindingProof {
+                    verified: true,
+                    literals_checked: 1,
+                    verification_scope: "own".into(),
+                })
+            }),
+            poll_digest: Box::new(|_, _, _| Err("timed out waiting for digest".into())),
+            ..PublishHooks::default()
+        };
+        let dead = DeadLoopbackEndpoint::spawn();
+        let url = dead.url();
+        let err = build_and_activate_release_with(
+            root,
+            &make_plan(true),
+            &head,
+            &url,
+            &url,
+            &scratch,
+            &noop_script,
+            &flip_script,
+            &noop_script,
+            &noop_script,
+            true,
+            hooks,
+        )
+        .err()
+        .expect("expected poll_digest failure");
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(
+            fs::read(new_slot.join("frontend/manifest.json")).unwrap(),
+            v2_manifest
+        );
+        assert_eq!(
+            fs::read(new_slot.join("frontend/assets/v2.js")).unwrap(),
+            b"v2-payload"
+        );
+        assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+    }
+
+    // 3. `inspect_live` populates both frontend manifest digests and rejects symlinks.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let slot = root.join("data/releases").join("e".repeat(64));
+        fs::create_dir_all(&slot).unwrap();
+        let v1_sha = sha256_bytes(v1_manifest);
+        let receipt_target = root.join("real-receipt.json");
+        fs::write(
+            &receipt_target,
+            json!({"state": "restarting", "frontend": {"manifestSha256": v1_sha}}).to_string(),
+        )
+        .unwrap();
+        fs::copy(&receipt_target, slot.join("deploy-receipt.json")).unwrap();
+        std::os::unix::fs::symlink(&slot, root.join("data/releases/current")).unwrap();
+        let vite = root.join("static/vite");
+        write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+
+        let dead = DeadLoopbackEndpoint::spawn();
+        let url = dead.url();
+        let snap = inspect_live(root, &url, &url);
+        assert_eq!(
+            snap.disk_frontend_manifest_sha.as_deref(),
+            Some(v1_sha.as_str())
+        );
+        assert_eq!(
+            snap.release_slot_frontend_manifest_sha.as_deref(),
+            Some(v1_sha.as_str())
+        );
+
+        let real_manifest = root.join("real-manifest.json");
+        fs::write(&real_manifest, v1_manifest).unwrap();
+        fs::remove_file(vite.join("manifest.json")).unwrap();
+        std::os::unix::fs::symlink(&real_manifest, vite.join("manifest.json")).unwrap();
+        fs::remove_file(slot.join("deploy-receipt.json")).unwrap();
+        std::os::unix::fs::symlink(&receipt_target, slot.join("deploy-receipt.json")).unwrap();
+
+        let sym_snap = inspect_live(root, &url, &url);
+        assert_eq!(sym_snap.disk_frontend_manifest_sha, None);
+        assert_eq!(sym_snap.release_slot_frontend_manifest_sha, None);
+        assert!(!sym_snap.frontend_bundle_present);
+        assert_eq!(
+            read_receipt_frontend_manifest_sha(&slot.join("deploy-receipt.json")),
+            None
+        );
     }
 }

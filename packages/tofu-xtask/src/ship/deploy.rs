@@ -10,8 +10,8 @@ use crate::test_behavior::load_workspace_graph;
 
 use super::inspect::{
     build_frontend_stage, git_changed_files_since, git_head, inspect_live, measure_frontend_at,
-    run_smoke_gate, sha256_file, short_hash, TempDirDrop, DEFAULT_SERVER_PORT,
-    DEFAULT_SUPERVISOR_PORT,
+    read_regular_nofollow_to_string_bounded, run_smoke_gate, sha256_file, short_hash, TempDirDrop,
+    DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
 };
 use super::planner::{
     compute_ship_plan, LiveSnapshot, ProbeOutcome, ProbeSpec, ShipMode, ShipPlan, VerifyCmdOutcome,
@@ -1002,7 +1002,11 @@ fn normalize_sha256_hex(value: &str) -> Option<String> {
 /// `deploy-receipt.json`, matching `tofu-front-rs`'s `frontend_bundle.rs`
 /// lookup plus `build.frontend.manifestSha256` written by `provenance`.
 pub(super) fn read_receipt_frontend_manifest_sha(receipt_path: &Path) -> Option<String> {
-    let text = fs::read_to_string(receipt_path).ok()?;
+    let text = read_regular_nofollow_to_string_bounded(
+        receipt_path,
+        crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64,
+    )
+    .ok()?;
     let doc: Value = serde_json::from_str(&text).ok()?;
     for value in [
         doc.pointer("/frontend/manifestSha256"),

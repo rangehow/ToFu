@@ -81,6 +81,8 @@ pub(super) fn healthy_live() -> LiveSnapshot {
         release_slot_sha: Some("1".repeat(64)),
         release_slot_verified: true,
         frontend_bundle_present: true,
+        disk_frontend_manifest_sha: Some("4".repeat(64)),
+        release_slot_frontend_manifest_sha: Some("4".repeat(64)),
         live_frontend_ok: true,
         live_frontend_degraded: false,
         manager_running_sha: Some("2".repeat(64)),
@@ -638,4 +640,89 @@ fn ship_plan_requires_matching_live_slot_before_frontend_only() {
     let forced = compute_ship_plan(&graph, &fe_only, &down, false, true, false);
     assert_eq!(forced.mode, ShipMode::FrontendOnly);
     assert!(forced.build.frontend);
+}
+
+#[test]
+fn ship_plan_rebuilds_frontend_when_disk_manifest_differs_from_release_slot() {
+    let graph = sample_graph();
+    let live = healthy_live();
+    let rust_only = vec!["packages/tofu-front-rs/host/src/lib.rs".to_owned()];
+    let fe_only = vec!["frontend/src/features/world/app.ts".to_owned()];
+
+    // 1. Stale disk manifest vs unverified release slot receipt on Rust-only ship -> rebuild FE.
+    let mut stale = live.clone();
+    stale.release_slot_verified = false;
+    stale.release_slot_frontend_manifest_sha = Some("4".repeat(64));
+    stale.disk_frontend_manifest_sha = Some("9".repeat(64));
+    let stale_plan = compute_ship_plan(&graph, &rust_only, &stale, false, false, false);
+    assert_eq!(stale_plan.mode, ShipMode::Incremental);
+    assert!(stale_plan.build.frontend);
+    assert!(
+        stale_plan.reasons.iter().any(|r| r.contains("differs")),
+        "expected mismatch reason, got {:?}",
+        stale_plan.reasons
+    );
+
+    // 2. skip_frontend still skips even on mismatch.
+    let skipped = compute_ship_plan(&graph, &rust_only, &stale, false, false, true);
+    assert!(!skipped.build.frontend);
+
+    // 3. Unreadable/missing disk digest when receipt records a digest -> rebuild FE.
+    let mut unreadable_disk = stale.clone();
+    unreadable_disk.disk_frontend_manifest_sha = None;
+    let unreadable_plan =
+        compute_ship_plan(&graph, &rust_only, &unreadable_disk, false, false, false);
+    assert!(unreadable_plan.build.frontend);
+
+    // 4. Matching digests on an unverified slot keep frontend reused and preserve
+    //    ReverifyOnly (empty diff) and FrontendOnly (FE-only diff).
+    let mut matching = live.clone();
+    matching.release_slot_verified = false;
+    let reuse_plan = compute_ship_plan(&graph, &rust_only, &matching, false, false, false);
+    assert_eq!(reuse_plan.mode, ShipMode::Incremental);
+    assert!(!reuse_plan.build.frontend);
+    let rev_plan = compute_ship_plan(&graph, &[], &matching, false, false, false);
+    assert_eq!(rev_plan.mode, ShipMode::ReverifyOnly);
+    assert!(!rev_plan.build.frontend);
+    let fe_plan = compute_ship_plan(&graph, &fe_only, &matching, false, false, false);
+    assert_eq!(fe_plan.mode, ShipMode::FrontendOnly);
+    assert!(fe_plan.build.frontend);
+
+    // 5. Unverified slot with missing receipt digest:
+    //    - empty diff + matching live slot stays ReverifyOnly (no rebuild)
+    //    - FE-only diff + matching live slot stays FrontendOnly
+    //    - Rust change or mismatched live slot rebuilds FE when disk digest is missing,
+    //      while a present disk digest without a receipt digest keeps frontend reused.
+    let mut no_receipt_none = live.clone();
+    no_receipt_none.release_slot_verified = false;
+    no_receipt_none.release_slot_frontend_manifest_sha = None;
+    no_receipt_none.disk_frontend_manifest_sha = None;
+
+    let rev_none = compute_ship_plan(&graph, &[], &no_receipt_none, false, false, false);
+    assert_eq!(rev_none.mode, ShipMode::ReverifyOnly);
+    assert!(!rev_none.build.frontend);
+    let fe_none = compute_ship_plan(&graph, &fe_only, &no_receipt_none, false, false, false);
+    assert_eq!(fe_none.mode, ShipMode::FrontendOnly);
+    assert!(fe_none.build.frontend);
+    let rust_none = compute_ship_plan(&graph, &rust_only, &no_receipt_none, false, false, false);
+    assert_eq!(rust_none.mode, ShipMode::Incremental);
+    assert!(rust_none.build.frontend);
+    let mut mismatch_none = no_receipt_none;
+    mismatch_none.running_binary_sha = Some("8".repeat(64));
+    let restart_none = compute_ship_plan(&graph, &[], &mismatch_none, false, false, false);
+    assert_eq!(restart_none.mode, ShipMode::Incremental);
+    assert!(restart_none.build.frontend);
+
+    let mut no_receipt_some = live.clone();
+    no_receipt_some.release_slot_verified = false;
+    no_receipt_some.release_slot_frontend_manifest_sha = None;
+    no_receipt_some.disk_frontend_manifest_sha = Some("4".repeat(64));
+    let rust_some = compute_ship_plan(&graph, &rust_only, &no_receipt_some, false, false, false);
+    assert_eq!(rust_some.mode, ShipMode::Incremental);
+    assert!(!rust_some.build.frontend);
+    let mut mismatch_some = no_receipt_some;
+    mismatch_some.running_binary_sha = Some("8".repeat(64));
+    let restart_some = compute_ship_plan(&graph, &[], &mismatch_some, false, false, false);
+    assert_eq!(restart_some.mode, ShipMode::ReverifyOnly);
+    assert!(!restart_some.build.frontend);
 }

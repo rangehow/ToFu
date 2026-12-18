@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 
 use super::inspect::{
     build_frontend_stage, git_head, hash_files_dedup, measure_frontend_at, project_status,
-    running_storage_sha, sha256_bytes, short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
+    read_regular_nofollow_to_string_bounded, running_storage_sha, sha256_bytes, short_hash,
+    target_dir, LIVE_DIGEST_TIMEOUT,
 };
 use super::planner::ShipPlan;
 use super::probe::{http_get_json, http_request, tail_lines};
@@ -539,8 +540,11 @@ fn normalize_manifest_rel_path(raw: &str) -> Option<String> {
 }
 
 fn collect_manifest_referenced_paths(manifest_path: &Path) -> Result<BTreeSet<String>, String> {
-    let text = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let text = read_regular_nofollow_to_string_bounded(
+        manifest_path,
+        crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64,
+    )
+    .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
     let Some(obj) = parsed.as_object() else {
@@ -974,8 +978,11 @@ pub(super) struct FrontendCandidate {
 
 fn current_manifest(project: &Path) -> Result<Option<Vec<u8>>, String> {
     let path = project.join(FRONTEND_REL_PATH).join("manifest.json");
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(bytes)),
+    match read_regular_nofollow_to_string_bounded(
+        &path,
+        crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64,
+    ) {
+        Ok(text) => Ok(Some(text.into_bytes())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("read {}: {e}", path.display())),
     }
@@ -1594,10 +1601,19 @@ pub(super) fn build_and_activate_release_with(
 
     // Only now may a browser see the new Vite graph. The restart preflight
     // needs the measured bundle in the checkout and may reuse it directly.
-    let mut fe_snapshot = candidate
-        .as_ref()
-        .map(|c| c.activate(root, scratch, &frontend_info, &measure_frontend))
-        .transpose()?;
+    let mut fe_snapshot = match candidate.as_ref() {
+        Some(c) => Some(c.activate(root, scratch, &frontend_info, &measure_frontend)?),
+        None => {
+            // Snapshot `static/vite` even when reusing the existing frontend so
+            // post-restart rollback still has `scratch/prev-frontend` if the
+            // prior slot predates archived `frontend/` directories.
+            snapshot_frontend_bundle(root, scratch)?;
+            None
+        }
+    };
+    // Archive into the slot immediately after activation so a failed or
+    // timed-out restart still leaves `<slot>/frontend/` intact for rollbacks.
+    archive_release_frontend(output, &release_dir)?;
 
     // Record restarting + trigger supervisor restart (unless already serving exact digest).
     let _ = run_script_checked(
@@ -1676,7 +1692,6 @@ pub(super) fn build_and_activate_release_with(
             pre_restart_boot_id.as_deref()
         },
     )?;
-    archive_release_frontend(output, &release_dir)?;
     let mut restarted_args = vec![
         "restarted".to_owned(),
         "--release-dir".to_owned(),

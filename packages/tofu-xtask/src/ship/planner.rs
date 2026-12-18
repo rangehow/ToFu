@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use super::inspect::short_hash;
 use crate::test_behavior::WorkspaceGraph;
 
 pub(super) const RUNTIME_CRATES: [(&str, &str, &str); 5] = [
@@ -149,6 +150,8 @@ pub(crate) struct LiveSnapshot {
     pub release_slot_sha: Option<String>,
     pub release_slot_verified: bool,
     pub frontend_bundle_present: bool,
+    pub disk_frontend_manifest_sha: Option<String>,
+    pub release_slot_frontend_manifest_sha: Option<String>,
     pub live_frontend_ok: bool,
     pub live_frontend_degraded: bool,
     pub manager_running_sha: Option<String>,
@@ -256,6 +259,9 @@ pub(crate) fn compute_ship_plan(
         && live.has_slot_server
         && live.has_slot_engine
         && live.has_slot_sql_authority;
+    let slot_matches_live = live.server_up
+        && live.running_binary_sha.is_some()
+        && live.running_binary_sha == live.release_slot_sha;
 
     if force_full {
         build = BuildSelection {
@@ -339,9 +345,32 @@ pub(crate) fn compute_ship_plan(
             ));
         }
 
-        if !live.frontend_bundle_present && !skip_frontend {
-            build.frontend = true;
-            reasons.push("static/vite bundle missing on disk -> build frontend".into());
+        if !skip_frontend {
+            if !live.frontend_bundle_present {
+                build.frontend = true;
+                reasons.push("static/vite bundle missing on disk -> build frontend".into());
+            } else if let Some(expected) = live.release_slot_frontend_manifest_sha.as_deref() {
+                if live.disk_frontend_manifest_sha.as_deref() != Some(expected) {
+                    build.frontend = true;
+                    let observed = live
+                        .disk_frontend_manifest_sha
+                        .as_deref()
+                        .map_or("unreadable/missing", short_hash);
+                    reasons.push(format!(
+                        "static/vite manifest ({observed}) differs from release slot receipt ({}) -> rebuild frontend",
+                        short_hash(expected),
+                    ));
+                }
+            } else if (build.any_rust() || !slot_matches_live)
+                && !live.release_slot_verified
+                && live.disk_frontend_manifest_sha.is_none()
+            {
+                build.frontend = true;
+                reasons.push(
+                    "unverified release slot and unreadable/missing static/vite manifest -> rebuild frontend"
+                        .into(),
+                );
+            }
         }
         if !live.has_slot_manager && build.any_rust() {
             build.manager = true;
@@ -381,10 +410,6 @@ pub(crate) fn compute_ship_plan(
             );
         }
     }
-
-    let slot_matches_live = live.server_up
-        && live.running_binary_sha.is_some()
-        && live.running_binary_sha == live.release_slot_sha;
 
     let mode = if build.all_rust() {
         ShipMode::Full

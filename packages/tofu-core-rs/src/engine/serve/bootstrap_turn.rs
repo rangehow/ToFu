@@ -2009,13 +2009,17 @@ pub(super) fn recover_crashed_running_attempt(
             if let Some(worker_scope) = config_map
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
+                if let Err(err) = super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
                     &ctx.client,
                     ctx.owner_user_id,
                     worker_scope,
                     attempt_id,
                     &successor_attempt_id,
-                );
+                ) {
+                    eprintln!(
+                        "tofu-engine serve: delegated worker restart handoff persistence failed attempt={attempt_id} successor={successor_attempt_id}: {err}"
+                    );
+                }
             }
         }
         RestartSuccessorOutcome::AlreadyTerminal {

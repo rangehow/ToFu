@@ -4390,13 +4390,17 @@ fn execute_conversation_attempt(
             {
                 match plan_restart_successor_worker_action(&planned_restart_outcome) {
                     RestartSuccessorWorkerAction::RecordHandoff(successor_attempt_id) => {
-                        super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
+                        if let Err(err) = super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
                             &ctx.client,
                             ctx.owner_user_id,
                             worker_scope,
                             attempt_id,
                             successor_attempt_id,
-                        );
+                        ) {
+                            eprintln!(
+                                "tofu-engine serve: delegated worker restart handoff persistence failed attempt={attempt_id} successor={successor_attempt_id}: {err}"
+                            );
+                        }
                     }
                     RestartSuccessorWorkerAction::SettleSuccessor {
                         attempt_id: successor_attempt_id,

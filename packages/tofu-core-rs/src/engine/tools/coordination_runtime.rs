@@ -19,6 +19,7 @@ use super::storage_tools::{format_utc_iso8601, storage_err_run, StorageToolConte
 use super::tool_role_policy::{human_gate_refusal, SessionRole};
 use crate::engine::cancel::CancelToken;
 use crate::engine::cancel_cause::{self, CancelActor, CancelRecord};
+use crate::engine::process_recovery::bounded_receipt_command_id;
 use crate::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use crate::engine::types::ToolRun;
 
@@ -210,6 +211,38 @@ pub(super) fn record_list_all(
     Ok(out)
 }
 
+/// Strip a logical `record.put` command id down to a receipt identity bound to
+/// the exact canonical request payload (docs/STORAGE.md "Commands, queries and
+/// idempotency"). Coordination snapshots embed fresh timestamps and recomputed
+/// fields, so reusing a logical scope alone as the storage `command_id` makes
+/// every legitimate retry a different request under the same receipt slot and
+/// storage rejects it as `command_id was reused for a different request`.
+/// Hashing the payload preserves replay for an identical request while giving
+/// a recomputed request its own receipt.
+fn content_addressed_record_put_command_id(
+    owner: u64,
+    logical_command_id: &str,
+    payload: &Value,
+) -> String {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner));
+    envelope.insert("payload".to_owned(), payload.clone());
+    let mut envelope = Value::Object(envelope);
+    envelope.sort_all_objects();
+    let digest = sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let candidate = format!("{logical_command_id}:{}", &digest[..16]);
+    bounded_receipt_command_id(
+        "record-put",
+        owner,
+        candidate,
+        &[logical_command_id, &digest],
+    )
+}
+
 pub(super) fn record_put(
     client: &StorageV2Client,
     owner: u64,
@@ -228,8 +261,9 @@ pub(super) fn record_put(
     if let Some(ver) = expected_version {
         payload["expected_version"] = json!(ver);
     }
+    let command_id = content_addressed_record_put_command_id(owner, cmd_id, &payload);
     client
-        .command("record.put", payload.as_object(), Some(cmd_id), None)
+        .command("record.put", payload.as_object(), Some(&command_id), None)
         .map_err(|e| e.diagnostic())
 }
 
@@ -11265,6 +11299,75 @@ mod supply_and_liveness_tests {
         .expect("seed assignment");
     }
 
+    /// A logical `record.put` retry whose snapshot payload was recomputed
+    /// (timestamps/fields changed) must get a distinct receipt instead of
+    /// colliding with the previous request on the same command id.
+    #[test]
+    fn record_put_reuses_logical_id_only_for_identical_payload() {
+        let db = IsolatedDb::start("record-put-content-addressed");
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("storage client");
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let key = format!("{OWNER_ID}:asgn-cmd-1");
+        let logical = "worker-settle:asgn-cmd-1:att-1:completed";
+        let first = json!({
+            "owner": OWNER_ID,
+            "assignment_id": "asgn-cmd-1",
+            "status": "running",
+            "updated_at_ms": 1,
+        });
+        let r1 = record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            first.clone(),
+            None,
+            logical,
+        )
+        .expect("first put");
+        assert_eq!(r1["version"], json!(1));
+
+        // An identical replay under the same logical id returns the committed receipt.
+        let replay = record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            first,
+            None,
+            logical,
+        )
+        .expect("identical replay");
+        assert_eq!(replay["version"], json!(1));
+
+        // A retried logical operation with a recomputed payload must not be
+        // rejected as `command_id was reused for a different request`.
+        let second = json!({
+            "owner": OWNER_ID,
+            "assignment_id": "asgn-cmd-1",
+            "status": "completed",
+            "updated_at_ms": 2,
+        });
+        let r2 = record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            second,
+            Some(1),
+            logical,
+        )
+        .expect("recomputed payload must use a distinct receipt");
+        assert_eq!(r2["version"], json!(2));
+    }
+
     fn make_unit(
         id: &str,
         tier: SupplyTier,
@@ -13094,7 +13197,7 @@ mod supply_and_liveness_tests {
             assert_eq!(ver, live_ver, "{label}");
         }
 
-        // 3. Valid handoff emits a canonical `:{16-hex}` command_id and updates atomically; repeat is a no-op.
+        // 3. Valid handoff emits a content-addressed command_id and updates atomically; repeat is a no-op.
         proxy.take_recorded();
         record_delegated_worker_restart_handoff(&client, OWNER_ID, &live_scope, "att-3", "att-4");
         let puts: Vec<_> = proxy
@@ -13109,10 +13212,19 @@ mod supply_and_liveness_tests {
         assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
         let suffix = cmd
             .strip_prefix("worker-restart-handoff:asgn-live:att-4:")
-            .unwrap_or_else(|| panic!("expected :16-hex suffix on handoff cmd, got {cmd}"));
-        assert_eq!(suffix.len(), 16, "expected 16-hex suffix, got {cmd}");
-        assert!(suffix
+            .unwrap_or_else(|| panic!("expected handoff prefix on cmd, got {cmd}"));
+        let (identity_hex, payload_hex) = suffix
+            .split_once(':')
+            .unwrap_or_else(|| panic!("expected identity + payload digest, got {cmd}"));
+        assert_eq!(
+            identity_hex.len(),
+            16,
+            "expected identity digest, got {cmd}"
+        );
+        assert_eq!(payload_hex.len(), 16, "expected payload digest, got {cmd}");
+        assert!(identity_hex
             .bytes()
+            .chain(payload_hex.bytes())
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         let (_, handed, handed_ver) = find_assignment(&client, OWNER_ID, "asgn-live")
             .unwrap()
@@ -13165,7 +13277,7 @@ mod supply_and_liveness_tests {
         assert_eq!(pending_doc["status"], json!("running"));
         assert_eq!(pending_doc["attempt_id"], json!("att-new"));
 
-        // 5. Oversized and control-character successor IDs use the `worker-restart-handoff:{owner}:{64-hex}` fallback.
+        // 5. Oversized and control-character successor IDs use the bounded `worker-restart-handoff:{owner}:{64-hex}` identity plus the payload digest.
         let long_succ = "s".repeat(240);
         for (aid, succ) in [
             ("asgn-long", long_succ.as_str()),
@@ -13203,9 +13315,14 @@ mod supply_and_liveness_tests {
             let hex_part = fb
                 .strip_prefix(&expected_prefix)
                 .unwrap_or_else(|| panic!("{aid}: expected fallback prefix, got {fb}"));
-            assert_eq!(hex_part.len(), 64, "{aid}: {fb}");
-            assert!(hex_part
+            let (identity_hex, payload_hex) = hex_part
+                .split_once(':')
+                .unwrap_or_else(|| panic!("{aid}: expected identity + payload digest, got {fb}"));
+            assert_eq!(identity_hex.len(), 64, "{aid}: {fb}");
+            assert_eq!(payload_hex.len(), 16, "{aid}: {fb}");
+            assert!(identity_hex
                 .bytes()
+                .chain(payload_hex.bytes())
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
             let (_, stored, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
             assert_eq!(stored["attempt_id"], json!(succ));

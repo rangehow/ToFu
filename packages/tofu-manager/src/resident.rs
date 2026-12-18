@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -957,6 +958,120 @@ fn open_log_file_nofollow(path: &Path, truncate: bool) -> std::io::Result<File> 
     Ok(file)
 }
 
+/// Source tag for lines relayed from the execution engine into
+/// `server-console.log`.
+pub(crate) const CONSOLE_SOURCE_ENGINE: &str = "tofu-engine";
+/// Source tag for lines relayed from the serving worker into
+/// `server-console.log`.
+pub(crate) const CONSOLE_SOURCE_WORKER: &str = "tofu-server";
+
+fn is_ascii_digits(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// True when a line already carries the manager's full prefix
+/// `YYYY-MM-DD HH:MM:SS,mmm LEVEL [source] `, so relay never stamps it twice.
+/// Only the prefix shape is checked; the payload stays verbatim.
+pub(crate) fn has_manager_prefix(line: &[u8]) -> bool {
+    if line.len() < 26 {
+        return false;
+    }
+    if !(is_ascii_digits(&line[0..4])
+        && line[4] == b'-'
+        && is_ascii_digits(&line[5..7])
+        && line[7] == b'-'
+        && is_ascii_digits(&line[8..10])
+        && line[10] == b' '
+        && is_ascii_digits(&line[11..13])
+        && line[13] == b':'
+        && is_ascii_digits(&line[14..16])
+        && line[16] == b':'
+        && is_ascii_digits(&line[17..19])
+        && line[19] == b','
+        && is_ascii_digits(&line[20..23])
+        && line[23] == b' ')
+    {
+        return false;
+    }
+    let mut cursor = 24;
+    let level_start = cursor;
+    while cursor < line.len() && line[cursor].is_ascii_uppercase() {
+        cursor += 1;
+    }
+    if cursor == level_start || cursor >= line.len() || line[cursor] != b' ' {
+        return false;
+    }
+    cursor += 1;
+    if cursor >= line.len() || line[cursor] != b'[' {
+        return false;
+    }
+    let Some(close) = line[cursor + 1..].iter().position(|&b| b == b']') else {
+        return false;
+    };
+    let after = cursor + 1 + close + 1;
+    after < line.len() && line[after] == b' '
+}
+
+/// The single owner seam rendering one relayed console line: a line already
+/// carrying the full manager prefix passes through untouched; every other line
+/// gets `YYYY-MM-DD HH:MM:SS,mmm INFO [source] ` with its payload preserved
+/// byte-for-byte.
+pub(crate) fn prefix_console_line(line: &[u8], epoch: f64, source: &str) -> Vec<u8> {
+    if has_manager_prefix(line) {
+        return line.to_vec();
+    }
+    let mut out = format!(
+        "{} {} [{}] ",
+        crate::log::asctime(epoch),
+        crate::log::Level::Info.name(),
+        source
+    )
+    .into_bytes();
+    out.extend_from_slice(line);
+    out
+}
+
+/// Drain one relayed child stream line by line into `log_path`, prefixing each
+/// line through [`prefix_console_line`] and appending under the managed log
+/// lock. A write failure is logged and the pipe keeps draining so the child
+/// never blocks on a full pipe.
+pub(crate) fn relay_console_reader<R: Read>(
+    reader: R,
+    log_path: &Path,
+    source: &str,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        let out = prefix_console_line(&line, crate::timing::now(), source);
+        if let Err(error) = crate::log_retention::append_bytes_locked(log_path, &out, LOG_FILE_MODE)
+        {
+            crate::mlog!(
+                Warning,
+                "console relay source={source} could not append to {}: {error}",
+                log_path.display()
+            );
+        }
+    }
+}
+
+/// Start the detached relay thread for one piped child stream.
+pub(crate) fn spawn_console_relay<R: Read + Send + 'static>(
+    reader: R,
+    log_path: PathBuf,
+    source: &'static str,
+) {
+    let _ = std::thread::Builder::new()
+        .name(format!("console-relay-{source}"))
+        .spawn(move || {
+            let _ = relay_console_reader(reader, &log_path, source);
+        });
+}
+
 /// Fork a resident host child, allow the parent to atomically publish its
 /// `tofu.execution-service/v1` record with the child's exact PID and Linux
 /// start ticks, and only then release the child to `execve`. This eliminates
@@ -970,6 +1085,7 @@ fn spawn_prepublished<F>(
     cwd: &Path,
     env: &Env,
     log_path: &Path,
+    console_source: Option<&'static str>,
     lease_fd: i32,
     reader_fd: i32,
     stdin_fd: Option<i32>,
@@ -1008,10 +1124,18 @@ where
         .read(true)
         .open("/dev/null")
         .map_err(|e| ServiceError::Failed(format!("cannot open /dev/null: {e}")))?;
-    let log_file = open_log_file_nofollow(log_path, false)
-        .map_err(|e| ServiceError::Failed(format!("cannot open {}: {e}", log_path.display())))?;
     let dev_null_fd = dev_null.as_raw_fd();
-    let log_fd = log_file.as_raw_fd();
+    let direct_log = match console_source {
+        Some(_) => None,
+        None => Some(open_log_file_nofollow(log_path, false).map_err(|e| {
+            ServiceError::Failed(format!("cannot open {}: {e}", log_path.display()))
+        })?),
+    };
+    #[cfg(unix)]
+    let direct_log_fd = direct_log
+        .as_ref()
+        .map(|file| file.as_raw_fd())
+        .unwrap_or(-1);
 
     let mut ready_fds = [0i32; 2];
     if unsafe { libc::pipe2(ready_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -1033,6 +1157,20 @@ where
     let mut err_r = RawFdGuard(err_fds[0]);
     let mut err_w = RawFdGuard(err_fds[1]);
 
+    let mut out_r = None;
+    let mut out_w = None;
+    if console_source.is_some() {
+        let mut out_fds = [0i32; 2];
+        if unsafe { libc::pipe2(out_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(ServiceError::Failed(format!(
+                "console pipe failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        out_r = Some(RawFdGuard(out_fds[0]));
+        out_w = Some(RawFdGuard(out_fds[1]));
+    }
+
     let raw_pid = unsafe { libc::fork() };
     if raw_pid < 0 {
         return Err(ServiceError::Failed(format!(
@@ -1047,9 +1185,15 @@ where
         let child_ready_w = ready_w.fd();
         let child_err_r = err_r.fd();
         let child_err_w = err_w.fd();
+        let relayed = console_source.is_some();
+        let child_out_r = out_r.as_ref().map(RawFdGuard::fd).unwrap_or(-1);
+        let child_out_w = out_w.as_ref().map(RawFdGuard::fd).unwrap_or(-1);
         unsafe {
             libc::close(child_ready_w);
             libc::close(child_err_r);
+            if relayed {
+                libc::close(child_out_r);
+            }
             libc::setsid();
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
 
@@ -1082,7 +1226,8 @@ where
                 Some(fd) => redirect(fd, 0),
                 None => redirect(dev_null_fd, 0),
             };
-            if !stdin_ok || !redirect(log_fd, 1) || !redirect(log_fd, 2) {
+            let output = if relayed { child_out_w } else { direct_log_fd };
+            if !stdin_ok || !redirect(output, 1) || !redirect(output, 2) {
                 let code = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EIO);
@@ -1115,8 +1260,17 @@ where
     // Parent process.
     ready_r.close();
     err_w.close();
+    if let (Some(mut out_w), Some(mut out_r), Some(source)) =
+        (out_w.take(), out_r.take(), console_source)
+    {
+        out_w.close();
+        let relay_reader_fd = out_r.0;
+        out_r.0 = -1;
+        let relay_reader = unsafe { File::from_raw_fd(relay_reader_fd) };
+        spawn_console_relay(relay_reader, log_path.to_path_buf(), source);
+    }
+    drop(direct_log);
     drop(dev_null);
-    drop(log_file);
 
     let reap_pid = |pid: libc::pid_t| {
         let mut status: libc::c_int = 0;
@@ -1702,9 +1856,8 @@ impl ResidentService {
                 ))
             })?;
             let log = self.logs_dir.join("server-console.log");
-            if let Some(parent) = log.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            crate::log_retention::maintain_stream_log(&log, "server_console")
+                .map_err(|e| ServiceError::Failed(format!("open execution log: {e}")))?;
             let lease_fd = lease.as_raw_fd();
             let reader_fd = reader.as_raw_fd();
 
@@ -1735,6 +1888,7 @@ impl ResidentService {
                     &self.project,
                     env,
                     &log,
+                    Some(CONSOLE_SOURCE_ENGINE),
                     lease_fd,
                     reader_fd,
                     None,
@@ -1796,12 +1950,9 @@ impl ResidentService {
                 let backend = storage_backend(plan);
                 let args = storage_arguments(binary, plan)?;
                 let log = self.logs_dir.join("native-storage-host.log");
-                if let Some(parent) = log.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                open_log_file_nofollow(&log, true).map_err(|e| {
-                    ServiceError::Failed(format!("cannot open {}: {e}", log.display()))
-                })?;
+                crate::log_retention::maintain_stream_log(&log, "native_storage_host").map_err(
+                    |e| ServiceError::Failed(format!("cannot open {}: {e}", log.display())),
+                )?;
                 let token = format!("{}{}", new_service_id()?, new_service_id()?);
                 let mut storage_env = env.clone();
                 storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
@@ -1814,6 +1965,7 @@ impl ResidentService {
                     &self.project,
                     &storage_env,
                     &log,
+                    None,
                     lease_fd,
                     reader_fd,
                     Some(reader_fd),
@@ -1972,14 +2124,8 @@ impl ResidentService {
 
         if let Some((data_root, storage_config)) = execution_paths {
             let log = self.logs_dir.join("server-console.log");
-            if let Some(parent) = log.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let log_file = open_log_file_nofollow(&log, false)
+            crate::log_retention::maintain_stream_log(&log, "server_console")
                 .map_err(|e| ServiceError::Failed(format!("open execution log: {e}")))?;
-            let log_err = log_file
-                .try_clone()
-                .map_err(|e| ServiceError::Failed(format!("clone execution log: {e}")))?;
             // Publish a pre-spawn placeholder so `tofu-engine serve` can
             // immediately locate its state file if it boots fast; updated with
             // exact child PID right after `spawn()`.
@@ -2004,8 +2150,8 @@ impl ResidentService {
                 .env_clear()
                 .envs(env)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::from(log_file))
-                .stderr(Stdio::from(log_err));
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             crate::win32::configure_background_command(&mut command);
             let mut child = command.spawn().map_err(|error| {
                 ServiceError::Failed(format!(
@@ -2016,6 +2162,12 @@ impl ResidentService {
             crate::win32::assign_to_process_job(&child);
             let pid = child.id() as i64;
             let control_stdin = child.stdin.take();
+            if let Some(stdout) = child.stdout.take() {
+                spawn_console_relay(stdout, log.clone(), CONSOLE_SOURCE_ENGINE);
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_console_relay(stderr, log.clone(), CONSOLE_SOURCE_ENGINE);
+            }
             if let Err(error) = publish_starting(pid) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -2046,10 +2198,9 @@ impl ResidentService {
             let backend = storage_backend(plan);
             let args = storage_arguments(binary, plan)?;
             let log = self.logs_dir.join("native-storage-host.log");
-            if let Some(parent) = log.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let log_file = open_log_file_nofollow(&log, true)
+            crate::log_retention::maintain_stream_log(&log, "native_storage_host")
+                .map_err(|e| ServiceError::Failed(format!("open storage log: {e}")))?;
+            let log_file = open_log_file_nofollow(&log, false)
                 .map_err(|e| ServiceError::Failed(format!("open storage log: {e}")))?;
             let log_err = log_file
                 .try_clone()
@@ -3828,6 +3979,7 @@ exec -a "$0" /bin/bash -c '
         );
 
         std::fs::remove_file(&storage_log).unwrap();
+        std::fs::write(&storage_log, b"prior-generation-evidence\n").unwrap();
         let _ = service.ensure(&plan, &env);
         let mode = std::fs::symlink_metadata(&storage_log)
             .unwrap()
@@ -3841,7 +3993,48 @@ exec -a "$0" /bin/bash -c '
                 .contains("startup-line"),
             "child output must reach native-storage-host.log"
         );
+        let after_restart = std::fs::read_to_string(&storage_log).unwrap();
+        assert!(
+            after_restart.contains("prior-generation-evidence"),
+            "storage spawn must not truncate prior generations: {after_restart:?}"
+        );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn console_relay_prefixes_raw_and_multiline_payloads_once() {
+        let epoch = 1_700_000_000.25;
+        let rendered = |payload: &str, source: &str| {
+            String::from_utf8(prefix_console_line(payload.as_bytes(), epoch, source)).unwrap()
+        };
+        let stamp = crate::log::asctime(epoch);
+        assert_eq!(
+            rendered("raw engine line\n", CONSOLE_SOURCE_ENGINE),
+            format!("{stamp} INFO [tofu-engine] raw engine line\n")
+        );
+        let stamped = "2026-12-18 12:05:58,301 WARNING [server_manager] already stamped\n";
+        assert_eq!(
+            rendered(stamped, CONSOLE_SOURCE_WORKER),
+            stamped,
+            "a full manager prefix must not be stamped twice"
+        );
+        assert!(has_manager_prefix(stamped.as_bytes()));
+        assert!(!has_manager_prefix(b"2026-12-18 12:05:58,301 nope\n"));
+        assert!(!has_manager_prefix(b"tofu-engine serve: raw\n"));
+
+        let root = temp_dir("console-relay");
+        let log = root.join("server-console.log");
+        let payload = format!("raw-one\n[weird] raw-two\n{stamped}");
+        relay_console_reader(payload.as_bytes(), &log, CONSOLE_SOURCE_WORKER).unwrap();
+        let written = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 3, "{written:?}");
+        assert!(has_manager_prefix(lines[0].as_bytes()), "{written:?}");
+        assert!(lines[0].ends_with(" INFO [tofu-server] raw-one"));
+        assert!(has_manager_prefix(lines[1].as_bytes()), "{written:?}");
+        assert!(lines[1].ends_with(" INFO [tofu-server] [weird] raw-two"));
+        assert_eq!(lines[2], stamped.trim_end_matches('\n'));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

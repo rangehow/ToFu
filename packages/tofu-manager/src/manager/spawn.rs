@@ -325,22 +325,17 @@ impl LifecycleManager {
             "sourceRevision": prepared_server.and_then(|server| server.source_revision.as_deref()),
             "releaseVerification": release_trust.status_projection(),
         }));
-        let log = match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.worker_log)
+        if let Err(error) =
+            crate::log_retention::maintain_stream_log(&self.worker_log, "server_console")
         {
-            Ok(log) => log,
-            Err(error) => {
-                return self.replacement_failed(
-                    s,
-                    source,
-                    &format!("cannot open worker log: {error}"),
-                    retry_inputs,
-                    reset_failed_storage,
-                )
-            }
-        };
+            return self.replacement_failed(
+                s,
+                source,
+                &format!("cannot open worker log: {error}"),
+                retry_inputs,
+                reset_failed_storage,
+            );
+        }
         let mut command = std::process::Command::new(&server_bin);
         command
             .args(&argv)
@@ -352,19 +347,8 @@ impl LifecycleManager {
             } else {
                 std::process::Stdio::null()
             })
-            .stdout(std::process::Stdio::from(match log.try_clone() {
-                Ok(clone) => clone,
-                Err(error) => {
-                    return self.replacement_failed(
-                        s,
-                        source,
-                        &format!("cannot open worker log: {error}"),
-                        retry_inputs,
-                        reset_failed_storage,
-                    )
-                }
-            }))
-            .stderr(std::process::Stdio::from(log));
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         crate::win32::configure_background_command(&mut command);
         #[cfg(unix)]
         unsafe {
@@ -388,6 +372,20 @@ impl LifecycleManager {
             }
         };
         let pid = child.id() as i64;
+        if let Some(stdout) = child.stdout.take() {
+            crate::resident::spawn_console_relay(
+                stdout,
+                self.worker_log.clone(),
+                crate::resident::CONSOLE_SOURCE_WORKER,
+            );
+        }
+        if let Some(stderr) = child.stderr.take() {
+            crate::resident::spawn_console_relay(
+                stderr,
+                self.worker_log.clone(),
+                crate::resident::CONSOLE_SOURCE_WORKER,
+            );
+        }
         #[cfg(windows)]
         {
             crate::win32::assign_to_process_job(&child);

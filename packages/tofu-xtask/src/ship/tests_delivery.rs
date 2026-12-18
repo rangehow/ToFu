@@ -3661,4 +3661,55 @@ fn msrv_file_locks_never_use_std_apis_newer_than_rust_version() {
         }
     }
     assert!(include_str!("../../../../Cargo.toml").contains("rust-version = \"1.85\""));
+
+    // The same Rust-1.85 MSRV rule covers the remaining std file-lock sites
+    // outside `ship` (OAuth advisory lock, scratch lease, npm cache lock, and
+    // the command migration-lease tests).
+    let extra_sources: [(&str, &str); 4] = [
+        (
+            "packages/tofu-core-rs/src/engine/oauth.rs",
+            include_str!("../../../tofu-core-rs/src/engine/oauth.rs"),
+        ),
+        (
+            "packages/tofu-core-rs/src/engine/scratch.rs",
+            include_str!("../../../tofu-core-rs/src/engine/scratch.rs"),
+        ),
+        (
+            "packages/tofu-core-rs/src/engine/tools/tests.rs",
+            include_str!("../../../tofu-core-rs/src/engine/tools/tests.rs"),
+        ),
+        (
+            "packages/tofu-mcp/src/vendor.rs",
+            include_str!("../../../tofu-mcp/src/vendor.rs"),
+        ),
+    ];
+    let lock_call = format!(".{}{}", "lock", "()");
+    let try_lock_call = format!(".{}{}", "try_", "lock()");
+    let unlock_call = format!(".{}{}", "un", "lock()");
+    let extra_needles = [
+        "std::fs::TryLockError".to_owned(),
+        format!(".{}{}", "try_lock_sh", "ared()"),
+        format!(".{}{}", "lock_sh", "ared()"),
+        format!("file{lock_call}"),
+        format!("file{try_lock_call}"),
+        format!("file{unlock_call}"),
+        format!("lease{try_lock_call}"),
+        format!("lock{try_lock_call}"),
+        format!("self.0{unlock_call}"),
+        format!("File::{}{}", "lock", "()"),
+        format!("File::{}{}", "try_", "lock()"),
+        format!("File::{}{}", "un", "lock()"),
+    ];
+    for (path, source) in extra_sources {
+        assert!(
+            !source.contains(msrv_allow),
+            "{path} still suppresses {msrv_allow}"
+        );
+        for needle in &extra_needles {
+            assert!(
+                !source.contains(needle.as_str()),
+                "{path} calls `{needle}`; std File lock APIs stabilized in 1.89, above rust-version 1.85"
+            );
+        }
+    }
 }

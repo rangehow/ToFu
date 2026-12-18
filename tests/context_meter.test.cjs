@@ -258,3 +258,119 @@ test('a busy conversation schedules for the next model call and can withdraw it'
   assert.equal(doc.querySelector('.ctx-pop-status').hidden, true);
   dom.window.close();
 });
+
+test('context throughput follows opencode turn-step decode windows', () => {
+  const vm = require('node:vm');
+  const serving = load(path.resolve('frontend/src/conversation/presentation/turn-serving-route.ts'));
+
+  const readTps = turns => {
+    const dom = new JSDOM('<div id="convStatusStrip"></div>');
+    const runtimeScope = {
+      ConversationTurnRead: { state: () => ({}), ordered: () => turns },
+      getCompactionHistory: () => [],
+    };
+    const sandbox = vm.createContext({
+      runtimeScope, window: dom.window, document: dom.window.document,
+      createContextMeter, createScheduledCompactions, scheduledCompactionNotice,
+      readCancelledCompaction, cancelledCompactionNotice,
+      getConvById: () => ({ id: 'c1', model: 'fixture-model', provider_id: 'fixture' }),
+      activeConvId: 'c1', config: { model: 'fixture-model', provider_id: 'fixture' },
+      convIsBusy: () => false, requestAnimationFrame: callback => callback(), console,
+      isAgentApiRound: serving.isAgentApiRound,
+      latestAgentApiRoundUsage: serving.latestAgentApiRoundUsage,
+      agentApiRoundCount: serving.agentApiRoundCount,
+      Api: {
+        conversations: { workingFacts: () => {}, saveWorkingFact: () => {}, workingFactConsumers: () => {} },
+        compactions: {},
+      },
+    });
+    vm.runInContext(fs.readFileSync('frontend/src/runtime/sections/context-bar.js', 'utf8'), sandbox);
+    const tps = runtimeScope.contextUsageSummary().tokensPerSec;
+    dom.window.close();
+    return tps;
+  };
+
+  const round = (n, tokens, streamMs, ttftMs, extra = {}) => ({
+    round: n,
+    kind: 'agent',
+    usage: {
+      completion_tokens: tokens,
+      ...(streamMs === undefined ? {} : { stream_elapsed_ms: streamMs }),
+      ...(ttftMs === undefined ? {} : { ttft_ms: ttftMs }),
+      ...extra,
+    },
+  });
+  // Wall-clock Turn bounds include hours of tool time and must never enter the rate.
+  const turn = projection => ({
+    actor: 'assistant', turnId: 't1', createdAt: 1000, updatedAt: 90000000,
+    projection: { usage: { cost_usd: 0 }, ...projection },
+  });
+  const close = (actual, expected) => assert.ok(
+    typeof actual === 'number' && Math.abs(actual - expected) < 1e-9,
+    `expected ${expected}, got ${actual}`);
+
+  // Opencode: 65 tokens over the 5s the provider spent streaming them, not the
+  // 10s that include waiting for the first token or the Turn's wall clock.
+  const timed = [
+    round(1, 25, 4000, 2000, { reasoning_tokens: 5 }),
+    round(2, 40, 4000, 1000),
+  ];
+  close(readTps([turn({
+    apiRounds: timed,
+    segments: [{ type: 'thinking', llmRound: 0, text: 'reasoning' }],
+  })]), 13);
+
+  // Steps recorded without a first token count their whole request window.
+  close(readTps([turn({
+    apiRounds: [round(1, 25, 4000), round(2, 40, 4000, 1000)],
+    segments: [],
+  })]), 65 / 7);
+
+  // A buffered burst after the first token falls back to its request window;
+  // a normally streamed step keeps its decode window.
+  close(readTps([turn({
+    apiRounds: [
+      round(1, 236, 3613, 3600, { reasoning_tokens: 200 }),
+      round(2, 300, 4000, 1000),
+    ],
+    segments: [{ type: 'thinking', llmRound: 0, text: 'x'.repeat(2000) }],
+  })]), 536 / 6.613);
+
+  // Hidden reasoning (shorter streamed summary than reported reasoning tokens)
+  // counts the request window; fully streamed reasoning keeps the decode window.
+  close(readTps([turn({
+    apiRounds: [round(1, 4300, 23000, 20000, { reasoning_tokens: 4000 })],
+    segments: [{ type: 'thinking', llmRound: 0, text: 'Planned the patch.' }],
+  })]), 4300 / 23);
+  close(readTps([turn({
+    apiRounds: [round(1, 4300, 23000, 20000, { reasoning_tokens: 4000 })],
+    segments: [{ type: 'thinking', llmRound: 0, text: 'x'.repeat(16000) }],
+  })]), 4300 / 3);
+  // The final round's thinking mirrors into the terminal segment without llmRound.
+  close(readTps([turn({
+    apiRounds: [round(1, 4300, 23000, 20000, { reasoning_tokens: 4000 })],
+    segments: [{ type: 'thinking', terminal: true, text: 'x'.repeat(16000) }],
+  })]), 4300 / 3);
+
+  // Compaction and discarded billing rows are accounting-only, never steps.
+  close(readTps([turn({
+    apiRounds: [
+      ...timed,
+      { round: 3, kind: 'compaction', usage: { completion_tokens: 99999, stream_elapsed_ms: 1000, ttft_ms: 900 } },
+      { round: 4, kind: 'agent', tag: 'DISCARDED', usage: { completion_tokens: 7777, stream_elapsed_ms: 500 } },
+    ],
+    segments: [{ type: 'thinking', llmRound: 0, text: 'reasoning' }],
+  })]), 13);
+
+  // Missing stream boundaries yield no reading (never a wall-clock estimate);
+  // a legacy projection without apiRounds uses its aggregate request window.
+  assert.equal(readTps([turn({ apiRounds: [round(1, 10)], lastRoundUsage: { tokensOut: 10 } })]), null);
+  close(readTps([turn({ usage: { completion_tokens: 69, stream_elapsed_ms: 1000 } })]), 69);
+
+  // Older browser snapshots keep only the aggregate request window; they fall
+  // back to it instead of losing the reading after a Turn settles.
+  close(readTps([turn({
+    apiRounds: [round(1, 40), round(2, 60)],
+    usage: { completion_tokens: 100, stream_elapsed_ms: 2000 },
+  })]), 50);
+});

@@ -1157,11 +1157,12 @@ browser-only view removes opaque
 `_responsesItems` / `_anthropicContentBlocks` provider replay bodies from those
 completed rounds; they reconstruct future server-side model requests and have
 no browser consumer. Completed `apiRounds` keep the browser's closed-world
-token facts, exact CNY round total, cache-break, dispatch identity,
-subscription quota, and trace facts, but omit unused USD/itemized cost fields,
-stream counters, route/cache diagnostics, and pricing snapshots that are
-server evidence only. Running or ambiguous tool segments, unfinished tool rounds
-in non-completed Turns, and every ordered replay event remain full. The
+token facts, per-round stream timing (`stream_elapsed_ms`, `ttft_ms`) for the
+context meter's throughput readout, exact CNY round total, cache-break,
+dispatch identity, subscription quota, and trace facts, but omit unused
+USD/itemized cost fields, route/cache diagnostics, and pricing snapshots that
+are server evidence only. Running or ambiguous tool segments, unfinished tool
+rounds in non-completed Turns, and every ordered replay event remain full. The
 coordinator resolves each reference and attaches the same round/input/result
 objects before publishing the snapshot to TurnStore; an invalid reference is a
 protocol error, never an empty tool card. The reference view is request-local

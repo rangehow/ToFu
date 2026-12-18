@@ -53,6 +53,8 @@ pub enum ConfigError {
     TlsUnsupported(String),
     /// `TOFUDB_OWNER_ID` is not a positive integer.
     InvalidOwnerId(String),
+    /// The manager's execution service record must be an absolute path.
+    InvalidExecutionStatePath(PathBuf),
     /// `--log-level` is not a supported level.
     InvalidLogLevel(String),
     /// The command line carried an unknown argument.
@@ -89,6 +91,12 @@ impl std::fmt::Display for ConfigError {
                     "TOFUDB_OWNER_ID must be a positive integer: {value}"
                 )
             }
+            Self::InvalidExecutionStatePath(path) => write!(
+                formatter,
+                "{} must be an absolute path: {}",
+                tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV,
+                path.display()
+            ),
             Self::InvalidLogLevel(value) => write!(
                 formatter,
                 "log level must be one of debug|info|warn|error: {value}"

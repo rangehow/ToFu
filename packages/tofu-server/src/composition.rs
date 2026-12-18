@@ -26,7 +26,7 @@ use tofu_front_host::routes::NativeRoutes;
 use tofu_front_host::storage_auth::{default_owner_id, AuthGate};
 use tofu_front_host::{Config as FrontConfig, FrontHost};
 
-use crate::config::ServerConfig;
+use crate::config::{ConfigError, ServerConfig};
 use crate::engine::{EngineCapability, EnginePort, UnavailableEngine};
 use crate::execution::{ExecutionCapability, ExecutionGate, ExecutionPort};
 use crate::execution_host::{
@@ -172,20 +172,28 @@ fn native_execution(
     (execution, factory)
 }
 
-/// Discover `data/execution-service.json` whenever `TOFU_PROCESS_ROLE == "api"`
-/// OR the published service state file exists, represents a live incarnation,
-/// and responds `"ready"` to a `"health"` control probe.
-pub(crate) fn discover_resident_control(config: &ServerConfig) -> Option<PathBuf> {
+/// Attach the manager's resident record, or discover a live standalone record.
+/// A bound API worker keeps its exact path while the resident is unavailable.
+fn discover_resident_control(
+    config: &ServerConfig,
+    managed_state_file: Option<PathBuf>,
+) -> Result<Option<PathBuf>, ConfigError> {
+    if let Some(path) = managed_state_file {
+        if !path.is_absolute() {
+            return Err(ConfigError::InvalidExecutionStatePath(path));
+        }
+        return Ok(Some(path));
+    }
     let candidate = std::env::var_os("TOFU_PROJECT_PATH")
         .filter(|path| !path.is_empty())
         .map(|project| PathBuf::from(project).join("data"))
         .unwrap_or_else(|| config.data_dir.clone())
         .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME);
     if std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api") {
-        return Some(candidate);
+        return Ok(Some(candidate));
     }
     if !candidate.is_file() {
-        return None;
+        return Ok(None);
     }
     let owner = config
         .storage
@@ -193,10 +201,11 @@ pub(crate) fn discover_resident_control(config: &ServerConfig) -> Option<PathBuf
         .map(|storage| storage.owner_id)
         .filter(|id| *id > 0)
         .unwrap_or(1);
-    let endpoint =
+    let Ok(Some(endpoint)) =
         crate::execution_host::engine::ControlEndpoint::probe_current_service_state(&candidate)
-            .ok()
-            .flatten()?;
+    else {
+        return Ok(None);
+    };
     let healthy = crate::execution_host::engine::CommandControlClient::call(
         &endpoint,
         "health",
@@ -206,13 +215,15 @@ pub(crate) fn discover_resident_control(config: &ServerConfig) -> Option<PathBuf
         None,
     )
     .is_ok_and(|res| res["state"].as_str() == Some("ready"));
-    healthy.then_some(candidate)
+    Ok(healthy.then_some(candidate))
 }
 
 /// Build the composition. Configuration/storage errors are typed and abort
 /// startup; no fallback owner is selected.
 pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
-    let resident_control = discover_resident_control(&config);
+    let managed_state_file =
+        std::env::var_os(tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV).map(PathBuf::from);
+    let resident_control = discover_resident_control(&config, managed_state_file)?;
     compose_with_resident(config, resident_control)
 }
 
@@ -1443,7 +1454,7 @@ mod tests {
         cfg.data_dir = tmp.path().to_path_buf();
 
         // Missing file -> None.
-        assert!(discover_resident_control(&cfg).is_none());
+        assert!(discover_resident_control(&cfg, None).unwrap().is_none());
 
         // Stale/dead file -> None.
         let state_path = tmp
@@ -1468,7 +1479,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert!(discover_resident_control(&cfg).is_none());
+        assert!(discover_resident_control(&cfg, None).unwrap().is_none());
 
         // Live healthy resident server -> attaches even without TOFU_PROCESS_ROLE=api.
         let registry = ActiveTurnRegistry::new();
@@ -1498,7 +1509,23 @@ mod tests {
             }
         }
         std::fs::write(&state_path, state.to_string()).unwrap();
-        assert_eq!(discover_resident_control(&cfg), Some(state_path));
+        assert_eq!(
+            discover_resident_control(&cfg, None).unwrap(),
+            Some(state_path)
+        );
+
+        // An explicit manager binding still owns the attachment while its
+        // record is temporarily absent, even with another live record nearby.
+        let managed = tmp.path().join("manager/data/execution-service.json");
+        assert_eq!(
+            discover_resident_control(&cfg, Some(managed.clone())).unwrap(),
+            Some(managed)
+        );
+        let relative = PathBuf::from("execution-service.json");
+        assert_eq!(
+            discover_resident_control(&cfg, Some(relative.clone())),
+            Err(ConfigError::InvalidExecutionStatePath(relative))
+        );
 
         server.close();
     }

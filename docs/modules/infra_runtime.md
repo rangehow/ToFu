@@ -137,6 +137,14 @@ front door (`NativeRoutes::with_live_attempts`, composed by
   read exactly as the manager reads it and bounded to 1.5 s against the route's
   own 2 s backstop.
 
+The supervisor passes the absolute execution service record to the API worker
+when it provides the resident host. The API worker uses that record for
+resident control even when the supervisor's writable runtime directory, the
+worker's data directory and the source checkout are different. A worker keeps
+its selected path while the record is temporarily unavailable. Resolving it
+again from the project or the worker's data directory could attach to another
+host and left custom-runtime workers unable to reach their own host.
+
 The body carries `state: "measured"` with `quiet`/`quiescent`/`in_flight` when a
 source answered, and `state: "unknown"` with those three `null`, a `source` and
 the `reason` when none could (no attached source, no record, a record that is

@@ -4409,6 +4409,21 @@ impl Loop<'_> {
         }
     }
 
+    /// `requeue_steers` is replay-safe: its storage command identity is
+    /// deterministic (`steer-requeue-enqueue:<digest>`). Terminal salvage runs
+    /// after a Stop/cancel, so the `retry_transient` cancel gate would
+    /// abandon the first transient error and record the steer only in
+    /// `pending_steer_requeues`, which has no consumer. Wait out transient
+    /// failures regardless of cancellation; the storage client owns the wait.
+    fn retry_requeue_transient(&self, records: &[Value]) -> Result<(), StoreError> {
+        loop {
+            match self.ports.store.requeue_steers(records) {
+                Err(error) if error.transient => continue,
+                other => return other,
+            }
+        }
+    }
+
     fn projection(&self, status: &str) -> Value {
         let mut map = serde_json::Map::new();
         map.insert("turnId".into(), json!(self.config.turn_id));
@@ -4524,7 +4539,7 @@ impl Loop<'_> {
             .map(|item| delivery_record(item, 0, "pending"))
             .collect();
         if !records.is_empty() {
-            if let Err(error) = self.retry_transient(|store| store.requeue_steers(&records)) {
+            if let Err(error) = self.retry_requeue_transient(&records) {
                 self.trace.control_errors.push(error);
                 self.trace.pending_steer_requeues.extend(records);
             }
@@ -9431,6 +9446,124 @@ mod smart_429_failover_tests {
         assert!(ok_out.terminal_committed);
         assert!(ok_out.pending_terminal.is_none());
         assert!(ok_out.settlement_error.is_none());
+    }
+
+    #[test]
+    fn cancelled_settlement_retries_transient_steer_requeue_instead_of_losing_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientRequeueStore {
+            steer: Value,
+            requeue_calls: AtomicUsize,
+            requeued: Mutex<Vec<Value>>,
+        }
+        impl DurableStore for TransientRequeueStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(vec![self.steer.clone()])
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
+                let call = self.requeue_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    return Err(StoreError {
+                        code: "storage_busy".into(),
+                        message: "transient requeue blip".into(),
+                        transient: true,
+                        not_dispatched: false,
+                    });
+                }
+                self.requeued.lock().unwrap().extend(steers.iter().cloned());
+                Ok(())
+            }
+        }
+
+        struct CancelOnStreamProvider;
+        impl ProviderPort for CancelOnStreamProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                cancel.cancel(super::super::abort::PLANNED_RESTART);
+                ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-rq".into(),
+            attempt_id: "a-rq".into(),
+            turn_id: "turn-rq".into(),
+            owner_user_id: 56,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let store = TransientRequeueStore {
+            steer: json!({
+                "blockId": "injection:user-steer:blk-cancel",
+                "commandId": "cmd-cancel",
+                "count": 1,
+                "previews": [{"text": "hold on"}],
+                "deliveryState": "pending",
+                "author": {"actor": "human", "text": "hold on"}
+            }),
+            requeue_calls: AtomicUsize::new(0),
+            requeued: Mutex::new(Vec::new()),
+        };
+        let out = run(
+            &cfg,
+            vec![Message::text(Role::User, "go")],
+            &Ports {
+                provider: &CancelOnStreamProvider,
+                tools: &NoopTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(
+            store.requeue_calls.load(Ordering::SeqCst),
+            2,
+            "cancelled terminal salvage must retry the idempotent transient requeue"
+        );
+        assert!(
+            out.pending_steer_requeues.is_empty(),
+            "retried requeue must not record a lost steer: {:?}",
+            out.pending_steer_requeues
+        );
+        let requeued = store.requeued.lock().unwrap();
+        assert_eq!(
+            requeued.len(),
+            1,
+            "requeue must carry the pending ledger steer"
+        );
+        assert_eq!(requeued[0]["blockId"], "injection:user-steer:blk-cancel");
     }
 
     #[test]

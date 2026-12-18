@@ -66,8 +66,13 @@ pub fn acquire(path: &Path) -> io::Result<File> {
                 "server configuration lock is not a regular file",
             ));
         }
-        #[allow(clippy::incompatible_msrv)]
-        file.lock()?;
+        loop {
+            match fs2::FileExt::lock_exclusive(&file) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
         Ok(file)
     }
 }

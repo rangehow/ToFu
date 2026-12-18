@@ -17,7 +17,12 @@ owner (`docs/RUST_REWRITE_EVIDENCE.md`).
   recovery, redacted support bundles, and first-run login URL recovery.
 - **Native artifact preflight (`src/prepare.rs`)**: `tofu ctl prepare-frontend`
   owns the manager's frontend build lock, canary browser admission, Vite
-  validation/rebuild loop, and storage-engine child decision relay.
+  validation/rebuild loop, and storage-engine child decision relay. When invoked
+  by the manager (`TOFU_MANAGED_BY=supervisor-preflight`) it is validate-only:
+  it never rebuilds or modifies `static/vite`, requires the on-disk manifest to
+  match the slot deploy receipt's `frontend.manifestSha256`, and refuses a
+  mismatch with both digests plus the recovery command; manual repair and
+  `tofu install source` keep the rebuild loop.
 - **Native diagnostics (`src/doctor.rs`, `src/healthcheck.rs`)**:
   `tofu doctor` and `tofu healthcheck [--runtime]` probe `/healthz`,
   `/api/health`, `/api/ready`, `/` HTML, supervisor `/health` and `/status`,

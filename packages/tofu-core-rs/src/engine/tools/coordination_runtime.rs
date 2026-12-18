@@ -5311,15 +5311,6 @@ fn assignment_scope_from_doc(doc: &Value, assignment_id: &str, parent_conv_id: &
     })
 }
 
-/// True for a worker job parked in the deferred/suspended state by
-/// `worker_job.defer` (`status == "suspended"`). Such a row sits in the queued
-/// index for a future retry, but no executor currently owns it.
-fn job_is_deferred_suspension(job: &Value) -> bool {
-    job.get("status")
-        .and_then(Value::as_str)
-        .is_some_and(|status| status.eq_ignore_ascii_case("suspended"))
-}
-
 /// Deterministic Board <-> Live Worker liveness reconciliation.
 ///
 /// Scans all owned `project.worker.assignment.v1` records (including legacy
@@ -5350,16 +5341,15 @@ pub fn reconcile_orphaned_delegated_workers(
     let mut live_tasks: HashSet<String> = HashSet::new();
     let mut live_convs: HashSet<String> = HashSet::new();
     for job in &active_jobs {
-        // A `suspended` job was parked by `worker_job.defer` after its execution
-        // returned without committing a terminal state (`terminal_committed=false`
-        // in `execute_job`) or without completing takeover retirement. It has no
-        // executor: speaking for it as "live" would mask the unsettled delegated
-        // assignment from reconciliation forever while the deferred job bounces.
-        // Only `running` (claimed executor) and `queued` (fresh dispatch awaiting
-        // its first claim) rows prove live or pending execution.
-        if job_is_deferred_suspension(job) {
-            continue;
-        }
+        // Every row in `worker_job.active.list` is non-terminal: `queued` (fresh
+        // dispatch awaiting its first claim), `running` (claimed executor), or
+        // `suspended` (parked by `worker_job.defer` after its execution returned
+        // without committing a terminal state, e.g. `terminal_committed=false`
+        // in `execute_job`, while the bound Turn/attempt stays `running` by
+        // design). A suspended job is waiting, queue-owned execution — it will
+        // be reclaimed and resumed — so it names live work for its task and
+        // conversation; only when no queued, running, or suspended job remains
+        // may reconciliation settle the assignment.
         if let Some(tid) = job["taskId"]
             .as_str()
             .or_else(|| job["task_id"].as_str())

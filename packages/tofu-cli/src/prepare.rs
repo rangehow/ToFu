@@ -539,6 +539,90 @@ fn acquire_frontend_lock(project: &Path) -> Result<FrontendLockLease, String> {
     }
 }
 
+/// A managed lifecycle preflight (`tofu-manager` -> `tofu ctl prepare-frontend`
+/// with `TOFU_MANAGED_BY=supervisor-preflight`) may validate the shipped
+/// bundle but must NEVER rebuild `static/vite`: a restart is not a ship, and a
+/// silent rebuild leaves the served manifest different from the deploy receipt
+/// (`frontend-bundle-mismatch` on `/api/health`). Manual repair and source
+/// installation keep the rebuild loop below.
+fn managed_lifecycle_preflight(environment: &Env) -> bool {
+    environment.get("TOFU_MANAGED_BY").map(String::as_str) == Some(MANAGED_PREFLIGHT_OWNER)
+}
+
+fn validate_managed_frontend_artifact(project: &Path) -> Result<(), String> {
+    let release = tofu_manager::deploy_receipt::evaluate(project);
+    let recovery_clause = release
+        .recovery()
+        .map(|recovery| format!(" {recovery}"))
+        .unwrap_or_default();
+    let receipt_slot = project.join("data/releases/current");
+    if let Some(expected) = tofu_manager::deploy_receipt::read_frontend_manifest_sha(&receipt_slot)
+    {
+        // The receipt attests the graph that must serve; authoring-input
+        // freshness against newer checkout sources is a build question for the
+        // sanctioned ship, not permission for a restart to overwrite the bundle.
+        crate::frontend_artifact::validate(project, false).map_err(|error| {
+            format!(
+                "restart preflight refuses to rebuild or modify static/vite: {error}; the deploy receipt in {} records frontend manifest {expected} — run `make ship` (or `npm run build:frontend`) to build and attest a new bundle.{recovery_clause}",
+                receipt_label(project, &release)
+            )
+        })?;
+        let manifest = project.join("static/vite/manifest.json");
+        let metadata = fs::symlink_metadata(&manifest).map_err(|error| {
+            format!(
+                "restart preflight refuses to rebuild or modify static/vite: deploy receipt frontend manifest {} is unavailable: {error}{recovery_clause}",
+                manifest.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(format!(
+                "restart preflight refuses to rebuild or modify static/vite: deploy receipt frontend manifest {} is not a regular file{recovery_clause}",
+                manifest.display()
+            ));
+        }
+        let actual = tofu_manager::certification::sha256_file(&manifest).map_err(|error| {
+            format!(
+                "restart preflight refuses to rebuild or modify static/vite: cannot fingerprint frontend manifest {}: {error}{recovery_clause}",
+                manifest.display()
+            )
+        })?;
+        if actual == expected {
+            return Ok(());
+        }
+        return Err(format!(
+            "frontend-bundle-mismatch: restart preflight refuses to rebuild or modify static/vite: {} hashes to {actual} but the deploy receipt in {} records {expected} (receipt state '{}', trust '{}'); serve the attested bundle, or run `make ship` / `scripts/deploy_local.sh --frontend-only` to build and attest a new one.{recovery_clause}",
+            manifest.display(),
+            receipt_label(project, &release),
+            release.state(),
+            release.trust.as_str(),
+        ));
+    }
+    crate::frontend_artifact::validate(project, true).map_err(|error| {
+        format!(
+            "restart preflight refuses to rebuild or modify static/vite: {error}; no deploy receipt names this bundle — run `npm run build:frontend` (or `make ship` to build and attest a release).{recovery_clause}"
+        )
+    })
+}
+
+fn receipt_label(project: &Path, release: &tofu_manager::deploy_receipt::ReleaseTrust) -> String {
+    if release.release_dir.as_os_str().is_empty() {
+        "data/releases/current/deploy-receipt.json".to_owned()
+    } else {
+        release
+            .release_dir
+            .join(tofu_manager::deploy_receipt::RECEIPT_FILE)
+            .strip_prefix(project)
+            .map(|relative| relative.display().to_string())
+            .unwrap_or_else(|_| {
+                release
+                    .release_dir
+                    .join(tofu_manager::deploy_receipt::RECEIPT_FILE)
+                    .display()
+                    .to_string()
+            })
+    }
+}
+
 /// `prepare_source_frontend_artifact`: validate or rebuild the Vite artifact.
 pub fn prepare_source_frontend_artifact(
     project: &Path,
@@ -548,6 +632,9 @@ pub fn prepare_source_frontend_artifact(
 ) -> Result<(), String> {
     if !lifecycle_owns_frontend(project, environment) {
         return Ok(());
+    }
+    if managed_lifecycle_preflight(environment) {
+        return validate_managed_frontend_artifact(project);
     }
     let initial_error = match crate::frontend_artifact::validate(project, true) {
         Ok(()) => return Ok(()),

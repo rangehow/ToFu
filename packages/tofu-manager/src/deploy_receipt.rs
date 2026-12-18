@@ -773,14 +773,37 @@ impl ReleaseTrust {
         }
     }
 
+    /// One command that re-derives the verdict for this slot without publishing
+    /// or restarting the worker. A `published`/unverified slot is surfaced with
+    /// its recovery path so an agent or operator recovers it instead of
+    /// restart-looping on an unconfirmed receipt.
+    pub fn recovery(&self) -> Option<String> {
+        match self.trust {
+            Trust::Verified | Trust::Absent => None,
+            Trust::Unverified | Trust::DevHost => {
+                if self.release_dir.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "Recover with `bash scripts/deploy_receipt.sh reverify --release-dir {}` (it re-measures the live gates and never restarts the worker).",
+                        self.release_dir.display()
+                    ))
+                }
+            }
+        }
+    }
+
     /// The warning the manager logs when it serves an unverified release —
     /// including the dev-host case, which is the one it was serving while it
     /// said nothing.
     pub fn warning(&self) -> Option<String> {
         matches!(self.trust, Trust::Unverified | Trust::DevHost).then(|| {
             format!(
-                "{}; continuing on the live binary, but the deploy is not confirmed",
-                self.summary()
+                "{}; continuing on the live binary, but the deploy is not confirmed{}",
+                self.summary(),
+                self.recovery()
+                    .map(|recovery| format!("; {recovery}"))
+                    .unwrap_or_default()
             )
         })
     }
@@ -799,6 +822,7 @@ impl ReleaseTrust {
             "trusted": self.verified(),
             "reason": self.reason,
             "summary": self.summary(),
+            "recovery": self.recovery().unwrap_or_default(),
             "receiptPath": self.receipt_path().to_string_lossy(),
             "releaseDir": self.slot,
             "path": self.release_dir.to_string_lossy(),
@@ -1337,6 +1361,24 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("LIVE BUT UNVERIFIED"));
+        // A published-but-unverified receipt is surfaced with its recovery
+        // command in both the manager warning and the status projection, so an
+        // operator recovers it instead of restart-looping on unconfirmed bytes.
+        assert!(
+            trust
+                .warning()
+                .unwrap_or_default()
+                .contains("reverify --release-dir"),
+            "warning must name the recovery command: {:?}",
+            trust.warning()
+        );
+        assert!(
+            projection["recovery"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("reverify --release-dir"),
+            "status projection must surface the recovery command: {projection}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

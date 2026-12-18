@@ -4584,6 +4584,166 @@ fn reconcile_orphaned_delegated_workers_settles_dead_running_assignments_and_res
     let _ = worker_conv;
 }
 
+/// A `suspended` (deferred) worker job is non-terminal waiting owned by the
+/// queue: `worker_job.defer` parks the job while the bound Turn/attempt stays
+/// `running` by design. Reconciliation must treat it as live and never settle
+/// the assignment as `orphaned_no_live_worker`; only once no queued / running /
+/// suspended job names the task or conversation may it settle.
+#[test]
+fn reconcile_treats_suspended_deferred_worker_job_as_waiting_queue_owned_execution() {
+    use super::coordination_runtime::{find_assignment, reconcile_orphaned_delegated_workers};
+
+    let owner = 1u64;
+    let db = IsolatedTofuDb::start("reconcile-suspended", owner);
+    let client = db.client();
+    let root = temp_dir("reconcile-suspended-data");
+    let proj = root.join("repo-reconcile-suspended");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-suspended",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-suspended");
+
+    let coord_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-suspended",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    // 1. Delegate a worker: assignment `running`, queued conversation-attempt job.
+    let (del_err, del_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Defers then resumes after a transient storage failure",
+            "title": "Deferred worker",
+            "project_path": proj_str,
+            "idempotency_key": "deferred-worker-1",
+        }),
+    );
+    assert!(!del_err, "delegate_project_work failed: {del_out}");
+    let aid = del_out["assignment_id"].as_str().unwrap().to_owned();
+    let attempt_id = del_out["attempt_id"].as_str().unwrap().to_owned();
+    let worker_conv = del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Claim the worker job and start the bound attempt => attempt `running`.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let claim = client
+        .command(
+            "worker_job.claim_next",
+            json!({
+                "user_id": owner,
+                "task_kinds": ["conversation-attempt"],
+                "worker_id": "test-resident",
+                "lease_ms": 60_000,
+                "now_ms": now_ms,
+            })
+            .as_object(),
+            Some("claim-deferred-worker"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        claim["payload"]["conversationId"],
+        json!(worker_conv),
+        "unexpected claimed job: {claim}"
+    );
+    let task_id = claim["taskId"].as_str().unwrap().to_owned();
+    let fence = claim["fencingToken"].as_u64().unwrap();
+    client
+        .command(
+            "turn.attempt.start",
+            json!({
+                "user_id": owner,
+                "attempt_id": attempt_id,
+                "task_id": task_id,
+                "worker_claim": {"worker_id": "test-resident", "fencing_token": fence},
+            })
+            .as_object(),
+            Some("start-deferred-worker"),
+            None,
+        )
+        .unwrap();
+
+    // 3. Defer the claimed job (`terminal_committed=false` path): job `suspended`,
+    //    Turn/attempt still `running`.
+    client
+        .command(
+            "worker_job.defer",
+            json!({
+                "task_id": task_id,
+                "worker_id": "test-resident",
+                "fencing_token": fence,
+                "now_ms": now_ms,
+                "available_at_ms": now_ms + 5_000,
+                "replay_cursor": claim["replayCursor"].as_u64().unwrap_or(0),
+                "observed_cancel_sequence": claim["cancelSequence"].as_u64().unwrap_or(0),
+                "observed_wake_sequence": claim["wakeSequence"].as_u64().unwrap_or(0),
+            })
+            .as_object(),
+            Some("defer-deferred-worker"),
+            None,
+        )
+        .unwrap();
+
+    // Sanity: `worker_job.active.list` exposes the job as `suspended` for this task
+    // and the bound attempt is still `running`.
+    let active = client
+        .query(
+            "worker_job.active.list",
+            json!({"user_id": owner, "task_kinds": ["conversation-attempt"]}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let suspended_job = active
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["taskId"] == json!(task_id))
+        .unwrap_or_else(|| panic!("suspended job missing from active list: {active}"));
+    assert_eq!(suspended_job["status"], json!("suspended"));
+    let attempt = client
+        .query(
+            "turn.attempt.get",
+            json!({
+                "user_id": owner,
+                "attempt_id": attempt_id,
+                "include_execution_config": false,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(attempt["status"], json!("running"));
+
+    // 4. Reconciliation must treat the suspended job as waiting queue-owned work:
+    //    0 settlements, assignment stays `running`.
+    assert_eq!(
+        reconcile_orphaned_delegated_workers(&client, owner, &root, None),
+        0,
+        "suspended deferred worker job must not be reconciled as orphaned"
+    );
+    let (_, doc, _) = find_assignment(&client, owner, &aid).unwrap().unwrap();
+    assert_eq!(doc["status"], json!("running"));
+    assert!(doc.get("error_detail").is_none());
+}
+
 #[test]
 fn record_delegated_worker_restart_handoff_and_settle_delegated_worker_attempt_preserve_terminal_successor(
 ) {

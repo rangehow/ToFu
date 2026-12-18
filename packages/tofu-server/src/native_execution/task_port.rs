@@ -293,7 +293,7 @@ impl TaskExecutionPort for NativeExecution {
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
         self.abort_task_impl(owner_user_id, task_id)
     }
-    fn snapshot_tasks(&self, owner_user_id: i64) -> Value {
+    fn snapshot_tasks(&self, owner_user_id: i64) -> Result<Vec<Value>, TaskExecutionFailure> {
         self.snapshot_tasks_impl(owner_user_id)
     }
     fn remove_task(

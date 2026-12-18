@@ -755,12 +755,11 @@ fn in_process_lifecycle_executes_without_subprocess_or_python() {
         }),
         "contracted terminal event must be stamped and published: {events:?}"
     );
-    let snapshot_rows = host.snapshot_owned(7);
-    let rows = snapshot_rows.as_array().expect("snapshot array");
+    let rows = host.snapshot_owned(7);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["task_id"], "task-inproc-done");
     assert_eq!(rows[0]["status"], "completed");
-    assert!(host.snapshot_owned(8).as_array().unwrap().is_empty());
+    assert!(host.snapshot_owned(8).is_empty());
 
     // 2. Active task -> snapshot -> deterministic abort -> terminal settlement
     // runs purely in-process via CancelToken without spawning any helper process.
@@ -818,11 +817,7 @@ fn in_process_lifecycle_executes_without_subprocess_or_python() {
     assert_eq!(refusal, HostError::ProviderNotConfigured);
     assert_eq!(refusal.code(), "provider_not_configured");
     assert_eq!(refusal.status_code(), 400);
-    assert!(production_host
-        .snapshot_owned(7)
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(production_host.snapshot_owned(7).is_empty());
 }
 
 #[test]

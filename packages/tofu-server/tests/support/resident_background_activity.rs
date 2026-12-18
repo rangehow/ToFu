@@ -5,10 +5,12 @@ use super::*;
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::resident::{
     ActiveTurnRegistration, ActiveTurnRegistry, CommandControlClient, CommandControlServer,
-    ControlEndpoint, ResidentControlHandler, SwarmAgentState, SwarmSessionState,
+    ControlEndpoint, ControlHandler, ControlRequest, ResidentControlHandler, SwarmAgentState,
+    SwarmSessionState,
 };
 
 const PATH: &str = "/api/v4/activity/background";
+const TASKS_PATH: &str = "/api/v4/tasks?status=running";
 
 fn publish_service_record(
     root: &std::path::Path,
@@ -86,6 +88,98 @@ fn split_activity_reads_only_the_current_owners_live_resident_snapshot() {
     std::fs::remove_file(state_path).unwrap();
     let unconfirmed = json_response(&get(server.address, PATH), 503);
     assert_eq!(unconfirmed["code"], "execution_host_unavailable");
+}
+
+#[test]
+fn split_task_list_distinguishes_an_unavailable_resident_from_an_empty_snapshot() {
+    let root = scratch("resident-task-list");
+    let authority = fake_authority();
+    let registry = ActiveTurnRegistry::new();
+    let register = |owner, task: &str| {
+        registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: owner,
+                task_id: task.into(),
+                conversation_id: format!("conv-{owner}"),
+                turn_id: format!("turn-{owner}"),
+                attempt_id: format!("attempt-{owner}"),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+                pid: None,
+            })
+            .unwrap()
+    };
+    let owned = register(1, "owned-task");
+    let _foreign = register(2, "foreign-task");
+    let handler = ResidentControlHandler::new(std::sync::Arc::clone(&registry));
+    let control = CommandControlServer::start("task-list-fixture", handler, None).unwrap();
+    let state_path = publish_service_record(&root, control.endpoint());
+    let server = start_server_at_connection(
+        root.clone(),
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
+        |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env_remove("TOFU_PROJECT_PATH");
+        },
+    );
+    let list = || get(server.address, TASKS_PATH);
+    let active = json_response(&list(), 200);
+    assert_eq!(active["data"]["total"], 1);
+    assert_eq!(active["data"]["tasks"][0]["task_id"], "owned-task");
+
+    let hidden_path = state_path.with_extension("hidden");
+    std::fs::rename(&state_path, &hidden_path).unwrap();
+    let missing = list();
+    assert_eq!(
+        json_response(&missing, 503)["code"],
+        "execution_host_unavailable"
+    );
+    assert!(
+        missing.contains("\r\ncache-control: no-store\r\n"),
+        "{missing}"
+    );
+    let head = request(server.address, "HEAD", TASKS_PATH);
+    let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 503 "), "{head}");
+    assert!(body.is_empty(), "{head}");
+    std::fs::rename(&hidden_path, &state_path).unwrap();
+    assert_eq!(json_response(&list(), 200)["data"]["total"], 1);
+
+    registry.set_status("owned-task", "succeeded");
+    drop(owned);
+    let empty = json_response(&list(), 200);
+    assert_eq!(empty["data"], json!({"tasks": [], "total": 0}));
+    let settled = json_response(&get(server.address, "/api/v4/tasks"), 200);
+    assert_eq!(settled["data"]["total"], 1);
+    assert_eq!(settled["data"]["tasks"][0]["status"], "succeeded");
+
+    // The published record still validates, but the control RPC cannot connect.
+    drop(control);
+    assert_eq!(
+        json_response(&list(), 503)["code"],
+        "execution_host_unavailable"
+    );
+
+    struct MalformedTaskSnapshot;
+    impl ControlHandler for MalformedTaskSnapshot {
+        fn handle(&self, _: &ControlRequest, _: bool) -> Result<Value, String> {
+            Ok(json!({"tasks": [{"status": "running"}]}))
+        }
+    }
+    let malformed = CommandControlServer::start(
+        "malformed-task-list-fixture",
+        std::sync::Arc::new(MalformedTaskSnapshot),
+        None,
+    )
+    .unwrap();
+    let snapshot = CommandControlClient::list_active_tasks(malformed.endpoint(), 1, true).unwrap();
+    assert_eq!(snapshot["tasks"][0], json!({"status": "running"}));
+    publish_service_record(&root, malformed.endpoint());
+    assert_eq!(
+        json_response(&list(), 503)["code"],
+        "execution_host_unavailable"
+    );
 }
 
 /// The front door must report the resident engine's own count, and must say

@@ -747,9 +747,9 @@ impl NativeExecutionHost {
 impl NativeExecutionHost {
     /// Owner-scoped live task rows for the API task list and background
     /// activity chip. Active tasks come first; settled receipts follow.
-    pub fn snapshot_owned(&self, owner_user_id: u64) -> Value {
+    pub fn snapshot_owned(&self, owner_user_id: u64) -> Vec<Value> {
         if owner_user_id == 0 {
-            return json!([]);
+            return Vec::new();
         }
         let mut rows = Vec::new();
         // Match settlement's lock order. Keep the transfer blocked across
@@ -803,7 +803,7 @@ impl NativeExecutionHost {
                 }));
             }
         }
-        Value::Array(rows)
+        rows
     }
 
     /// Abort every active non-terminal task bound to one worker conversation.
@@ -2276,9 +2276,8 @@ mod conversation_abort_tests {
         publishing.wait();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let snapshot = host.snapshot_owned(7);
-            let rows = snapshot.as_array().unwrap();
-            assert_eq!(rows.len(), 1, "{snapshot}");
+            let rows = host.snapshot_owned(7);
+            assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0]["task_id"], "dag-handoff");
             if !rows[0]["finished_at"].is_null() {
                 assert_eq!(rows[0]["status"], "aborted");
@@ -2305,13 +2304,11 @@ mod conversation_abort_tests {
         host.start(r1).unwrap();
         host.start(r2).unwrap();
 
-        let snap7 = host.snapshot_owned(7);
-        let rows7 = snap7.as_array().unwrap();
+        let rows7 = host.snapshot_owned(7);
         assert_eq!(rows7.len(), 1);
         assert_eq!(rows7[0]["task_id"], "task-owner7");
 
-        let snap8 = host.snapshot_owned(8);
-        let rows8 = snap8.as_array().unwrap();
+        let rows8 = host.snapshot_owned(8);
         assert_eq!(rows8.len(), 1);
         assert_eq!(rows8[0]["task_id"], "task-owner8");
 

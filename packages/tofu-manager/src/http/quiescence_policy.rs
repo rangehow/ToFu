@@ -194,18 +194,15 @@ pub fn restart_quiesce_poll_s() -> f64 {
 
 /// What asking the front door's `GET /health/quiescence` proved.
 ///
-/// Three outcomes, named, because two of them used to be one `Option`:
-/// `None` meant both "nothing is listening" and "I could not read it", and the
-/// boot-release guard read that `None` as zero (`unwrap_or(0)`). The first is
-/// proof that no attempt can be accepted; the second proves nothing at all and
-/// must never release a hold. This is the doctrine
-/// [`RestartTriggerObservation::combine_with_record`] already applies to the
-/// engine — `None` is unknown, unknown is never quiet — now applied to the front
-/// door.
+/// What the front door established. The worker's own registry can decide
+/// quiescence, while other counts and refused connections remain evidence for
+/// the separate resident boot check. Unknown never releases a hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrontDoorProof {
     /// The front door answered `2xx` with an integer `in_flight`: a measurement.
     Counted(usize),
+    /// The verified serving worker counted attempts in its own registry.
+    WorkerRegistry(usize),
     /// Nothing can be accepted on the port the worker record names: the connect
     /// was refused (`ECONNREFUSED`), or the record names no port at all. Positive
     /// proof that the front door holds no attempt — the signature of an
@@ -221,17 +218,16 @@ impl FrontDoorProof {
     /// The measured count, when there was a measurement.
     pub fn count(self) -> Option<usize> {
         match self {
-            Self::Counted(count) => Some(count),
+            Self::Counted(count) | Self::WorkerRegistry(count) => Some(count),
             Self::Refused | Self::Unknown => None,
         }
     }
 
-    /// How the restart record names this proof (`counted` | `refused` |
-    /// `unknown`), so a reader can tell "I looked and it was zero" from "I could
-    /// not look".
+    /// How the restart record names this proof.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Counted(_) => "counted",
+            Self::WorkerRegistry(_) => "worker-registry",
             Self::Refused => "refused",
             Self::Unknown => "unknown",
         }
@@ -249,7 +245,7 @@ impl FrontDoorProof {
 pub struct RestartTriggerObservation {
     /// No attempt is in flight in any source that could be observed.
     pub quiet: bool,
-    /// Attempts in flight, taken from the largest count any source reported.
+    /// Attempts in flight, reported by the current execution owner.
     pub in_flight: Option<usize>,
     /// What the front door proved on `GET /health/quiescence` (see
     /// [`FrontDoorProof`]: a count, a refusal, or no proof).
@@ -268,33 +264,10 @@ pub struct RestartTriggerObservation {
 }
 
 impl RestartTriggerObservation {
-    /// Combine the front door's answer with the engine's own count.
-    ///
-    /// The engine owns the attempts, so the engine is the only source that may
-    /// hold or release the restart. The front door is kept as evidence, never as
-    /// the decision:
-    ///
-    /// * **engine reports `0` → quiet**, whatever the front door says. A front
-    ///   door answering `quiet:false` must not veto an idle engine for the whole
-    ///   budget: the engine's zero is a measurement, the front door's answer is a
-    ///   second opinion about a registry it cannot see.
-    /// * **engine reports `> 0` → not quiet**, whatever the front door says. This
-    ///   is the incident: the front door answered its constant
-    ///   `{"quiet":true,"in_flight":0}` while the engine held 8 attempts, and the
-    ///   restart was released after one 0.1 s poll (`outcome=quiet-now
-    ///   inFlightAtStart=0 inFlightAtRelease=0 waitedS=0.1`) next to the engine's
-    ///   `runningAtStart=8`.
-    /// * **engine unobservable → not quiet.** Fail closed. The front door's
-    ///   `quiet` is a second opinion about a registry it does not own, and is
-    ///   `null` when it cannot measure (`GET /health/quiescence` now reports
-    ///   `state: "measured"` with the engine's count or `state: "unknown"` with
-    ///   no count at all), so it is not evidence that anything settled.
-    ///   Treating a constant as evidence is what made every `None` return of
-    ///   [`crate::engine_control::live_attempts`] release the restart at probe 1.
-    ///   The caller's budget bounds the hold, so failing closed costs time,
-    ///   never work.
-    /// * **no source at all** — the caller reports [`RestartProbe::NotServing`] for a
-    ///   worker that is not running, never a guessed zero.
+    /// Use the resident engine's count, or the verified worker registry in a
+    /// single-process layout. Other front-door counts are diagnostic because
+    /// old workers could answer idle without observing an execution owner.
+    /// Without an authoritative count, the gate keeps its existing hold policy.
     pub fn combine(front_door: FrontDoorProof, engine: Option<usize>) -> Self {
         Self::combine_with_record(front_door, engine, None)
     }
@@ -310,15 +283,13 @@ impl RestartTriggerObservation {
         engine: Option<usize>,
         engine_record: Option<EngineRecordState>,
     ) -> Self {
+        let in_flight = match (engine, engine_record, front_door) {
+            (None, None, FrontDoorProof::WorkerRegistry(count)) => Some(count),
+            (engine, _, _) => engine,
+        };
         Self {
-            // Only the engine can say zero. `None` is unknown, and unknown is
-            // never quiet.
-            quiet: engine == Some(0),
-            // Unknown while the engine is unobservable: the front door's count is
-            // the constant that never measured the registry, so it is reported as
-            // `front_door` (forensics only) and never as the attempt count the
-            // restart is released on.
-            in_flight: engine,
+            quiet: in_flight == Some(0),
+            in_flight,
             front_door,
             engine_in_flight: engine,
             engine_record,
@@ -379,10 +350,8 @@ pub struct RestartTriggerDecision {
     /// `disabled` | `not-serving` | `quiet-now` | `quiet` | `deadline` |
     /// `deadline-unobserved` | `engine-not-ready` | `unobserved` | `not-waited`.
     ///
-    /// `deadline-unobserved` is the failing-closed release: the gate held for its
-    /// whole budget without ever reading the engine, so it proceeded on the
-    /// admission that the worker was never *observed* quiet — never as
-    /// `quiet-now`.
+    /// `deadline-unobserved` means the gate reached its deadline without a
+    /// current attempt count. Earlier observations remain in the receipt.
     ///
     /// `unobserved` is the same admission made *without* holding: the deferred
     /// door has nobody waiting on the answer, so an engine it cannot read is named
@@ -423,11 +392,11 @@ pub struct RestartTriggerDecision {
     /// What the front door proved on the first observation: the count it
     /// reported, its refusal, or nothing at all (its blind source).
     pub front_door_at_start: FrontDoorProof,
-    /// The engine's own count on the first observation (the source of truth).
+    /// The resident engine's direct count on the first observation.
     pub engine_at_start: Option<usize>,
     /// What the front door proved at the last observation.
     pub front_door_at_release: FrontDoorProof,
-    /// The engine's own count at the last observation.
+    /// The resident engine's direct count at the last observation.
     pub engine_at_release: Option<usize>,
     /// The engine record's own lifecycle word at the last observation, when it said
     /// anything this gate may act on.
@@ -590,7 +559,9 @@ impl RestartTriggerDecision {
             None => "unknown".to_owned(),
         };
         let front_door = |proof: FrontDoorProof| match proof {
-            FrontDoorProof::Counted(count) => count.to_string(),
+            FrontDoorProof::Counted(count) | FrontDoorProof::WorkerRegistry(count) => {
+                count.to_string()
+            }
             FrontDoorProof::Refused => "refused".to_owned(),
             FrontDoorProof::Unknown => "unknown".to_owned(),
         };

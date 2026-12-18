@@ -152,8 +152,20 @@ not `ready`, a dead incarnation, a failed control call, a probe past its
 deadline). `ok` stays `true`: the process is answering, about what it measured.
 The contract is authored in `contracts/api_v1.paths.yaml`; readers must treat
 anything but a measured zero as not-idle, which is what
-`LocalKernelPolicy.keepRunning`, `tofu-manager`'s gate and
-`HttpLocalKernelActivity` do.
+`LocalKernelPolicy.keepRunning` and `HttpLocalKernelActivity` do.
+
+For a split worker, the supervisor takes its attempt count from resident
+control. In a single-process deployment it can also use a measured
+`engine_registry` count from the worker. This requires an absent manager
+resident record and a live worker whose PID and process start match the
+verified project lock and the listening sockets. On platforms where the
+manager cannot confirm socket ownership, it keeps the existing wait.
+The restart receipt identifies a verified in-process count as
+`frontDoorProofAtRelease: "worker-registry"`. An idle registry releases
+the hold on its first sample. A positive count keeps the hold, and an
+unconfirmed registry stays unknown. This restores the standalone path
+without trusting the legacy constant or substituting the front door's
+report for a separate execution owner.
 
 ## Restart
 

@@ -1581,8 +1581,15 @@ fn acquire_advisory_file_lock(lock_path: &Path) -> Option<std::fs::File> {
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
-    file.lock().ok()?;
-    Some(file)
+    // `fs2::FileExt::lock_exclusive` (blocking, retries EINTR) keeps this
+    // Rust-1.85-compatible; `std::fs::File::lock` stabilized in 1.89.
+    loop {
+        match fs2::FileExt::lock_exclusive(&file) {
+            Ok(()) => return Some(file),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
 }
 
 fn write_host_file_atomic(path: &Path, serialized: &[u8]) -> bool {

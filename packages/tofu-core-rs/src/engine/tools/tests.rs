@@ -877,7 +877,7 @@ fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
                 .write(true)
                 .open(&peer_lock)
                 .unwrap();
-            lease.try_lock_shared().unwrap();
+            fs2::FileExt::try_lock_shared(&lease).unwrap();
             if move_directory {
                 fs::rename(&peer_root, &peer_held).unwrap();
                 symlink(&peer_outside, &peer_root).unwrap();
@@ -934,7 +934,10 @@ fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
         .open(lock_path)
         .unwrap();
     assert!(
-        matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        matches!(
+            fs2::FileExt::try_lock_exclusive(&lock),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ),
         "The running command lost its migration lease."
     );
     cancel.cancel("user_stop");
@@ -946,10 +949,11 @@ fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
     // inherited lease remains pinned until the kernel exits a descendant.
     let release_deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match lock.try_lock() {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock)
-                if std::time::Instant::now() < release_deadline =>
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < release_deadline =>
             {
                 thread::yield_now();
             }
@@ -978,7 +982,7 @@ fn run_command_uses_the_selected_workspace_directory_and_reports_its_address() {
     fs::create_dir(&selected).unwrap();
     let directory = fs::File::open(&selected).unwrap();
     let lease = fs::File::create(root.join("migration.lock")).unwrap();
-    lease.try_lock_shared().unwrap();
+    fs2::FileExt::try_lock_shared(&lease).unwrap();
     let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
     let address = "tofu://workspace/chosen/files/";
     let peer = thread::spawn(move || {

@@ -20,6 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 indexmap = "2"
 unicode-general-category = "1"
 libc = "0.2"
+fs2 = "0.4"
 tofu-channels-router = { path = "../tofu-channels-router" }
 # Outbound HTTPS/TLS streaming provider transport (same pinned rustls/ring/webpki-roots
 # versions as packages/tofu-manager and packages/tofu-runtime).

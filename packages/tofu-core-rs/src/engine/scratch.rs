@@ -101,7 +101,7 @@ fn try_lock(file: &File) -> bool {
     }
     #[cfg(not(unix))]
     {
-        file.try_lock().is_ok()
+        fs2::FileExt::try_lock_exclusive(file).is_ok()
     }
 }
 
@@ -115,7 +115,7 @@ fn unlock_file(file: &File) {
     }
     #[cfg(not(unix))]
     {
-        let _ = file.unlock();
+        let _ = fs2::FileExt::unlock(file);
     }
 }
 

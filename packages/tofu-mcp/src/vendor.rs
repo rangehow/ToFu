@@ -1152,13 +1152,13 @@ pub struct NpmCacheLock(#[allow(dead_code)] std::fs::File);
 #[cfg(not(unix))]
 impl Drop for NpmCacheLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 
 /// `npm_cache_lock`: hold the shared npm cache exclusively across processes.
 ///
-/// `flock(LOCK_EX)` (Unix) / `LockFileEx` via `File::lock()` (Windows) blocks,
+/// `flock(LOCK_EX)` (Unix) / `LockFileEx` via `fs2::FileExt::lock_exclusive` (Windows) blocks,
 /// and the host has one current-thread runtime and no blocking pool, so the wait
 /// runs on a thread of its own that hands the held descriptor back (or closes it
 /// if the connect went away meanwhile).
@@ -1220,7 +1220,7 @@ pub async fn npm_cache_lock(ctx: &LauncherContext) -> std::io::Result<Option<Npm
             }
         };
         #[cfg(not(unix))]
-        let result = file.lock().map(|()| file);
+        let result = fs2::FileExt::lock_exclusive(&file).map(|()| file);
         let _ = sender.send(result);
     });
     match receiver.await {

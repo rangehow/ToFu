@@ -7,7 +7,7 @@ Cargo workspace (`packages/tofu-xtask`).
 
 - `tofu-xtask contracts [--check] [--root DIR]` (`make contracts` /
   `make contracts-check`): validates the canonical machine-readable contracts in
-  `contracts/` and renders all 148 retained non-Python outputs (Rust,
+  `contracts/` and renders all 168 retained non-Python outputs (Rust,
   TypeScript, Kotlin, Swift, C headers, embedded JSON mirrors, and golden wire
   fixtures). Fails on any stale output or orphan file under
   `contracts/fixtures/`. Python emitters were retired with the Python tree; no

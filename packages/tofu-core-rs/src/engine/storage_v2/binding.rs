@@ -1620,12 +1620,13 @@ impl StorageV2DurableStore {
                     if terminal.is_none() {
                         match self.inspect_committed_entries(&pending[&id].payload) {
                             Ok(CommittedEntriesState::ExactMatch)
-                                if was_already_pending
-                                    && !is_tool_effect
+                                if !is_tool_effect
                                     && self.client.backend() == StorageBackend::TofuDb =>
                             {
-                                // Genuine retry of an already-committed nonterminal TofuDB batch
-                                // after a transport drop: adopt it and resync the revision cursor.
+                                // The exact event row is already persisted for this attempt (a
+                                // retry of an already-committed nonterminal TofuDB event after an
+                                // ambiguous response, possibly from a fresh binding): adopt it and
+                                // resync the revision cursor instead of reporting it as stale.
                                 *self
                                     .steers_known_empty_at_rev
                                     .lock()

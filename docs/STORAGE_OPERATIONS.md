@@ -2124,10 +2124,12 @@ restore, prune) and `backup_copy.rs` (graph copy).
   another anchor, so a receipt covers writes acknowledged before that request.
   An epoch has no deadline of its
   own; the scheduled `system.backup` waits for its outcome within the same
-  recovery point (`_storage_backup_timeout_seconds` reads the generated
-  constant), and an expired wait reports the running epoch's progress while
-  the epoch continues. A failed epoch is retried after 30 s and resumes from
-  the store.
+  recovery point (`StorageV2ApiPort`'s command deadline grants `system.backup`
+  the generated `ONLINE_BACKUP_RECOVERY_POINT_SECONDS`; the scheduler runs the
+  claimed occurrence off the dispatch sweep so the wait never holds other due
+  tasks), and an expired wait reports the running epoch's progress while the
+  epoch continues. A failed epoch is retried after 30 s and resumes from the
+  store.
 - **Pausing automatic epochs.** While the owner's built-in scheduler task
   with the contract's `schedulerSystemKey` (`storage-backup`, the row
   `system-<owner>-storage-backup`) is disabled, no automatic epoch starts,

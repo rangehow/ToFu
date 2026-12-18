@@ -60,6 +60,17 @@ registry in `packages/tofu-server/src/logging.rs`, the incident record schema in
    after its `except` block cannot degrade into `NoneType: None`; legacy
    string-only 500 callers record their call stack. Public 500 responses never
    include the private exception text, traceback, SQL, path, or provider body.
+   In the native Rust front host (`packages/tofu-front-rs/host/src/lib.rs`
+   `finalize_response`), every HTTP response with status >= 400 emits exactly
+   one structured `http.request_error` record carrying `request_id`, `method`,
+   published `route` pattern (or request path when unmatched), `status`,
+   `error_code`, `error_kind`, and `error_message`. A response whose public
+   body is static or redacted keeps its real handler cause in that record only
+   (`routes/envelopes.rs` `attach_error_cause` / `v4_storage_problem`), with
+   credential shapes redacted by the shared `redact_text` rule and the message
+   bounded to 512 characters. The record goes through a bounded non-blocking
+   queue to the composition `Logger`; request threads never perform durable
+   log I/O.
 
 HTTP route registration retains only the bounded adapters. The log-clean regex
 pipeline, tool-round file-change projection, and text-language cascade import

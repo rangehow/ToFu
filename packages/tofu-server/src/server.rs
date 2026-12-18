@@ -66,8 +66,11 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     // The launcher contract: one serving process per data root, named in the
     // same `.server.lock` the manager, stop script and legacy entrypoint read.
     let instance_lock = InstanceLock::acquire(&config.data_dir)?;
-    let composition =
+    let mut composition =
         compose(config)?.with_log_file(logger.file_path().map(|path| path.to_path_buf()));
+    let (error_log, error_rx) = crate::logging::request_error_log(Arc::clone(&logger));
+    composition.attach_request_error_log(error_log)?;
+    tokio::spawn(error_rx);
     let listener = TcpListener::bind(composition.listen)
         .await
         .map_err(ServerError::Bind)?;

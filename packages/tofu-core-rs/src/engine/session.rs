@@ -1806,7 +1806,7 @@ impl Loop<'_> {
                             delta_shared.push_content(&text);
                         } else {
                             self.emit("delta", json!({"content": text}));
-                            if !self.commit_pending_events() {
+                            if self.commit_pending_events().is_err() {
                                 self.stream_deltas_discarded = true;
                             }
                         }
@@ -1820,7 +1820,7 @@ impl Loop<'_> {
                             delta_shared.push_thinking(&thinking);
                         } else {
                             self.emit("delta", json!({"thinking": thinking}));
-                            if !self.commit_pending_events() {
+                            if self.commit_pending_events().is_err() {
                                 self.stream_deltas_discarded = true;
                             }
                         }
@@ -3333,7 +3333,7 @@ impl Loop<'_> {
                                     "options": prompt.options,
                                 }),
                             );
-                            if self.commit_pending_events() {
+                            if self.commit_pending_events().is_ok() {
                                 admitted.push((index, effect, Some(prompt.wait)));
                             } else {
                                 settled[index] = Some((
@@ -3462,7 +3462,7 @@ impl Loop<'_> {
                                 i64::from(parent_round_num),
                                 &effect,
                             );
-                            if self.commit_pending_events()
+                            if self.commit_pending_events().is_ok()
                                 && self
                                     .retry_transient(|store| store.commit_tool_intent(&intent))
                                     .is_ok()
@@ -3479,7 +3479,11 @@ impl Loop<'_> {
                         continue;
                     }
                     if kind == "tool_effect" {
-                        let _ = self.commit_pending_events();
+                        if let Err(error) = self.commit_pending_events() {
+                            self.tool_settlement_error.get_or_insert(error);
+                            let _ = ack.send(false);
+                            continue;
+                        }
                         let mut effect_event = self
                             .ports
                             .redactor
@@ -3550,7 +3554,7 @@ impl Loop<'_> {
                     self.emit(kind, fields);
                     progress_acks.push(ack);
                     if flush {
-                        let committed = self.commit_pending_events();
+                        let committed = self.commit_pending_events().is_ok();
                         for reply in progress_acks.drain(..) {
                             let _ = reply.send(committed);
                         }
@@ -4196,7 +4200,7 @@ impl Loop<'_> {
         abort_reason: Option<&str>,
         pending_guidance: Option<tofu_contracts::pending_guidance::PendingGuidanceWitness>,
     ) -> bool {
-        let Some(deferred_publish) = self.commit_pending_events_inner(true) else {
+        let Ok(deferred_publish) = self.commit_pending_events_inner(true) else {
             return false;
         };
         let (committed_content, committed_thinking) = self
@@ -4286,7 +4290,13 @@ impl Loop<'_> {
             return self.settle_stopped_inner("", already_checkpointed);
         }
         let checkpointed = if already_checkpointed {
-            self.commit_pending_events()
+            match self.commit_pending_events() {
+                Ok(()) => true,
+                Err(error) => {
+                    self.trace.control_errors.push(error);
+                    false
+                }
+            }
         } else {
             if !round_already_closed {
                 self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
@@ -4294,7 +4304,9 @@ impl Loop<'_> {
             if !self.stream_deltas_discarded {
                 self.checkpoint(Some(super::abort::PLANNED_RESTART))
             } else {
-                let _ = self.commit_pending_events();
+                if let Err(error) = self.commit_pending_events() {
+                    self.trace.control_errors.push(error);
+                }
                 false
             }
         };
@@ -4328,16 +4340,19 @@ impl Loop<'_> {
     /// the Turn: the terminal carries the verdict and commits on its own, as
     /// Python's `record_task_event` failures do.
     fn flush_events(&mut self) {
-        self.commit_pending_events();
+        let _ignored = self.commit_pending_events();
     }
 
-    fn commit_pending_events(&mut self) -> bool {
-        self.commit_pending_events_inner(false).is_some()
+    fn commit_pending_events(&mut self) -> Result<(), StoreError> {
+        self.commit_pending_events_inner(false).map(|_| ())
     }
 
-    fn commit_pending_events_inner(&mut self, defer_round_end_publish: bool) -> Option<Vec<Value>> {
+    fn commit_pending_events_inner(
+        &mut self,
+        defer_round_end_publish: bool,
+    ) -> Result<Vec<Value>, StoreError> {
         if self.pending_events.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
         let events = std::mem::take(&mut self.pending_events);
         let result = if events.iter().any(|event| event["type"] == "tool_complete") {
@@ -4346,16 +4361,24 @@ impl Loop<'_> {
             self.retry_transient(|store| store.record_events(&events))
                 .map(|_| None)
         };
-        let Ok(sequences) = result else {
-            if events.iter().any(|event| {
-                matches!(
-                    event["type"].as_str(),
-                    Some("delta" | "delta_reset" | "retry_reset")
-                )
-            }) {
-                self.stream_deltas_discarded = true;
+        let sequences = match result {
+            Ok(sequences) => sequences,
+            Err(error) => {
+                if events.iter().any(|event| {
+                    matches!(
+                        event["type"].as_str(),
+                        Some("delta" | "delta_reset" | "retry_reset")
+                    )
+                }) {
+                    self.stream_deltas_discarded = true;
+                }
+                // Restore the uncommitted batch ahead of any events emitted
+                // after it so no durable-order event is silently dropped.
+                let mut retained = events;
+                retained.append(&mut self.pending_events);
+                self.pending_events = retained;
+                return Err(error);
             }
-            return None;
         };
         let mut deferred = Vec::new();
         let mut deferring = false;
@@ -4391,7 +4414,7 @@ impl Loop<'_> {
                 self.ports.sink.publish(&event);
             }
         }
-        Some(deferred)
+        Ok(deferred)
     }
 
     /// Replay-safe storage calls wait out transient errors while the
@@ -4491,7 +4514,9 @@ impl Loop<'_> {
             if plan.save_checkpoint_first && !self.stream_deltas_discarded {
                 self.checkpoint(Some(&reason));
             } else {
-                let _ = self.commit_pending_events();
+                if let Err(error) = self.commit_pending_events() {
+                    self.trace.control_errors.push(error);
+                }
             }
         }
         let model = self.fallback.model_for_request(false).to_string();
@@ -6300,6 +6325,188 @@ mod streaming_delta_tests {
         let span = state.ledger_span(&tool_msg);
         assert_eq!(span["tool_name"], "read_file");
         assert_eq!(span["tool_arguments_json"], r#"{"path":"src/lib.rs"}"#);
+    }
+
+    #[test]
+    fn pending_event_write_failure_retains_events_and_returns_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyEventStore {
+            fail: AtomicBool,
+        }
+        impl DurableStore for FlakyEventStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(StoreError {
+                        code: "storage_unavailable".into(),
+                        message: "pending event write failed".into(),
+                        transient: false,
+                        not_dispatched: false,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        struct DummyProvider;
+        impl ProviderPort for DummyProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                unreachable!()
+            }
+        }
+        struct DummyTools;
+        impl ToolPort for DummyTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                unreachable!()
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            turn_id: "u".into(),
+            owner_user_id: 1,
+            primary_model: "m".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let provider = DummyProvider;
+        let tools = DummyTools;
+        let store = FlakyEventStore {
+            fail: AtomicBool::new(true),
+        };
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let ports = Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &|_| {},
+        };
+        let runtime = RuntimeOptions::default();
+        let cancel = CancelToken::new();
+        let events = vec![
+            json!({"type": "round_start", "roundNum": 1}),
+            json!({"type": "delta", "content": "hello"}),
+        ];
+        let mut state = Loop {
+            config: &cfg,
+            ports: &ports,
+            runtime: &runtime,
+            cancel: &cancel,
+            emitter: Emitter::new("t", "a"),
+            fallback: FallbackState::new("m", ""),
+            ledger: SteerLedger::default(),
+            settlement: TurnSettlement::new(),
+            pending_events: events.clone(),
+            request_messages: None,
+            cached_ledger_watermark: None,
+            ledger_last_msg_is_l0: false,
+            ledger_unmarked_tail: None,
+            checkpoint_cache: CheckpointMessageCache::new(),
+            ephemeral_turn_context: None,
+            turn_opening_user_content: None,
+            history: Vec::new(),
+            turn_retries: 0,
+            stall_nudges: 0,
+            live_text: String::new(),
+            live_thinking: String::new(),
+            committed_content: String::new(),
+            committed_thinking: String::new(),
+            stream_deltas_discarded: false,
+            skip_next_checkpoint: false,
+            deadline_usage_unconfirmed: false,
+            interrupted_usage_unconfirmed: false,
+            tool_limit: None,
+            admitted_tool_calls: 0,
+            next_tool_round_num: 1,
+            last_request_round: 1,
+            bounded_tool_receipt_error: None,
+            tool_settlement_error: None,
+            tool_call_meta: HashMap::new(),
+            tool_outcome_order: Vec::new(),
+            tool_call_fingerprints: Vec::new(),
+            consecutive_repetition_aborts: 0,
+            consecutive_empty_length_recoveries: 0,
+            background_wake_pending: None,
+            trace: SessionOutcome {
+                kind: TerminalKind::Error,
+                terminal_committed: false,
+                settlement_error: None,
+                pending_terminal: None,
+                pending_steer_acks: Vec::new(),
+                pending_steer_requeues: Vec::new(),
+                pending_background_acks: Vec::new(),
+                control_errors: Vec::new(),
+                finish_reason: None,
+                content: String::new(),
+                end_turn_reason: None,
+                silent: false,
+                error_kind: None,
+                error_detail: None,
+                request_count: 0,
+                requests: Vec::new(),
+                tools: Vec::new(),
+                fallbacks: Vec::new(),
+                billing_labels: Vec::new(),
+                usage_rounds: Vec::new(),
+                usage_totals: TurnUsageTotals::default(),
+                events: Vec::new(),
+                messages: Vec::new(),
+            },
+        };
+
+        let error = state.commit_pending_events().unwrap_err();
+        assert_eq!(error.code, "storage_unavailable");
+        assert_eq!(
+            state.pending_events, events,
+            "failed pending-event write must restore the batch in order"
+        );
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "failed pending-event write must not publish"
+        );
+        assert!(state.stream_deltas_discarded);
+
+        // Success path is unchanged: commit clears pending and publishes in order.
+        store.fail.store(false, Ordering::SeqCst);
+        state.stream_deltas_discarded = false;
+        state.commit_pending_events().unwrap();
+        assert!(state.pending_events.is_empty());
+        assert_eq!(*sink.0.lock().unwrap(), events);
+        assert_eq!(state.committed_content, "hello");
     }
 
     #[test]

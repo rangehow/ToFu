@@ -90,6 +90,7 @@ impl SessionConnector for SqlConnector {
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
+            turn_recovery_owner_scope: false,
             settled_turn_edit: false,
             conversation_attempt_bounds: false,
             conversation_attempt_events: false,
@@ -189,6 +190,9 @@ impl SessionConnector for SqlConnector {
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.turn_recovery_owner_scope = native_exec
+            && health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_TURN_RECOVERY_CAPABILITY]
+                == 1;
         session.settled_turn_edit = native_exec
             && session.worker_owner_scope
             && health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY]
@@ -298,6 +302,7 @@ pub(super) struct SqlSession {
     pub(super) router_report_notice: bool,
     pub(super) automation_execution: bool,
     pub(super) turn_event_owner_scope: bool,
+    pub(super) turn_recovery_owner_scope: bool,
     pub(super) settled_turn_edit: bool,
     pub(super) conversation_attempt_bounds: bool,
     pub(super) conversation_attempt_events: bool,

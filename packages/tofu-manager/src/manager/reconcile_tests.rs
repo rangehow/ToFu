@@ -1,5 +1,7 @@
 use super::*;
+use crate::procfs::hostname;
 use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 
@@ -490,4 +492,122 @@ fn drift_warnings_fire_once_per_condition_and_reset_on_recovery() {
     );
     assert_eq!(again.len(), 1, "{again:?}");
     assert!(again[0].contains("ccc"));
+}
+
+fn stop_with_unwritable_state(reconcile: bool) {
+    let fx = ScratchManager::new("unwritable-stop");
+    let intent_at_signal = fx.dir.join("state-at-signal.json");
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            r#"trap 'cat "$1" > "$2"; exit' TERM; printf 'ready\n'; read _"#,
+            "tofu-server",
+        ])
+        .arg(&fx.mgr.state_path)
+        .arg(&intent_at_signal)
+        .env_clear()
+        .current_dir(&fx.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn a disposable worker");
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().expect("worker stdout"))
+        .read_line(&mut ready)
+        .expect("wait for the fixture to install its signal handler");
+    assert_eq!(ready.trim_end(), "ready");
+    let pid = i64::from(child.id());
+    let probe = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    let port = probe.local_addr().expect("ephemeral address").port();
+    drop(probe);
+    {
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(port));
+        s.state.insert(
+            "desired".into(),
+            json!(if reconcile { "stopped" } else { "running" }),
+        );
+        let status = obj(json!({"pid": pid, "processStartTime": crate::procfs::start_ticks(pid)}));
+        LifecycleManager::remember_worker(&mut s, &status, "original");
+        fx.mgr.save(&mut s).expect("persist original state");
+    }
+    let before = fx.mgr.state_snapshot();
+    let state_file = &fx.mgr.state_path;
+    let saved = state_file.with_extension("original.json");
+    std::fs::rename(state_file, &saved).expect("reserve original state");
+    std::fs::create_dir(state_file).expect("force atomic state publication to fail");
+
+    let refusal = if reconcile {
+        fx.mgr.reconcile();
+        None
+    } else {
+        Some(fx.mgr.stop("test-stop"))
+    };
+    let worker_survived = crate::procfs::pid_is_alive(pid);
+    let after = fx.mgr.state_snapshot();
+    let guard_created = fx
+        .mgr
+        .data_dir
+        .join(crate::datapaths::LEGACY_GUARD_DISABLED_FILE)
+        .exists();
+    std::fs::remove_dir(state_file).expect("remove state publication fault");
+    std::fs::rename(saved, state_file).expect("restore original state file");
+
+    let retry = if reconcile {
+        fx.mgr.reconcile();
+        None
+    } else {
+        Some(fx.mgr.stop("test-stop"))
+    };
+    let worker_stopped = !crate::procfs::pid_is_alive(pid);
+    if !worker_stopped {
+        let _ = child.kill();
+    }
+    // The manager may already have reaped this fixture.
+    let _ = child.wait();
+
+    assert!(
+        worker_survived,
+        "stop signaled the worker despite failed state persistence"
+    );
+    assert_eq!(after, before, "a refused stop changed the manager state");
+    assert!(
+        !guard_created,
+        "a refused stop created the legacy guard marker"
+    );
+    if let Some(refused) = refusal {
+        assert!(!refused.truthy("ok"), "{refused:?}");
+        assert_eq!(refused.i64_of("exitCode"), Some(1));
+        assert!(
+            refused
+                .str_of("message")
+                .contains("persist the stop intent"),
+            "{refused:?}"
+        );
+    }
+    if let Some(retried) = retry {
+        assert!(retried.truthy("ok"), "{retried:?}");
+    }
+    assert!(worker_stopped, "the retry did not stop the worker");
+    let at_signal = crate::json::read_object(&intent_at_signal);
+    assert_eq!(at_signal.str_of("desired"), "stopped");
+    let intent = at_signal.obj_of("pendingWorkerExitIntent");
+    assert_eq!(intent.i64_of("pid"), Some(pid));
+    assert_eq!(intent.str_of("reason"), "manual");
+    let settled = fx.mgr.state_snapshot();
+    assert_eq!(settled.str_of("desired"), "stopped");
+    assert_eq!(settled.str_of("observed"), "stopped");
+    if !reconcile {
+        assert_eq!(settled.i64_of("plannedExitCount"), Some(1));
+    }
+}
+
+#[test]
+fn manual_stop_requires_a_persisted_exit_intent_before_signaling() {
+    stop_with_unwritable_state(false);
+}
+
+#[test]
+fn reconciled_stop_requires_a_persisted_exit_intent_before_signaling() {
+    stop_with_unwritable_state(true);
 }

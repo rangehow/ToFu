@@ -6,7 +6,6 @@ use super::{
 };
 use crate::json::{Object, ObjectExt};
 use crate::mlog;
-use crate::procfs::hostname;
 use crate::server_binary;
 use crate::timing::now;
 use serde_json::{json, Value};
@@ -135,12 +134,12 @@ impl LifecycleManager {
         }
         if desired == "stopped" {
             if status.truthy("running") {
-                s.state.insert(
-                    "pendingWorkerExitIntent".into(),
-                    json!({"pid": status.get("pid"), "host": hostname(), "reason": "manual", "requestedAt": now(), "recoverySource": ""}),
-                );
-                Self::set_observed(s, "stopping", "");
-                self.save_logged(s);
+                if self
+                    .persist_stop_intent(s, &status, "manual", "", |_| {})
+                    .is_err()
+                {
+                    return;
+                }
                 let drain_seconds = self.worker_shutdown_hard_seconds(s);
                 let (ok, _, error) = self.terminate(s, &status, drain_seconds);
                 if !ok {

@@ -138,6 +138,15 @@ a copy of that cleanup descriptor.
 | Engine, scope, storage configuration or host lifecycle code changes | Prepare and validate while the old application serves; drain the worker before replacing its service. A live worker cannot adopt a different engine silently. |
 | Full stop/offline maintenance | Stop worker, then host and native child. Maintenance still needs the real storage OS lease. |
 
+For a stop or planned replacement, the manager publishes the worker's exit
+intent to its state file before sending a signal. A replacement commits its
+admitted settings in that same write. If the state write fails, the manager
+retains the serving worker, its storage attachment and its previous launch
+settings. Reconciliation also waits for the intent write before it can resume
+a recorded stop. A separate writability check could succeed before the actual
+intent write failed, leaving recovery without the record it uses to settle
+the exit.
+
 The manager excludes a resident authority from orphan reaping only after proving
 same-host manager/host PID identities and the authority's parent relationship.
 A resident authority, native or SQL, may start or recover beside a live Web

@@ -12358,6 +12358,48 @@
         assert_eq!(conflict.code(), "database_conflict");
     }
 
+    #[test]
+    fn command_receipt_prune_binds_to_the_admitted_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let existing = request(
+            "record.put",
+            12,
+            json!({
+                "user_id": 12,
+                "namespace": "receipt-retention-owner",
+                "key": "row",
+                "value": {"n": 1}
+            }),
+            Some("owner-12-command"),
+        );
+        let stored = execute(&mut database, &existing, 1_000).unwrap();
+        assert_eq!(stored["version"], 1);
+
+        let forged = request(
+            "command.receipt.prune",
+            11,
+            json!({"user_id": 12, "created_before_ms": 5_000, "limit": 100}),
+            Some("owner-11-forged-prune"),
+        );
+        let refused = execute(&mut database, &forged, 2_000).unwrap_err();
+        assert_eq!(refused.code(), "authority_scope_mismatch");
+        assert_eq!(refused, SemanticExecutionError::AuthorityScopeMismatch);
+        // The owner's receipt survived the forged prune and still replays.
+        assert_eq!(execute(&mut database, &existing, 2_000).unwrap(), stored);
+
+        let own = request(
+            "command.receipt.prune",
+            12,
+            json!({"user_id": 12, "created_before_ms": 5_000, "limit": 100}),
+            Some("owner-12-prune"),
+        );
+        assert_eq!(
+            execute(&mut database, &own, 2_000).unwrap(),
+            json!({"deleted": 1, "has_more": false})
+        );
+    }
+
     fn create_conversation(database: &mut AuthorityDatabase, conv_id: &str) {
         execute(
             database,

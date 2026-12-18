@@ -20,14 +20,11 @@ use super::Server;
 ///   attempt to lose, so the restart proceeds after one probe. This is the *only*
 ///   release that does not rest on an observation of the engine, and it rests on the
 ///   worker lock, not on a `quiet` answer.
-/// * [`RestartProbe::Observed`] — the worker is serving. The gate reads the engine
-///   (see [`RestartTriggerObservation::combine`]): `0` releases it, `> 0` holds it,
-///   and an unreadable engine holds it to the deadline because the front door's
-///   `quiet` is a constant. A restart is therefore never released on the strength of
-///   a source that cannot see the attempts, and never held past its budget: at the
-///   deadline it proceeds and the drain
-///   (`tofu_core_rs::engine::restart_drain`) settles the remainder under the name of
-///   the stop it observed.
+/// * [`RestartProbe::Observed`] — use the live attempt count from the resident
+///   or the verified single-process worker. Zero releases the hold, a positive
+///   count waits for settlement, and an unreadable execution owner keeps the
+///   hold until its budget expires. At the deadline, the drain
+///   (`tofu_core_rs::engine::restart_drain`) settles the remainder.
 ///
 /// Two bounds keep that hold inside what the caller can actually wait for:
 ///
@@ -239,7 +236,7 @@ where
                     // out. A hold that never saw the engine is a different fact
                     // and says so — it proceeded on the admission that it could
                     // not observe the worker, never as evidence of quiescence.
-                    decision.outcome = if decision.engine_at_release.is_some() {
+                    decision.outcome = if decision.in_flight_at_release.is_some() {
                         decision.observed = true;
                         "deadline".into()
                     } else {
@@ -286,7 +283,7 @@ pub(super) fn log_restart_trigger(decision: &RestartTriggerDecision) {
         ),
         "deadline-unobserved" => slog!(
             Warning,
-            "restart trigger held for its whole budget without ever observing the engine (engineAtStart=unknown); proceeding on the admission that the worker was never observed quiet: {}",
+            "restart trigger reached its deadline without a current attempt count; proceeding without an idle reading: {}",
             decision.log_line()
         ),
         "not-serving" => slog!(
@@ -427,7 +424,17 @@ impl Server {
             .and_then(Value::as_u64)
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(0);
-        Self::observe_sources(status.truthy("running"), port, &manager.execution.record())
+        let engine_record = manager.execution.record();
+        Self::observe_sources_with_registry(status.truthy("running"), port, &engine_record, || {
+            // A missing or unreadable resident probe is different from a
+            // single-process worker. Only the latter can own this registry.
+            manager
+                .execution
+                .state_path
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && worker_registry_listener_matches(&status, port)
+        })
     }
 
     /// The gate's one observation, given the two facts the manager can reach.
@@ -446,7 +453,20 @@ impl Server {
         front_door_port: u16,
         engine_record: &Object,
     ) -> RestartProbe {
-        let front_door = Self::observe_front_door(front_door_port);
+        Self::observe_sources_with_registry(worker_running, front_door_port, engine_record, || {
+            false
+        })
+    }
+
+    fn observe_sources_with_registry(
+        worker_running: bool,
+        front_door_port: u16,
+        engine_record: &Object,
+        verify_registry_owner: impl FnOnce() -> bool,
+    ) -> RestartProbe {
+        let front_door = Self::observe_front_door(front_door_port, || {
+            worker_running && engine_record.is_empty() && verify_registry_owner()
+        });
         // The record's own lifecycle word, beside the count it may or may not
         // answer with: `starting`/`booting` is the manager's pre-`bind` record and
         // proves this incarnation has published no attempt, while `ready` is an
@@ -471,10 +491,11 @@ impl Server {
 
     /// What the front door proved on one probe: a count, a refusal, or nothing.
     ///
-    /// The three outcomes are kept apart because the gate releases a boot hold on
-    /// two of them and must never read the third as a zero:
+    /// Only a verified local registry may supply the worker's attempt count:
     ///
-    /// * `2xx` with an integer `in_flight` → [`FrontDoorProof::Counted`]. The body's
+    /// * A measured `engine_registry` count from the verified worker can decide
+    ///   quiescence in a single-process layout.
+    /// * Other HTTP 200 bodies carrying an integer count are diagnostic. The body's
     ///   own `quiet`/`quiescent` booleans are not read: they are the front host's
     ///   second opinion about a registry it may not own, and it leaves them
     ///   `null` whenever it could not measure (`state: "unknown"`, see
@@ -487,13 +508,29 @@ impl Server {
     ///   its real count may be above zero), a timeout (the 2 s probe accepted the
     ///   connection and never answered), or a `2xx` body with no integer
     ///   `in_flight` (a bare `{}` is not a count of zero).
-    pub(super) fn observe_front_door(front_door_port: u16) -> FrontDoorProof {
+    fn observe_front_door(
+        front_door_port: u16,
+        verify_registry_owner: impl FnOnce() -> bool,
+    ) -> FrontDoorProof {
         if front_door_port == 0 {
             // The worker record names no port: nothing can be accepted there,
             // which is the same fact as a refused connect.
             return FrontDoorProof::Refused;
         }
         match probe::get_json_proof(front_door_port, "/health/quiescence", 2.0) {
+            Ok((200, payload)) if payload.str_of("source") == "engine_registry" => {
+                let count = payload.get("in_flight").and_then(Value::as_u64);
+                match count {
+                    Some(count)
+                        if payload.str_of("state") == "measured"
+                            && payload.get("ok") == Some(&Value::Bool(true))
+                            && verify_registry_owner() =>
+                    {
+                        FrontDoorProof::WorkerRegistry(usize::try_from(count).unwrap_or(usize::MAX))
+                    }
+                    _ => FrontDoorProof::Unknown,
+                }
+            }
             Ok((200, payload)) => ["in_flight", "inFlight", "activeTurns"]
                 .into_iter()
                 .find_map(|key| payload.get(key).and_then(Value::as_u64))
@@ -504,5 +541,134 @@ impl Server {
             Err(error) if error.is_refused() => FrontDoorProof::Refused,
             Err(_) => FrontDoorProof::Unknown,
         }
+    }
+}
+
+/// The manager has already checked the lock, command and project in its status
+/// observation. Match that same incarnation to the port that answered.
+fn worker_registry_listener_matches(status: &Object, port: u16) -> bool {
+    let Some(pid) = status.i64_of("pid") else {
+        return false;
+    };
+    status.str_of("observed") == "running"
+        && status.get("sameHost") == Some(&Value::Bool(true))
+        && status.get("projectMatches") == Some(&Value::Bool(true))
+        && crate::lockstatus::worker_owns_listeners(pid, port)
+        && crate::resident::process_matches(Some(pid), status.i64_of("processStartTime"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn probe_registry(
+        response: Value,
+        resident: &Object,
+        update_status: impl FnOnce(&mut Object),
+    ) -> RestartTriggerObservation {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender = listener.try_clone().unwrap();
+        let body = response.to_string();
+        let task = std::thread::spawn(move || {
+            let (mut stream, _) = sender.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let pid = i64::from(std::process::id());
+        let mut status = json!({
+            "observed": "running",
+            "sameHost": true,
+            "projectMatches": true,
+            "pid": pid,
+            "processStartTime": crate::procfs::start_ticks(pid),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        update_status(&mut status);
+        let probe = Server::observe_sources_with_registry(true, port, resident, || {
+            worker_registry_listener_matches(&status, port)
+        });
+        task.join().unwrap();
+        let RestartProbe::Observed(observation) = probe else {
+            panic!("the fixture worker is serving");
+        };
+        observation
+    }
+
+    fn measured_registry(count: usize) -> Value {
+        json!({"ok": true, "state": "measured", "source": "engine_registry", "in_flight": count})
+    }
+
+    #[test]
+    fn the_owned_single_process_registry_releases_only_after_it_is_idle() {
+        let absent = Object::new();
+        let busy = probe_registry(measured_registry(3), &absent, |_| {});
+        assert_eq!(busy.front_door, FrontDoorProof::WorkerRegistry(3));
+        assert_eq!(busy.in_flight, Some(3));
+        assert!(!busy.quiet);
+        assert_eq!(busy.engine_in_flight, None);
+
+        let deadline =
+            await_restart_quiescence("test", "manager", 0.02, Duration::from_millis(1), || {
+                RestartProbe::Observed(busy)
+            });
+        assert_eq!(deadline.outcome, "deadline");
+        assert_eq!(deadline.in_flight_at_release, Some(3));
+        assert!(deadline.observed);
+
+        let idle = probe_registry(measured_registry(0), &absent, |_| {});
+        let mut observations = [busy, idle].into_iter();
+        let settled = await_deferred_restart_quiescence(
+            "test",
+            "manager",
+            2.0,
+            Duration::from_millis(1),
+            || RestartProbe::Observed(observations.next().unwrap()),
+        );
+        assert_eq!(settled.outcome, "quiet");
+        assert_eq!(settled.in_flight_at_release, Some(0));
+        assert_eq!(settled.probes, 2);
+    }
+
+    #[test]
+    fn an_unverified_registry_cannot_release_the_restart() {
+        let absent = Object::new();
+        let wrong_incarnation = probe_registry(measured_registry(0), &absent, |status| {
+            let start = status.i64_of("processStartTime").unwrap();
+            status.insert("processStartTime".into(), json!(start + 1));
+        });
+        assert_eq!(wrong_incarnation.in_flight, None);
+        assert!(!wrong_incarnation.quiet);
+
+        let existing = json!({"state": "failed"});
+        let resident = probe_registry(measured_registry(0), existing.as_object().unwrap(), |_| {});
+        assert_eq!(resident.in_flight, None);
+        assert!(!resident.quiet);
+
+        let mut unknown = measured_registry(0);
+        unknown["state"] = json!("unknown");
+        let unmeasured = probe_registry(unknown, &absent, |_| {});
+        assert_eq!(unmeasured.in_flight, None);
+        assert!(!unmeasured.quiet);
+
+        let legacy = probe_registry(json!({"quiet": true, "in_flight": 0}), &absent, |_| {});
+        assert_eq!(legacy.front_door, FrontDoorProof::Counted(0));
+        assert_eq!(legacy.in_flight, None);
+        assert!(!legacy.quiet);
     }
 }

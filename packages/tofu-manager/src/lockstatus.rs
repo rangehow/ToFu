@@ -304,26 +304,25 @@ fn pid_matching_inodes(
     matched
 }
 
-/// Resolve listening socket inodes for `port` directly from Linux
-/// `/proc/net/tcp` and `/proc/net/tcp6` (state `0A` = `TCP_LISTEN`), then map
-/// those inodes to owning PIDs via `/proc/<pid>/fd` — zero subprocess forks.
-///
-/// When `expected_pid` is provided, `/proc/<expected_pid>/fd` is inspected
-/// first; if every listening socket inode for `port` is accounted for by that
-/// PID, the function returns immediately without walking `/proc` across every
-/// process on the host. Falls back to a full `/proc` walk whenever an
-/// unmatched listening inode remains.
 #[cfg(target_os = "linux")]
-fn listener_pids_procfs_hinted(port: u16, expected_pid: Option<u32>) -> Option<Vec<i64>> {
-    use std::collections::{BTreeSet, HashSet};
-
+fn procfs_listener_inodes(port: u16) -> Option<(std::collections::HashSet<u64>, bool)> {
     let target_hex = format!("{port:04X}");
-    let mut inodes: HashSet<u64> = HashSet::new();
+    let mut inodes = std::collections::HashSet::new();
+    let mut complete = true;
     let mut parsed_any = false;
 
     for proc_net in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(content) = std::fs::read_to_string(proc_net) else {
-            continue;
+        let content = match std::fs::read_to_string(proc_net) {
+            Ok(content) => content,
+            Err(error)
+                if proc_net == "/proc/net/tcp6" && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue
+            }
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
         parsed_any = true;
         for line in content.lines().skip(1) {
@@ -346,19 +345,32 @@ fn listener_pids_procfs_hinted(port: u16, expected_pid: Option<u32>) -> Option<V
                 continue;
             }
             // Columns 4..8: tx/rx_queue, tr/tm, retrnsmt, uid, timeout; column 9: inode.
-            if let Some(inode_str) = cols.nth(5) {
-                if let Ok(inode) = inode_str.parse::<u64>() {
-                    if inode > 0 {
-                        inodes.insert(inode);
-                    }
+            match cols.nth(5).and_then(|value| value.parse::<u64>().ok()) {
+                Some(inode) if inode > 0 => {
+                    inodes.insert(inode);
                 }
+                _ => complete = false,
             }
         }
     }
 
-    if !parsed_any {
-        return None;
-    }
+    parsed_any.then_some((inodes, complete))
+}
+
+/// Resolve listening socket inodes for `port` directly from Linux
+/// `/proc/net/tcp` and `/proc/net/tcp6` (state `0A` = `TCP_LISTEN`), then map
+/// those inodes to owning PIDs via `/proc/<pid>/fd` — zero subprocess forks.
+///
+/// When `expected_pid` is provided, `/proc/<expected_pid>/fd` is inspected
+/// first; if every listening socket inode for `port` is accounted for by that
+/// PID, the function returns immediately without walking `/proc` across every
+/// process on the host. Falls back to a full `/proc` walk whenever an
+/// unmatched listening inode remains.
+#[cfg(target_os = "linux")]
+fn listener_pids_procfs_hinted(port: u16, expected_pid: Option<u32>) -> Option<Vec<i64>> {
+    use std::collections::BTreeSet;
+
+    let (inodes, _) = procfs_listener_inodes(port)?;
     if inodes.is_empty() {
         return Some(Vec::new());
     }
@@ -397,6 +409,21 @@ fn listener_pids_procfs_hinted(port: u16, expected_pid: Option<u32>) -> Option<V
         }
     }
     Some(found.into_iter().collect())
+}
+
+/// Confirm the worker owns all listening sockets on the port.
+pub(crate) fn worker_owns_listeners(pid: i64, port: u16) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        procfs_listener_inodes(port).is_some_and(|(inodes, complete)| {
+            complete && !inodes.is_empty() && pid_matching_inodes(pid, &inodes) == inodes
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, port);
+        false
+    }
 }
 
 #[cfg(all(target_os = "linux", test))]
@@ -538,6 +565,8 @@ mod tests {
         let hinted =
             listener_pids_procfs_hinted(port, Some(self_pid)).expect("procfs readable on Linux");
         assert_eq!(hinted, vec![self_pid_i64]);
+        assert!(worker_owns_listeners(self_pid_i64, port));
+        assert!(!worker_owns_listeners(1, port));
         // Fallback path: wrong hint still discovers the true owner via `/proc`.
         let wrong_hint =
             listener_pids_procfs_hinted(port, Some(1)).expect("procfs fallback readable on Linux");

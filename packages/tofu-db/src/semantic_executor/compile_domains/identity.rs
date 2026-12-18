@@ -273,8 +273,11 @@ pub(in super::super) fn compile_credential(
         Ok(normalized)
     };
     let boundary = || {
+        if owner_user_id(&payload)? != admitted.request.owner_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
         Ok(crate::credential::Boundary {
-            owner_user_id: owner_user_id(&payload)?,
+            owner_user_id: admitted.request.owner_id,
             tenant_label: optional_trimmed("tenant_id", 256)?,
         })
     };

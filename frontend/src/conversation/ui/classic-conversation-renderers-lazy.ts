@@ -1,9 +1,10 @@
 /**
  * Startup-slim conversation block renderer facade for the live browser shell.
- * Keeps core first-paint block renderers (text, thinking, context, chrome)
- * synchronous while dynamically loading secondary block families (tool/program,
- * activity, system notes, change receipts, compaction, media/image-gen,
- * workflow/queue, plan blocks, coordinator report, machine brief) on first use.
+ * Keeps core first-paint block renderers (text, thinking, chrome)
+ * synchronous while dynamically loading secondary block families (origin/context,
+ * live-status, tool/program, activity, system notes, change receipts, compaction,
+ * media/image-gen, workflow/queue, plan blocks, coordinator report, machine brief)
+ * on first use.
  *
  * `classic-conversation-renderers.ts` stays 100% synchronous for direct unit
  * and golden-rendering specs.
@@ -11,18 +12,12 @@
 import { disposeRichResponseIfLoaded } from '../../rich-response/detect';
 import type { ConversationSurfaceRenderers } from './surface-contracts';
 import type { ClassicConversationRendererPorts } from './renderers/ports';
-import {
-  renderOriginBlock,
-  renderContextBlock,
-  renderContextRail,
-} from './renderers/context-blocks';
+import { syncTurnContextRailVisibility } from './surface-turn-renderer';
 import {
   renderTextBlock,
   disposeRichMarkdown,
   disposeThinkingBody,
-  disposeLiveStatusAnimation,
   renderThinkingBlock,
-  renderLiveStatusBlock,
 } from './renderers/text-blocks';
 import {
   renderClassicTurnAvatar,
@@ -33,6 +28,8 @@ import {
 import { classifyInternalWakeTurn } from '../presentation/lead-signal-classification';
 
 type ToolBlocksModule = typeof import('./renderers/tool-blocks');
+type ContextBlocksModule = typeof import('./renderers/context-blocks');
+type LiveStatusBlockModule = typeof import('./renderers/live-status-block');
 type ActivityBlockModule = typeof import('./renderers/activity-block');
 type SystemNoteBlocksModule = typeof import('./renderers/system-note-blocks');
 type MediaBlocksModule = typeof import('./renderers/media-blocks');
@@ -68,6 +65,8 @@ function createLazyLoader<T>(load: () => Promise<T>) {
 // Each family exposes its own teardown. Only the loader used to paint it
 // can synchronously release mounted work without starting another import.
 const toolBlocksLoader = createLazyLoader<ToolBlocksModule>(() => import('./renderers/tool-blocks'));
+const contextBlocksLoader = createLazyLoader<ContextBlocksModule>(() => import('./renderers/context-blocks'));
+const liveStatusBlockLoader = createLazyLoader<LiveStatusBlockModule>(() => import('./renderers/live-status-block'));
 const activityBlockLoader = createLazyLoader<ActivityBlockModule>(() => import('./renderers/activity-block'));
 const systemNoteBlocksLoader = createLazyLoader<SystemNoteBlocksModule>(() => import('./renderers/system-note-blocks'));
 const mediaBlocksLoader = createLazyLoader<MediaBlocksModule>(() => import('./renderers/media-blocks'));
@@ -143,7 +142,7 @@ export function createLazyClassicConversationRenderers(
 
   return {
     disposeBlock(node) {
-      disposeLiveStatusAnimation(node);
+      liveStatusBlockLoader.get()?.disposeLiveStatusAnimation(node);
       bumpEpoch(node);
       activityBlockLoader.get()?.disposeUsageRecoveryNotice(node);
       workflowBlocksLoader.get()?.disposeGoalRecoveryNotice(node);
@@ -158,6 +157,7 @@ export function createLazyClassicConversationRenderers(
     },
     renderBlock(node, block, context) {
       bumpEpoch(node);
+      if (block.kind !== 'live-status') liveStatusBlockLoader.get()?.disposeLiveStatusAnimation(node);
       if (block.kind !== 'activity-event') activityBlockLoader.get()?.disposeUsageRecoveryNotice(node);
       if (block.kind !== 'autopilot-run-notice' || block.value.reason !== 'worker_lost') {
         workflowBlocksLoader.get()?.disposeGoalRecoveryNotice(node);
@@ -190,9 +190,11 @@ export function createLazyClassicConversationRenderers(
       } else if (block.kind === 'provenance') {
         runLazyWithProvenance(node, changeReceiptBlocksLoader, (mod, resolvedPorts) => mod.renderProvenanceBlock(node, block, context.turn, resolvedPorts));
       } else if (block.kind === 'origin') {
-        renderOriginBlock(node, block, ports);
+        runLazy(node, contextBlocksLoader, (mod) => mod.renderOriginBlock(node, block, ports));
       } else if (block.kind === 'context') {
-        renderContextBlock(node, block, ports);
+        node.className = 'conversation-block conversation-block--context';
+        node.hidden = true;
+        runLazy(node, contextBlocksLoader, (mod) => mod.renderContextBlock(node, block, ports));
       } else if (block.kind === 'compaction') {
         runLazy(node, compactionBlockLoader, (mod) => mod.renderCompactionBlock(node, block, ports));
       } else if (block.kind === 'rolled-back') {
@@ -212,7 +214,7 @@ export function createLazyClassicConversationRenderers(
       } else if (block.kind === 'queue-status') {
         runLazy(node, workflowBlocksLoader, (mod) => mod.renderQueueStatusBlock(node, block, ports));
       } else if (block.kind === 'live-status') {
-        renderLiveStatusBlock(node, block, ports, context.turn);
+        runLazy(node, liveStatusBlockLoader, (mod) => mod.renderLiveStatusBlock(node, block, ports, context.turn));
       } else if (block.kind === 'coordinator-report') {
         runLazy(node, coordinatorReportLoader, (mod) => mod.renderCoordinatorReportBlock(node, block, ports));
       } else {
@@ -231,7 +233,22 @@ export function createLazyClassicConversationRenderers(
       renderTurnFooter(node, turn, ports);
     },
     renderTurnContextRail(node, block) {
-      renderContextRail(node, block, ports);
+      if (!block) {
+        bumpEpoch(node);
+        node.className = 'conversation-turn-context-rail turn-ctx';
+        node.replaceChildren();
+        node.hidden = true;
+        const rail = node.closest<HTMLElement>('[data-conversation-part="turn-context-rail"]');
+        if (rail) syncTurnContextRailVisibility(rail);
+        return;
+      }
+      node.className = 'conversation-turn-context-rail turn-ctx';
+      node.hidden = true;
+      runLazy(node, contextBlocksLoader, (mod) => {
+        mod.renderContextRail(node, block, ports);
+        const rail = node.closest<HTMLElement>('[data-conversation-part="turn-context-rail"]');
+        if (rail) syncTurnContextRailVisibility(rail);
+      });
     },
     renderLaneHeader(node, lane) {
       runLazy(node, workflowBlocksLoader, (mod) => mod.renderBranchLaneHeader(node, lane, ports));

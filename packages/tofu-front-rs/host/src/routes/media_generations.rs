@@ -42,8 +42,7 @@ use tokio::sync::{oneshot, watch, OnceCell};
 
 use tofu_contracts::generated_media_generation::{
     CreateMediaGenerationRequest, ListMediaGenerationsResponse, MediaCapabilitiesCatalog,
-    MediaExecutionProtocol, MediaGenerationJob, MediaGenerationStatus, MediaInputRef,
-    MediaInputRole, MediaModality,
+    MediaGenerationJob, MediaGenerationStatus, MediaInputRef, MediaInputRole, MediaModality,
 };
 use tofu_media_studio::generation::adapters::{
     adapter_for, AdapterContext, AdapterPollOutcome, AdapterSubmitOutcome, GenerationSubmitInput,
@@ -3890,16 +3889,6 @@ pub async fn execute_tool_media_generation(
     Ok(Value::Object(receipt))
 }
 
-/// Ensure legacy `MediaExecutionProtocol` import stays active across build configs.
-#[allow(dead_code)]
-fn _protocol_tag(protocol: MediaExecutionProtocol) -> &'static str {
-    match protocol {
-        MediaExecutionProtocol::Sync => "sync",
-        MediaExecutionProtocol::AsyncPoll => "async_poll",
-        MediaExecutionProtocol::SseStream => "sse_stream",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3910,6 +3899,7 @@ mod tests {
     use http_body_util::BodyExt;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tofu_contracts::generated_media_generation::MediaExecutionProtocol;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -5521,8 +5511,8 @@ mod tests {
     async fn resolve_route_adapter_context_resolves_oauth_bearers_without_principal() {
         use crate::routes::fernet::seal_bound_secret;
         use tofu_contracts::generated_media_generation::{
-            MediaExecutionProtocol, MediaModelCapability, MediaProviderAdapter, MediaQuotaStatus,
-            PricingEstimate, SubscriptionSource, SubscriptionSourceKind,
+            MediaModelCapability, MediaProviderAdapter, MediaQuotaStatus, PricingEstimate,
+            SubscriptionSource, SubscriptionSourceKind,
         };
 
         struct SecretStore {

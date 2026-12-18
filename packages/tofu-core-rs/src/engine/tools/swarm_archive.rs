@@ -286,8 +286,3 @@ pub(super) fn run_with_live(
         output: value.to_string(),
     }
 }
-
-#[allow(dead_code)]
-pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelToken) -> ToolRun {
-    run_with_live(ctx, None, args, cancel)
-}

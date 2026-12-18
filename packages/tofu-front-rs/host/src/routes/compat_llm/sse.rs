@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::{anthropic_error_body, openai_error_body};
-use crate::routes::http_client::{open_post_stream, OpenedStreamResponse};
+use crate::routes::http_client::OpenedStreamResponse;
 use crate::routes::llm_live::{
     is_anthropic_protocol, is_responses_protocol, provider_stream_failure,
 };
@@ -1108,31 +1108,6 @@ pub(super) async fn relay_opened(
         }
         if client == Dialect::OpenAi {
             let _ = sender.send(Bytes::from_static(DONE)).await;
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub(super) async fn relay(
-    client: Dialect,
-    provider: Dialect,
-    id: String,
-    model: String,
-    request: (String, Vec<(String, String)>, Vec<u8>),
-    sender: mpsc::Sender<Bytes>,
-    on_usage: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-) {
-    let (url, headers, body) = request;
-    match open_post_stream(&url, &headers, body, 180).await {
-        Ok(opened) => {
-            relay_opened(client, provider, id, model, opened, sender, on_usage, None).await;
-        }
-        Err(err) => {
-            if sender.send(stream_error(client, &err.detail)).await.is_ok()
-                && client == Dialect::OpenAi
-            {
-                let _ = sender.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
-            }
         }
     }
 }

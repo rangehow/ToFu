@@ -65,7 +65,6 @@ mod knowledge_reindex;
 mod knowledge_source;
 pub mod licensing;
 mod lifecycle_restart;
-#[allow(dead_code)]
 pub mod llm_live;
 pub mod local_serve;
 pub mod logs;

@@ -560,7 +560,6 @@ pub(super) fn execute_single_search(
                 } else {
                     row.source.clone()
                 },
-                verified: false,
             })
             .collect();
         if let Some(augmented) = augment_search(

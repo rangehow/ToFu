@@ -187,14 +187,6 @@ pub(super) fn read_swarm_by_key(
     }))
 }
 
-#[allow(dead_code)]
-pub(super) fn read_current_swarm(
-    ctx: &StorageToolContext<'_>,
-) -> StorageResult<Option<CurrentSwarm>> {
-    let key = default_swarm_key(ctx, &Value::Null);
-    read_swarm_by_key(ctx, key)
-}
-
 /// Resolve the matching Swarm session for a conversation across the canonical
 /// `default_swarm_key` AND any concurrent active sessions tracked in
 /// `SwarmSessionRegistry`.

@@ -43,11 +43,6 @@ pub(super) struct SearchHit {
     /// `Exa MCP`, ...). It is kept on the evidence page so a content lane does
     /// not silently become an unattributed source.
     pub source: String,
-    /// True for an established search result; false for a discovery hint the
-    /// lexical classifier could not establish. Both are read, but the dossier
-    /// keeps the distinction in its `Source:` label.
-    #[allow(dead_code)]
-    pub verified: bool,
 }
 
 impl SearchHit {
@@ -105,7 +100,6 @@ impl SearchHit {
                         "search candidate".into()
                     }
                 }),
-            verified,
         })
     }
 }
@@ -1329,13 +1323,13 @@ mod tests {
         let hit = SearchHit::from_json(&managed).unwrap();
         assert_eq!(hit.url, "https://example.test/a");
         assert_eq!(hit.published, "2026-01-02");
-        assert!(hit.verified);
+        assert_eq!(hit.source, "Bing");
         let hint = SearchHit::from_unverified_json(&serde_json::json!({
             "title": "Hint",
             "url": "https://example.test/b"
         }))
         .unwrap();
-        assert!(!hint.verified);
+        assert_eq!(hint.source, "search candidate");
         assert!(SearchHit::from_json(&serde_json::json!({"title": "no url"})).is_none());
     }
 }

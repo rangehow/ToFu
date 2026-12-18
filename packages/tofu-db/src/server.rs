@@ -1517,6 +1517,8 @@ where
         if !is_alive() {
             break;
         }
+        let eviction_now_ms = now_unix_ms();
+        pending_streams.retain(|_, pending| pending.deadline_unix_ms > eviction_now_ms);
         let message = match read_frame_or_idle_with_buffer_plan(reader, |bytes| {
             frame_budget.plan_frame(bytes)
         }) {

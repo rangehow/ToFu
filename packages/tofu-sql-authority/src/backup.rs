@@ -186,10 +186,38 @@ pub(crate) fn retire_job(path: &Path) -> OpResult<()> {
 }
 
 pub(crate) fn cleanup(path: &Path) -> OpResult<()> {
-    unlink(path)?;
-    unlink(&appended(path, "-wal"))?;
-    unlink(&appended(path, "-shm"))?;
-    retire_job(path)
+    let mut failure = None;
+    let mut attempt = |result: OpResult<()>| {
+        if let Err(error) = result {
+            failure.get_or_insert(error);
+        }
+    };
+    attempt(unlink(path));
+    attempt(unlink(&appended(path, "-wal")));
+    attempt(unlink(&appended(path, "-shm")));
+    attempt(retire_job(path));
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn finish_backup_attempt(
+    result: OpResult<Value>,
+    temporary: &Path,
+    target: &Path,
+    manifest_path: &Path,
+) -> OpResult<Value> {
+    if result.is_ok() {
+        retire_job(temporary)?;
+        return result;
+    }
+    let _ = cleanup(temporary);
+    if target.exists() && !manifest_path.exists() {
+        let _ = unlink(target);
+    }
+    let _ = retire_job(temporary);
+    result
 }
 
 fn copy(
@@ -337,14 +365,7 @@ pub fn backup_from_connection_with_mode(
         object.insert("pruned".into(), json!(pruned));
         Ok(result)
     })();
-    if result.is_err() {
-        cleanup(&temporary)?;
-        if target.exists() && !manifest_path.exists() {
-            unlink(&target)?;
-        }
-    }
-    retire_job(&temporary)?;
-    result
+    finish_backup_attempt(result, &temporary, &target, &manifest_path)
 }
 
 /// Copy a source path whose lifetime/fastpath pin is owned by the caller.

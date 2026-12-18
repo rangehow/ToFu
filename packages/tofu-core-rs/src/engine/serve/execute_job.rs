@@ -4273,6 +4273,7 @@ fn execute_conversation_attempt(
                 ) {
                     Ok(_) => {}
                     Err(checkpoint_err) => {
+                        let checkpoint_err = checkpoint_err.to_string();
                         eprintln!(
                             "tofu-engine serve: DAG worker scoped checkpoint failed for {conversation_id}: {checkpoint_err}"
                         );
@@ -4587,6 +4588,58 @@ fn execute_conversation_attempt(
     }
 }
 
+/// Typed failure for a writable DAG worker checkpoint that could not be
+/// committed or persisted. Settlement reports this as `dag_checkpoint_failed`;
+/// it is never converted into an `Ok(checkpointSha)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DagWorkerCheckpointError {
+    Config(String),
+    Checkpoint(String),
+    ProjectionRead(String),
+    ProjectionPersist(String),
+    ReceiptRead(String),
+    ReceiptPersist(String),
+}
+
+impl std::fmt::Display for DagWorkerCheckpointError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(message) | Self::Checkpoint(message) => formatter.write_str(message),
+            Self::ProjectionRead(detail) => {
+                write!(
+                    formatter,
+                    "DAG worker checkpoint projection read failed: {detail}"
+                )
+            }
+            Self::ProjectionPersist(detail) => {
+                write!(
+                    formatter,
+                    "DAG worker checkpoint projection persistence failed: {detail}"
+                )
+            }
+            Self::ReceiptRead(detail) => {
+                write!(
+                    formatter,
+                    "DAG worker checkpoint receipt read failed: {detail}"
+                )
+            }
+            Self::ReceiptPersist(detail) => {
+                write!(
+                    formatter,
+                    "DAG worker checkpoint receipt persistence failed: {detail}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DagWorkerCheckpointError {}
+
+/// Bounded CAS refresh attempts: a conflicting projection or receipt write
+/// refreshes the authoritative version and retries; exhausting them is a typed
+/// persistence failure instead of a silent success.
+const DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS: usize = 3;
+
 /// Commit a scoped checkpoint for a writable DAG worker and persist its
 /// `checkpointSha` onto both the turn projection and a durable receipt record so
 /// server restarts never lose the checkpoint proof.
@@ -4596,104 +4649,197 @@ fn persist_dag_worker_checkpoint(
     turn_id: &str,
     attempt_id: &str,
     attempt_config: &Map<String, Value>,
-) -> Result<String, String> {
+) -> Result<String, DagWorkerCheckpointError> {
     let checkout = attempt_config
         .get("workspace")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing DAG worker workspace".to_owned())?;
+        .ok_or_else(|| {
+            DagWorkerCheckpointError::Config("Missing DAG worker workspace".to_owned())
+        })?;
     let base = attempt_config
         .get("dagWorktreeBase")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing DAG worker worktree base".to_owned())?;
+        .ok_or_else(|| {
+            DagWorkerCheckpointError::Config("Missing DAG worker worktree base".to_owned())
+        })?;
     let scopes: Vec<&str> = attempt_config
         .get("writeScopes")
         .and_then(Value::as_array)
-        .ok_or_else(|| "Missing DAG worker write scopes".to_owned())?
+        .ok_or_else(|| {
+            DagWorkerCheckpointError::Config("Missing DAG worker write scopes".to_owned())
+        })?
         .iter()
         .map(Value::as_str)
         .collect::<Option<_>>()
-        .ok_or_else(|| "Invalid DAG worker write scopes".to_owned())?;
+        .ok_or_else(|| {
+            DagWorkerCheckpointError::Config("Invalid DAG worker write scopes".to_owned())
+        })?;
     let checkpoint_sha =
         tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| DagWorkerCheckpointError::Checkpoint(err.to_string()))?;
 
     // Stamp `checkpointSha` onto the turn projection so `turn.sync.page`
     // immediately surfaces it to `durable_worker_probe`.
-    if let Ok(turn) = read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
-        if let Some(rev) = turn.get("projectionRevision").and_then(Value::as_u64) {
-            let mut proj = turn
-                .get("projection")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            proj.insert("checkpointSha".into(), json!(checkpoint_sha));
-            let update_payload = json!({
-                "conversation_id": conversation_id,
-                "user_id": ctx.owner_user_id,
-                "turn_id": turn_id,
-                "expected_projection_revision": rev,
-                "projection": Value::Object(proj),
-                "preserve_activity": true,
-            });
-            let _ = ctx.client.command(
-                "turn.projection.update",
-                update_payload.as_object(),
-                Some(&format!("dag-checkpoint-proj:{attempt_id}")),
-                None,
-            );
-        }
-    }
+    persist_dag_worker_checkpoint_projection(
+        ctx,
+        conversation_id,
+        turn_id,
+        attempt_id,
+        &checkpoint_sha,
+    )?;
 
     // Persist a dedicated durable checkpoint receipt record as an additional
     // restart-proof source of truth.
-    let receipt_key = format!("u{}:{conversation_id}", ctx.owner_user_id);
-    let existing_ver = ctx
-        .client
-        .query(
-            "record.get",
-            json!({
-                "namespace": "dag.worker_checkpoint.v1",
-                "user_id": ctx.owner_user_id,
-                "key": receipt_key,
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .ok()
-        .and_then(|r| r.get("version").and_then(Value::as_u64))
-        .unwrap_or(0);
-    let receipt_payload = json!({
-        "namespace": "dag.worker_checkpoint.v1",
-        "user_id": ctx.owner_user_id,
-        "key": receipt_key,
-        "expected_version": existing_ver,
-        "value": {
-            "checkpointSha": checkpoint_sha,
-            "turnId": turn_id,
-            "attemptId": attempt_id,
-            "workspace": checkout,
-            "baseSha": base,
-            "nodeId": attempt_config.get("dagNodeId").cloned().unwrap_or(Value::Null),
-            "dagRevision": attempt_config.get("dagRevision").cloned().unwrap_or(Value::Null),
-            "recordedAtMs": now_unix_ms(),
-        },
-    });
-    let (receipt_payload, cmd_id) = scoped_record_put_command_id(
-        "dag-checkpoint-rec",
-        ctx.owner_user_id,
+    persist_dag_worker_checkpoint_receipt(
+        ctx,
+        conversation_id,
+        turn_id,
         attempt_id,
-        receipt_payload,
-    );
-    let _ = ctx.client.command(
-        "record.put",
-        receipt_payload.as_object(),
-        Some(&cmd_id),
-        None,
-    );
+        attempt_config,
+        checkout,
+        base,
+        &checkpoint_sha,
+    )?;
     Ok(checkpoint_sha)
+}
+
+fn persist_dag_worker_checkpoint_projection(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    checkpoint_sha: &str,
+) -> Result<(), DagWorkerCheckpointError> {
+    let store_detail = |err: crate::engine::ports::StoreError| {
+        format!("code={} message={}", err.code, err.message)
+    };
+    for attempt in 1..=DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS {
+        let turn = read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+            .map_err(|err| DagWorkerCheckpointError::ProjectionRead(store_detail(err)))?;
+        let revision = turn
+            .get("projectionRevision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                DagWorkerCheckpointError::ProjectionRead(format!(
+                    "turn {conversation_id}/{turn_id} has no projectionRevision"
+                ))
+            })?;
+        let mut projection = turn
+            .get("projection")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        projection.insert("checkpointSha".into(), json!(checkpoint_sha));
+        let update_payload = json!({
+            "conversation_id": conversation_id,
+            "user_id": ctx.owner_user_id,
+            "turn_id": turn_id,
+            "expected_projection_revision": revision,
+            "projection": Value::Object(projection),
+            "preserve_activity": true,
+        });
+        let command_id = format!("dag-checkpoint-proj:{attempt_id}:{revision}");
+        match ctx.client.command(
+            "turn.projection.update",
+            update_payload.as_object(),
+            Some(&command_id),
+            None,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "database_conflict" | "turn_projection_stale"
+                ) && attempt < DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(DagWorkerCheckpointError::ProjectionPersist(
+                    err.diagnostic(),
+                ));
+            }
+        }
+    }
+    Err(DagWorkerCheckpointError::ProjectionPersist(format!(
+        "turn projection update for {conversation_id}/{turn_id} conflicted after {DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS} attempts"
+    )))
+}
+
+fn persist_dag_worker_checkpoint_receipt(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    attempt_config: &Map<String, Value>,
+    checkout: &str,
+    base: &str,
+    checkpoint_sha: &str,
+) -> Result<(), DagWorkerCheckpointError> {
+    let receipt_key = format!("u{}:{conversation_id}", ctx.owner_user_id);
+    for attempt in 1..=DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS {
+        let existing_ver = ctx
+            .client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": "dag.worker_checkpoint.v1",
+                    "user_id": ctx.owner_user_id,
+                    "key": receipt_key.as_str(),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .map_err(|err| DagWorkerCheckpointError::ReceiptRead(err.diagnostic()))?
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let receipt_payload = json!({
+            "namespace": "dag.worker_checkpoint.v1",
+            "user_id": ctx.owner_user_id,
+            "key": receipt_key.as_str(),
+            "expected_version": existing_ver,
+            "value": {
+                "checkpointSha": checkpoint_sha,
+                "turnId": turn_id,
+                "attemptId": attempt_id,
+                "workspace": checkout,
+                "baseSha": base,
+                "nodeId": attempt_config.get("dagNodeId").cloned().unwrap_or(Value::Null),
+                "dagRevision": attempt_config.get("dagRevision").cloned().unwrap_or(Value::Null),
+                "recordedAtMs": now_unix_ms(),
+            },
+        });
+        let (receipt_payload, cmd_id) = scoped_record_put_command_id(
+            "dag-checkpoint-rec",
+            ctx.owner_user_id,
+            attempt_id,
+            receipt_payload,
+        );
+        match ctx.client.command(
+            "record.put",
+            receipt_payload.as_object(),
+            Some(&cmd_id),
+            None,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if err.code == "database_conflict"
+                    && attempt < DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(DagWorkerCheckpointError::ReceiptPersist(err.diagnostic()));
+            }
+        }
+    }
+    Err(DagWorkerCheckpointError::ReceiptPersist(format!(
+        "checkpoint receipt for {conversation_id} conflicted after {DAG_WORKER_CHECKPOINT_CAS_ATTEMPTS} attempts"
+    )))
 }
 
 fn record_dag_worker_checkpoint_failure(
@@ -9496,5 +9642,338 @@ mod restart_successor_worker_action_tests {
             plan_restart_successor_worker_action(&RestartSuccessorOutcome::NotDispatched),
             RestartSuccessorWorkerAction::SettleCurrentAttempt
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod dag_worker_checkpoint_tests {
+    use super::{persist_dag_worker_checkpoint, DagWorkerCheckpointError};
+    use crate::engine::serve::bootstrap_turn::mock_storage_tests::{MockReply, MockStorage};
+    use serde_json::{json, Map, Value};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const OWNER: u64 = 7;
+    const CONVERSATION_ID: &str = "conv-dag-checkpoint";
+    const TURN_ID: &str = "turn-dag-checkpoint";
+    const ATTEMPT_ID: &str = "att-dag-checkpoint";
+
+    struct Checkout {
+        root: PathBuf,
+        repo: PathBuf,
+        base: String,
+    }
+
+    impl Drop for Checkout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_checkout(tag: &str) -> Checkout {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tofu-dag-checkpoint-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("create repo dirs");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.test"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "# repo\n").expect("write readme");
+        std::fs::write(repo.join("src/a.txt"), "base\n").expect("write scoped file");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("src/a.txt"), "changed\n").expect("modify scoped file");
+        Checkout { root, repo, base }
+    }
+
+    fn attempt_config(checkout: &Checkout) -> Map<String, Value> {
+        json!({
+            "workspace": checkout.repo.to_string_lossy(),
+            "dagWorktreeBase": checkout.base,
+            "writeScopes": ["src"],
+            "dagNodeId": "node-1",
+            "dagRevision": 5,
+        })
+        .as_object()
+        .cloned()
+        .expect("attempt config object")
+    }
+
+    fn turn_doc(projection_revision: u64) -> Value {
+        json!({
+            "turnId": TURN_ID,
+            "conversationId": CONVERSATION_ID,
+            "status": "completed",
+            "projectionRevision": projection_revision,
+            "projection": {
+                "content": "done",
+                "toolRounds": [],
+            },
+        })
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_record_get_failure_returns_error() {
+        let checkout = init_checkout("record-get-fail");
+        let mock = MockStorage::start("dg-record-get-fail", |req, _idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Ok(turn_doc(3)),
+                "turn.projection.update" => MockReply::Ok(json!({})),
+                "record.get" => MockReply::Err("database_forbidden", "record.get refused"),
+                "record.put" => MockReply::Ok(json!({"version": 1})),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let result = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        );
+        assert!(
+            matches!(result, Err(DagWorkerCheckpointError::ReceiptRead(_))),
+            "record.get failure must return ReceiptRead, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_record_put_failure_returns_error() {
+        let checkout = init_checkout("record-put-fail");
+        let mock = MockStorage::start("dg-record-put-fail", |req, _idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Ok(turn_doc(3)),
+                "turn.projection.update" => MockReply::Ok(json!({})),
+                "record.get" => MockReply::Ok(json!({"version": 2})),
+                "record.put" => MockReply::Err("database_forbidden", "record.put refused"),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let result = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        );
+        assert!(
+            matches!(result, Err(DagWorkerCheckpointError::ReceiptPersist(_))),
+            "record.put failure must return ReceiptPersist, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_projection_update_failure_returns_error() {
+        let checkout = init_checkout("projection-fail");
+        let mock = MockStorage::start("dg-projection-fail", |req, _idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Ok(turn_doc(3)),
+                "turn.projection.update" => {
+                    MockReply::Err("database_forbidden", "turn.projection.update refused")
+                }
+                "record.get" => MockReply::Ok(json!({"version": 0})),
+                "record.put" => MockReply::Ok(json!({"version": 1})),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let result = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        );
+        assert!(
+            matches!(result, Err(DagWorkerCheckpointError::ProjectionPersist(_))),
+            "turn.projection.update failure must return ProjectionPersist, got {result:?}"
+        );
+        assert!(
+            mock.calls("record.put").is_empty(),
+            "receipt must not be claimed after projection persistence failed"
+        );
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_success_persists_projection_and_receipt() {
+        let checkout = init_checkout("success");
+        let mock = MockStorage::start("dg-success", |req, _idx| match req.operation.as_str() {
+            "turn.get" => MockReply::Ok(turn_doc(7)),
+            "turn.projection.update" => {
+                MockReply::Ok(json!({"turn": turn_doc(8), "conversationRevision": 1}))
+            }
+            "record.get" => MockReply::Ok(json!({"version": 4, "value": {"checkpointSha": "old"}})),
+            "record.put" => MockReply::Ok(json!({"version": 5})),
+            other => panic!("unexpected storage operation: {other}"),
+        });
+        let checkpoint_sha = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        )
+        .expect("checkpoint persistence succeeds");
+        assert_eq!(checkpoint_sha.len(), 40);
+        assert!(checkpoint_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(checkpoint_sha, checkout.base);
+
+        let updates = mock.calls("turn.projection.update");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].payload["expected_projection_revision"], json!(7));
+        assert_eq!(
+            updates[0].payload["projection"]["checkpointSha"],
+            json!(checkpoint_sha)
+        );
+        assert_eq!(updates[0].payload["projection"]["content"], json!("done"));
+        assert_eq!(updates[0].payload["preserve_activity"], Value::Bool(true));
+
+        let puts = mock.calls("record.put");
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].payload["namespace"],
+            json!("dag.worker_checkpoint.v1")
+        );
+        assert_eq!(
+            puts[0].payload["key"],
+            json!(format!("u{OWNER}:{CONVERSATION_ID}"))
+        );
+        assert_eq!(puts[0].payload["expected_version"], json!(4));
+        assert_eq!(
+            puts[0].payload["value"]["checkpointSha"],
+            json!(checkpoint_sha)
+        );
+        assert_eq!(puts[0].payload["value"]["turnId"], json!(TURN_ID));
+        assert_eq!(puts[0].payload["value"]["attemptId"], json!(ATTEMPT_ID));
+        assert_eq!(puts[0].payload["value"]["nodeId"], json!("node-1"));
+        assert_eq!(puts[0].payload["value"]["dagRevision"], json!(5));
+        assert_eq!(puts[0].payload["value"]["baseSha"], json!(checkout.base));
+        assert_eq!(
+            puts[0].payload["value"]["workspace"],
+            json!(checkout.repo.to_string_lossy())
+        );
+        let command_id = puts[0].command_id.as_deref().expect("receipt command id");
+        assert!(command_id.starts_with(&format!("dag-checkpoint-rec:{ATTEMPT_ID}:")));
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_refreshes_receipt_version_on_conflict() {
+        let checkout = init_checkout("receipt-conflict");
+        let mock = MockStorage::start("dg-receipt-conflict", |req, idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Ok(turn_doc(3)),
+                "turn.projection.update" => MockReply::Ok(json!({})),
+                "record.get" if idx == 0 => MockReply::Ok(json!({"version": 1})),
+                "record.get" => MockReply::Ok(json!({"version": 6})),
+                "record.put" if idx == 0 => {
+                    MockReply::Err("database_conflict", "record version changed")
+                }
+                "record.put" => MockReply::Ok(json!({"version": 7})),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let checkpoint_sha = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        )
+        .expect("conflict refresh converges");
+        let gets = mock.calls("record.get");
+        assert_eq!(gets.len(), 2, "conflict must refresh the version");
+        let puts = mock.calls("record.put");
+        assert_eq!(puts.len(), 2, "conflict must retry the receipt write");
+        assert_eq!(puts[0].payload["expected_version"], json!(1));
+        assert_eq!(puts[1].payload["expected_version"], json!(6));
+        assert_eq!(
+            puts[1].payload["value"]["checkpointSha"],
+            json!(checkpoint_sha)
+        );
+        assert_ne!(puts[0].command_id, puts[1].command_id);
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_refreshes_projection_revision_on_stale_conflict() {
+        let checkout = init_checkout("projection-conflict");
+        let mock = MockStorage::start("dg-projection-conflict", |req, idx| {
+            match req.operation.as_str() {
+                "turn.get" if idx == 0 => MockReply::Ok(turn_doc(3)),
+                "turn.get" => MockReply::Ok(turn_doc(5)),
+                "turn.projection.update" if idx == 0 => {
+                    MockReply::Err("turn_projection_stale", "turn projection changed")
+                }
+                "turn.projection.update" => MockReply::Ok(json!({})),
+                "record.get" => MockReply::Ok(json!({"version": 0})),
+                "record.put" => MockReply::Ok(json!({"version": 1})),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let checkpoint_sha = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        )
+        .expect("projection conflict refresh converges");
+        let reads = mock.calls("turn.get");
+        assert_eq!(reads.len(), 2, "stale revision must refresh the turn");
+        let updates = mock.calls("turn.projection.update");
+        assert_eq!(updates.len(), 2, "stale revision must retry the projection");
+        assert_eq!(updates[0].payload["expected_projection_revision"], json!(3));
+        assert_eq!(updates[1].payload["expected_projection_revision"], json!(5));
+        assert_eq!(
+            updates[1].payload["projection"]["checkpointSha"],
+            json!(checkpoint_sha)
+        );
+        assert_ne!(updates[0].command_id, updates[1].command_id);
+    }
+
+    #[test]
+    fn dag_worker_checkpoint_turn_read_failure_returns_error() {
+        let checkout = init_checkout("turn-get-fail");
+        let mock = MockStorage::start("dg-turn-get-fail", |req, _idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Err("database_forbidden", "turn.get refused"),
+                "turn.projection.update" => MockReply::Ok(json!({})),
+                "record.get" => MockReply::Ok(json!({"version": 0})),
+                "record.put" => MockReply::Ok(json!({"version": 1})),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let result = persist_dag_worker_checkpoint(
+            mock.ctx(),
+            CONVERSATION_ID,
+            TURN_ID,
+            ATTEMPT_ID,
+            &attempt_config(&checkout),
+        );
+        assert!(
+            matches!(result, Err(DagWorkerCheckpointError::ProjectionRead(_))),
+            "turn.get failure must return ProjectionRead, got {result:?}"
+        );
+        assert!(mock.calls("turn.projection.update").is_empty());
+        assert!(mock.calls("record.put").is_empty());
     }
 }

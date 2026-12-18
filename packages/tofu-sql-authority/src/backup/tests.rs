@@ -49,6 +49,28 @@ fn expired_copy_cleans_temporaries_without_losing_previous_point() {
 }
 
 #[test]
+fn cleanup_failure_preserves_original_error_and_removes_target() {
+    let root = tempfile::tempdir().unwrap();
+    // A directory at the temporary path makes cleanup's unlink fail, while
+    // the target was already renamed into place and its manifest is absent.
+    let temporary = root.path().join("temporary");
+    fs::create_dir(&temporary).unwrap();
+    fs::write(appended(&temporary, "-wal"), b"wal").unwrap();
+    fs::write(appended(&temporary, ".job.json"), b"{}").unwrap();
+    fs::write(appended(&temporary, ".job.json.lock"), b"").unwrap();
+    let target = root.path().join("storage-sqlite-target.sqlite3");
+    let manifest_path = appended(&target, ".manifest.json");
+    fs::write(&target, b"unpublished").unwrap();
+    let original = StorageError::retryable("database_timeout", "original backup failure", 100);
+    let error = finish_backup_attempt(Err(original.clone().into()), &temporary, &target, &manifest_path).unwrap_err();
+    assert!(matches!(error, Failure::Storage(e) if e == original));
+    assert!(!target.exists());
+    assert!(!appended(&temporary, "-wal").exists());
+    assert!(!appended(&temporary, ".job.json").exists());
+    assert!(!appended(&temporary, ".job.json.lock").exists());
+}
+
+#[test]
 fn baseline_preserves_schema_order_counts_and_quoted_identifiers() {
     let root = tempfile::tempdir().unwrap();
     let (path, connection) = source(root.path());

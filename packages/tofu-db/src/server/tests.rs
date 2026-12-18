@@ -936,6 +936,103 @@ fn connection_reassembles_identity_bound_blob_chunks_under_shared_budget() {
     assert!(budget_metrics.peak_in_flight_bytes >= payload.len());
 }
 
+static MULTIPLEX_EVICT_CLOCK_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn multiplex_evict_clock() -> u64 {
+    1_000 + MULTIPLEX_EVICT_CLOCK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) * 1_000
+}
+
+struct ExpiredPendingStreamReader {
+    input: Cursor<Vec<u8>>,
+    budget: FrameAdmissionBudget,
+    idle_lapses: usize,
+}
+
+impl std::io::Read for ExpiredPendingStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.input.position() as usize) < self.input.get_ref().len() {
+            return self.input.read(buf);
+        }
+        if self.idle_lapses == 0 {
+            self.idle_lapses += 1;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "no bytes yet",
+            ));
+        }
+        let metrics = self.budget.metrics().unwrap();
+        assert_eq!(metrics.in_flight_frames, 0);
+        assert_eq!(metrics.in_flight_bytes, 0);
+        assert_eq!(metrics.owned_payload_bytes, 0);
+        Ok(0)
+    }
+}
+
+#[test]
+fn idle_expired_pending_stream_is_evicted_and_releases_its_reservation() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(directory.path()).unwrap(),
+    ));
+    let stores = {
+        let stores = StorageV2Stores::new(database.as_ref(), None);
+        Arc::new(OwnedStorageV2Stores::new(
+            Arc::clone(&database),
+            None,
+            stores.into_bindings(),
+        ))
+    };
+    let total_payload_bytes = 64_u64;
+    let mut input = Vec::new();
+    write_frame(&mut input, &Message::Hello(hello())).unwrap();
+    write_frame(
+        &mut input,
+        &Message::BlobChunk(crate::protocol::BlobChunk {
+            correlation_id: [7; 16],
+            deadline_unix_ms: 2_500,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: Some("expired-stream".to_owned()),
+            schema_id: STORAGE_SCHEMA_VERSION,
+            payload: vec![b'x'; 8],
+            stream_id: [8; 16],
+            chunk_index: 0,
+            final_chunk: false,
+            total_payload_bytes,
+        }),
+    )
+    .unwrap();
+    let budget = FrameAdmissionBudget::maximum();
+    let mut reader = ExpiredPendingStreamReader {
+        input: Cursor::new(input),
+        budget: budget.clone(),
+        idle_lapses: 0,
+    };
+    let pool = DispatchWorkerPool::new(256 * 1024, Duration::from_secs(5));
+    let stopping = Arc::new(AtomicBool::new(false));
+    serve_connection_multiplexed(
+        &mut reader,
+        Vec::new(),
+        stores,
+        &authenticator(),
+        &budget,
+        &pool,
+        Duration::from_secs(60),
+        multiplex_evict_clock,
+        &stopping,
+        || {},
+    )
+    .unwrap();
+    assert_eq!(reader.idle_lapses, 1);
+    let metrics = budget.metrics().unwrap();
+    assert!(metrics.peak_in_flight_bytes >= total_payload_bytes as usize);
+    assert!(metrics.peak_in_flight_frames >= 1);
+    assert_eq!(metrics.in_flight_frames, 0);
+    assert_eq!(metrics.in_flight_bytes, 0);
+    assert_eq!(metrics.owned_payload_bytes, 0);
+}
+
 #[test]
 fn streamed_transport_defers_operation_and_command_admission_to_semantics() {
     for (operation, command_id) in [

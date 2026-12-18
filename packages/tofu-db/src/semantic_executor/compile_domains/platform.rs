@@ -22,6 +22,9 @@ pub(in super::super) fn compile_receipt_prune(
         .tenant_id
         .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
     let user_id = positive_identity(&payload, "user_id")?;
+    if user_id != admitted.request.owner_id {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     let committed_before_ms = payload
         .get("created_before_ms")
         .and_then(Value::as_u64)

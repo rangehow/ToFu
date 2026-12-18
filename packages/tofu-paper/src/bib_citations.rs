@@ -2354,7 +2354,9 @@ fn citation_walk_sources_fs(
             };
             let name = entry.file_name().to_string_lossy().into_owned();
             let p = entry.path();
-            let is_dir = std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false);
+            let is_dir = std::fs::symlink_metadata(&p)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
             if is_dir {
                 if !name.starts_with('.')
                     && !matches!(
@@ -2568,15 +2570,20 @@ fn snapshot_citation_sources_fs(
             CITATION_MAX_TEX_BYTES
         };
         let (_, target) = citation_safe_join_fs(base, &path)?;
-        let data = std::fs::read(&target).map_err(|_| {
-            PaperError::build_error("source_path", format!("Cannot read citation source {path}"))
-        })?;
-        if data.len() > cap {
-            return Err(PaperError::build_error(
-                "source_limit",
-                format!("{path} exceeds the {cap}-byte read budget"),
-            ));
-        }
+        let data = crate::build_runner::read_regular_nofollow_bounded(&target, cap as u64)
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    PaperError::build_error(
+                        "source_limit",
+                        format!("{path} exceeds the {cap}-byte read budget"),
+                    )
+                } else {
+                    PaperError::build_error(
+                        "source_path",
+                        format!("Cannot read citation source {path}"),
+                    )
+                }
+            })?;
         total_size += data.len();
         if total_size > CITATION_MAX_SOURCE_BYTES {
             return Err(PaperError::build_error(
@@ -3900,5 +3907,103 @@ mod deep_pass2_tests {
         }))
         .unwrap_err();
         assert_eq!(escape.code.as_deref(), Some("source_path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn citation_snapshot_rejects_symlink_sources() {
+        use std::os::unix::fs::symlink;
+
+        for name in ["refs.bib", "main.tex"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join(name);
+            std::fs::write(&target, "secret").unwrap();
+            symlink(&target, dir.path().join(name)).unwrap();
+            let err = snapshot_citation_sources_fs(dir.path().to_str().unwrap(), name).unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("source_path"), "{name}");
+
+            let dangling_dir = tempfile::tempdir().unwrap();
+            symlink(
+                dangling_dir.path().join("missing-target"),
+                dangling_dir.path().join(name),
+            )
+            .unwrap();
+            let err = snapshot_citation_sources_fs(dangling_dir.path().to_str().unwrap(), name)
+                .unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("source_path"), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn citation_snapshot_rejects_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for name in ["refs.bib", "main.tex"] {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join(name);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+
+            let base = dir.path().to_string_lossy().into_owned();
+            let (tx, rx) = mpsc::channel();
+            let fifo_clone = fifo.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(snapshot_citation_sources_fs(&base, name));
+            });
+            let result = match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = rustix::fs::open(
+                        &fifo_clone,
+                        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                        rustix::fs::Mode::empty(),
+                    );
+                    let _ = handle.join();
+                    panic!("citation snapshot blocked on FIFO {name}");
+                }
+            };
+            let _ = handle.join();
+            let err = result.unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("source_path"), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn citation_walk_does_not_descend_into_symlinked_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("hidden.bib"), "@misc{hidden,}").unwrap();
+        std::fs::write(dir.path().join("visible.bib"), "@misc{visible,}").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+        let found =
+            citation_walk_sources_fs(dir.path().to_str().unwrap(), &[".bib".to_string()], false)
+                .unwrap();
+        assert_eq!(found, vec!["visible.bib".to_string()]);
+    }
+
+    #[test]
+    fn citation_snapshot_enforces_per_file_read_budget() {
+        for (name, cap) in [
+            ("refs.bib", MAX_BIB_BYTES),
+            ("main.tex", CITATION_MAX_TEX_BYTES),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_len((cap + 1) as u64).unwrap();
+            let err = snapshot_citation_sources_fs(dir.path().to_str().unwrap(), name).unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("source_limit"), "{name}");
+            assert!(
+                err.message.contains(&format!("{cap}-byte read budget")),
+                "{name}: {}",
+                err.message
+            );
+        }
     }
 }

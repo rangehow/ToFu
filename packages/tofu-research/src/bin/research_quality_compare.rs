@@ -16,7 +16,7 @@
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tofu_research::json_util::canonical_digest;
 
@@ -63,8 +63,27 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("input {} is not a regular file", path.display()));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("input {} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_INPUT_BYTES as u64 {
+        return Err(format!("input {} exceeds the 8 MiB bound", path.display()));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take((MAX_INPUT_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(format!("input {} exceeds the 8 MiB bound", path.display()));
     }
@@ -321,5 +340,53 @@ mod tests {
         let (report, exit) = evaluate(&pairs, None, false);
         assert_eq!(exit, 3);
         assert_eq!(report["excluded_pair_count"], 1);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tofu-research-quality-compare-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_bounded_refuses_non_regular_and_oversized_inputs() {
+        let root = TempDirGuard::new("read-bounded");
+        let target = root.0.join("input.json");
+        std::fs::write(&target, b"[]").unwrap();
+        assert_eq!(read_bounded(&target).unwrap(), b"[]");
+
+        let err = read_bounded(&root.0).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        let oversized = root.0.join("oversized.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len((MAX_INPUT_BYTES + 1) as u64).unwrap();
+        let err = read_bounded(&oversized).unwrap_err();
+        assert!(err.contains("8 MiB bound"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let linked = root.0.join("linked.json");
+            std::os::unix::fs::symlink(&target, &linked).unwrap();
+            let err = read_bounded(&linked).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
     }
 }

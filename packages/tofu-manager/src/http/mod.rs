@@ -383,12 +383,13 @@ impl Server {
                 // Turn. Bounded, and never a reason to skip the restart.
                 let source = source("http");
                 let gate = Self::hold_restart_for_live_attempts(&manager, &source);
-                let mut result = manager.restart(
+                let mut result = manager.restart_with_expected(
                     body.get("serverArgs").filter(|v| !v.is_null()),
                     body.get("serverEnv").filter(|v| !v.is_null()),
                     &source,
                     None,
                     body.get("engineOverride").filter(|v| !v.is_null()),
+                    body.get("expectedBinarySha256").and_then(Value::as_str),
                 );
                 result.insert("triggerQuiesce".into(), gate.to_json());
                 status_of(result)

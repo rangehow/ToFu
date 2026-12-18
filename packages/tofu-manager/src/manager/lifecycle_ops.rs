@@ -840,6 +840,31 @@ impl LifecycleManager {
         requested_at: Option<f64>,
         engine_override: Option<&Value>,
     ) -> Object {
+        self.restart_with_expected(
+            server_args,
+            server_env,
+            source,
+            requested_at,
+            engine_override,
+            None,
+        )
+    }
+
+    /// Restart onto a published release pinned by `expected_binary_sha256`.
+    ///
+    /// A pinned restart resolves `data/releases/current` once, verifies the
+    /// exact server digest, manifest and sibling binaries without consulting
+    /// checkout HEAD or invoking cargo, and refuses frontend drift before the
+    /// live worker is stopped.
+    pub fn restart_with_expected(
+        &self,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        requested_at: Option<f64>,
+        engine_override: Option<&Value>,
+        expected_binary_sha256: Option<&str>,
+    ) -> Object {
         let _preparation = self.acquire_restart_preparation();
         let started = Instant::now();
         let (launch_env, preparation_args, configuration) = {
@@ -870,6 +895,16 @@ impl LifecycleManager {
                     "serverArgs must be a JSON array",
                     Object::new(),
                 );
+            }
+            if let Some(raw) = expected_binary_sha256 {
+                if !certification::is_sha256(raw) {
+                    return self.refuse_restart(
+                        &mut s,
+                        "validation",
+                        "expectedBinarySha256 must be a lowercase SHA-256 digest",
+                        Object::new(),
+                    );
+                }
             }
             if server_env.is_some_and(|env| !env.is_object()) {
                 return self.refuse_restart(
@@ -985,11 +1020,17 @@ impl LifecycleManager {
         let operation = format!("manager {source} before shutdown");
         let preparation_started = Instant::now();
         self.record_restart_preparation("compiling", started);
-        let runtime = match crate::runtime_binaries::prepare(
-            &self.project,
-            &self.source_root,
-            &preparation_environment,
-        ) {
+        let runtime_result = match expected_binary_sha256 {
+            Some(expected_sha) => {
+                crate::runtime_binaries::prepare_pinned_release(&self.project, expected_sha)
+            }
+            None => crate::runtime_binaries::prepare(
+                &self.project,
+                &self.source_root,
+                &preparation_environment,
+            ),
+        };
+        let runtime = match runtime_result {
             Ok(runtime) => runtime,
             Err(error) => {
                 return self.refuse_restart(
@@ -1106,23 +1147,42 @@ impl LifecycleManager {
         // the new bundle against the still-serving old worker for the
         // whole preparation window (and indefinitely if a later stage
         // refused). Here the skew window is only verify/persist/stop.
-        let frontend = preparation::run_frontend_preflight(
-            &self.project,
-            &self.source_root,
-            &mut preparation_environment,
-            &operation,
-            Parts::Frontend,
-            None,
-        );
-        let frontend_prepared = Instant::now();
-        if !frontend.ready {
-            let mut s = self.lock();
-            return self.refuse_restart(
-                &mut s,
-                "frontend preparation",
-                &frontend.error,
-                Object::new(),
+        let mut frontend_error = None;
+        if expected_binary_sha256.is_some() {
+            match Self::pinned_frontend_gate(&self.project, &runtime, &preparation_environment) {
+                Ok(Some(detail)) => mlog!(Info, "{detail}"),
+                Ok(None) => {
+                    let frontend = preparation::run_frontend_preflight(
+                        &self.project,
+                        &self.source_root,
+                        &mut preparation_environment,
+                        &operation,
+                        Parts::Frontend,
+                        None,
+                    );
+                    if !frontend.ready {
+                        frontend_error = Some(frontend.error);
+                    }
+                }
+                Err(error) => frontend_error = Some(error),
+            }
+        } else {
+            let frontend = preparation::run_frontend_preflight(
+                &self.project,
+                &self.source_root,
+                &mut preparation_environment,
+                &operation,
+                Parts::Frontend,
+                None,
             );
+            if !frontend.ready {
+                frontend_error = Some(frontend.error);
+            }
+        }
+        let frontend_prepared = Instant::now();
+        if let Some(error) = frontend_error {
+            let mut s = self.lock();
+            return self.refuse_restart(&mut s, "frontend preparation", &error, Object::new());
         }
         let mut s = self.lock();
         if configuration != self.restart_configuration(&s) {
@@ -1354,6 +1414,67 @@ impl LifecycleManager {
             result.insert("lastRestart".into(), record.clone());
         }
         result
+    }
+
+    /// Decide the frontend preparation for a digest-pinned release.
+    ///
+    /// `Ok(Some(detail))` skips `prepare-frontend` because the manifest recorded
+    /// in the slot's deploy receipt matches the bundle on disk; `Ok(None)` runs
+    /// the normal preflight when the receipt records no frontend digest and the
+    /// pinned release is the checkout HEAD; `Err` refuses before the live
+    /// worker stops.
+    fn pinned_frontend_gate(
+        project: &Path,
+        runtime: &crate::runtime_binaries::PreparedRuntime,
+        environment: &Env,
+    ) -> Result<Option<String>, String> {
+        let slot_dir = runtime.server.binary.parent().ok_or_else(|| {
+            format!(
+                "Pinned release server {} has no release slot directory",
+                runtime.server.binary.display()
+            )
+        })?;
+        if let Some(expected) = crate::deploy_receipt::read_frontend_manifest_sha(slot_dir) {
+            let manifest = project.join("static/vite/manifest.json");
+            let metadata = std::fs::symlink_metadata(&manifest).map_err(|error| {
+                format!(
+                    "Pinned release frontend manifest {} is unavailable: {error}",
+                    manifest.display()
+                )
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(format!(
+                    "Pinned release frontend manifest {} is not a regular file",
+                    manifest.display()
+                ));
+            }
+            let actual = certification::sha256_file(&manifest).map_err(|error| {
+                format!(
+                    "Cannot fingerprint pinned release frontend manifest {}: {error}",
+                    manifest.display()
+                )
+            })?;
+            if actual == expected {
+                return Ok(Some(format!(
+                    "pinned release frontend manifest {} matches deploy receipt ({}); skipping prepare-frontend",
+                    manifest.display(),
+                    actual
+                )));
+            }
+            return Err(format!(
+                "Pinned release frontend manifest {} hashes to {actual}, but the deploy receipt records {expected}; refusing to rebuild the pinned release frontend",
+                manifest.display()
+            ));
+        }
+        let head = crate::runtime_binaries::git_revision(project, environment)?;
+        match (head.as_deref(), runtime.source_revision.as_deref()) {
+            (Some(head), Some(revision)) if head == revision => Ok(None),
+            (head, revision) => Err(format!(
+                "Pinned release records no frontend manifest digest and its source revision {} does not match checkout HEAD {}; refusing to rebuild the checkout frontend against the pinned binary",
+                revision.unwrap_or("unknown"),
+                head.unwrap_or("unknown")
+            )),
+        }
     }
 
     fn settle_restart_start_outcome(&self, s: &mut Inner, result: &Object) -> String {
@@ -1766,5 +1887,230 @@ mod restart_identity_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pinned_release_restart_tests {
+    use super::LifecycleManager;
+    use crate::json::{read_object, ObjectExt};
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    struct Fixture {
+        dir: PathBuf,
+        mgr: Arc<LifecycleManager>,
+        server_sha: String,
+        frontend_marker: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if self.dir.exists() {
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+
+    fn fixture<F: FnOnce(&str) -> Value>(label: &str, receipt: F) -> Fixture {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-lifecycle-pinned-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(dir.join("data/.keep"), "").unwrap();
+        let listen = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listen.local_addr().unwrap().port();
+        drop(listen);
+        fs::write(
+            dir.join("external.json"),
+            json!({"port": 18443, "ownerId": 1, "tenantId": 1, "token": "a".repeat(32)})
+                .to_string(),
+        )
+        .unwrap();
+
+        let slot = dir.join("data/releases/slot-old");
+        crate::write_executable(&slot.join("tofu-server"), "#!/bin/sh\nexit 7\n");
+        crate::write_executable(&slot.join("tofu-engine"), "#!/bin/sh\nexit 0\n");
+        crate::write_executable(&slot.join("tofu-sql-authority"), "#!/bin/sh\nexit 0\n");
+        let server_sha = crate::certification::sha256_file(&slot.join("tofu-server")).unwrap();
+        let revision = "1".repeat(40);
+        fs::write(
+            slot.join("manifest.json"),
+            json!({"sourceRevision": revision, "sha256": server_sha}).to_string(),
+        )
+        .unwrap();
+        let frontend = dir.join("static/vite/manifest.json");
+        fs::create_dir_all(frontend.parent().unwrap()).unwrap();
+        fs::write(
+            &frontend,
+            json!({"main.js": {"file": "main.js", "isEntry": true}}).to_string(),
+        )
+        .unwrap();
+        let frontend_sha = crate::certification::sha256_file(&frontend).unwrap();
+        fs::write(
+            slot.join("deploy-receipt.json"),
+            receipt(&frontend_sha).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("slot-old", dir.join("data/releases/current")).unwrap();
+
+        let frontend_marker = dir.join("prepare-frontend-invoked");
+        let tofu = dir.join("bin/tofu");
+        crate::write_executable(
+            &tofu,
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" prepare-frontend \"*) printf '%s\\n' \"$*\" >> '{}'; exit 1 ;;\nesac\nexit 0\n",
+                frontend_marker.display()
+            ),
+        );
+        fs::write(
+            dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_STORAGE_CONNECTION_FILE=external.json\nPORT={port}\nTOFU_CLI_BINARY={}\n",
+                tofu.display()
+            ),
+        )
+        .unwrap();
+
+        // A git checkout whose HEAD differs from the release manifest's revision.
+        fs::write(dir.join("README.md"), "checkout head\n").unwrap();
+        for arguments in [
+            vec!["init", "-q"],
+            vec!["add", "README.md"],
+            vec![
+                "-c",
+                "user.name=Tofu Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            let output = Command::new("git")
+                .current_dir(&dir)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mgr = LifecycleManager::new(&dir, dir.clone()).unwrap();
+        Fixture {
+            dir,
+            mgr,
+            server_sha,
+            frontend_marker,
+        }
+    }
+
+    #[test]
+    fn pinned_restart_skips_prepare_frontend_when_disk_matches_receipt() {
+        let fx = fixture(
+            "skip-frontend",
+            |manifest_sha| json!({"frontend": {"manifestSha256": manifest_sha}}),
+        );
+        let result = fx.mgr.restart_with_expected(
+            None,
+            None,
+            "release-server",
+            None,
+            None,
+            Some(&fx.server_sha),
+        );
+        assert!(result.truthy("ok"), "{result:?}");
+        assert!(
+            !fx.frontend_marker.exists(),
+            "prepare-frontend must be skipped for a pinned release whose disk manifest matches its receipt"
+        );
+        let state = read_object(&fx.mgr.state_path);
+        assert_eq!(state["workerRuntime"]["binarySha256"], json!(fx.server_sha));
+        assert_eq!(state["lastRestart"]["outcome"], "spawned");
+        let mut child = fx.mgr.lock().worker_process.take();
+        if let Some(child) = child.as_mut() {
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn pinned_restart_refuses_when_disk_frontend_manifest_differs_from_receipt() {
+        let fx = fixture(
+            "mismatch",
+            |_| json!({"frontend": {"manifestSha256": "b".repeat(64)}}),
+        );
+        let result = fx.mgr.restart_with_expected(
+            None,
+            None,
+            "release-server",
+            None,
+            None,
+            Some(&fx.server_sha),
+        );
+        assert!(!result.truthy("ok"), "{result:?}");
+        assert!(
+            result.str_of("message").contains("deploy receipt"),
+            "{result:?}"
+        );
+        assert!(
+            !fx.frontend_marker.exists(),
+            "prepare-frontend must not overwrite a mismatched pinned bundle"
+        );
+        let state = read_object(&fx.mgr.state_path);
+        assert_eq!(state["lastRestart"]["outcome"], "refused");
+        assert_eq!(state["lastRestart"]["stage"], "frontend preparation");
+    }
+
+    #[test]
+    fn pinned_restart_refuses_without_frontend_digest_when_release_revision_is_not_head() {
+        let fx = fixture("no-frontend-digest", |_| json!({}));
+        let result = fx.mgr.restart_with_expected(
+            None,
+            None,
+            "release-server",
+            None,
+            None,
+            Some(&fx.server_sha),
+        );
+        assert!(!result.truthy("ok"), "{result:?}");
+        assert!(
+            result.str_of("message").contains("HEAD"),
+            "the refusal must name the HEAD mismatch: {result:?}"
+        );
+        assert!(
+            !fx.frontend_marker.exists(),
+            "prepare-frontend must not rebuild a checkout frontend against an older pinned binary"
+        );
+        let state = read_object(&fx.mgr.state_path);
+        assert_eq!(state["lastRestart"]["stage"], "frontend preparation");
+    }
+
+    #[test]
+    fn pinned_restart_refuses_a_malformed_expected_digest_at_validation() {
+        let fx = fixture(
+            "invalid-digest",
+            |manifest_sha| json!({"frontend": {"manifestSha256": manifest_sha}}),
+        );
+        let result = fx.mgr.restart_with_expected(
+            None,
+            None,
+            "release-server",
+            None,
+            None,
+            Some("NOT-A-DIGEST"),
+        );
+        assert!(!result.truthy("ok"), "{result:?}");
+        let state = read_object(&fx.mgr.state_path);
+        assert_eq!(state["lastRestart"]["outcome"], "refused");
+        assert_eq!(state["lastRestart"]["stage"], "validation");
     }
 }

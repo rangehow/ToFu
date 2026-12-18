@@ -142,7 +142,7 @@ POST_STATUS=""
 POST_RC=0
 post_restart() {
     local payload
-    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }))' "$PROJECT_PATH")"
+    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server", expectedBinarySha256: process.argv[2] }))' "$PROJECT_PATH" "$EXPECTED_SHA")"
     POST_STATUS=""
     POST_RC=0
     POST_STATUS="$(curl -sS -m 600 -o /dev/null -w '%{http_code}' -X POST "$SUPERVISOR/restart" \

@@ -54,6 +54,24 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
+/// The single canonical owner identity the queue records and guards for
+/// `owner`.
+///
+/// A Worker branch has two names in coordination: its assignment id
+/// (`asgn-*`, held by the Coordinator's `review_project_work`) and the Worker
+/// conversation id (`worker_conversation_id(assignment_id)`), which
+/// `integration_checkpoint` submits as its own `conversation_id` and the
+/// authoritative assignment record stores as `worker_conversation_id`. The
+/// queue stores and compares the Worker conversation id, so either name
+/// resolves to the same owner while a different owner is still refused.
+fn canonical_landing_owner(owner: &str) -> String {
+    if owner.starts_with(tofu_contracts::worker_assignment::LEGACY_KEY_PREFIX) {
+        tofu_contracts::worker_assignment::worker_conversation_id(owner)
+    } else {
+        owner.to_owned()
+    }
+}
+
 /// Whether the queue document carries no target metadata yet: either the file
 /// does not exist (`mq_read_doc` serves an empty document for a missing file)
 /// or the fields that bind it to a checkout are blank. Only this state is
@@ -591,6 +609,7 @@ impl LandingQueue {
                 "a checkpoint requires an owning conversation and user",
             ));
         }
+        let owner = canonical_landing_owner(owner);
         let writer = writer.canonicalize()?;
         let (top, _) = publication::checkout(&writer, &env)?;
         let common = bl_common_dir(&writer, &env)?;
@@ -656,12 +675,12 @@ impl LandingQueue {
             ));
         }
         let source = cl_rev(&writer, "HEAD", &queue.env)?;
-        let branch_ref = queue.checkpoint_branch(&writer, owner, user_id, &source)?;
+        let branch_ref = queue.checkpoint_branch(&writer, &owner, user_id, &source)?;
         let branch = branch_ref
             .strip_prefix("refs/heads/")
             .expect("checked-out branch");
         let mut receipt =
-            queue.submit_revision(branch, owner, user_id, Some((&writer, &source)))?;
+            queue.submit_revision(branch, &owner, user_id, Some((&writer, &source)))?;
         // Every checkpoint states the binding verdict, including one that found
         // the document already bound: an absent report would read as healthy.
         receipt["queueDocument"] = created.unwrap_or_else(|| {
@@ -744,6 +763,7 @@ impl LandingQueue {
                 "a landing requires an owning conversation and user",
             ));
         }
+        let owner = canonical_landing_owner(owner);
         let branch_ref = format!("refs/heads/{branch}");
         cl_git(
             &self.checkout,
@@ -773,14 +793,15 @@ impl LandingQueue {
         }
         let old = &doc["records"][branch];
         if !field(old, "owner").is_empty()
-            && (old["owner"] != owner || old["ownerUserId"] != user_id)
+            && (canonical_landing_owner(field(old, "owner")) != owner
+                || old["ownerUserId"] != user_id)
         {
             return Err(landing_err(
                 "the pending landing belongs to a different owner",
             ));
         }
         let previous = field(old, "sourceTip").to_owned();
-        if previous == source && old["owner"] == owner && old["ownerUserId"] == user_id {
+        if previous == source && field(old, "owner") == owner && old["ownerUserId"] == user_id {
             return Ok(old.clone());
         }
         if !previous.is_empty() && !bl_is_ancestor(&self.checkout, &previous, &source, &self.env)? {
@@ -795,7 +816,7 @@ impl LandingQueue {
             writer
                 .and_then(|(path, _)| path.to_str())
                 .unwrap_or_default(),
-            owner,
+            &owner,
             user_id,
             &source,
             &head,
@@ -1806,5 +1827,56 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
         let res = LandingQueue::dispatch_executable(Path::new("true"), &request)
             .expect("dispatch true on large payload");
         assert_eq!(res, None);
+    }
+
+    /// A Worker branch has two names for one owner: its assignment id
+    /// (`asgn-*`, held by the Coordinator's `review_project_work`) and the
+    /// Worker conversation id (`worker-<sha256(assignment_id)[:16]>`, recorded
+    /// by `integration_checkpoint` as its own `conversation_id`). A checkpoint
+    /// written under the Worker conversation must be landable under the
+    /// assignment id and keep the same canonical owner fields; a different
+    /// owner must still be refused.
+    #[test]
+    fn a_worker_checkpoint_lands_under_its_assignment_identity() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let assignment_id = "asgn-711fda8d669e";
+        let worker = format!(
+            "worker-{}",
+            &tofu_bytes_util::sha256_hex(assignment_id.as_bytes())[..16]
+        );
+        let owner_user = 7;
+        let branch = LandingQueue::current_branch(&writer, &env())
+            .unwrap()
+            .strip_prefix("refs/heads/")
+            .expect("checked-out branch")
+            .to_owned();
+
+        let checked = LandingQueue::checkpoint(&writer, &worker, owner_user, env())
+            .expect("the worker checkpoint is queued");
+        assert_eq!(checked["owner"], json!(worker));
+        assert_eq!(checked["ownerUserId"], json!(owner_user));
+
+        let queue = LandingQueue::open(&main, env()).unwrap();
+        let submitted = queue
+            .submit(&branch, assignment_id, owner_user)
+            .expect("the assignment id names the same owner as the worker checkpoint");
+        assert_eq!(
+            submitted["owner"],
+            json!(worker),
+            "the canonical owner is the Worker conversation"
+        );
+        assert_eq!(submitted["ownerUserId"], json!(owner_user));
+
+        let foreign = queue
+            .submit(&branch, "asgn-someone-else", owner_user)
+            .expect_err("a foreign owner must still be refused");
+        assert!(foreign.to_string().contains("different owner"), "{foreign}");
+
+        let receipt = queue
+            .land_branch(&branch, assignment_id, owner_user)
+            .expect("the Coordinator lands the Worker's checkpoint");
+        assert_eq!(receipt["landed"], json!(true), "{receipt}");
+        assert_eq!(fs::read_to_string(main.join("file")).unwrap(), "writer\n");
     }
 }

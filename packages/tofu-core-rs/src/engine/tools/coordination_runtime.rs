@@ -1274,6 +1274,28 @@ fn land_targets(doc: &Value) -> Result<LandTargets, String> {
     })
 }
 
+/// Canonical landing-queue owner for a Worker branch: the Worker conversation
+/// that ran the assignment and recorded its checkpoint.
+///
+/// The authoritative assignment record stores `worker_conversation_id`;
+/// records written before that field existed still resolve to the Worker
+/// conversation derived from the assignment id, matching how
+/// `delegate_project_work` creates Workers.
+fn worker_landing_owner(doc: &Value, assignment_id: &str) -> String {
+    let recorded = doc["worker_conversation_id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    if !recorded.is_empty() {
+        return recorded.to_owned();
+    }
+    if assignment_id.is_empty() {
+        "worker-landing".to_owned()
+    } else {
+        tofu_contracts::worker_assignment::worker_conversation_id(assignment_id)
+    }
+}
+
 /// What a land attempt actually did. `landed` is the only field callers may
 /// treat as "the work is on the canonical branch now".
 #[derive(Debug)]
@@ -1317,18 +1339,15 @@ fn land_worker_branch(
     project_path: &Path,
     branch: &str,
     assignment_id: &str,
+    owner: &str,
+    user_id: i64,
 ) -> Result<LandOutcome, LandFailure> {
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let owner_tag = if assignment_id.is_empty() {
-        "worker-landing"
-    } else {
-        assignment_id
-    };
 
     match tofu_project::git_landing_engine::queue::LandingQueue::open(project_path, env.clone()) {
         Ok(queue) => {
             let receipt = queue
-                .land_branch(branch, owner_tag, 1)
+                .land_branch(branch, owner, user_id)
                 .map_err(|err| LandFailure {
                     error: "merge_failed",
                     detail: err.to_string(),
@@ -2195,7 +2214,7 @@ pub(super) fn tool_delegate_project_work(
     };
     let assignment_id = short_id("asgn", &seed);
     let assignment_key = worker_assignment_key(cc.storage.owner_user_id, &assignment_id);
-    let worker_conv_id = format!("worker-{}", &sha256_hex(assignment_id.as_bytes())[..16]);
+    let worker_conv_id = tofu_contracts::worker_assignment::worker_conversation_id(&assignment_id);
 
     // Idempotency replay check: if this exact assignment already exists, return it.
     if idempotency.is_some() {
@@ -6554,7 +6573,32 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                         is_error: true,
                     };
                 }
-                match land_worker_branch(proj_path, &targets.branch, &assignment_id) {
+                let owner = worker_landing_owner(&doc, &assignment_id);
+                let user_id = match i64::try_from(cc.storage.owner_user_id) {
+                    Ok(id) if id > 0 => id,
+                    _ => {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "ok": false,
+                                "error": "owner_user_out_of_range",
+                                "detail": format!(
+                                    "owner user id {} cannot own a landing queue record",
+                                    cc.storage.owner_user_id
+                                ),
+                                "assignment_id": assignment_id,
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
+                    }
+                };
+                match land_worker_branch(
+                    proj_path,
+                    &targets.branch,
+                    &assignment_id,
+                    &owner,
+                    user_id,
+                ) {
                     Ok(outcome) => {
                         if !outcome.landed && !dirty_in_worktree.is_empty() {
                             return ToolRun::Finished {
@@ -9216,7 +9260,7 @@ fn spawn_review_loop_reviewer(
     let seed = format!("review-worker:{owner}:{coordinator_id}:{loop_id}:r{round_number}:{label}");
     let assignment_id = short_id("asgn", &seed);
     let assignment_key = worker_assignment_key(owner, &assignment_id);
-    let worker_conv_id = format!("worker-{}", &sha256_hex(assignment_id.as_bytes())[..16]);
+    let worker_conv_id = tofu_contracts::worker_assignment::worker_conversation_id(&assignment_id);
 
     if let Ok(Some((_, existing, _))) = find_assignment(client, owner, &assignment_id) {
         let existing_conv = existing["worker_conversation_id"]
@@ -10237,8 +10281,14 @@ mod land_worker_branch_tests {
         let base = head(&dir);
         git(&dir, &["branch", "worker/asgn-no-commits", &base]);
 
-        let outcome = land_worker_branch(&dir, "worker/asgn-no-commits", "asgn-no-commits")
-            .expect("a no-op land is not an error, it is a report");
+        let outcome = land_worker_branch(
+            &dir,
+            "worker/asgn-no-commits",
+            "asgn-no-commits",
+            "asgn-no-commits",
+            1,
+        )
+        .expect("a no-op land is not an error, it is a report");
 
         assert!(!outcome.landed, "a base-tip branch must never be a landing");
         assert_eq!(outcome.landed_sha, None);
@@ -10275,8 +10325,14 @@ mod land_worker_branch_tests {
         assert_eq!(head(&dir), base, "the canonical checkout is back at base");
         assert_ne!(tip, base);
 
-        let outcome = land_worker_branch(&dir, "worker/asgn-one-commit", "asgn-one-commit")
-            .expect("a real merge must land");
+        let outcome = land_worker_branch(
+            &dir,
+            "worker/asgn-one-commit",
+            "asgn-one-commit",
+            "asgn-one-commit",
+            1,
+        )
+        .expect("a real merge must land");
 
         assert!(outcome.landed);
         let landed_sha = outcome.landed_sha.clone().expect("landed_sha");
@@ -10330,8 +10386,14 @@ mod land_worker_branch_tests {
         let dir = repo.path.clone();
         let base = head(&dir);
 
-        let fail = land_worker_branch(&dir, "worker/asgn-never-created", "asgn-never-created")
-            .expect_err("an unknown branch must fail");
+        let fail = land_worker_branch(
+            &dir,
+            "worker/asgn-never-created",
+            "asgn-never-created",
+            "asgn-never-created",
+            1,
+        )
+        .expect_err("an unknown branch must fail");
 
         assert_eq!(fail.error, "branch_tip_unavailable");
         assert!(
@@ -10356,13 +10418,25 @@ mod land_worker_branch_tests {
         git(&dir, &["commit", "-m", "worker commit"]);
         git(&dir, &["checkout", "main"]);
 
-        let first = land_worker_branch(&dir, "worker/asgn-reaccept", "asgn-reaccept")
-            .expect("first land succeeds");
+        let first = land_worker_branch(
+            &dir,
+            "worker/asgn-reaccept",
+            "asgn-reaccept",
+            "asgn-reaccept",
+            1,
+        )
+        .expect("first land succeeds");
         assert!(first.landed);
         let landed_head = head(&dir);
 
-        let second = land_worker_branch(&dir, "worker/asgn-reaccept", "asgn-reaccept")
-            .expect("re-accept is a report, not an error");
+        let second = land_worker_branch(
+            &dir,
+            "worker/asgn-reaccept",
+            "asgn-reaccept",
+            "asgn-reaccept",
+            1,
+        )
+        .expect("re-accept is a report, not an error");
         assert!(
             !second.landed,
             "already-contained work is not a new landing"
@@ -10406,8 +10480,9 @@ mod land_worker_branch_tests {
         );
 
         // The honest path refuses to call the same state a landing.
-        let honest = land_worker_branch(&dir, "worker/asgn-legacy", "asgn-legacy")
-            .expect("honest path reports instead of failing");
+        let honest =
+            land_worker_branch(&dir, "worker/asgn-legacy", "asgn-legacy", "asgn-legacy", 1)
+                .expect("honest path reports instead of failing");
         assert!(!honest.landed);
         assert_ne!(honest.landed_sha, Some(base));
     }
@@ -10425,6 +10500,101 @@ mod land_worker_branch_tests {
             "a missing path is not a git repo: {}",
             path.display()
         );
+    }
+
+    /// The Worker's `integration_checkpoint` records its own conversation as
+    /// the landing-queue owner, while the Coordinator's accept+land path holds
+    /// the assignment id. Resolving the authoritative assignment record's
+    /// `worker_conversation_id` lands the same checkpoint without record
+    /// surgery, keeps the owner fields stable, and still refuses a foreign
+    /// owner and a foreign user id.
+    #[test]
+    fn a_checkpointed_worker_branch_lands_from_the_authoritative_assignment_record() {
+        let repo = scratch_repo("checkpointed");
+        let dir = repo.path.clone();
+        let worktree = scratch_dir("checkpointed-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                "worker/asgn-checkpointed",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let worktree = worktree.canonicalize().unwrap();
+        std::fs::write(worktree.join("work.txt"), "worker output\n").unwrap();
+        git(&worktree, &["add", "work.txt"]);
+        git(&worktree, &["commit", "-m", "worker commit"]);
+
+        let assignment_id = "asgn-checkpointed";
+        let worker_conv = tofu_contracts::worker_assignment::worker_conversation_id(assignment_id);
+        let owner_user: i64 = 7;
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let checked = tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
+            &worktree,
+            &worker_conv,
+            owner_user,
+            env.clone(),
+        )
+        .expect("the worker checkpoint is queued");
+        assert_eq!(checked["owner"], json!(worker_conv));
+        assert_eq!(checked["ownerUserId"], json!(owner_user));
+
+        let doc = json!({
+            "assignment_id": assignment_id,
+            "worker_conversation_id": worker_conv,
+            "project_path": dir.to_string_lossy(),
+            "branch": "worker/asgn-checkpointed",
+        });
+        let targets = land_targets(&doc).expect("the assignment names its branch");
+        let owner = worker_landing_owner(&doc, assignment_id);
+        assert_eq!(owner, worker_conv);
+        assert_eq!(
+            worker_landing_owner(&json!({}), assignment_id),
+            worker_conv,
+            "a record without the field falls back to the derived Worker conversation"
+        );
+        assert_eq!(
+            worker_landing_owner(
+                &json!({"worker_conversation_id": "worker-custom"}),
+                "asgn-x"
+            ),
+            "worker-custom"
+        );
+
+        let queue = tofu_project::git_landing_engine::queue::LandingQueue::open(&dir, env)
+            .expect("the queue document was bootstrapped by the checkpoint");
+        let submitted = queue
+            .submit(&targets.branch, &owner, owner_user)
+            .expect("the land owner matches the checkpointed owner");
+        assert_eq!(submitted["owner"], json!(worker_conv));
+        assert_eq!(submitted["ownerUserId"], json!(owner_user));
+        let foreign_owner = queue
+            .submit(&targets.branch, "worker-foreign", owner_user)
+            .expect_err("a foreign owner must still be refused");
+        assert!(
+            foreign_owner.to_string().contains("different owner"),
+            "{foreign_owner}"
+        );
+        let foreign_user = queue
+            .submit(&targets.branch, &owner, owner_user + 1)
+            .expect_err("a foreign user id must still be refused");
+        assert!(
+            foreign_user.to_string().contains("different owner"),
+            "{foreign_user}"
+        );
+
+        let outcome = land_worker_branch(&dir, &targets.branch, assignment_id, &owner, owner_user)
+            .expect("the Coordinator lands the Worker's checkpoint");
+        assert!(outcome.landed, "landing must publish the checkpoint");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.txt")).unwrap(),
+            "worker output\n"
+        );
+        let _ = std::fs::remove_dir_all(&worktree);
     }
 
     #[test]
@@ -10447,8 +10617,14 @@ mod land_worker_branch_tests {
                 "HEAD",
             ],
         );
-        let outcome = land_worker_branch(&dir, "worker/asgn-clean-merged", "asgn-clean-merged")
-            .expect("already-merged is Ok");
+        let outcome = land_worker_branch(
+            &dir,
+            "worker/asgn-clean-merged",
+            "asgn-clean-merged",
+            "asgn-clean-merged",
+            1,
+        )
+        .expect("already-merged is Ok");
         assert!(!outcome.landed);
         assert!(outcome.already_merged);
         let cleaned = cleanup_settled_worker_worktree_if_merged(

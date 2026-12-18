@@ -806,7 +806,6 @@ pub(crate) struct OpenedStreamResponse {
 impl OpenedStreamResponse {
     /// Borrow the upstream response headers without allocation (for example
     /// `Retry-After` or `x-ratelimit-reset*`).
-    #[allow(dead_code)]
     pub(crate) fn headers(&self) -> &http::HeaderMap {
         self.resp.headers()
     }

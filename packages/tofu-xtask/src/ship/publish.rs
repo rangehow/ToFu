@@ -301,7 +301,7 @@ pub(super) fn build_provenance_json_with_digests(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn build_provenance_json(
     head_at_start: &str,
     head_at_finish: &str,

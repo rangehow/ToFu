@@ -64,7 +64,7 @@ pub(crate) fn process_metrics() -> (u64, u64, u64, u64, u64) {
 }
 
 /// Process total of LRU byte-budget evictions from `ResidentProjections`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn process_evictions() -> u64 {
     EVICTIONS.load(Ordering::Relaxed)
 }
@@ -164,7 +164,7 @@ impl ResidentProjections {
 
     /// Drop any resident entries whose raw key starts with `prefix` (e.g., on
     /// conversation delete/purge so dead conversations never retain heap).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn forget_prefix(&self, tenant_id: u64, owner_user_id: u64, key_prefix: &[u8]) {
         let mut state = self.state();
         let to_remove: Vec<EntityKey> = state

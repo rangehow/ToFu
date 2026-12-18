@@ -35,8 +35,6 @@ struct MediaFactEntry {
 
 #[derive(Clone, Debug, Deserialize)]
 struct MediaPricing {
-    #[allow(dead_code)]
-    currency: String,
     rates: Vec<MediaRate>,
 }
 

@@ -2944,30 +2944,29 @@ fn is_jsonc_path(path: &str) -> bool {
     path == "tsconfig.json" || path == "pyrightconfig.json" || path.starts_with(".vscode/")
 }
 
-fn blob_defect_check_bytes(path: &str, data: &[u8]) -> (Option<String>, bool) {
+fn blob_defect_check_bytes(path: &str, data: &[u8]) -> Option<String> {
     if data.contains(&0u8) {
-        return (None, false);
+        return None;
     }
     let is_test = path.starts_with("tests/") || path.contains("/tests/");
     if !is_test && bl_has_conflict_triplet(data) {
-        return (Some("unresolved merge conflict markers".to_owned()), false);
+        return Some("unresolved merge conflict markers".to_owned());
     }
     if path.ends_with(".py") {
-        match std::str::from_utf8(data) {
-            Ok(_) => return (None, true),
-            Err(e) => return (Some(format!("invalid UTF-8: {e}")), false),
+        if let Err(e) = std::str::from_utf8(data) {
+            return Some(format!("invalid UTF-8: {e}"));
         }
     } else if path.ends_with(".json") && !is_jsonc_path(path) {
         match std::str::from_utf8(data) {
-            Err(e) => return (Some(format!("invalid JSON: {e}")), false),
+            Err(e) => return Some(format!("invalid JSON: {e}")),
             Ok(text) => {
                 if let Err(e) = serde_json::from_str::<Value>(text) {
-                    return (Some(format!("invalid JSON: {e}")), false);
+                    return Some(format!("invalid JSON: {e}"));
                 }
             }
         }
     }
-    (None, false)
+    None
 }
 
 pub fn bl_sanity_check_tree_rust(
@@ -2997,7 +2996,7 @@ pub fn bl_sanity_check_tree_rust(
     .stdout_str();
     let candidates = bl_sanity_candidates(&diff_out);
     if candidates.is_empty() {
-        return Ok(json!({ "status": "ok", "py_candidates": [] }));
+        return Ok(json!({ "status": "ok" }));
     }
     let read_blobs = |oids: &[String]| -> ProjectResult<RawBlobBatch> {
         let mut unique = Vec::new();
@@ -3069,16 +3068,12 @@ pub fn bl_sanity_check_tree_rust(
     }
     let new_blobs = read_blobs(&new_oids)?;
     let mut broken: Vec<(String, String, String)> = Vec::new();
-    let mut py_cands: Vec<(String, String, String)> = Vec::new();
     for (path, old_oid, new_oid) in &parsed_cands {
         let Some(data) = new_blobs.get(new_oid) else {
             continue;
         };
-        let (defect, need_py_compile) = blob_defect_check_bytes(path, data);
-        if let Some(defect) = defect {
+        if let Some(defect) = blob_defect_check_bytes(path, data) {
             broken.push((path.clone(), old_oid.clone(), defect));
-        } else if need_py_compile {
-            py_cands.push((path.clone(), old_oid.clone(), encode_b64(data)));
         }
     }
     let mut old_oids_needed: Vec<String> = Vec::new();
@@ -3087,17 +3082,11 @@ pub fn bl_sanity_check_tree_rust(
             old_oids_needed.push(old_oid.clone());
         }
     }
-    for (_, old_oid, _) in &py_cands {
-        if !old_oid.is_empty() {
-            old_oids_needed.push(old_oid.clone());
-        }
-    }
     let old_blobs = read_blobs(&old_oids_needed)?;
     let mut newly_broken: Vec<String> = Vec::new();
     for (path, old_oid, defect) in broken {
         let already_broken = if let Some(old_data) = old_blobs.get(&old_oid) {
-            let (old_defect, _) = blob_defect_check_bytes(&path, old_data);
-            old_defect.is_some()
+            blob_defect_check_bytes(&path, old_data).is_some()
         } else {
             false
         };
@@ -3105,18 +3094,7 @@ pub fn bl_sanity_check_tree_rust(
             newly_broken.push(format!("{path}: {defect}"));
         }
     }
-    let py_json: Vec<Value> = py_cands
-        .into_iter()
-        .map(|(path, old_oid, new_b64)| {
-            let old_b64 = old_blobs.get(&old_oid).map(encode_b64);
-            json!({
-                "path": path,
-                "new_b64": new_b64,
-                "old_b64": old_b64,
-            })
-        })
-        .collect();
-    if !newly_broken.is_empty() && py_json.is_empty() {
+    if !newly_broken.is_empty() {
         return Ok(refused_json(
             "the merged result failed fast structural checks",
             newly_broken,
@@ -3126,7 +3104,6 @@ pub fn bl_sanity_check_tree_rust(
     Ok(json!({
         "status": "ok",
         "newly_broken": newly_broken,
-        "py_candidates": py_json,
     }))
 }
 

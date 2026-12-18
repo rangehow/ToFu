@@ -32,7 +32,8 @@ describes the system that runs now; Git history is the archive.
 
 ## Verification
 
-`docs/PACKAGE_MAP.md` is generated from `packages/**/Cargo.toml`; after adding,
+`docs/PACKAGE_MAP.md` is generated from the root workspace members plus
+`packages/**/Cargo.toml`; after adding,
 renaming, moving or re-describing a crate, run `make package-map` and
 `make package-map-check`. The check also fails a new first-party crate without
 an `AGENTS.md`/`README.md` owner guide, and a mixed-tail crate whose guide does

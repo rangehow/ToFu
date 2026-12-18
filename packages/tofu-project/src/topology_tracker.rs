@@ -313,6 +313,13 @@ pub fn record_worker_progress(
     Ok(false)
 }
 
+/// True when a worker's last proven forward-progress timestamp is older than
+/// [`WORKER_NO_PROGRESS_BUDGET_MS`]. One predicate for both the DAG node sweep
+/// and any live-claim worker attempt whose durable progress froze.
+pub fn worker_progress_stalled(last_progress_ms: i64, now_ms: i64) -> bool {
+    last_progress_ms > 0 && now_ms.saturating_sub(last_progress_ms) > WORKER_NO_PROGRESS_BUDGET_MS
+}
+
 /// True when a running worker has produced no forward progress for longer than
 /// [`WORKER_NO_PROGRESS_BUDGET_MS`]. This is checked independently of the
 /// durable claim, so a live-but-wedged attempt is still recovered.
@@ -321,9 +328,7 @@ pub fn worker_exceeded_no_progress_budget(node: &DagTaskNode, now_ms: i64) -> bo
         TaskNodeState::Running {
             last_progress_at_ms,
             ..
-        } if *last_progress_at_ms > 0 => {
-            now_ms.saturating_sub(*last_progress_at_ms) > WORKER_NO_PROGRESS_BUDGET_MS
-        }
+        } => worker_progress_stalled(*last_progress_at_ms, now_ms),
         _ => false,
     }
 }

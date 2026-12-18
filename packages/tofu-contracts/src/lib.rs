@@ -10,6 +10,7 @@ pub mod account_read;
 pub mod assignment_publication;
 pub mod automation_agent;
 pub mod automation_flow;
+pub mod cancel_cause;
 pub mod continuation_policy;
 pub mod conversation_dispatch;
 pub mod conversation_supervision;

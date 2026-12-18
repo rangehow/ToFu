@@ -64,6 +64,10 @@ pub(super) struct ProjectionAccumulator {
     file_undo_operation: Option<String>,
     file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
+    /// Seeded `_bgCommandInjects` evidence block for a wake batch, staged
+    /// with the round-1 patch and carried in every later full projection
+    /// so the ACK validates against whichever record commits it.
+    bg_command_injects: Vec<Value>,
     evidence_ledger: Option<Value>,
     usage: TurnUsageTotals,
     model: Option<String>,
@@ -898,6 +902,7 @@ impl LiveProjection {
             file_undo_operation: None,
             file_undo_exclusive,
             rolled_back: Vec::new(),
+            bg_command_injects: Vec::new(),
             evidence_ledger: None,
             usage: TurnUsageTotals::default(),
             model: None,
@@ -942,6 +947,18 @@ impl LiveProjection {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state.usage = usage;
             state.rolled_back = rolled_back;
+        }
+        self
+    }
+
+    /// Seed the wake batch's `_bgCommandInjects` evidence block. The block
+    /// is staged with the round-1 `background_command_inject` patch and
+    /// carried in every later full projection, so the deferred-confirm
+    /// ACK validates against whichever record commits it.
+    pub(super) fn with_background_command_injects(self, injects: Vec<Value>) -> Self {
+        if !injects.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.bg_command_injects = injects;
         }
         self
     }
@@ -1039,6 +1056,7 @@ fn is_projection_noop_event(event_type_str: Option<&str>) -> bool {
                 | "program_progress"
                 | "program_output"
                 | "round_usage"
+                | "background_command_inject"
         )
     )
 }
@@ -2259,9 +2277,31 @@ impl LiveProjection {
             if touched_round.is_some() || text_reset {
                 apply_incremental_segment_ops(guard, touched_round, text_reset, &mut ops);
             }
+            if event_type_str == Some("background_command_inject")
+                && !guard.bg_command_injects.is_empty()
+            {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["_bgCommandInjects"],
+                    "value": guard.bg_command_injects,
+                }));
+            }
             let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
             let mut event_payload = Map::new();
             event_payload.insert("updateKind".into(), event["type"].clone());
+            if event_type_str == Some("background_command_inject") {
+                if let Some(block_id) = guard
+                    .bg_command_injects
+                    .first()
+                    .and_then(|block| block.get("blockId"))
+                    .and_then(Value::as_str)
+                {
+                    event_payload.insert(
+                        "backgroundCommandBlockId".to_owned(),
+                        Value::String(block_id.to_owned()),
+                    );
+                }
+            }
             if let Some(phase_value) = derive_live_phase_for_event(
                 event_type_str,
                 false,
@@ -2384,6 +2424,9 @@ impl LiveProjection {
         }
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
+        }
+        if !guard.bg_command_injects.is_empty() {
+            projection.insert("_bgCommandInjects".into(), json!(guard.bg_command_injects));
         }
         if let Some(ref ledger) = guard.evidence_ledger {
             projection.insert("evidenceLedger".into(), ledger.clone());
@@ -2553,6 +2596,19 @@ impl LiveProjection {
         };
         let mut event_payload = Map::new();
         event_payload.insert("updateKind".into(), event["type"].clone());
+        if event_type_str == Some("background_command_inject") {
+            if let Some(block_id) = guard
+                .bg_command_injects
+                .first()
+                .and_then(|block| block.get("blockId"))
+                .and_then(Value::as_str)
+            {
+                event_payload.insert(
+                    "backgroundCommandBlockId".to_owned(),
+                    Value::String(block_id.to_owned()),
+                );
+            }
+        }
         if let Some(phase_value) = derive_live_phase_for_event(
             event_type_str,
             terminal.is_some(),
@@ -4384,6 +4440,82 @@ mod checkpoint_projection_tests {
         assert_eq!(completed.event_payload.get("phase"), Some(&Value::Null));
         assert_eq!(completed.projection["content"], "Hello world");
         assert_eq!(completed.projection["thinking"], "step1");
+    }
+
+    #[test]
+    fn live_projection_carries_seeded_background_command_injects() {
+        let block = json!({
+            "blockId": "injection:background-command:test",
+            "round": 1,
+            "count": 1,
+            "previews": [{
+                "queueId": "background:bg_x",
+                "commandId": "bg_x",
+                "text": "exit_code=0\nok",
+                "backgroundCommand": {"commandId": "bg_x", "status": "completed"}
+            }]
+        });
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
+            .with_background_command_injects(vec![block.clone()]);
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att".into(),
+        };
+        let first = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Hello"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            first.projection["_bgCommandInjects"],
+            json!([block.clone()])
+        );
+
+        // The inject event stages the block with an incremental patch and
+        // names its blockId for the binding layer's ACK.
+        let inject = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "background_command_inject",
+                    "roundNum": 1,
+                    "count": 1,
+                    "previews": [{"queueId": "background:bg_x", "commandId": "bg_x"}]
+                }),
+                None,
+            )
+            .unwrap();
+        let ops = inject
+            .patch_operations
+            .expect("inject should use an incremental patch");
+        assert!(
+            ops.contains(&json!({
+                "op": "set",
+                "path": ["_bgCommandInjects"],
+                "value": [block.clone()]
+            })),
+            "inject patch must stage the evidence block: {ops:?}"
+        );
+        assert_eq!(
+            inject.event_payload.get("backgroundCommandBlockId"),
+            Some(&json!("injection:background-command:test"))
+        );
+
+        // The terminal full projection keeps carrying the block, so the ACK
+        // validates against whichever record commits it.
+        let completed = projection
+            .prepare(
+                &identity,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert_eq!(completed.projection["_bgCommandInjects"], json!([block]));
     }
 
     #[test]

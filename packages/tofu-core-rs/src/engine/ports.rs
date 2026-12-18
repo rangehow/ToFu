@@ -714,6 +714,20 @@ pub trait DurableStore: Send + Sync {
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError>;
     /// Return unconsumed steers to the conversation queue (failed settlement).
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError>;
+    /// Register a wake batch of durable background-command receipts as
+    /// consumed after a verified provider return (`RoundEnd::Answer`),
+    /// mirroring `confirm_steers`: the store keeps the batch until the
+    /// round's `background_command_inject` event commits, whose
+    /// `background_command_ack` removes the queue rows in the same
+    /// transaction. Default no-op for stores without the queue lane
+    /// (replay/memory/headless/subagent), which never carry wake batches.
+    fn confirm_background_receipts(
+        &self,
+        _round: u32,
+        _deliveries: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Where emitted events go after their durable commit (SSE/push mirrors).

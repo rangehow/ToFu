@@ -182,6 +182,15 @@ pub struct RuntimeOptions<'a> {
     /// Optional callback invoked strictly after a clean boundary checkpoint
     /// commits while quiescing (wired to `ActiveTurnRegistry::mark_resumable_boundary`).
     pub on_resumable_boundary: Option<&'a (dyn Fn() + Sync)>,
+    /// Wake batch of durable background-command receipts whose full texts
+    /// are already appended to the initial messages. After the first
+    /// verified provider return (`RoundEnd::Answer`, mirroring the steer
+    /// deferred-confirm) the loop confirms them through
+    /// [`DurableStore::confirm_background_receipts`]; an attempt that never
+    /// reaches a provider return confirms nothing, so the queue rows stay
+    /// pending for recovery. `None` on ordinary attempts.
+    #[allow(private_interfaces)]
+    pub background_wake: Option<std::sync::Arc<super::tools::command_background_wake::WakeBatch>>,
 }
 
 impl RuntimeOptions<'_> {
@@ -241,6 +250,10 @@ pub struct SessionOutcome {
     pub pending_terminal: Option<TerminalCandidate>,
     pub pending_steer_acks: Vec<Value>,
     pub pending_steer_requeues: Vec<Value>,
+    /// Wake-batch `background_command_ack` values whose registration failed
+    /// after a verified provider return. The queue rows stay pending (the
+    /// host re-drives them from the durable queue), never silently dropped.
+    pub pending_background_acks: Vec<Value>,
     pub control_errors: Vec<StoreError>,
     pub finish_reason: Option<String>,
     pub content: String,
@@ -405,6 +418,11 @@ struct Loop<'a> {
     tool_call_fingerprints: Vec<ToolCallFingerprint>,
     consecutive_repetition_aborts: u32,
     consecutive_empty_length_recoveries: u32,
+    /// Wake batch not yet confirmed to the store. Taken on the first
+    /// `RoundEnd::Answer` (verified provider return); cleared once the
+    /// confirmation is registered, so it can never be confirmed twice.
+    background_wake_pending:
+        Option<std::sync::Arc<super::tools::command_background_wake::WakeBatch>>,
     trace: SessionOutcome,
 }
 
@@ -551,6 +569,7 @@ pub fn run_with_runtime(
         tool_call_fingerprints: Vec::new(),
         consecutive_repetition_aborts: 0,
         consecutive_empty_length_recoveries: 0,
+        background_wake_pending: runtime.background_wake.clone(),
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -558,6 +577,7 @@ pub fn run_with_runtime(
             pending_terminal: None,
             pending_steer_acks: Vec::new(),
             pending_steer_requeues: Vec::new(),
+            pending_background_acks: Vec::new(),
             control_errors: Vec::new(),
             finish_reason: None,
             content,
@@ -767,6 +787,37 @@ impl Loop<'_> {
                         {
                             self.trace.control_errors.push(error);
                             self.trace.pending_steer_acks.extend(records);
+                        }
+                    }
+                    // Deferred-confirm for the wake batch, mirroring the steer
+                    // ledger above: this provider return verified consumption,
+                    // so register the batch once. Registration failure leaves
+                    // the queue rows pending for recovery (never confirmed,
+                    // never retried in this loop), exactly like a failed
+                    // steer confirmation above.
+                    if let Some(batch) = self.background_wake_pending.take() {
+                        self.emit(
+                            "background_command_inject",
+                            json!({
+                                "roundNum": round,
+                                "count": batch.receipts.len(),
+                                "previews": batch.receipts.iter()
+                                    .map(|receipt| receipt.preview.clone())
+                                    .collect::<Vec<_>>(),
+                            }),
+                        );
+                        if let Err(error) = self.retry_transient(|store| {
+                            store.confirm_background_receipts(round, &batch.deliveries)
+                        }) {
+                            self.trace.control_errors.push(error);
+                            self.trace.pending_background_acks.push(json!({
+                                "round": round,
+                                "deliveries": batch.deliveries.iter()
+                                    .map(|(queue_id, command_id)| json!({
+                                        "queueId": queue_id, "commandId": command_id,
+                                    }))
+                                    .collect::<Vec<_>>(),
+                            }));
                         }
                     }
                     if tool_calls.is_empty() {
@@ -5884,6 +5935,222 @@ mod streaming_delta_tests {
     }
 
     #[test]
+    fn background_wake_confirms_once_after_provider_return_and_never_on_failure() {
+        use super::super::tools::command_background_wake::{WakeBatch, WakeReceipt};
+
+        struct AnswerProvider;
+        impl ProviderPort for AnswerProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                on_item(StreamItem::Text("summarized [END_TURN: done]".into()));
+                ProviderOutcome::Completed {
+                    text: "summarized [END_TURN: done]".into(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({"prompt_tokens": 10, "completion_tokens": 3}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+        struct FailProvider;
+        impl ProviderPort for FailProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                ProviderOutcome::HttpError {
+                    status: 500,
+                    detail: "boom".into(),
+                    partial_text: String::new(),
+                }
+            }
+        }
+        struct NoTools;
+        impl ToolPort for NoTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                unreachable!()
+            }
+        }
+        struct ConfirmRecordingStore {
+            confirmed: Mutex<Vec<(u32, Vec<(String, String)>)>>,
+            fail_confirm: bool,
+        }
+        impl DurableStore for ConfirmRecordingStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn confirm_background_receipts(
+                &self,
+                round: u32,
+                deliveries: &[(String, String)],
+            ) -> Result<(), StoreError> {
+                if self.fail_confirm {
+                    return Err(StoreError {
+                        code: "database_protocol_error".into(),
+                        message: "confirm refused".into(),
+                        transient: false,
+                        not_dispatched: true,
+                    });
+                }
+                self.confirmed
+                    .lock()
+                    .unwrap()
+                    .push((round, deliveries.to_vec()));
+                Ok(())
+            }
+        }
+
+        let batch = Arc::new(WakeBatch {
+            receipts: vec![WakeReceipt {
+                queue_id: "background:bg_x".into(),
+                command_id: "bg_x".into(),
+                text: "exit_code=0\nok".into(),
+                preview: json!({"queueId": "background:bg_x", "commandId": "bg_x"}),
+            }],
+            deliveries: vec![("background:bg_x".into(), "bg_x".into())],
+        });
+        let cfg = SessionConfig {
+            task_id: "t-wake".into(),
+            attempt_id: "a-wake".into(),
+            turn_id: "turn-wake".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let tools = NoTools;
+
+        // Provider return: confirmed exactly once, inject event emitted.
+        let store = ConfirmRecordingStore {
+            confirmed: Mutex::new(Vec::new()),
+            fail_confirm: false,
+        };
+        let runtime = RuntimeOptions {
+            background_wake: Some(Arc::clone(&batch)),
+            ..Default::default()
+        };
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "batch done")],
+            String::new(),
+            &Ports {
+                provider: &AnswerProvider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            *store.confirmed.lock().unwrap(),
+            vec![(1, batch.deliveries.clone())]
+        );
+        assert!(outcome.pending_background_acks.is_empty());
+        assert!(
+            sink.0.lock().unwrap().iter().any(|event| {
+                event["type"] == "background_command_inject"
+                    && event["roundNum"] == 1
+                    && event["count"] == 1
+            }),
+            "inject event must publish after commit: {:?}",
+            sink.0.lock().unwrap()
+        );
+
+        // Registration failure: recorded pending, never silently dropped.
+        let failing = ConfirmRecordingStore {
+            confirmed: Mutex::new(Vec::new()),
+            fail_confirm: true,
+        };
+        let runtime = RuntimeOptions {
+            background_wake: Some(Arc::clone(&batch)),
+            ..Default::default()
+        };
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "batch done")],
+            String::new(),
+            &Ports {
+                provider: &AnswerProvider,
+                tools: &tools,
+                store: &failing,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome.pending_background_acks.len(), 1);
+        assert_eq!(outcome.pending_background_acks[0]["round"], 1);
+        assert!(!outcome.control_errors.is_empty());
+
+        // Provider failure: never confirmed, rows stay pending.
+        let store = ConfirmRecordingStore {
+            confirmed: Mutex::new(Vec::new()),
+            fail_confirm: false,
+        };
+        let runtime = RuntimeOptions {
+            background_wake: Some(batch),
+            ..Default::default()
+        };
+        let _outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "batch done")],
+            String::new(),
+            &Ports {
+                provider: &FailProvider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert!(
+            store.confirmed.lock().unwrap().is_empty(),
+            "a failed provider round must confirm nothing"
+        );
+    }
+
+    #[test]
     fn ledger_span_recovers_tool_name_and_arguments_during_bootstrap_backfill() {
         struct DummyProvider;
         impl ProviderPort for DummyProvider {
@@ -6003,6 +6270,7 @@ mod streaming_delta_tests {
             tool_call_fingerprints: Vec::new(),
             consecutive_repetition_aborts: 0,
             consecutive_empty_length_recoveries: 0,
+            background_wake_pending: None,
             trace: SessionOutcome {
                 kind: TerminalKind::Error,
                 terminal_committed: false,
@@ -6010,6 +6278,7 @@ mod streaming_delta_tests {
                 pending_terminal: None,
                 pending_steer_acks: Vec::new(),
                 pending_steer_requeues: Vec::new(),
+                pending_background_acks: Vec::new(),
                 control_errors: Vec::new(),
                 finish_reason: None,
                 content: String::new(),

@@ -3351,6 +3351,7 @@ fn execute_conversation_attempt(
         resumed_committed_thinking: String::new(),
         is_quiescing: Some(&is_quiescing_probe),
         on_resumable_boundary: Some(&on_resumable_boundary),
+        background_wake: None,
     };
 
     let pause_cancel = cancel.clone();
@@ -3591,7 +3592,7 @@ fn execute_conversation_attempt(
                 // the Turn's cached model-routing authority), owner memories,
                 // watchdog advisories, and coordinator mailbox concurrently.
                 let (
-                    (working_view, messages),
+                    ((working_view, messages), wake_batch),
                     stable_ctx_opt,
                     res_ctx_opt,
                     preloaded_memories,
@@ -3620,34 +3621,38 @@ fn execute_conversation_attempt(
                             None
                         };
                         if let Some((view_scope, view)) = working_view {
-                            (Some(view_scope), Ok(view))
+                            ((Some(view_scope), Ok(view)), None)
                         } else if let Some(admission) = &consultation {
-                            (None, Ok(vec![Message::text(Role::User, admission.brief)]))
+                            ((None, Ok(vec![Message::text(Role::User, admission.brief)])), None)
                         } else if let Some(worker) = &file_worker {
-                            (None, Ok(vec![Message::text(Role::User, worker.brief())]))
+                            ((None, Ok(vec![Message::text(Role::User, worker.brief())])), None)
                         } else {
-                            (
-                                None,
-                                load_initial_messages(
-                                    &ctx.client,
-                                    ctx.owner_user_id,
-                                    conversation_id,
-                                    &turn,
-                                    &attempt_config,
-                                )
-                                .and_then(|mut messages| {
-                                    #[cfg(target_os = "linux")]
-                                    super::super::tools::command_background_wake::add_receipt_messages(
-                                        &ctx.client,
-                                        conversation_id,
-                                        &attempt,
-                                        &attempt_config,
-                                        &mut messages,
-                                    )
-                                    .map_err(|error| error.message)?;
-                                    Ok(messages)
-                                }),
+                            let mut wake_batch: Option<
+                                super::super::tools::command_background_wake::WakeBatch,
+                            > = None;
+                            let loaded = load_initial_messages(
+                                &ctx.client,
+                                ctx.owner_user_id,
+                                conversation_id,
+                                &turn,
+                                &attempt_config,
                             )
+                            .and_then(|mut messages| {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    wake_batch =
+                                        super::super::tools::command_background_wake::add_receipt_messages(
+                                            &ctx.client,
+                                            conversation_id,
+                                            &attempt,
+                                            &attempt_config,
+                                            &mut messages,
+                                        )
+                                        .map_err(|error| error.message)?;
+                                }
+                                Ok(messages)
+                            });
+                            ((None, loaded), wake_batch)
                         }
                     });
                     let stable_h = scope.spawn(|| {
@@ -3714,7 +3719,7 @@ fn execute_conversation_attempt(
                     });
                     (
                         msg_h.join().unwrap_or_else(|_| {
-                            (None, Err("initial message load panicked".into()))
+                            ((None, Err("initial message load panicked".into())), None)
                         }),
                         stable_h.join().ok().flatten(),
                         res_h.join().ok().flatten(),
@@ -3916,7 +3921,23 @@ fn execute_conversation_attempt(
                                 proj_thinking_depth,
                             )
                             .with_planner(planner_turn)
-                            .with_initial_evidence_ledger(initial_evidence_ledger),
+                            .with_initial_evidence_ledger(initial_evidence_ledger)
+                            .with_background_command_injects({
+                                let injects = wake_batch.as_ref().map(|batch| {
+                                    vec![json!({
+                                        "blockId": super::super::tools::command_background_wake::wake_injection_block_id(
+                                            &identity.attempt_id,
+                                            &batch.receipts,
+                                        ),
+                                        "round": 1,
+                                        "count": batch.receipts.len(),
+                                        "previews": batch.receipts.iter()
+                                            .map(|receipt| receipt.preview.clone())
+                                            .collect::<Vec<_>>(),
+                                    })]
+                                });
+                                injects.unwrap_or_default()
+                            }),
                         );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
@@ -4052,6 +4073,7 @@ fn execute_conversation_attempt(
                                 let use_ledger =
                                     working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
+                                    background_wake: wake_batch.map(std::sync::Arc::new),
                                     scheduled_summary: scheduled_scope.as_ref().map(|scope| {
                                         scope as &dyn super::super::context::ScheduledSummarySource
                                     }),

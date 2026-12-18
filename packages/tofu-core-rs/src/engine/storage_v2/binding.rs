@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::turn_steer::{committed_record, Delivery as SteerDelivery};
+use tofu_core_utils::turn_contracts::{check_require_human_turn, steer_author_turn};
 use tofu_storage_client::{StorageBackend, StorageError, StorageV2Client};
 
 use super::super::events::admit;
@@ -257,6 +258,118 @@ pub fn read_turn_record(
     client
         .query("turn.get", payload.as_object(), None, None)
         .map_err(storage_error)
+}
+
+/// Resolve the owner request source for a Coordinator/Router reply Turn.
+///
+/// `turn.create_pair` stores the pairing input Turn in the reply's
+/// `parentTurnId`. A genuine human input Turn (plain, or a forwarded owner
+/// request carrying `forwarded: true`), or a delivered human steer recorded
+/// on the reply, is an owner request; wakes, synthetic inputs and nonhuman
+/// notices return `None`. The reply Turn's own `turnId` is never returned as
+/// `source_turn_id`, and a forwarded parent never yields a router
+/// `route_to_project(source_turn_id=...)` hint.
+pub fn coordination_owner_source(
+    reply_turn: &Value,
+    parent_turn: Option<&Value>,
+    owner_user_id: u64,
+) -> Option<Value> {
+    if let Some(parent) = parent_turn {
+        if let Ok(needs_forwarded_verify) = check_require_human_turn(parent, true) {
+            if turn_owner_evidence_matches(parent, owner_user_id) {
+                let turn_id = parent
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !turn_id.is_empty() {
+                    let mut source = Map::new();
+                    source.insert("turnId".into(), json!(turn_id));
+                    if needs_forwarded_verify {
+                        source.insert("forwarded".into(), json!(true));
+                    }
+                    return Some(Value::Object(source));
+                }
+            }
+        }
+    }
+    delivered_human_steer_source(reply_turn, owner_user_id)
+}
+
+/// Read the reply's input Turn (`parentTurnId`) and resolve its owner request
+/// source for the Layer-4 coordination note and `route_to_project`.
+pub fn resolve_owner_request_source(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    reply_turn: &Value,
+) -> Option<Value> {
+    if owner_user_id == 0 || conversation_id.is_empty() {
+        return None;
+    }
+    let parent = reply_turn
+        .get("parentTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|parent_id| {
+            read_turn_record(client, owner_user_id, conversation_id, parent_id).ok()
+        });
+    coordination_owner_source(reply_turn, parent.as_ref(), owner_user_id)
+}
+
+fn turn_owner_evidence_matches(turn: &Value, owner_user_id: u64) -> bool {
+    ["user_id", "owner_user_id"]
+        .iter()
+        .all(|key| match turn.get(*key) {
+            None | Some(Value::Null) => true,
+            Some(value) => value.as_u64() == Some(owner_user_id),
+        })
+}
+
+fn delivered_human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Option<Value> {
+    let records = reply_turn
+        .pointer("/projection/_userSteerInjects")
+        .and_then(Value::as_array)?;
+    for record in records {
+        let Some(rec) = record.as_object() else {
+            continue;
+        };
+        let Some(command_id) = rec
+            .get("commandId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if rec.get("blockId").and_then(Value::as_str)
+            != Some(format!("injection:user-steer:{command_id}").as_str())
+        {
+            continue;
+        }
+        if rec.get("deliveryState").and_then(Value::as_str) != Some("delivered") {
+            continue;
+        }
+        let Some(author) = rec.get("author").and_then(Value::as_object) else {
+            continue;
+        };
+        if !author
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            continue;
+        }
+        if !turn_owner_evidence_matches(&Value::Object(author.clone()), owner_user_id) {
+            continue;
+        }
+        let author_turn = steer_author_turn(author);
+        if check_require_human_turn(&author_turn, false).is_ok() {
+            return Some(json!({"steerId": command_id}));
+        }
+    }
+    None
 }
 
 /// Pin a settled source snapshot via `turn.resume.plan.read`.

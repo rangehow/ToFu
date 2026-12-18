@@ -3538,6 +3538,23 @@ fn execute_conversation_attempt(
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                // The paired input Turn (`parentTurnId`) owns the owner request;
+                // never offer this assistant reply Turn's own id as source_turn_id.
+                let owner_request = matches!(
+                    session_role,
+                    super::super::tools::SessionRole::GlobalRouterL0
+                        | super::super::tools::SessionRole::AttendedCoordinator
+                        | super::super::tools::SessionRole::ProjectCoordinatorL1
+                )
+                .then(|| {
+                    super::super::storage_v2::resolve_owner_request_source(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        &turn,
+                    )
+                })
+                .flatten();
                 let memory_enabled = super::super::tools::surface::bool_toggle(
                     &attempt_config,
                     "memoryEnabled",
@@ -3842,7 +3859,7 @@ fn execute_conversation_attempt(
                                         workspace: workspace_opt,
                                         owner_user_id: ctx.owner_user_id,
                                         role: session_role,
-                                        turn: Some(&turn),
+                                        owner_request: owner_request.as_ref(),
                                         config: &attempt_config,
                                         last_user_text: last_user_text.as_deref(),
                                         memory_enabled,

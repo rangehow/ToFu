@@ -31,6 +31,17 @@ export const STALLED_IN_PROGRESS_PHASES: ReadonlySet<string> = new Set([
   'ready_to_dispatch', 'ended', 'delivered', 'orphaned',
 ]);
 
+/** Positive orphan evidence: the backend proved this row's linked Worker
+ * assignment has no live job or was lost (`phase: 'orphaned'` or
+ * `waitKind: 'orphaned_dispatch'`). A row with no linked assignment also has
+ * `live: false` (`phase: 'unverified'`), so `live` alone never proves an
+ * orphan. */
+export function isOrphanedProgressEvidence(
+  evidence?: Pick<ProgressEvidenceRow, 'phase' | 'waitKind'>,
+): boolean {
+  return evidence?.phase === 'orphaned' || evidence?.waitKind === 'orphaned_dispatch';
+}
+
 /** Authoritative wait-kind classification for an open task row.
  * Prefers server-projected `progressEvidence.waitKind` when present, falling
  * back to structured blocker + live `openQuestionIds` inspection so offline or
@@ -41,10 +52,7 @@ export function classifyPendingTask(
   openQuestionIds?: ReadonlySet<string>,
 ): CoordinatorProgressWaitKind | undefined {
   if (task.status === 'in_progress') {
-    if (evidence?.waitKind === 'orphaned_dispatch' || evidence?.phase === 'orphaned' || evidence?.live === false) {
-      return 'orphaned_dispatch';
-    }
-    return undefined;
+    return isOrphanedProgressEvidence(evidence) ? 'orphaned_dispatch' : undefined;
   }
   if (task.status !== 'pending') return undefined;
   if (evidence?.waitKind) return evidence.waitKind;
@@ -139,7 +147,7 @@ export function coordinatorProgressTally(
     if (status !== 'in_progress') return;
     const row = byKey ? byKey.get(taskKeys![index]) : positional?.[index];
     if (!row) return;
-    if (row.phase === 'orphaned' || row.live === false) {
+    if (isOrphanedProgressEvidence(row)) {
       orphaned += 1;
       stalled += 1;
     } else if (STALLED_IN_PROGRESS_PHASES.has(row.phase)) {
@@ -185,4 +193,3 @@ export function coordinatorProgressHeadline(
 export function coordinatorProgressText(translation: CoordinatorProgressTranslation | undefined, text: string): string {
   return translation?.texts.find(entry => entry.source === text)?.text ?? text;
 }
-

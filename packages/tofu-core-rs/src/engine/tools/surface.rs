@@ -619,14 +619,23 @@ pub fn compose_system_prompt(
 /// `steer_id={sid}`) for Layer-4 `tail_notes`, keeping Layer-1 `Role::System`
 /// strictly immutable across turns so Router L0 and Coordinators retain 100%
 /// cross-turn KV-cache prefix hits.
-pub fn compose_coordination_turn_note(role: SessionRole, turn: Option<&Value>) -> Option<String> {
-    let turn_val = turn.filter(|v| !v.is_null())?;
+///
+/// `owner_request` is the resolved owner request source (`{"turnId": ...}`
+/// for the paired human input Turn, `{"turnId": ..., "forwarded": true}` for
+/// a forwarded owner input, or `{"steerId": ...}` for a delivered human
+/// steer), never the assistant reply Turn itself. A forwarded input never
+/// emits a router `route_to_project(source_turn_id=...)` hint.
+pub fn compose_coordination_turn_note(
+    role: SessionRole,
+    owner_request: Option<&Value>,
+) -> Option<String> {
+    let source = owner_request.filter(|v| !v.is_null())?;
     let is_router = match role {
         SessionRole::GlobalRouterL0 => true,
         SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => false,
         _ => return None,
     };
-    let req = coordination_request_lines(turn_val, is_router);
+    let req = coordination_request_lines(source, is_router);
     let trimmed = req.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

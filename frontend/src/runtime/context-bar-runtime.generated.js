@@ -3,7 +3,7 @@
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { t } from '../i18n/index';
 import { normalizeTokenUsage } from '../token-usage';
-import { agentApiRoundCount, latestAgentApiRoundUsage } from '../conversation/presentation/turn-serving-route';
+import { agentApiRoundCount, isAgentApiRound, latestAgentApiRoundUsage } from '../conversation/presentation/turn-serving-route';
 import { createContextMeter } from '../features/conversation-bar/context-meter';
 import { cancelledCompactionNotice, createScheduledCompactions, readCancelledCompaction, scheduledCompactionNotice } from '../features/conversation-bar/scheduled-compaction';
 
@@ -527,6 +527,118 @@ if (typeof showToast !== 'function') throw new Error('context-bar runtime depend
     if (archiveId != null) updateContextBar();
   }
 
+  /* ── Throughput. Opencode's SessionTurn.tokensPerSecond model: a Turn's rate
+   * is the sum of its response-authoring API rounds' output tokens over the
+   * sum of the windows the provider actively streamed them. Each round starts
+   * at its first streamed token (TTFT excluded); inter-round tool execution is
+   * excluded because rounds are summed, never divided by wall-clock Turn time.
+   * A round falls back to its whole request window when TTFT is absent, when
+   * reasoning stayed out of view, or when its tokens could not have been
+   * decoded in that window. ToFu's completion_tokens already includes
+   * reasoning tokens (opencode's output + reasoning), so they are not added. */
+  const _MAX_DECODE_TOKENS_PER_SECOND = 3000;
+  const _MIN_REASONING_CHARACTERS_PER_TOKEN = 1;
+
+  const _positiveNumber = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
+  function _isResponseAuthoringRound(round) {
+    if (typeof isAgentApiRound === 'function') return isAgentApiRound(round);
+    if (!round || typeof round !== 'object' || round.responseAuthoring === false) return false;
+    const kind = typeof round.kind === 'string' ? round.kind.trim().toLowerCase() : '';
+    if (kind && kind !== 'agent' && kind !== 'main') return false;
+    return !/(?:^|[-_])(?:discarded|compaction)(?:$|[-_])/i.test(
+      typeof round.tag === 'string' ? round.tag : '');
+  }
+
+  /* Streamed reasoning text per 0-based llmRound plus the terminal thinking
+   * mirror of the final round, or null when the projection carries no segments
+   * to judge visibility from (opencode's content === undefined). */
+  function _streamedReasoning(proj) {
+    if (!proj || !Array.isArray(proj.segments)) return null;
+    const byRound = new Map();
+    let terminalChars = 0;
+    for (const segment of proj.segments) {
+      if (!segment || segment.type !== 'thinking' || typeof segment.text !== 'string') continue;
+      const llmRound = segment.llmRound;
+      if (llmRound === null || llmRound === undefined) {
+        if (segment.terminal) terminalChars += segment.text.length;
+        continue;
+      }
+      byRound.set(llmRound, (byRound.get(llmRound) || 0) + segment.text.length);
+    }
+    return { byRound, terminalChars };
+  }
+
+  function _reasoningStayedOutOfView(round, usage, reasoning, lastRoundNumber) {
+    if (!reasoning) return false;
+    const reasoningTokens = _positiveNumber(
+      usage?.reasoning_tokens ?? usage?.thinking_tokens
+      ?? usage?.reasoningTokens ?? usage?.thinkingTokens,
+    );
+    if (reasoningTokens === null) return false;
+    const roundNumber = Number(round?.round);
+    if (!Number.isFinite(roundNumber) || roundNumber <= 0) return false;
+    // apiRounds.round is 1-based; segment llmRound is 0-based.
+    let streamed = reasoning.byRound.get(roundNumber - 1);
+    if (streamed === undefined) streamed = reasoning.byRound.get(roundNumber);
+    if (streamed === undefined && roundNumber === lastRoundNumber) {
+      streamed = reasoning.terminalChars;
+    }
+    return (streamed ?? 0) < reasoningTokens * _MIN_REASONING_CHARACTERS_PER_TOKEN;
+  }
+
+  function _tokensPerSecondFromTurn(proj) {
+    const usage = proj && proj.usage && typeof proj.usage === 'object' ? proj.usage : null;
+    const rounds = Array.isArray(proj?.apiRounds)
+      ? proj.apiRounds.filter(_isResponseAuthoringRound) : [];
+    const aggregateWindow = () => {
+      const output = _positiveNumber(
+        usage?.completion_tokens ?? usage?.output_tokens ?? usage?.outputTokens,
+      );
+      const windowMs = _positiveNumber(usage?.stream_elapsed_ms ?? usage?.streamElapsedMs);
+      return output !== null && windowMs !== null ? output / (windowMs / 1000) : null;
+    };
+    if (!rounds.length) {
+      // Legacy single-window projection: whole-Turn usage over its request window.
+      return aggregateWindow();
+    }
+    const hasRoundWindow = rounds.some(round => _positiveNumber(
+      round?.usage?.stream_elapsed_ms ?? round?.usage?.streamElapsedMs) !== null);
+    if (!hasRoundWindow) {
+      // Older browser snapshots and legacy rows carry only the aggregate
+      // request window; count it the way opencode counts steps without
+      // first-token timestamps.
+      return aggregateWindow();
+    }
+    const reasoning = _streamedReasoning(proj);
+    const lastRoundNumber = Math.max(...rounds.map(round => Number(round?.round) || 0));
+    let output = 0;
+    let streamedMs = 0;
+    for (const round of rounds) {
+      const u = round && round.usage && typeof round.usage === 'object' ? round.usage : null;
+      const stepTokens = _positiveNumber(
+        u?.completion_tokens ?? u?.output_tokens ?? u?.outputTokens ?? u?.tokensOut,
+      );
+      const requestMs = _positiveNumber(u?.stream_elapsed_ms ?? u?.streamElapsedMs);
+      const ttftMs = _positiveNumber(u?.ttft_ms ?? u?.ttftMs);
+      // Opencode returns nothing until every step has streamed; an incomplete
+      // window yields no reading instead of a partial or fabricated one.
+      if (stepTokens === null || requestMs === null) return null;
+      const decodeMs = ttftMs !== null && ttftMs < requestMs ? requestMs - ttftMs : null;
+      const outOfView = decodeMs !== null
+        && _reasoningStayedOutOfView(round, u, reasoning, lastRoundNumber);
+      const burst = decodeMs !== null
+        && stepTokens > (decodeMs / 1000) * _MAX_DECODE_TOKENS_PER_SECOND;
+      output += stepTokens;
+      streamedMs += decodeMs !== null && !outOfView && !burst ? decodeMs : requestMs;
+    }
+    // Aggregate before dividing so each round is weighted by its provider-active duration.
+    return output > 0 && streamedMs > 0 ? output / (streamedMs / 1000) : null;
+  }
+
   /* Read real prompt-segment breakdown, throughput, and cumulative session cost
    * strictly from durable turn projections & live round telemetry (zero invented values). */
   function _contextTelemetrySummary(conv, used, limit) {
@@ -549,20 +661,15 @@ if (typeof showToast !== 'function') throw new Error('context-bar runtime depend
     let totalCostUsd = 0;
     let hasCost = false;
 
-    const positiveNumber = (v) => {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? n : null;
-    };
-
     const readCached = (u) => {
       if (!u || typeof u !== 'object') return null;
-      return positiveNumber(
+      return _positiveNumber(
         u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cachedTokens ?? u.cached_tokens,
       );
     };
     const readSystem = (u) => {
       if (!u || typeof u !== 'object') return null;
-      return positiveNumber(u.systemTokens ?? u.system_tokens ?? u.systemPromptTokens ?? u.system_prompt_tokens);
+      return _positiveNumber(u.systemTokens ?? u.system_tokens ?? u.systemPromptTokens ?? u.system_prompt_tokens);
     };
 
     // Accumulate real session cost across assistant turns.
@@ -572,7 +679,7 @@ if (typeof showToast !== 'function') throw new Error('context-bar runtime depend
       const proj = turn.projection || {};
       const costObj = proj.cost && typeof proj.cost === 'object' ? proj.cost : null;
       const usageObj = proj.usage && typeof proj.usage === 'object' ? proj.usage : null;
-      const usd = positiveNumber(
+      const usd = _positiveNumber(
         costObj?.costUsd ?? costObj?.cost_usd ?? usageObj?.costUsd ?? usageObj?.cost_usd,
       );
       if (usd !== null) {
@@ -608,26 +715,10 @@ if (typeof showToast !== 'function') throw new Error('context-bar runtime depend
       }
       if (tokensPerSec === null) {
         for (const src of sources) {
-          const explicit = positiveNumber(src?.tokensPerSec ?? src?.tokens_per_sec);
+          const explicit = _positiveNumber(src?.tokensPerSec ?? src?.tokens_per_sec);
           if (explicit !== null) { tokensPerSec = explicit; break; }
         }
-        if (tokensPerSec === null) {
-          const outTok = positiveNumber(
-            liveUsage?.tokensOut ?? liveUsage?.outputTokens ?? proj.lastRoundUsage?.tokensOut
-            ?? latestApiUsage?.completion_tokens ?? latestApiUsage?.output_tokens ?? latestApiUsage?.outputTokens
-            ?? proj.usage?.completion_tokens ?? proj.usage?.output_tokens ?? proj.usage?.outputTokens,
-          );
-          const durMs = positiveNumber(
-            proj.durationMs ?? proj.elapsedMs
-            ?? (turn.updatedAt && turn.createdAt && turn.updatedAt > turn.createdAt
-              ? (turn.updatedAt - turn.createdAt)
-              : null),
-          );
-          if (outTok !== null && durMs !== null) {
-            const sec = durMs > 1000 ? durMs / 1000 : durMs;
-            if (sec > 0) tokensPerSec = outTok / sec;
-          }
-        }
+        if (tokensPerSec === null) tokensPerSec = _tokensPerSecondFromTurn(proj);
       }
       if (cachedTokens !== null && systemTokens !== null && tokensPerSec !== null) break;
     }

@@ -970,6 +970,23 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 .kind(),
             std::io::ErrorKind::NotFound,
         );
+        let local_file = workspace.join("synthetic-notes.txt");
+        let task_request = json!({"taskId":task_id,"projectPath":workspace});
+        let newer = b"an edit after the settled command\n";
+        std::fs::write(&local_file, newer).unwrap();
+        let undo_replay = json_response(
+            &post(server.address, "/api/v4/project/undo", &task_request),
+            200,
+        );
+        assert_eq!(undo_replay["data"]["idempotentReplay"], true);
+        assert_eq!(undo_replay["data"]["undone"], undone["effect"]["undone"]);
+        assert_eq!(
+            undo_replay["data"]["undoReceipt"],
+            undone["effect"]["undoReceipt"]
+        );
+        assert_eq!(std::fs::read(&local_file).unwrap(), newer);
+        std::fs::remove_file(&local_file).unwrap();
+
         let endpoint =
             format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
         let request = json!({
@@ -986,6 +1003,14 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             std::fs::read(workspace.join("synthetic-notes.txt")).unwrap(),
             b"updated fixture line\n"
         );
+        std::fs::write(&local_file, newer).unwrap();
+        let redo_replay = json_response(
+            &post(server.address, "/api/v4/project/redo", &task_request),
+            200,
+        );
+        assert_eq!(redo_replay["data"]["idempotentReplay"], true);
+        assert_eq!(redo_replay["data"]["redone"], redone["effect"]["redone"]);
+        assert_eq!(std::fs::read(&local_file).unwrap(), newer);
     }
     if matches!(
         confirmation,

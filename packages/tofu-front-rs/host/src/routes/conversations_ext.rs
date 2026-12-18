@@ -37,7 +37,8 @@ mod managed_undo;
 pub(super) use managed_undo::attach_legacy_file_history_resume;
 #[cfg(unix)]
 pub(super) use managed_undo::{
-    apply as apply_managed_file_history, UndoError as ManagedFileHistoryError,
+    apply as apply_managed_file_history, replay_project_command as replay_managed_file_history,
+    UndoError as ManagedFileHistoryError,
 };
 #[cfg(unix)]
 mod managed_write_effect;

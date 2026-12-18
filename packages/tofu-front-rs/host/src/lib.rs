@@ -71,6 +71,39 @@ const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
 pub(crate) const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+/// Bound one recorded HTTP error message (log record ceiling; not a tuning knob).
+const REQUEST_ERROR_MESSAGE_MAX_CHARS: usize = 512;
+
+/// One structured server-side record for an HTTP response with status >= 400.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestErrorRecord {
+    pub request_id: String,
+    pub method: String,
+    /// Published route pattern (`/api/v4/conversations/<conv_id>`) when the
+    /// request matched one; otherwise the request path.
+    pub route: String,
+    pub status: u16,
+    pub error_code: String,
+    pub error_kind: String,
+    pub error_message: String,
+    /// Queue-full drops coalesced into this accepted record (0 when none).
+    pub dropped_since_last: u64,
+}
+
+/// Non-blocking sink for HTTP error records. Implementations must return
+/// promptly; durable I/O belongs to a receiver, never the request thread.
+pub trait RequestErrorLog: Send + Sync {
+    fn record(&self, record: RequestErrorRecord);
+}
+
+/// Server-only error metadata attached to an error response so the log record
+/// keeps the real cause even when the public body is static/redacted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResponseErrorMeta {
+    pub code: String,
+    pub kind: String,
+    pub message: String,
+}
 
 /// Install the workspace-standard `ring` rustls crypto provider once per process
 /// so `reqwest` (`rustls-no-provider`) and direct `rustls` callers share one TLS
@@ -331,6 +364,7 @@ pub struct FrontHost {
     request_gate: Option<Arc<dyn RequestGate>>,
     cors_policy: Option<cors::CorsPolicy>,
     rate_limiter: Arc<rate_limit::ApiKeyRateLimiter>,
+    request_error_log: Option<Arc<dyn RequestErrorLog>>,
 }
 
 impl FrontHost {
@@ -345,6 +379,7 @@ impl FrontHost {
             request_gate: None,
             cors_policy: cors::CorsPolicy::from_env(),
             rate_limiter: Arc::new(rate_limit::ApiKeyRateLimiter::new()),
+            request_error_log: None,
         }))
     }
 
@@ -401,6 +436,20 @@ impl FrontHost {
         self
     }
 
+    /// Attach the server-side HTTP error-record sink. Every response with
+    /// status >= 400 is reported once from `finalize_response`.
+    pub fn with_request_error_log(mut self: Arc<Self>, log: Arc<dyn RequestErrorLog>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("request error log attaches before the host is shared")
+            .request_error_log = Some(log);
+        self
+    }
+
+    /// Attach the error-record sink after composition while the host is unique.
+    pub fn set_request_error_log(&mut self, log: Arc<dyn RequestErrorLog>) {
+        self.request_error_log = Some(log);
+    }
+
     /// Install an authenticated standalone socket on the shared wake hub.
     pub fn with_native_push(mut self: Arc<Self>, hub: Arc<crate::push::hub::PushHub>) -> Arc<Self> {
         let host = Arc::get_mut(&mut self).expect("push attaches before the host is shared");
@@ -419,6 +468,7 @@ impl FrontHost {
         push: &PushFrontDoor,
         request: Request<Incoming>,
         peer: SocketAddr,
+        request_id: String,
     ) -> Response<BoxBody> {
         let Some(auth) = &self.auth else {
             return text_response(
@@ -472,7 +522,6 @@ impl FrontHost {
                                 }
                             })
                         });
-                    let request_id = resolve_request_id(request.headers(), request.uri().query());
                     return push
                         .handle_native(
                             request,
@@ -527,34 +576,62 @@ impl FrontHost {
         peer: SocketAddr,
     ) -> Result<Response<BoxBody>, Infallible> {
         let request_started_at_ms = routes::now_millis();
+        let request_id = resolve_request_id(request.headers(), request.uri().query());
+        let request_method = request.method().clone();
+        let request_path = request.uri().path().to_owned();
+        let cors_match =
+            cors::resolve_cors_match(self.cors_policy.as_ref(), &request_path, request.headers());
+        let error_log = self.request_error_log.as_deref();
+        let finalize_base = |resp: Response<BoxBody>| {
+            finalize_response(
+                resp,
+                None,
+                None,
+                &request_id,
+                &request_method,
+                &request_path,
+                error_log,
+            )
+        };
         if let Some(push) = &self.push {
             if PushFrontDoor::accepts(&request) {
-                return Ok(self.handle_push(push, request, peer).await);
+                let resp = self
+                    .handle_push(push, request, peer, request_id.clone())
+                    .await;
+                return Ok(finalize_response(
+                    resp,
+                    None,
+                    cors_match.as_ref(),
+                    &request_id,
+                    &request_method,
+                    &request_path,
+                    error_log,
+                ));
             }
         }
         if routes::browser::ws::accepts(&request) {
-            if let Some(auth) = &self.auth {
+            let resp = if let Some(auth) = &self.auth {
                 let bridge = self
                     .native_routes
                     .as_ref()
                     .and_then(|routes| routes.browser_bridge.clone());
-                return Ok(
-                    routes::browser::ws::handle_upgrade(request, Arc::clone(auth), bridge).await,
-                );
-            }
-            return Ok(text_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Browser bridge authentication unavailable",
+                routes::browser::ws::handle_upgrade(request, Arc::clone(auth), bridge).await
+            } else {
+                text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Browser bridge authentication unavailable",
+                )
+            };
+            return Ok(finalize_response(
+                resp,
+                None,
+                cors_match.as_ref(),
+                &request_id,
+                &request_method,
+                &request_path,
+                error_log,
             ));
         }
-        let request_id = resolve_request_id(request.headers(), request.uri().query());
-        let finalize_base =
-            |resp: Response<BoxBody>| finalize_response(resp, None, None, &request_id);
-        let cors_match = cors::resolve_cors_match(
-            self.cors_policy.as_ref(),
-            request.uri().path(),
-            request.headers(),
-        );
         if let Some(resp) = cors::preflight_response(
             self.cors_policy.as_ref(),
             request.method(),
@@ -564,7 +641,15 @@ impl FrontHost {
             return Ok(finalize_base(resp));
         }
         let finalize = |resp: Response<BoxBody>, rl: Option<&rate_limit::RateLimitHeaders>| {
-            finalize_response(resp, rl, cors_match.as_ref(), &request_id)
+            finalize_response(
+                resp,
+                rl,
+                cors_match.as_ref(),
+                &request_id,
+                &request_method,
+                &request_path,
+                error_log,
+            )
         };
         if let Some(resp) = routes::pages::retired_api_major_response(
             request.method(),
@@ -1399,6 +1484,9 @@ fn finalize_response(
     rl: Option<&rate_limit::RateLimitHeaders>,
     cors_match: Option<&cors::CorsMatch>,
     request_id: &str,
+    method: &Method,
+    path: &str,
+    error_log: Option<&dyn RequestErrorLog>,
 ) -> Response<BoxBody> {
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         return resp;
@@ -1409,7 +1497,96 @@ fn finalize_response(
     resp.headers_mut()
         .entry(X_CONTENT_TYPE_OPTIONS)
         .or_insert(HeaderValue::from_static("nosniff"));
+    if resp.status().as_u16() >= 400 {
+        if let Some(log) = error_log {
+            let meta = resp.extensions_mut().remove::<ResponseErrorMeta>();
+            log.record(request_error_record(
+                resp.status(),
+                request_id,
+                method,
+                path,
+                meta,
+            ));
+        }
+    }
     resp
+}
+
+fn status_error_code(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::UPGRADE_REQUIRED => "upgrade_required",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::INTERNAL_SERVER_ERROR => "internal_error",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ => "http_error",
+    }
+}
+
+/// Build one server-side record for an HTTP error response. The real cause in
+/// [`ResponseErrorMeta`] wins over the status fallback; secrets are redacted
+/// through the shared browser-evidence rule and the message stays bounded.
+fn request_error_record(
+    status: StatusCode,
+    request_id: &str,
+    method: &Method,
+    path: &str,
+    meta: Option<ResponseErrorMeta>,
+) -> RequestErrorRecord {
+    let fallback_code = status_error_code(status);
+    let fallback_kind = if status.is_client_error() {
+        "client"
+    } else {
+        "server"
+    };
+    let fallback_message = status.canonical_reason().unwrap_or("HTTP error");
+    let (error_code, error_kind, raw_message) = match meta {
+        Some(meta) => (
+            if meta.code.is_empty() {
+                fallback_code.to_owned()
+            } else {
+                meta.code
+            },
+            if meta.kind.is_empty() {
+                fallback_kind.to_owned()
+            } else {
+                meta.kind
+            },
+            if meta.message.is_empty() {
+                fallback_message.to_owned()
+            } else {
+                meta.message
+            },
+        ),
+        None => (
+            fallback_code.to_owned(),
+            fallback_kind.to_owned(),
+            fallback_message.to_owned(),
+        ),
+    };
+    let error_message = tofu_bytes_util::truncate_chars(
+        &tofu_browser::network_evidence::redact_text(&raw_message),
+        REQUEST_ERROR_MESSAGE_MAX_CHARS,
+    );
+    let route = crate::authz::operation_for(method.as_str(), path)
+        .map(|operation| operation.rule.to_owned())
+        .unwrap_or_else(|| path.to_owned());
+    RequestErrorRecord {
+        request_id: request_id.to_owned(),
+        method: method.as_str().to_owned(),
+        route,
+        status: status.as_u16(),
+        error_code,
+        error_kind,
+        error_message,
+        dropped_since_last: 0,
+    }
 }
 
 pub(crate) fn with_request_id(
@@ -1459,6 +1636,11 @@ pub(crate) fn v4_problem_response(
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.extensions_mut().insert(ResponseErrorMeta {
+        code: code.to_owned(),
+        kind: "http".to_owned(),
+        message: detail.to_owned(),
+    });
     response
 }
 
@@ -1981,7 +2163,15 @@ mod tests {
 
     #[test]
     fn finalize_response_defaults_nosniff_preserves_existing_and_skips_101() {
-        let ok = finalize_response(Response::new(full_body(Bytes::new())), None, None, "req-1");
+        let ok = finalize_response(
+            Response::new(full_body(Bytes::new())),
+            None,
+            None,
+            "req-1",
+            &Method::GET,
+            "/healthz",
+            None,
+        );
         assert_eq!(
             ok.headers().get(X_CONTENT_TYPE_OPTIONS),
             Some(&HeaderValue::from_static("nosniff"))
@@ -1996,7 +2186,8 @@ mod tests {
         custom
             .headers_mut()
             .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("custom"));
-        let preserved = finalize_response(custom, None, None, "req-2");
+        let preserved =
+            finalize_response(custom, None, None, "req-2", &Method::GET, "/healthz", None);
         assert_eq!(
             preserved.headers().get(X_CONTENT_TYPE_OPTIONS),
             Some(&HeaderValue::from_static("custom"))
@@ -2012,10 +2203,133 @@ mod tests {
             .expect("published WebSocket route matches the allowed origin");
         let mut upgrade = Response::new(full_body(Bytes::new()));
         *upgrade.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-        let upgraded = finalize_response(upgrade, None, Some(&cors_match), "req-101");
+        let upgraded = finalize_response(
+            upgrade,
+            None,
+            Some(&cors_match),
+            "req-101",
+            &Method::GET,
+            "/api/push",
+            None,
+        );
         assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(upgraded.headers().get(X_CONTENT_TYPE_OPTIONS), None);
         assert!(upgraded.headers().is_empty());
+    }
+
+    #[derive(Default)]
+    struct CapturingErrorLog {
+        records: std::sync::Mutex<Vec<RequestErrorRecord>>,
+    }
+
+    impl CapturingErrorLog {
+        fn take(&self) -> Vec<RequestErrorRecord> {
+            std::mem::take(&mut *self.records.lock().unwrap())
+        }
+    }
+
+    impl RequestErrorLog for CapturingErrorLog {
+        fn record(&self, record: RequestErrorRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    fn finalize_for_test(
+        log: &CapturingErrorLog,
+        method: &Method,
+        path: &str,
+        resp: Response<BoxBody>,
+    ) -> (Response<BoxBody>, Vec<RequestErrorRecord>) {
+        let resp = finalize_response(resp, None, None, "rid-test", method, path, Some(log));
+        let records = log.take();
+        (resp, records)
+    }
+
+    #[test]
+    fn finalize_response_emits_one_correlated_record_per_error_status() {
+        let log = CapturingErrorLog::default();
+        let method = Method::GET;
+        let path = "/api/v4/conversations/conv-1/tail";
+        let expected_route = "/api/v4/conversations/<conv_id>/tail";
+
+        // 401
+        let resp = gate_response(GateDecision::Unauthorized, path, "rid-test");
+        let (resp, records) = finalize_for_test(&log, &method, path, resp);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(records.len(), 1, "401 must emit exactly one record");
+        assert_eq!(records[0].status, 401);
+        assert_eq!(records[0].request_id, "rid-test");
+        assert_eq!(
+            resp.headers().get(&X_REQUEST_ID).unwrap().to_str().unwrap(),
+            records[0].request_id
+        );
+        assert_eq!(records[0].method, "GET");
+        assert_eq!(records[0].route, expected_route);
+        assert_eq!(records[0].error_code, "permission");
+        assert!(!records[0].error_message.is_empty());
+
+        // 404
+        let resp = not_found_response(&method, path, "rid-test");
+        let (resp, records) = finalize_for_test(&log, &method, path, resp);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(records.len(), 1, "404 must emit exactly one record");
+        assert_eq!(records[0].status, 404);
+        assert_eq!(records[0].route, expected_route);
+        assert_eq!(records[0].error_code, "not_found");
+        assert!(!records[0].error_message.is_empty());
+
+        // 500 with a real cause that must not appear in the public body.
+        let resp = crate::routes::attach_error_cause(
+            crate::routes::v4_internal_error(&method, "Internal server error", path, "rid-test"),
+            None,
+            "io",
+            "disk full while writing /secret/path",
+        );
+        let (resp, records) = finalize_for_test(&log, &method, path, resp);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(records.len(), 1, "500 must emit exactly one record");
+        assert_eq!(records[0].status, 500);
+        assert_eq!(records[0].error_code, "internal_error");
+        assert_eq!(records[0].error_kind, "io");
+        assert_eq!(
+            records[0].error_message,
+            "disk full while writing /secret/path"
+        );
+        assert_eq!(records[0].route, expected_route);
+
+        // 200 must not emit a record.
+        let ok = finalize_for_test(&log, &method, path, Response::new(full_body(Bytes::new())));
+        assert_eq!(ok.0.status(), StatusCode::OK);
+        assert!(ok.1.is_empty(), "200 must not emit a record");
+    }
+
+    #[test]
+    fn finalize_response_keeps_static_storage_cause_and_redacts_secrets() {
+        let log = CapturingErrorLog::default();
+        let method = Method::GET;
+        let path = "/api/v4/conversations/conv-1/tail";
+        let error = crate::routes::RouteStorageError::new(
+            "database_unavailable",
+            "storage host disconnected Authorization: Bearer supersecret123",
+            true,
+            None,
+            Some("conversation.tail".to_owned()),
+        );
+        let resp = crate::routes::v4_storage_problem(&method, &error, path, "rid-test", false);
+        let (resp, records) = finalize_for_test(&log, &method, path, resp);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.error_code, "storage_unavailable");
+        assert_eq!(record.error_kind, "storage");
+        assert!(record.error_message.contains("database_unavailable"));
+        assert!(record.error_message.contains("storage host disconnected"));
+        assert!(
+            !record.error_message.contains("supersecret123"),
+            "secret leaked into record: {}",
+            record.error_message
+        );
+        assert!(record.error_message.contains("[redacted]"));
     }
 
     #[tokio::test]

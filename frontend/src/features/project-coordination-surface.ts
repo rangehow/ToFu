@@ -475,6 +475,14 @@ export function createProjectCoordinationSurface(ports: {
       const progressEvidence = progressBoard && !detailsPending && !resumed ? progress?.progressEvidence : undefined;
       const progressOpenQuestions = progressBoard && !detailsPending && !resumed ? progress?.openQuestions : undefined;
       const progressWaitDiagnostics = progressBoard && !detailsPending && !resumed ? progress?.waitDiagnostics : undefined;
+      const progressStalledTaskKeys = progressBoard && !detailsPending && !resumed ? progress?.stalledTaskKeys : undefined;
+      const progressOrphanedTaskKeys = progressBoard && !detailsPending && !resumed ? progress?.orphanedTaskKeys : undefined;
+      const progressUnverifiedTaskKeys = progressBoard && !detailsPending && !resumed ? progress?.unverifiedTaskKeys : undefined;
+      const progressKeyBuckets = progressStalledTaskKeys !== undefined || progressOrphanedTaskKeys !== undefined
+        || progressUnverifiedTaskKeys !== undefined
+        ? { stalledTaskKeys: progressStalledTaskKeys, orphanedTaskKeys: progressOrphanedTaskKeys,
+            unverifiedTaskKeys: progressUnverifiedTaskKeys }
+        : undefined;
 
       const returnedReport = reportRead.status === 'fulfilled' ? reportRead.value : undefined;
       const reportMatches = !returnedReport || !!binding && typeof returnedReport.projectPath === 'string'
@@ -494,7 +502,7 @@ export function createProjectCoordinationSurface(ports: {
       const live = binding?.availability === 'available'
         ? ports.liveActivity?.(binding.conversationId) ?? null
         : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressUnavailable, boardViewUnavailable, visibleReport, live,
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys, progressUnavailable, boardViewUnavailable, visibleReport, live,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
@@ -565,7 +573,8 @@ export function createProjectCoordinationSurface(ports: {
         if (available) {
           const baseMeta = detailsPending ? t('common.loading')
             : progressUnavailable ? t('projectCoordination.boardUnavailable')
-            : coordinatorProgressHeadline(progressBoard, progressEvidence) ?? t('projectCoordination.sidebarIdle');
+            : coordinatorProgressHeadline(progressBoard, progressEvidence, progress?.taskKeys, 'sidebar', progressKeyBuckets)
+              ?? t('projectCoordination.sidebarIdle');
           meta.textContent = live?.label
             ? (progressBoard ? `${baseMeta} · ${live.label}` : live.label)
             : baseMeta;
@@ -629,14 +638,16 @@ export function createProjectCoordinationSurface(ports: {
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
-          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics]);
+          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys]);
           if (boardSig !== renderedBoard) {
             renderedBoard = boardSig;
             const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
               : progressBoard ? {
                   kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys,
                   workEvidence, progressEvidence, openQuestions: progressOpenQuestions,
-                  waitDiagnostics: progressWaitDiagnostics, projectPath: scope.path,
+                  waitDiagnostics: progressWaitDiagnostics,
+                  stalledTaskKeys: progressStalledTaskKeys, orphanedTaskKeys: progressOrphanedTaskKeys,
+                  unverifiedTaskKeys: progressUnverifiedTaskKeys, projectPath: scope.path,
                 }
                 : { kind: 'empty' };
             const prune = async (opts?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult> => {

@@ -42,6 +42,30 @@ export function isOrphanedProgressEvidence(
   return evidence?.phase === 'orphaned' || evidence?.waitKind === 'orphaned_dispatch';
 }
 
+/** Server-projected task-key buckets (`progressState.stalledTaskKeys`,
+ * `orphanedTaskKeys`, `unverifiedTaskKeys`). When supplied they are the single
+ * authority for the in-progress split; local evidence rows are only the
+ * offline fallback. */
+export interface CoordinatorProgressKeyBuckets {
+  stalledTaskKeys?: readonly string[];
+  orphanedTaskKeys?: readonly string[];
+  unverifiedTaskKeys?: readonly string[];
+}
+
+/** Words that make a `next_action` generic: mirrors NON_ACTION_WORDS in
+ * packages/tofu-turn-lifecycle/src/progress.rs. */
+const NON_ACTION_WORDS: ReadonlySet<string> = new Set([
+  'a', 'an', 'and', 'as', 'before', 'continue', 'follow', 'handle', 'it', 'keep', 'later',
+  'monitor', 'more', 'need', 'needs', 'on', 'ongoing', 'proceed', 'review', 'same', 'still',
+  'stay', 'the', 'then', 'this', 'to', 'up', 'wait', 'waiting', 'work',
+]);
+
+/** Mirrors `generic_action` in packages/tofu-turn-lifecycle/src/progress.rs. */
+function genericNextAction(action: string): boolean {
+  const words = action.toLowerCase().match(/[a-z']+/g) ?? [];
+  return words.length > 0 && words.every(word => NON_ACTION_WORDS.has(word));
+}
+
 /** Authoritative wait-kind classification for an open task row.
  * Prefers server-projected `progressEvidence.waitKind` when present, falling
  * back to structured blocker + live `openQuestionIds` inspection so offline or
@@ -69,7 +93,13 @@ export function classifyPendingTask(
       }
       return 'owner_decision';
     }
-    if (blocker.kind === 'next_action') return 'ready_to_dispatch';
+    if (blocker.kind === 'next_action') {
+      // Mirrors classify_pending_wait_kind: a generic or idle next action names
+      // no concrete work, so it stays unclassified instead of dispatch-ready.
+      return evidence?.phase === 'idle' || genericNextAction(blocker.action)
+        ? 'unclassified'
+        : 'ready_to_dispatch';
+    }
     if (blocker.kind === 'active_dispatch') {
       if (evidence?.phase === 'orphaned' || evidence?.live === false) return 'orphaned_dispatch';
       return 'active_dispatch';
@@ -133,19 +163,35 @@ export function coordinatorProgressTally(
   board: CoordinatorProgressBoard,
   progressEvidence?: CoordinatorProgressState['progressEvidence'],
   taskKeys?: readonly string[],
+  keyBuckets?: CoordinatorProgressKeyBuckets,
 ) {
   const counts = { in_progress: 0, pending: 0, waiting: 0, limited: 0, completed: 0, cancelled: 0 };
-  const byKey = progressEvidence && taskKeys?.length === board.tasks.length
+  const keyed = taskKeys?.length === board.tasks.length ? taskKeys : undefined;
+  const byKey = progressEvidence && keyed
     ? new Map(progressEvidence.map(row => [row.taskKey, row]))
     : null;
   const positional = progressEvidence?.length === board.tasks.length ? progressEvidence : undefined;
+  const authoritative = keyed !== undefined && (keyBuckets?.stalledTaskKeys !== undefined
+    || keyBuckets?.orphanedTaskKeys !== undefined || keyBuckets?.unverifiedTaskKeys !== undefined);
+  const stalledKeys = new Set(keyBuckets?.stalledTaskKeys ?? []);
+  const orphanedKeys = new Set(keyBuckets?.orphanedTaskKeys ?? []);
+  const unverifiedKeys = new Set(keyBuckets?.unverifiedTaskKeys ?? []);
   let stalled = 0;
   let orphaned = 0;
   board.tasks.forEach((task, index) => {
     const status = coordinatorTaskStatus(task.status, task.reason, task.blocker);
     counts[status]++;
     if (status !== 'in_progress') return;
-    const row = byKey ? byKey.get(taskKeys![index]) : positional?.[index];
+    if (authoritative) {
+      const key = keyed![index];
+      // Unverified means unknown ownership, never positively stalled or orphaned.
+      if (unverifiedKeys.has(key)) return;
+      const isOrphan = orphanedKeys.has(key);
+      if (isOrphan) orphaned += 1;
+      if (isOrphan || stalledKeys.has(key)) stalled += 1;
+      return;
+    }
+    const row = keyed ? byKey?.get(keyed[index]) : positional?.[index];
     if (!row) return;
     if (isOrphanedProgressEvidence(row)) {
       orphaned += 1;
@@ -172,9 +218,10 @@ export function coordinatorProgressHeadline(
   progressEvidence?: CoordinatorProgressState['progressEvidence'],
   taskKeys?: readonly string[],
   surface: 'sidebar' | 'board' = 'sidebar',
+  keyBuckets?: CoordinatorProgressKeyBuckets,
 ): string | null {
   if (!board || board.tasks.length === 0) return null;
-  const tally = coordinatorProgressTally(board, progressEvidence, taskKeys);
+  const tally = coordinatorProgressTally(board, progressEvidence, taskKeys, keyBuckets);
   const stalled = tally.stalled ?? 0;
   const orphaned = tally.orphaned ?? 0;
   const otherStalled = Math.max(0, stalled - orphaned);

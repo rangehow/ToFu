@@ -497,9 +497,7 @@ async function runGate(opts) {
       };
     })()`);
 
-    const coldSnapAt = Date.now();
-    const coldApiCount = apiRequests.length;
-    const coldApiRequests = apiRequests.map((r) => {
+    const summarizeApiRequests = (records, snapAt) => records.map((r) => {
       let reqPath = r.url;
       try {
         const parsed = new URL(r.url);
@@ -509,13 +507,18 @@ async function runGate(opts) {
         method: r.method,
         path: reqPath,
         status: r.status ?? 0,
-        ms: r.ms ?? Math.max(0, coldSnapAt - r.ts),
+        ms: r.ms ?? Math.max(0, snapAt - r.ts),
       };
     });
+    const countPushWs101 = () => wsHandshakes.filter((w) => w.status === 101).length;
+
+    const coldSnapAt = Date.now();
+    const coldApiCount = apiRequests.length;
+    const coldApiRequests = summarizeApiRequests(apiRequests, coldSnapAt);
     const push403 = apiResponses.filter((r) => r.url.includes('/api/push') && r.status === 403).length
       + wsHandshakes.filter((w) => w.status === 403).length;
     const translate502 = apiResponses.filter((r) => r.url.includes('/api/v4/translate') && r.status === 502).length;
-    const push101 = wsHandshakes.filter((w) => w.status === 101).length;
+    const push101 = countPushWs101();
 
     metrics.phaseLoaf.coldStart = coldSnap.phaseLoaf;
     const { phaseLoaf: _coldPhaseLoaf, ...coldSnapFields } = coldSnap;
@@ -583,10 +586,13 @@ async function runGate(opts) {
         cdp, sessionId, 'window.__tofuRespGate?.takePhaseLoaf?.() || null',
       ).catch(() => null);
     }
+    const resizeEndApiCount = apiRequests.length;
 
     // ── Phase 3: Round-trip navigation stress (#/world <-> #/chat) ──
     let baselineWorldIntervals = null;
     for (let cycle = 1; cycle <= opts.cycles; cycle += 1) {
+      const reqBeforeChat = apiRequests.length;
+      const push101BeforeCycle = countPushWs101();
       await evalJson(cdp, sessionId, `(() => { window.location.hash = '#/chat'; return true; })()`);
       await sleep(1000);
       const chatSnap = await evalJson(cdp, sessionId, `({
@@ -594,8 +600,10 @@ async function runGate(opts) {
         activeIntervals: window.__tofuRespGate.activeIntervals.size,
         domNodes: document.querySelectorAll('*').length,
       })`);
-
+      const chatEndAt = Date.now();
       const reqBeforeReturn = apiRequests.length;
+      const chatApiRequests = summarizeApiRequests(apiRequests.slice(reqBeforeChat, reqBeforeReturn), chatEndAt);
+
       await evalJson(cdp, sessionId, `(() => { window.location.hash = '#/world'; return true; })()`);
       await sleep(1400);
       const worldSnap = await evalJson(cdp, sessionId, `({
@@ -604,11 +612,14 @@ async function runGate(opts) {
         intervalDetails: [...window.__tofuRespGate.activeIntervals.values()],
         domNodes: document.querySelectorAll('*').length,
       })`);
-      const returnApiRequests = apiRequests.length - reqBeforeReturn;
+      const worldEndAt = Date.now();
+      const returnApiUrls = summarizeApiRequests(apiRequests.slice(reqBeforeReturn), worldEndAt);
+      const returnApiRequests = returnApiUrls.length;
+      const pushWsHandshakes101 = countPushWs101() - push101BeforeCycle;
       metrics.navigationCycles.push({
         cycle,
-        chat: chatSnap,
-        world: { ...worldSnap, returnApiRequests },
+        chat: { ...chatSnap, apiRequestCount: chatApiRequests.length, apiRequests: chatApiRequests },
+        world: { ...worldSnap, returnApiRequests, returnApiUrls, pushWsHandshakes101 },
       });
       if (baselineWorldIntervals === null) {
         baselineWorldIntervals = worldSnap.activeIntervals;
@@ -629,6 +640,7 @@ async function runGate(opts) {
       } : { loafMaxDurationMs: 0, worstLoaf: null, phaseLoaf: null, domNodesHistogram: [] };
     })()`).catch(() => ({ loafMaxDurationMs: 0, worstLoaf: null, phaseLoaf: null, domNodesHistogram: [] }));
     metrics.phaseLoaf.navigationCycles = worldSessionLoaf.phaseLoaf;
+    const navEndApiCount = apiRequests.length;
 
     // ── Phase 4: Desktop 1920x1080 Classic Chat cold reload with tool-rounds lazy hydration ──
     await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -689,6 +701,8 @@ async function runGate(opts) {
     const totalTranslate502 = apiResponses.filter((r) => r.url.includes('/api/v4/translate') && r.status === 502).length;
     const totalPush403 = apiResponses.filter((r) => r.url.includes('/api/push') && r.status === 403).length
       + wsHandshakes.filter((w) => w.status === 403).length;
+    const totalApiRequests = apiRequests.length;
+    const totalPushWsHandshakes101 = countPushWs101();
 
     metrics.phaseLoaf.classicChat1920 = finalSnap.phaseLoaf;
     metrics.classicChat1920.loafMaxDurationMs = finalSnap.loafMaxDurationMs;
@@ -696,7 +710,14 @@ async function runGate(opts) {
     const { phaseLoaf: _finalPhaseLoaf, ...finalSnapFields } = finalSnap;
 
     metrics.totals = {
-      totalApiRequests: apiRequests.length,
+      totalApiRequests,
+      totalPushWsHandshakes101,
+      phaseApiRequests: {
+        coldStart: coldApiCount,
+        resizeStress: resizeEndApiCount - coldApiCount,
+        navigationCycles: navEndApiCount - resizeEndApiCount,
+        classicChat1920: totalApiRequests - navEndApiCount,
+      },
       totalPush403,
       totalTranslate502,
       pageExceptions: pageExceptions.length,

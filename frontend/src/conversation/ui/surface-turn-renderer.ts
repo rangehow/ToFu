@@ -37,6 +37,25 @@ export interface SurfaceTurnRenderPlan {
   narrationOpen: boolean;
 }
 
+/** Single owner of context rail visibility and the Turn's context-rail
+ * latch: synchronous and async rail renderers both end by calling this. */
+export function syncTurnContextRailVisibility(contextRail: HTMLElement): void {
+  const contextCard = contextRail.querySelector<HTMLElement>(
+    ':scope > [data-conversation-part="turn-context-card"]',
+  );
+  const noContext = !Array.from(contextCard?.children ?? []).some(child =>
+    !(child as HTMLElement).hidden && hasRenderableContent(child as HTMLElement));
+  if (contextRail.hidden !== noContext) contextRail.hidden = noContext;
+  const turnNode = contextRail.closest<HTMLElement>('[data-turn-id]');
+  if (!turnNode) return;
+  if (noContext) {
+    if ('hasContextRail' in turnNode.dataset) delete turnNode.dataset.hasContextRail;
+    if ('tctxInView' in turnNode.dataset) delete turnNode.dataset.tctxInView;
+  } else {
+    setStableData(turnNode, 'hasContextRail', 'true');
+  }
+}
+
 interface SurfaceTurnRendererPorts {
   conversationId(): string;
   revealBlock(laneId: string, presentationId: string, blockId: string): void;
@@ -483,15 +502,7 @@ export function createSurfaceTurnRenderer(
     design.decorate(contextRail, 'context-rail');
     design.decorate(contextCard, 'context-card');
     design.decorate(contextContent, 'context-content');
-    const noContext = !Array.from(contextCard.children).some(child =>
-      !(child as HTMLElement).hidden && hasRenderableContent(child as HTMLElement));
-    if (contextRail.hidden !== noContext) contextRail.hidden = noContext;
-    if (noContext) {
-      if ('hasContextRail' in turnNode.dataset) delete turnNode.dataset.hasContextRail;
-      if ('tctxInView' in turnNode.dataset) delete turnNode.dataset.tctxInView;
-    } else {
-      setStableData(turnNode, 'hasContextRail', 'true');
-    }
+    syncTurnContextRailVisibility(contextRail);
 
     placeAt(turnNode, avatar, 0);
     placeAt(turnNode, content, 1);

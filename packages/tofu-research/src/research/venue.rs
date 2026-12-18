@@ -897,6 +897,63 @@ fn ensure_non_symlink_dir(path: &std::path::Path, rel_for_err: Option<&str>) -> 
     }
 }
 
+fn write_regular_atomic_nofollow(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "kit member path must name a file",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let check_existing = || match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink or non-regular kit member",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    };
+
+    check_existing()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let staged = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        check_existing()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Safely decode verified official kit files (`members_b64`) into `dest_dir`.
 pub fn extract_verified_kit_files(
     verified: &Value,
@@ -949,21 +1006,12 @@ pub fn extract_verified_kit_files(
             ensure_non_symlink_dir(&current, Some(rel))?;
         }
         current.push(file_comp);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(unsafe_err());
-                }
+        write_regular_atomic_nofollow(&current, &bytes).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                unsafe_err()
+            } else {
+                ResearchError::template_refused(format!("cannot write kit member {rel}: {e}"))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(ResearchError::template_refused(format!(
-                    "cannot inspect kit member {rel}: {err}"
-                )));
-            }
-        }
-        std::fs::write(&current, bytes).map_err(|e| {
-            ResearchError::template_refused(format!("cannot write kit member {rel}: {e}"))
         })?;
         written.push(rel.clone());
     }
@@ -2765,5 +2813,42 @@ mod tests {
             "{}",
             missing.message
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_regular_atomic_nofollow_refuses_symlink_and_cleans_tmp() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDirGuard::new("atomic-nofollow");
+        let outside = root.0.join("outside.sty");
+        std::fs::write(&outside, b"original").unwrap();
+        let linked = root.0.join("linked.sty");
+        symlink(&outside, &linked).unwrap();
+        let err = write_regular_atomic_nofollow(&linked, b"new").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+
+        let target = root.0.join("target.sty");
+        write_regular_atomic_nofollow(&target, b"first").unwrap();
+        write_regular_atomic_nofollow(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+
+        let dir_target = root.0.join("dir.sty");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_regular_atomic_nofollow(&dir_target, b"new").is_err());
+
+        // A trailing-slash target passes the absent re-check but fails rename.
+        let rename_fail =
+            std::path::PathBuf::from(format!("{}/rename-fail.sty/", root.0.display()));
+        assert!(write_regular_atomic_nofollow(&rename_fail, b"new").is_err());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
     }
 }

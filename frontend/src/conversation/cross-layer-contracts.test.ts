@@ -321,6 +321,218 @@ describe('lazy compaction and change-receipt block renderers', () => {
     }
   });
 
+  const originBlock = {
+    kind: 'origin',
+    blockId: 'origin-1',
+    identitySource: 'contract',
+    source: {},
+    value: { blockId: 'origin-1', initiator: 'peer', sourceConversationId: 'conv-peer' },
+  } as unknown as ConversationBlockViewModel;
+  const contextBlock = {
+    kind: 'context',
+    blockId: 'ctx-1',
+    identitySource: 'contract',
+    source: {},
+    value: { blockId: 'ctx-1', snapshot: { model: 'opus' } },
+  } as unknown as ConversationBlockViewModel;
+  const liveStatusBlock = {
+    kind: 'live-status',
+    blockId: 'live-1',
+    identitySource: 'contract',
+    source: {},
+    value: { kind: 'attempt', phase: 'working', label: 'Working', detail: '' },
+  } as unknown as ConversationBlockViewModel;
+
+  it('dynamically loads context-blocks and live-status-block without static imports or text-blocks re-exports', () => {
+    const lazySource = readFileSync(
+      resolve(cwd(), 'frontend/src/conversation/ui/classic-conversation-renderers-lazy.ts'),
+      'utf8',
+    );
+    const textBlocksSource = readFileSync(
+      resolve(cwd(), 'frontend/src/conversation/ui/renderers/text-blocks.ts'),
+      'utf8',
+    );
+    expect(lazySource).not.toMatch(/(?:from|^\s*import)\s+['"]\.\/renderers\/context-blocks['"]/m);
+    expect(lazySource).not.toMatch(/(?:from|^\s*import)\s+['"]\.\/renderers\/live-status-block['"]/m);
+    expect(lazySource).toMatch(
+      /createLazyLoader<[^>]*>\(\(\)\s*=>\s*import\(['"]\.\/renderers\/context-blocks['"]\)\)/,
+    );
+    expect(lazySource).toMatch(
+      /createLazyLoader<[^>]*>\(\(\)\s*=>\s*import\(['"]\.\/renderers\/live-status-block['"]\)\)/,
+    );
+    expect(textBlocksSource).not.toMatch(/\bexport\s+(?:function|const|let|var)\s+(?:renderLiveStatusBlock|disposeLiveStatusAnimation)\b/);
+    expect(textBlocksSource).not.toMatch(/\bexport\s*\{[^}]*\b(?:renderLiveStatusBlock|disposeLiveStatusAnimation)\b/);
+  });
+
+  it('renders origin and context blocks lazily via context-blocks and cancels stale loads', async () => {
+    vi.resetModules();
+    const renderOriginBlock = vi.fn((node: HTMLElement) => {
+      node.textContent = 'origin';
+      node.hidden = false;
+    });
+    const renderContextBlock = vi.fn((node: HTMLElement) => {
+      node.textContent = 'context';
+      node.hidden = false;
+    });
+    const renderContextRail = vi.fn((node: HTMLElement, block: unknown) => {
+      node.className = 'conversation-turn-context-rail turn-ctx';
+      node.replaceChildren();
+      if (!block) {
+        node.hidden = true;
+        return;
+      }
+      const facts = node.ownerDocument.createElement('div');
+      facts.textContent = 'facts';
+      node.append(facts);
+      node.hidden = false;
+    });
+    vi.doMock('./ui/renderers/context-blocks', () => ({
+      renderOriginBlock, renderContextBlock, renderContextRail,
+    }));
+    const originNode = mountNode();
+    const contextNode = mountNode();
+    const cancelledNode = mountNode();
+    try {
+      const { createLazyClassicConversationRenderers } = await import('./ui/classic-conversation-renderers-lazy');
+      const renderers = createLazyClassicConversationRenderers(ports);
+
+      renderers.renderBlock!(originNode, originBlock, context);
+      renderers.renderBlock!(contextNode, contextBlock, context);
+      expect(renderOriginBlock).not.toHaveBeenCalled();
+      expect(renderContextBlock).not.toHaveBeenCalled();
+      expect(contextNode.className).toBe('conversation-block conversation-block--context');
+      expect(contextNode.hidden).toBe(true);
+
+      renderers.renderBlock!(cancelledNode, originBlock, context);
+      renderers.disposeBlock!(cancelledNode);
+
+      await vi.dynamicImportSettled();
+      await vi.waitFor(() => {
+        expect(renderOriginBlock).toHaveBeenCalledTimes(1);
+        expect(renderOriginBlock.mock.calls[0][0]).toBe(originNode);
+        expect(renderContextBlock).toHaveBeenCalledTimes(1);
+        expect(renderContextBlock.mock.calls[0][0]).toBe(contextNode);
+        expect(originNode.textContent).toBe('origin');
+        expect(contextNode.textContent).toBe('context');
+      });
+      expect(cancelledNode.textContent).toBe('');
+    } finally {
+      vi.doUnmock('./ui/renderers/context-blocks');
+      vi.resetModules();
+      document.body.replaceChildren();
+    }
+  });
+
+  it('lazily renders the turn context rail, cancels in-flight loads on null, and syncs rail visibility', async () => {
+    vi.resetModules();
+    const renderContextRail = vi.fn((node: HTMLElement, block: unknown) => {
+      node.className = 'conversation-turn-context-rail turn-ctx';
+      node.replaceChildren();
+      if (!block) {
+        node.hidden = true;
+        return;
+      }
+      const facts = node.ownerDocument.createElement('div');
+      facts.textContent = 'rail facts';
+      node.append(facts);
+      node.hidden = false;
+    });
+    vi.doMock('./ui/renderers/context-blocks', () => ({
+      renderOriginBlock: vi.fn(), renderContextBlock: vi.fn(), renderContextRail,
+    }));
+    const makeRail = () => {
+      const turnNode = document.createElement('article');
+      turnNode.dataset.turnId = 'turn-1';
+      const rail = document.createElement('aside');
+      rail.dataset.conversationPart = 'turn-context-rail';
+      const card = document.createElement('div');
+      card.dataset.conversationPart = 'turn-context-card';
+      const content = document.createElement('div');
+      content.dataset.conversationPart = 'turn-context-content';
+      card.append(content);
+      rail.append(card);
+      turnNode.append(rail);
+      document.body.append(turnNode);
+      return { turnNode, rail, content };
+    };
+    try {
+      const { createLazyClassicConversationRenderers } = await import('./ui/classic-conversation-renderers-lazy');
+      const renderers = createLazyClassicConversationRenderers(ports);
+
+      const inFlight = makeRail();
+      renderers.renderTurnContextRail!(inFlight.content, contextBlock as never, context as never);
+      expect(inFlight.content.className).toBe('conversation-turn-context-rail turn-ctx');
+      expect(inFlight.content.hidden).toBe(true);
+      expect(renderContextRail).not.toHaveBeenCalled();
+      renderers.renderTurnContextRail!(inFlight.content, null, context as never);
+      await vi.dynamicImportSettled();
+      expect(renderContextRail).not.toHaveBeenCalled();
+      expect(inFlight.content.hidden).toBe(true);
+      expect(inFlight.rail.hidden).toBe(true);
+      expect(inFlight.turnNode.dataset.hasContextRail).toBeUndefined();
+
+      const resolved = makeRail();
+      renderers.renderTurnContextRail!(resolved.content, contextBlock as never, context as never);
+      await vi.dynamicImportSettled();
+      await vi.waitFor(() => {
+        expect(renderContextRail).toHaveBeenCalledTimes(1);
+        expect(resolved.rail.hidden).toBe(false);
+        expect(resolved.turnNode.dataset.hasContextRail).toBe('true');
+      });
+
+      renderers.renderTurnContextRail!(resolved.content, null, context as never);
+      expect(resolved.content.hidden).toBe(true);
+      expect(resolved.rail.hidden).toBe(true);
+      expect(resolved.turnNode.dataset.hasContextRail).toBeUndefined();
+    } finally {
+      vi.doUnmock('./ui/renderers/context-blocks');
+      vi.resetModules();
+      document.body.replaceChildren();
+    }
+  });
+
+  it('lazily renders live-status, disposes it after load, and treats early disposal as a no-op', async () => {
+    vi.resetModules();
+    const renderLiveStatusBlock = vi.fn((node: HTMLElement) => {
+      node.textContent = 'live-status';
+    });
+    const disposeLiveStatusAnimation = vi.fn();
+    vi.doMock('./ui/renderers/live-status-block', () => ({
+      renderLiveStatusBlock, disposeLiveStatusAnimation,
+    }));
+    const node = mountNode();
+    const early = mountNode();
+    const cancelled = mountNode();
+    try {
+      const { createLazyClassicConversationRenderers } = await import('./ui/classic-conversation-renderers-lazy');
+      const renderers = createLazyClassicConversationRenderers(ports);
+
+      expect(() => renderers.disposeBlock!(early)).not.toThrow();
+      expect(disposeLiveStatusAnimation).not.toHaveBeenCalled();
+
+      renderers.renderBlock!(node, liveStatusBlock, context);
+      renderers.renderBlock!(cancelled, liveStatusBlock, context);
+      renderers.disposeBlock!(cancelled);
+      expect(node.childElementCount).toBe(0);
+      expect(renderLiveStatusBlock).not.toHaveBeenCalled();
+
+      await vi.dynamicImportSettled();
+      await vi.waitFor(() => {
+        expect(renderLiveStatusBlock).toHaveBeenCalledTimes(1);
+        expect(renderLiveStatusBlock.mock.calls[0][0]).toBe(node);
+        expect(node.textContent).toBe('live-status');
+      });
+      expect(cancelled.textContent).toBe('');
+      renderers.disposeBlock!(node);
+      expect(disposeLiveStatusAnimation).toHaveBeenCalledTimes(1);
+      expect(disposeLiveStatusAnimation).toHaveBeenCalledWith(node);
+    } finally {
+      vi.doUnmock('./ui/renderers/live-status-block');
+      vi.resetModules();
+      document.body.replaceChildren();
+    }
+  });
+
   const systemNoteBlock = {
     kind: 'system-note',
     blockId: 'sn-1',

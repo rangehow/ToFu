@@ -19,10 +19,12 @@ import {
   renderTextBlock,
   disposeRichMarkdown,
   disposeThinkingBody,
-  disposeLiveStatusAnimation,
   renderThinkingBlock,
-  renderLiveStatusBlock,
 } from './renderers/text-blocks';
+import {
+  disposeLiveStatusAnimation,
+  renderLiveStatusBlock,
+} from './renderers/live-status-block';
 import {
   renderToolBlock,
   renderProgramBlock,

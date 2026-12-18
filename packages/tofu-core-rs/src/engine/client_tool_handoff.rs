@@ -108,6 +108,26 @@ impl PendingClientTool {
     }
 }
 
+fn validated_tool_entries<'a>(
+    validated: &'a Value,
+    expected: usize,
+) -> Result<Vec<&'a Value>, String> {
+    let tools = validated
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "The validated custom tool catalog is unavailable.".to_owned())?;
+    if tools.len() != expected {
+        return Err("The validated custom tool catalog does not match the declared tools.".into());
+    }
+    Ok(tools.iter().collect())
+}
+
+fn validated_client_tool_name(spec: &Value) -> Result<&str, String> {
+    spec.get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "A validated client tool is missing its name.".to_owned())
+}
+
 /// A client-mode tool's local execution policy. This data never enters the
 /// provider request or the process-wide built-in catalog.
 pub(super) struct ClientTool {
@@ -142,8 +162,11 @@ impl ClientTool {
         }
         let definitions = Value::Array(definitions);
         let size = crate::pyjson::byte_len_sorted_ascii(&definitions) as i64;
+        let definition_list = definitions
+            .as_array()
+            .ok_or_else(|| "Custom tool definitions must be a list.".to_owned())?;
         let validated = validate_custom_tool_specs(
-            definitions.as_array().expect("array of custom tools"),
+            definition_list,
             0,
             size,
             MAX_CUSTOM_SCHEMA_BYTES,
@@ -151,16 +174,13 @@ impl ClientTool {
             false,
         )
         .map_err(|error| error.message.clone())?;
+        let entries = validated_tool_entries(&validated, positions.len())?;
         let mut calls = std::collections::HashMap::new();
-        for (index, spec) in positions.into_iter().zip(
-            validated["tools"]
-                .as_array()
-                .expect("validated custom tools"),
-        ) {
+        for (index, spec) in positions.into_iter().zip(entries) {
             if spec["mode"] != "client" {
                 return Err("The resident executor requires client mode for custom tools.".into());
             }
-            let name = spec["name"].as_str().expect("validated client tool name");
+            let name = validated_client_tool_name(spec)?;
             let timeout = spec["execution"]["timeout_s"]
                 .as_f64()
                 .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
@@ -330,6 +350,28 @@ impl super::ports::ToolPort for ClientOnlyToolPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn malformed_custom_tool_shapes_return_errors_without_panicking() {
+        assert!(validated_tool_entries(&json!({"tools": "not-a-list"}), 1).is_err());
+        assert!(validated_tool_entries(&json!({}), 1).is_err());
+        assert!(validated_tool_entries(&json!({"tools": [{"name": "custom__a"}]}), 2).is_err());
+        assert!(validated_tool_entries(&json!({"tools": [{"name": "custom__a"}]}), 1).is_ok());
+        assert!(validated_client_tool_name(&json!({"schema": {}})).is_err());
+        assert_eq!(
+            validated_client_tool_name(&json!({"name": "custom__a"})).unwrap(),
+            "custom__a"
+        );
+
+        let mut tools =
+            vec![json!({"type": "function", "function": {"name": "custom__not a valid name"}})];
+        let error = match ClientTool::prepare(&mut tools, &Default::default()) {
+            Err(error) => error,
+            Ok(_) => panic!("malformed custom tool must return an error"),
+        };
+        assert!(!error.is_empty());
+    }
 
     #[test]
     fn timeout_and_cancellation_close_the_receipt() {

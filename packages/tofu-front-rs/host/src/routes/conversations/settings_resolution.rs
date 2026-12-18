@@ -208,7 +208,7 @@ pub(super) fn resolve_conv_config_map(
     let model_active_raw = first_defined(ov.get("model"), server_model);
     let model_inactive_raw = first_defined(conv.get("model"), server_model);
     let model_raw = pick_val(is_active, model_active_raw, model_inactive_raw);
-    let model = canonicalise_model_id(model_raw);
+    let mut model = canonicalise_model_id(model_raw);
 
     let mut model_ref = normalize_model_ref(pick_val(
         is_active,
@@ -238,6 +238,13 @@ pub(super) fn resolve_conv_config_map(
     if external_runtime.is_some() {
         model_ref = None;
         preferred_provider_id.clear();
+    } else if let Some(reference_model) = model_ref
+        .as_ref()
+        .and_then(|reference| reference.get("model_id"))
+    {
+        // A routed `{creator_id, model_id}` reference binds the canonical
+        // model name even when the stored/passed name was split from it.
+        model = canonicalise_model_id(Some(reference_model));
     }
 
     let legacy_depth = extract_legacy_thinking_depth(model_raw);
@@ -1196,6 +1203,38 @@ mod tests {
         assert_eq!(
             resolve_conv_settings_map(&bogus, &ov)["toolProfile"],
             json!("full")
+        );
+    }
+
+    #[test]
+    fn config_resolution_heals_split_model_choice_to_its_routed_reference() {
+        let model_ref = json!({"creator_id": "anthropic", "model_id": "claude-opus-5.5"});
+        let mut conv = Map::new();
+        conv.insert("model".to_owned(), json!("kimi-k3.1-pro"));
+        conv.insert("modelRef".to_owned(), model_ref.clone());
+        let empty = Map::new();
+        let defaults = Map::new();
+
+        let inactive = resolve_conv_config_map(&conv, &empty, &defaults, false);
+        assert_eq!(
+            (inactive["model"].clone(), inactive["preset"].clone()),
+            (json!("claude-opus-5.5"), json!("claude-opus-5.5"))
+        );
+        assert_eq!(inactive["modelRef"], model_ref);
+
+        let mut overrides = Map::new();
+        overrides.insert("model".to_owned(), json!("deepseek-v4.1-flash-1214"));
+        overrides.insert(
+            "modelRef".to_owned(),
+            json!({"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1017"}),
+        );
+        let active = resolve_conv_config_map(&empty, &overrides, &defaults, true);
+        assert_eq!(
+            (active["model"].clone(), active["preset"].clone()),
+            (
+                json!("deepseek-v4.1-flash-1017"),
+                json!("deepseek-v4.1-flash-1017")
+            )
         );
     }
 }

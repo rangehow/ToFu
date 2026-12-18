@@ -13,6 +13,7 @@ pub mod automation_flow;
 pub mod cancel_cause;
 pub mod continuation_policy;
 pub mod conversation_dispatch;
+pub mod conversation_settings;
 pub mod conversation_supervision;
 pub mod conversation_task_read;
 pub mod coordinator_board;

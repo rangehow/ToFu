@@ -1270,7 +1270,11 @@ keeps its own, and only one without a choice adopts the overrides'. A
 follow its `model_id`; offering references and legacy picks keep their name.
 Merging the fields independently let a save made with another conversation's
 composer state pair this conversation's model name with that conversation's
-reference. Contract: `ResolveConvSettingsTest` in
+reference. Persisted settings writes keep the choice coherent: a partial patch
+that changes `model` without `modelRef` clears a stale reference (and
+`preferredProviderId`, like the composer's model switch), while ordinary Turn
+admission heals a split stored/composer choice to its routed reference instead
+of rejecting the message. Contract: `ResolveConvSettingsTest` in
 the owning crate's test suite.
 
 **Ordinary text submission.** `POST /api/v4/conversations/{id}/turns`

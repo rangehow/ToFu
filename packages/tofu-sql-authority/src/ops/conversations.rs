@@ -1189,7 +1189,7 @@ fn conversation_settings_update(session: &Session<'_>, payload: &Payload) -> OpR
     let Value::Object(current) = settings else {
         return fail("database_integrity", "Conversation settings are malformed");
     };
-    let merged = if replace {
+    let mut merged = if replace {
         if !py_eq(&Value::Object(current), expected_settings) {
             return Ok(json!({"applied": false, "missing": false, "conflict": true, "rev": actual}));
         }
@@ -1201,6 +1201,7 @@ fn conversation_settings_update(session: &Session<'_>, payload: &Payload) -> OpR
         }
         merged
     };
+    tofu_contracts::conversation_settings::normalize_conversation_model_choice(&mut merged, Some(updates));
     session.execute(
         "UPDATE storage_conversations SET settings_json = ? \
          WHERE id = ? AND user_id = ?",

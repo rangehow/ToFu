@@ -17686,6 +17686,218 @@
             Err(SemanticExecutionError::InvalidPayloadFence(_))
         ));
     }
+    #[test]
+    fn credential_operations_bind_boundary_owner_to_admitted_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let seed = request(
+            "credential.create",
+            12,
+            json!({
+                "credential_id": "owner-12-credential", "owner_user_id": 12,
+                "tenant_id": "personal", "account_user_id": "",
+                "name": "Owner twelve", "prefix": "tf_twelve_",
+                "secret_hash": "a".repeat(64), "scopes": ["read"],
+                "rate_limit_rpm": 60, "rate_limit_tpd": 1000,
+                "created_at": 100, "metadata": {},
+            }),
+            Some("owner-12-create"),
+        );
+        let seeded = execute(&mut database, &seed, 1_000).unwrap();
+        assert_eq!(seeded["id"], "owner-12-credential");
+        assert_eq!(seeded["owner_user_id"], 12);
+        let list_owner12 = |database: &mut AuthorityDatabase, now| {
+            execute(
+                database,
+                &request(
+                    "credential.list",
+                    12,
+                    json!({"owner_user_id": 12, "tenant_id": "personal"}),
+                    None,
+                ),
+                now,
+            )
+            .unwrap()
+        };
+        let before = list_owner12(&mut database, 1_001);
+        assert_eq!(before, json!([seeded]));
+
+        let attacks: Vec<(&str, Value, Option<&str>)> = vec![
+            (
+                "credential.list",
+                json!({"owner_user_id": 12, "tenant_id": "personal"}),
+                None,
+            ),
+            (
+                "credential.exists",
+                json!({"owner_user_id": 12, "tenant_id": "personal"}),
+                None,
+            ),
+            (
+                "credential.get",
+                json!({
+                    "credential_id": "owner-12-credential", "owner_user_id": 12,
+                    "tenant_id": "personal",
+                }),
+                None,
+            ),
+            (
+                "credential.create",
+                json!({
+                    "credential_id": "hijacked-credential", "owner_user_id": 12,
+                    "tenant_id": "personal", "account_user_id": "",
+                    "name": "Hijacked", "prefix": "tf_hijack_",
+                    "secret_hash": "d".repeat(64), "scopes": ["read"],
+                    "rate_limit_rpm": 60, "rate_limit_tpd": 1000,
+                    "created_at": 200, "metadata": {},
+                }),
+                Some("owner-11-hijack-create"),
+            ),
+            (
+                "credential.update",
+                json!({
+                    "credential_id": "owner-12-credential", "owner_user_id": 12,
+                    "tenant_id": "personal", "updates": {"name": "Hijacked"},
+                }),
+                Some("owner-11-hijack-update"),
+            ),
+            (
+                "credential.touch",
+                json!({
+                    "credential_id": "owner-12-credential", "owner_user_id": 12,
+                    "tenant_id": "personal", "used_at": 150, "touch_if_before": 100,
+                }),
+                Some("owner-11-hijack-touch"),
+            ),
+            (
+                "credential.revoke",
+                json!({
+                    "credential_id": "owner-12-credential", "owner_user_id": 12,
+                    "tenant_id": "personal", "revoked_at": 200,
+                }),
+                Some("owner-11-hijack-revoke"),
+            ),
+        ];
+        for (operation, payload, command_id) in attacks {
+            let error =
+                execute(&mut database, &request(operation, 11, payload, command_id), 1_100)
+                    .expect_err(operation);
+            assert!(
+                matches!(error, SemanticExecutionError::AuthorityScopeMismatch),
+                "{operation}: unexpected error {error:?}"
+            );
+        }
+        assert_eq!(list_owner12(&mut database, 1_200), before);
+        let read_owner12 = execute(
+            &mut database,
+            &request(
+                "credential.get",
+                12,
+                json!({
+                    "credential_id": "owner-12-credential", "owner_user_id": 12,
+                    "tenant_id": "personal",
+                }),
+                None,
+            ),
+            1_201,
+        )
+        .unwrap();
+        assert_eq!(read_owner12, seeded);
+        let missing = execute(
+            &mut database,
+            &request(
+                "credential.get",
+                12,
+                json!({
+                    "credential_id": "hijacked-credential", "owner_user_id": 12,
+                    "tenant_id": "personal",
+                }),
+                None,
+            ),
+            1_202,
+        )
+        .unwrap();
+        assert!(missing.is_null());
+
+        // Owner 11's own credential operations keep working on its own boundary.
+        let created_owner11 = execute(
+            &mut database,
+            &request(
+                "credential.create",
+                11,
+                json!({
+                    "credential_id": "owner-11-credential", "owner_user_id": 11,
+                    "tenant_id": "personal", "account_user_id": "",
+                    "name": "Owner eleven", "prefix": "tf_eleven_",
+                    "secret_hash": "c".repeat(64), "scopes": ["read"],
+                    "rate_limit_rpm": 60, "rate_limit_tpd": 1000,
+                    "created_at": 300, "metadata": {},
+                }),
+                Some("owner-11-create"),
+            ),
+            1_300,
+        )
+        .unwrap();
+        assert_eq!(created_owner11["owner_user_id"], 11);
+        let listed_owner11 = execute(
+            &mut database,
+            &request(
+                "credential.list",
+                11,
+                json!({"owner_user_id": 11, "tenant_id": "personal"}),
+                None,
+            ),
+            1_301,
+        )
+        .unwrap();
+        assert_eq!(listed_owner11, json!([created_owner11]));
+        let updated_owner11 = execute(
+            &mut database,
+            &request(
+                "credential.update",
+                11,
+                json!({
+                    "credential_id": "owner-11-credential", "owner_user_id": 11,
+                    "tenant_id": "personal", "updates": {"name": "Renamed eleven"},
+                }),
+                Some("owner-11-update"),
+            ),
+            1_302,
+        )
+        .unwrap();
+        assert_eq!(updated_owner11["name"], "Renamed eleven");
+        let touched_owner11 = execute(
+            &mut database,
+            &request(
+                "credential.touch",
+                11,
+                json!({
+                    "credential_id": "owner-11-credential", "owner_user_id": 11,
+                    "tenant_id": "personal", "used_at": 150, "touch_if_before": 100,
+                }),
+                Some("owner-11-touch"),
+            ),
+            1_303,
+        )
+        .unwrap();
+        assert_eq!(touched_owner11, json!({"touched": true}));
+        let revoked_owner11 = execute(
+            &mut database,
+            &request(
+                "credential.revoke",
+                11,
+                json!({
+                    "credential_id": "owner-11-credential", "owner_user_id": 11,
+                    "tenant_id": "personal", "revoked_at": 200,
+                }),
+                Some("owner-11-revoke"),
+            ),
+            1_304,
+        )
+        .unwrap();
+        assert_eq!(revoked_owner11["revoked"], true);
+    }
+
     fn credential_fault_command() -> Request {
         request(
             "credential.create",

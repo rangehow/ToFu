@@ -864,7 +864,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     } else {
         None
     };
-    let authority = load_storage_config(&config.storage_config, expected_owner)?;
+    let admitted_scope = expected_owner
+        .and_then(|_| std::env::var(tofu_storage_client::ADMITTED_STORAGE_SCOPE_ENV).ok());
+    let authority = load_storage_config(
+        &config.storage_config,
+        expected_owner,
+        admitted_scope.as_deref(),
+    )?;
     let config_dir = if config.data_root.join("config").is_dir() {
         config.data_root.join("config")
     } else {

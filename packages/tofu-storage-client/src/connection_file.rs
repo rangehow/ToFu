@@ -6,9 +6,13 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{ClientConfig, StorageBackend};
+
+/// Manager-provided binding to the admitted external connection scope.
+pub const ADMITTED_STORAGE_SCOPE_ENV: &str = "_TOFU_ADMITTED_STORAGE_SCOPE_SHA256";
 
 fn read_document(path: &Path) -> io::Result<String> {
     let mut options = OpenOptions::new();
@@ -186,16 +190,42 @@ pub fn read_connection_file_for_owner(
     Ok(config)
 }
 
-/// Check the same local connection parameters required by the runtime client.
-/// This reads the document without contacting the storage authority.
-pub fn validate_connection_file_for_owner(path: &Path, expected_owner: u64) -> Result<(), String> {
+fn connection_scope_sha256(config: &ClientConfig) -> String {
+    let scope = json!([config.backend.name(), config.owner_id, config.tenant_id]);
+    format!("{:x}", Sha256::digest(scope.to_string().as_bytes()))
+}
+
+/// Read a connection and verify the scope pinned by the supervising manager.
+pub fn read_admitted_connection_file(
+    path: &Path,
+    expected_owner: Option<u64>,
+    admitted_scope: Option<&str>,
+) -> Result<ClientConfig, String> {
+    let config = read_connection_file_for_owner(path, expected_owner)?;
+    if admitted_scope.is_some_and(|expected| expected != connection_scope_sha256(&config)) {
+        return Err("external storage connection scope changed after admission".into());
+    }
+    Ok(config)
+}
+
+/// Validate the runtime connection parameters and fingerprint its backend,
+/// owner and tenant without contacting the storage authority.
+pub fn validated_connection_scope_sha256(
+    path: &Path,
+    expected_owner: u64,
+) -> Result<String, String> {
     let config = read_connection_file_for_owner(path, Some(expected_owner))?;
     crate::client::validate_config(&config).map_err(|error| error.message)?;
     if config.capabilities().uses_sql_sidecar_transport {
         crate::sql_session::SqlConnector::token_for_config(&config)
             .map_err(|error| error.message)?;
     }
-    Ok(())
+    Ok(connection_scope_sha256(&config))
+}
+
+/// Check the same local connection parameters required by the runtime client.
+pub fn validate_connection_file_for_owner(path: &Path, expected_owner: u64) -> Result<(), String> {
+    validated_connection_scope_sha256(path, expected_owner).map(|_| ())
 }
 
 #[cfg(test)]
@@ -211,6 +241,40 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, serde_json::to_string_pretty(body).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn runtime_connection_checks_the_admitted_scope_on_each_open() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write_json(
+            root.path(),
+            "external.json",
+            &json!({
+                "port": 18443, "tenantId": 1, "token": "a".repeat(32),
+            }),
+        );
+        let scope = validated_connection_scope_sha256(&path, 7).unwrap();
+        write_json(
+            root.path(),
+            "external.json",
+            &json!({
+                "port": 18444, "ownerId": 7, "tenantId": 1, "token": "b".repeat(32),
+            }),
+        );
+        let refreshed = read_admitted_connection_file(&path, Some(7), Some(&scope)).unwrap();
+        assert_eq!(refreshed.port, 18444);
+
+        write_json(
+            root.path(),
+            "external.json",
+            &json!({
+                "port": 18444, "ownerId": 7, "tenantId": 2, "token": "b".repeat(32),
+            }),
+        );
+        assert_eq!(
+            read_admitted_connection_file(&path, Some(7), Some(&scope)).unwrap_err(),
+            "external storage connection scope changed after admission",
+        );
     }
 
     #[test]

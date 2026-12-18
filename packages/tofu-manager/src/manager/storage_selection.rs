@@ -9,16 +9,18 @@ use crate::resource_policy::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use tofu_storage_client::{validated_connection_scope_sha256, ADMITTED_STORAGE_SCOPE_ENV};
 
+#[derive(Debug)]
 pub(super) struct StorageSelection {
     pub fingerprint: String,
     pub local_lease: bool,
-    legacy_fingerprint: String,
+    legacy_fingerprint: Option<String>,
 }
 
 impl StorageSelection {
     fn matches(&self, fingerprint: &str) -> bool {
-        self.fingerprint == fingerprint || self.legacy_fingerprint == fingerprint
+        self.fingerprint == fingerprint || self.legacy_fingerprint.as_deref() == Some(fingerprint)
     }
 }
 
@@ -33,13 +35,26 @@ pub(super) fn select_storage(
     project: &Path,
     environment: &mut Env,
 ) -> Result<StorageSelection, String> {
-    let connection = configured_storage_connection(environment).map(|path| project.join(path));
-    let backend = if connection.is_some() {
-        None
-    } else {
-        Some(deployment_storage_backend(project, environment)?)
-    };
-    let tenant = if backend.as_deref() == Some("tofudb") {
+    environment.remove(ADMITTED_STORAGE_SCOPE_ENV);
+    let owner = configured_scope_id(environment, "TOFUDB_OWNER_ID")?;
+    if let Some(path) = configured_storage_connection(environment).map(|path| project.join(path)) {
+        let scope = validated_connection_scope_sha256(&path, owner)
+            .map_err(|error| format!("external storage connection {}: {error}", path.display()))?;
+        let selector = json!({
+            "version": 2,
+            "connectionFile": path.to_string_lossy(),
+            "scopeSha256": scope,
+        });
+        environment.insert(ADMITTED_STORAGE_SCOPE_ENV.into(), scope);
+        return Ok(StorageSelection {
+            fingerprint: canonical_fingerprint(selector),
+            local_lease: false,
+            legacy_fingerprint: None,
+        });
+    }
+
+    let backend = deployment_storage_backend(project, environment)?;
+    let tenant = if backend == "tofudb" {
         Some(configured_scope_id(environment, "TOFUDB_TENANT_ID")?)
     } else {
         None
@@ -47,8 +62,8 @@ pub(super) fn select_storage(
     let selector = json!({
         "version": 1,
         "backend": backend,
-        "connectionFile": connection.as_ref().map(|path| path.to_string_lossy()),
-        "owner": configured_scope_id(environment, "TOFUDB_OWNER_ID")?,
+        "connectionFile": null,
+        "owner": owner,
         "tenant": tenant,
     });
     // Older in-process managers used serde_json's preserve_order feature.
@@ -60,15 +75,14 @@ pub(super) fn select_storage(
         selector["owner"],
         selector["tenant"],
     );
-    let local_backend = backend.filter(|backend| matches!(backend.as_str(), "sqlite" | "tofudb"));
-    let local_lease = local_backend.is_some();
-    if let Some(backend) = local_backend {
+    let local_lease = matches!(backend.as_str(), "sqlite" | "tofudb");
+    if local_lease {
         environment.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), backend);
     }
     Ok(StorageSelection {
         fingerprint: canonical_fingerprint(selector),
         local_lease,
-        legacy_fingerprint: hex::encode(Sha256::digest(legacy.as_bytes())),
+        legacy_fingerprint: Some(hex::encode(Sha256::digest(legacy.as_bytes()))),
     })
 }
 
@@ -152,8 +166,8 @@ impl LifecycleManager {
         Self::storage_selection_record(s)?.get("storageSelectionSha256")
     }
 
-    /// Resolve the same selector as native preparation. The witness names the
-    /// configured connection slot, so refreshing its connection document is allowed.
+    /// Verify the admitted authority. An external connection may refresh
+    /// endpoint and credential details within its recorded storage scope.
     pub(super) fn prepare_storage_selection(
         &self,
         environment: &mut Env,
@@ -164,6 +178,17 @@ impl LifecycleManager {
             return Err("storage authority selection changed; restore the admitted settings or explicitly start/restart with the new selection".into());
         }
         Ok(selection)
+    }
+
+    pub(super) fn verify_recovery_storage_selection(
+        &self,
+        environment: &mut Env,
+        expected: Option<&Value>,
+    ) -> Result<StorageSelection, String> {
+        if expected.is_none() && configured_storage_connection(environment).is_some() {
+            return Err("external storage has no admitted scope; explicitly start/restart to admit the current selection".into());
+        }
+        self.prepare_storage_selection(environment, expected)
     }
 
     pub(super) fn remember_replacement_storage_selection(
@@ -211,8 +236,9 @@ impl LifecycleManager {
     pub(super) fn verified_recovery_worker_environment(&self, s: &Inner) -> Result<Env, String> {
         let mut environment =
             self.worker_environment(&Self::server_env_for_recovery(s), self.port(s))?;
-        if let Some(expected) = Self::storage_selection_for_recovery(s) {
-            self.prepare_storage_selection(&mut environment, Some(expected))?;
+        let expected = Self::storage_selection_for_recovery(s);
+        if expected.is_some() || configured_storage_connection(&environment).is_some() {
+            self.verify_recovery_storage_selection(&mut environment, expected)?;
         }
         Ok(environment)
     }
@@ -224,16 +250,14 @@ mod tests {
 
     #[test]
     fn storage_fingerprint_is_canonical_and_accepts_old_insertion_order() {
-        let mut environment = Env::from([(
-            "TOFU_STORAGE_CONNECTION_FILE".into(),
-            "authority.json".into(),
-        )]);
+        let mut environment =
+            Env::from([("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into())]);
         let selection = select_storage(Path::new(""), &mut environment).unwrap();
         let canonical = hex::encode(Sha256::digest(
-            br#"{"backend":null,"connectionFile":"authority.json","owner":1,"tenant":null,"version":1}"#,
+            br#"{"backend":"tofudb","connectionFile":null,"owner":1,"tenant":1,"version":1}"#,
         ));
         let legacy = hex::encode(Sha256::digest(
-            br#"{"version":1,"backend":null,"connectionFile":"authority.json","owner":1,"tenant":null}"#,
+            br#"{"version":1,"backend":"tofudb","connectionFile":null,"owner":1,"tenant":1}"#,
         ));
         assert_eq!(selection.fingerprint, canonical);
         assert!(selection.matches(&legacy));

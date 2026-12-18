@@ -33,8 +33,9 @@ pub use client::{
     WriteRedactor, SLOW_RPC_WARN,
 };
 pub use connection_file::{
-    parse_configured_scope_id, read_connection_file, read_connection_file_for_owner,
-    validate_connection_file_for_owner,
+    parse_configured_scope_id, read_admitted_connection_file, read_connection_file,
+    read_connection_file_for_owner, validate_connection_file_for_owner,
+    validated_connection_scope_sha256, ADMITTED_STORAGE_SCOPE_ENV,
 };
 pub use error::{StorageError, StorageResult};
 pub use model_routing_secrets::{ModelRoutingKnownSecrets, CREDIT_ROTATION_STAGE_PREFIX};

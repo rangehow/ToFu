@@ -70,6 +70,13 @@ fn stream_policy_defaults_and_bounds_match_log_policy() {
     assert_eq!(stream_backup_count_from_raw(3, Some("0")), 1);
     assert_eq!(stream_backup_count_from_raw(3, Some("999")), 64);
     assert_eq!(stream_backup_count_from_raw(3, Some("  5 ")), 5);
+    assert_eq!(
+        stream_defaults("native_storage_host"),
+        Some((
+            NATIVE_STORAGE_HOST_DEFAULT_MAX_BYTES,
+            NATIVE_STORAGE_HOST_DEFAULT_BACKUPS
+        ))
+    );
 }
 
 #[test]
@@ -225,7 +232,11 @@ fn maintain_manager_logs_secures_streams_and_reports_nonfatal_failures() {
         fs::metadata(&logs).unwrap().permissions().mode() & 0o7777,
         0o700
     );
-    for name in ["server-console.log", "server-manager.log"] {
+    for name in [
+        "server-console.log",
+        "server-manager.log",
+        "native-storage-host.log",
+    ] {
         let path = logs.join(name);
         assert!(path.is_file());
         assert_eq!(
@@ -247,5 +258,37 @@ fn maintain_manager_logs_secures_streams_and_reports_nonfatal_failures() {
         "{failures:?}"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_storage_host_stream_rotates_keeping_prior_generation() {
+    let dir = temp_dir("storage-rotation");
+    let logs = dir.join("logs");
+    let path = logs.join("native-storage-host.log");
+    assert!(!maintain_stream_log(&path, "native_storage_host").unwrap());
+    let prior = "{\"level\":\"info\",\"message\":\"prior-generation\"}\n";
+    let existing = format!("{}\n{prior}", "x".repeat(2048));
+    fs::write(&path, existing.as_bytes()).unwrap();
+
+    assert!(copytruncate_if_oversize(
+        &path,
+        1024,
+        NATIVE_STORAGE_HOST_DEFAULT_BACKUPS,
+        crate::timing::now()
+    )
+    .unwrap());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    let backup = logs.join("native-storage-host.log.1");
+    let backed_up = fs::read_to_string(&backup).unwrap();
+    assert!(
+        backed_up.contains("prior-generation"),
+        "prior generation must survive"
+    );
+    assert!(backed_up.ends_with(prior));
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
     let _ = fs::remove_dir_all(&dir);
 }

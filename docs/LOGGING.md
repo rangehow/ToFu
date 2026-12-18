@@ -60,6 +60,17 @@ registry in `packages/tofu-server/src/logging.rs`, the incident record schema in
    after its `except` block cannot degrade into `NoneType: None`; legacy
    string-only 500 callers record their call stack. Public 500 responses never
    include the private exception text, traceback, SQL, path, or provider body.
+   In the native Rust front host (`packages/tofu-front-rs/host/src/lib.rs`
+   `finalize_response`), every HTTP response with status >= 400 emits exactly
+   one structured `http.request_error` record carrying `request_id`, `method`,
+   published `route` pattern (or request path when unmatched), `status`,
+   `error_code`, `error_kind`, and `error_message`. A response whose public
+   body is static or redacted keeps its real handler cause in that record only
+   (`routes/envelopes.rs` `attach_error_cause` / `v4_storage_problem`), with
+   credential shapes redacted by the shared `redact_text` rule and the message
+   bounded to 512 characters. The record goes through a bounded non-blocking
+   queue to the composition `Logger`; request threads never perform durable
+   log I/O.
 
 HTTP route registration retains only the bounded adapters. The log-clean regex
 pipeline, tool-round file-change projection, and text-language cascade import
@@ -1315,8 +1326,14 @@ admitted occurrence deltas after all owner/selector filters; legacy text reports
 null because it cannot prove structured attribution. No field's absence alone
 establishes a defect: a process-wide engine event can have no request identity.
 When an unfiltered administrator query finds no matching incident, the native
-HTTP report can use `error.log` and its numeric rotations for the same time
-window. The journal and text scans share the report's byte budget.
+HTTP report reads the managed streams the Rust service writes:
+`native-storage-host.log` (engine JSON records with UTC timestamps and
+`YYYY-MM-DDTHH:MM:SS(.mmm)Z LEVEL [logger] msg` lines), `server-manager.log`
+(`YYYY-MM-DD HH:MM:SS,mmm LEVEL [logger] msg`), `server-console.log`
+(`ts=<epoch> level=LEVEL event=...`, raw engine and JSON lines), and legacy
+`error.log` with its numeric rotations, for the same time window. The journal
+and fallback text scans share the bounded scan limit; a parsed journal rotation
+that consumed the limit does not suppress the live managed streams.
 For a larger offline evidence window, use `--scan-bytes 67108864` (64 MiB maximum);
 retention and scan limits still prevent certifying an arbitrary historical window.
 Conversation storage failures record the operation, declared route conversation,

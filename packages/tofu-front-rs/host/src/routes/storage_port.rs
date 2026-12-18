@@ -13,6 +13,30 @@ pub type StorageFuture<'a, T> =
 
 const SQL_FRAME_TOO_LARGE_MESSAGE: &str = "response frame exceeds maximum size";
 
+/// The command that waits for one native online-backup epoch's outcome.
+const SYSTEM_BACKUP_OPERATION: &str = "system.backup";
+
+/// The request deadline one route command is granted beyond the storage
+/// client's default per-request timeout. `system.backup` waits for a native
+/// online-backup epoch, and `contracts/storage_v2.json`
+/// (`nativeOnlineBackup.scheduledWait: epoch-outcome-within-recovery-point`,
+/// `recoveryPointSeconds`) bounds that wait by the recovery point. The
+/// client's default timeout is far shorter than any epoch, so the request
+/// must carry the contract's bound or the backup is reported failed while
+/// the epoch keeps running and publishes. Every other operation keeps the
+/// client's default timeout.
+pub(crate) fn command_deadline(
+    operation: &str,
+    backend: tofu_storage_client::StorageBackend,
+) -> Option<std::time::Duration> {
+    (operation == SYSTEM_BACKUP_OPERATION && backend == tofu_storage_client::StorageBackend::TofuDb)
+        .then(|| {
+            std::time::Duration::from_secs(
+                tofu_contracts::generated_storage_v2::ONLINE_BACKUP_RECOVERY_POINT_SECONDS,
+            )
+        })
+}
+
 /// Typed storage failure surfaced by [`ApiStoragePort`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteStorageError {
@@ -338,7 +362,12 @@ impl ApiStoragePort for StorageV2ApiPort {
         command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
         self.client
-            .command(operation, Some(payload), command_id, None)
+            .command(
+                operation,
+                Some(payload),
+                command_id,
+                command_deadline(operation, self.client.backend()),
+            )
             .map_err(RouteStorageError::from_storage_error)
     }
 
@@ -402,7 +431,12 @@ impl ApiStoragePort for StorageV2ApiPort {
     ) -> Option<StorageFuture<'a, Value>> {
         Some(Box::pin(async move {
             self.client
-                .command_async(operation, Some(payload), command_id, None)
+                .command_async(
+                    operation,
+                    Some(payload),
+                    command_id,
+                    command_deadline(operation, self.client.backend()),
+                )
                 .await
                 .map_err(RouteStorageError::from_storage_error)
         }))
@@ -496,6 +530,29 @@ mod tests {
         assert_eq!(
             err("database_internal").http_status(),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// `system.backup` on native storage waits for one online-backup epoch; the
+    /// contract (`nativeOnlineBackup.scheduledWait`) bounds that wait by the
+    /// recovery point, never by the client's per-request default timeout.
+    #[test]
+    fn system_backup_request_carries_the_contract_recovery_point_wait() {
+        use tofu_contracts::generated_storage_v2::ONLINE_BACKUP_RECOVERY_POINT_SECONDS;
+        use tofu_storage_client::StorageBackend;
+        assert_eq!(
+            command_deadline("system.backup", StorageBackend::TofuDb),
+            Some(std::time::Duration::from_secs(
+                ONLINE_BACKUP_RECOVERY_POINT_SECONDS
+            ))
+        );
+        assert_eq!(
+            command_deadline("system.reclaim", StorageBackend::TofuDb),
+            None
+        );
+        assert_eq!(
+            command_deadline("scheduler.task.record_result", StorageBackend::TofuDb),
+            None
         );
     }
 }

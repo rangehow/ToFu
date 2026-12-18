@@ -4084,7 +4084,7 @@ fn emit_scheduler_task_record(
 /// via the native storage scheduler (`scheduler.task.claim_due`), recording each
 /// execution via `scheduler.task.record_result` and `scheduler.task.update`.
 pub async fn sweep_due_router_scheduler_tasks(
-    routes: &NativeRoutes,
+    routes: &Arc<NativeRoutes>,
     user_id: i64,
     port: Arc<dyn DispatchEffectPort>,
 ) -> Result<usize, DispatchError> {
@@ -4099,7 +4099,7 @@ pub async fn sweep_due_router_scheduler_tasks(
 }
 
 pub(crate) async fn sweep_due_router_scheduler_tasks_at(
-    routes: &NativeRoutes,
+    routes: &Arc<NativeRoutes>,
     user_id: i64,
     port: Arc<dyn DispatchEffectPort>,
     now_iso: &str,
@@ -4545,8 +4545,14 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     .to_owned(),
             )
         } else if is_storage_backup {
-            // Built-in storage backup runs deterministically against storage authority,
-            // never through conversation/router chat dispatch.
+            // Built-in storage backup runs deterministically against storage
+            // authority, never through conversation/router chat dispatch.
+            // `system.backup` waits for one online-backup epoch's outcome, which
+            // the native contract bounds by the recovery point
+            // (`nativeOnlineBackup.scheduledWait: epoch-outcome-within-recovery-point`):
+            // hours, not one sweep tick. The claimed occurrence runs on its own
+            // task and records its own result, so the epoch's wait never holds
+            // this sweep or the other due tasks behind it.
             let backups_dir =
                 crate::routes::resolve_realpath_lexical(&routes.data_dir().join("backups"));
             let _ = std::fs::create_dir_all(&backups_dir);
@@ -4555,21 +4561,56 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 "destination_dir".to_owned(),
                 Value::String(backups_dir.to_string_lossy().into_owned()),
             );
-            exec_task_id = format!("sched-backup:{task_id}:{now_iso}");
-            match routes.command("system.backup", rpc_payload, None).await {
-                Ok(val) => {
-                    did_execute = true;
-                    executed += 1;
-                    let summary = tofu_scheduler::manager::format_storage_backup(&val)
-                        .unwrap_or_else(|_| "Storage backup completed".to_owned());
-                    (true, summary)
-                }
-                Err(error) => {
-                    exec_status = "error";
-                    reason_code = "storage_backup_failed";
-                    (false, format!("storage backup failed: {}", error.message))
-                }
-            }
+            let backup_routes = Arc::clone(routes);
+            let backup_task_id = task_id.to_owned();
+            let backup_now_iso = now_iso.to_owned();
+            let backup_task_type = task_type.to_owned();
+            let backup_occurrence = occurrence_text.clone();
+            let backup_exec_task_id = format!("sched-backup:{task_id}:{now_iso}");
+            crate::spawn_task(async move {
+                let (success, result, exec_status, did_execute, reason_code) = match backup_routes
+                    .command("system.backup", rpc_payload, None)
+                    .await
+                {
+                    Ok(val) => {
+                        let summary = tofu_scheduler::manager::format_storage_backup(&val)
+                            .unwrap_or_else(|_| "Storage backup completed".to_owned());
+                        (true, summary, "ok", true, "storage_backup_completed")
+                    }
+                    Err(error) => (
+                        false,
+                        format!("storage backup failed: {}", error.message),
+                        "error",
+                        false,
+                        "storage_backup_failed",
+                    ),
+                };
+                record_scheduled_task_outcome(
+                    &backup_routes,
+                    user_id,
+                    &backup_task_id,
+                    &backup_now_iso,
+                    ScheduledTaskOutcome {
+                        success,
+                        result,
+                        exec_status,
+                        outcome: "executed",
+                        reason_code,
+                        task_type: backup_task_type,
+                        occurrence: backup_occurrence,
+                        target_conv: None,
+                        wake_key: None,
+                        exec_task_id: backup_exec_task_id,
+                        did_execute,
+                        exec_count,
+                        max_exec,
+                        is_once,
+                    },
+                )
+                .await;
+            });
+            executed += 1;
+            continue;
         } else if is_storage_reclaim {
             // Built-in storage reclaim rings the storage authority doorbell directly.
             exec_task_id = format!("sched-reclaim:{task_id}:{now_iso}");
@@ -5126,98 +5167,167 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
         } else if exec_status == "error" && reason_code == "ok" {
             reason_code = "failed";
         }
-        let mut record_payload = Map::new();
-        record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        record_payload.insert("user_id".to_owned(), Value::from(user_id));
-        record_payload.insert("now".to_owned(), Value::String(now_iso.to_owned()));
-        record_payload.insert("success".to_owned(), Value::Bool(success));
-        record_payload.insert("result".to_owned(), Value::String(result_msg.clone()));
-        let (record_payload, record_cmd_id) = scheduled_task_command_id(
-            "scheduler.task.record_result",
-            user_id,
-            "scheduler.result",
-            task_id,
-            now_iso,
-            record_payload,
-        );
-        let mut record_error: Option<String> = None;
-        if let Err(error) = routes
-            .command(
-                "scheduler.task.record_result",
-                record_payload,
-                Some(record_cmd_id),
-            )
-            .await
-        {
-            let message = format!("scheduler.task.record_result: {}", error.message);
-            eprintln!("tofu-front-host: {message} (task {task_id})");
-            record_error = Some(message);
-        }
-
-        let next_exec_count = exec_count + i64::from(did_execute);
-        let should_retire = is_once || (max_exec > 0 && next_exec_count >= max_exec);
-        let mut update_payload = Map::new();
-        update_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        update_payload.insert("user_id".to_owned(), Value::from(user_id));
-        update_payload.insert("updated_at".to_owned(), Value::String(now_iso.to_owned()));
-        update_payload.insert(
-            "last_execution_status".to_owned(),
-            Value::String(exec_status.to_owned()),
-        );
-        if !exec_task_id.is_empty() {
-            update_payload.insert(
-                "last_execution_task_id".to_owned(),
-                Value::String(exec_task_id),
-            );
-        }
-        if did_execute {
-            update_payload.insert(
-                "last_execution_at".to_owned(),
-                Value::String(now_iso.to_owned()),
-            );
-            update_payload.insert("execution_count".to_owned(), Value::from(next_exec_count));
-        }
-        if should_retire {
-            update_payload.insert("enabled".to_owned(), Value::Bool(false));
-        }
-        let (update_payload, update_cmd_id) = scheduled_task_command_id(
-            "scheduler.task.update",
-            user_id,
-            "scheduler.exec-meta",
-            task_id,
-            now_iso,
-            update_payload,
-        );
-        if let Err(error) = routes
-            .command("scheduler.task.update", update_payload, Some(update_cmd_id))
-            .await
-        {
-            let message = format!("scheduler.task.update: {}", error.message);
-            eprintln!("tofu-front-host: {message} (task {task_id})");
-            if record_error.is_none() {
-                record_error = Some(message);
-            }
-        }
-        if record_error.is_some() {
-            outcome = "record-write-failed";
-            reason_code = "record_write_failed";
-        }
-        emit_scheduler_task_record(
+        record_scheduled_task_outcome(
             routes,
             user_id,
             task_id,
-            task_type,
-            &occurrence_text,
-            outcome,
-            reason_code,
-            success,
-            &result_msg,
-            logged_target_conv.as_deref(),
-            logged_wake_key.as_deref(),
-            record_error.as_deref(),
-        );
+            now_iso,
+            ScheduledTaskOutcome {
+                success,
+                result: result_msg,
+                exec_status,
+                outcome,
+                reason_code,
+                task_type: task_type.to_owned(),
+                occurrence: occurrence_text.clone(),
+                target_conv: logged_target_conv,
+                wake_key: logged_wake_key,
+                exec_task_id,
+                did_execute,
+                exec_count,
+                max_exec,
+                is_once,
+            },
+        )
+        .await;
     }
     Ok(executed)
+}
+
+/// One claimed scheduled occurrence's outcome, recorded exactly as the sweep
+/// records an inline execution: `scheduler.task.record_result` with the run
+/// result, then `scheduler.task.update` with the execution metadata.
+struct ScheduledTaskOutcome {
+    success: bool,
+    result: String,
+    exec_status: &'static str,
+    outcome: &'static str,
+    reason_code: &'static str,
+    task_type: String,
+    occurrence: String,
+    target_conv: Option<String>,
+    wake_key: Option<String>,
+    exec_task_id: String,
+    did_execute: bool,
+    exec_count: i64,
+    max_exec: i64,
+    is_once: bool,
+}
+
+async fn record_scheduled_task_outcome(
+    routes: &NativeRoutes,
+    user_id: i64,
+    task_id: &str,
+    now_iso: &str,
+    outcome: ScheduledTaskOutcome,
+) {
+    let ScheduledTaskOutcome {
+        success,
+        result,
+        exec_status,
+        outcome: base_outcome,
+        reason_code,
+        task_type,
+        occurrence,
+        target_conv,
+        wake_key,
+        exec_task_id,
+        did_execute,
+        exec_count,
+        max_exec,
+        is_once,
+    } = outcome;
+    let mut record_payload = Map::new();
+    record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    record_payload.insert("user_id".to_owned(), Value::from(user_id));
+    record_payload.insert("now".to_owned(), Value::String(now_iso.to_owned()));
+    record_payload.insert("success".to_owned(), Value::Bool(success));
+    record_payload.insert("result".to_owned(), Value::String(result.clone()));
+    let (record_payload, record_cmd_id) = scheduled_task_command_id(
+        "scheduler.task.record_result",
+        user_id,
+        "scheduler.result",
+        task_id,
+        now_iso,
+        record_payload,
+    );
+    let mut record_error: Option<String> = None;
+    if let Err(error) = routes
+        .command(
+            "scheduler.task.record_result",
+            record_payload,
+            Some(record_cmd_id),
+        )
+        .await
+    {
+        let message = format!("scheduler.task.record_result: {}", error.message);
+        eprintln!("tofu-front-host: {message} (task {task_id})");
+        record_error = Some(message);
+    }
+
+    let next_exec_count = exec_count + i64::from(did_execute);
+    let should_retire = is_once || (max_exec > 0 && next_exec_count >= max_exec);
+    let mut update_payload = Map::new();
+    update_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+    update_payload.insert("user_id".to_owned(), Value::from(user_id));
+    update_payload.insert("updated_at".to_owned(), Value::String(now_iso.to_owned()));
+    update_payload.insert(
+        "last_execution_status".to_owned(),
+        Value::String(exec_status.to_owned()),
+    );
+    if !exec_task_id.is_empty() {
+        update_payload.insert(
+            "last_execution_task_id".to_owned(),
+            Value::String(exec_task_id),
+        );
+    }
+    if did_execute {
+        update_payload.insert(
+            "last_execution_at".to_owned(),
+            Value::String(now_iso.to_owned()),
+        );
+        update_payload.insert("execution_count".to_owned(), Value::from(next_exec_count));
+    }
+    if should_retire {
+        update_payload.insert("enabled".to_owned(), Value::Bool(false));
+    }
+    let (update_payload, update_cmd_id) = scheduled_task_command_id(
+        "scheduler.task.update",
+        user_id,
+        "scheduler.exec-meta",
+        task_id,
+        now_iso,
+        update_payload,
+    );
+    if let Err(error) = routes
+        .command("scheduler.task.update", update_payload, Some(update_cmd_id))
+        .await
+    {
+        let message = format!("scheduler.task.update: {}", error.message);
+        eprintln!("tofu-front-host: {message} (task {task_id})");
+        if record_error.is_none() {
+            record_error = Some(message);
+        }
+    }
+    let (outcome, reason_code) = if record_error.is_some() {
+        ("record-write-failed", "record_write_failed")
+    } else {
+        (base_outcome, reason_code)
+    };
+    emit_scheduler_task_record(
+        routes,
+        user_id,
+        task_id,
+        &task_type,
+        &occurrence,
+        outcome,
+        reason_code,
+        success,
+        &result,
+        target_conv.as_deref(),
+        wake_key.as_deref(),
+        record_error.as_deref(),
+    );
 }
 
 fn extract_active_owner_id(row: &Value) -> Option<u64> {
@@ -5756,6 +5866,126 @@ mod tests {
                 _ => Ok(json!({"ok": true})),
             }
         }
+    }
+
+    /// Delegates to the in-memory store, but a `system.backup` request never
+    /// answers: it stands for a native online-backup epoch still running.
+    struct PendingBackupStore {
+        inner: Arc<InMemoryDispatchStore>,
+    }
+
+    impl crate::routes::ApiStoragePort for PendingBackupStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            self.inner.query(operation, payload)
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            self.inner.command(operation, payload, command_id)
+        }
+
+        fn command_async<'a>(
+            &'a self,
+            operation: &'a str,
+            payload: &'a Map<String, Value>,
+            command_id: Option<&'a str>,
+        ) -> Option<
+            std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Value, crate::routes::RouteStorageError>,
+                        > + Send
+                        + 'a,
+                >,
+            >,
+        > {
+            if operation == "system.backup" {
+                // Record that the request was issued, then stay unanswered.
+                self.inner.command(operation, payload, command_id).ok();
+                return Some(Box::pin(std::future::pending()));
+            }
+            None
+        }
+    }
+
+    /// The scheduled storage backup's `system.backup` request waits for one
+    /// online-backup epoch's outcome, which the native contract bounds by the
+    /// recovery point (`nativeOnlineBackup.scheduledWait`): hours, not one
+    /// sweep tick. The claimed occurrence therefore runs on its own task: the
+    /// sweep returns while the request is still waiting, the request is
+    /// dispatched, and the occurrence records its result only when it answers.
+    #[tokio::test]
+    async fn scheduler_sweep_does_not_hold_the_loop_for_a_running_backup_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = 9_i64;
+        let inner = Arc::new(InMemoryDispatchStore::new());
+        *inner.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-storage-backup",
+            "user_id": owner,
+            "system_key": "storage-backup",
+            "name": "Storage Backup",
+            "schedule": "* * * * *",
+            "task_type": "storage_backup",
+            "command": "storage.system.backup",
+            "enabled": true
+        })];
+        let store: Arc<dyn crate::routes::ApiStoragePort> = Arc::new(PendingBackupStore {
+            inner: Arc::clone(&inner),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let started = std::time::Instant::now();
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port,
+            "2026-12-10T02:00:05",
+            1_796_897_100_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the sweep must return while the backup epoch is still running"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if inner
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(op, _)| op == "system.backup")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the claimed backup occurrence never issued system.backup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !inner.commands.lock().unwrap().iter().any(|(op, payload)| {
+                op == "scheduler.task.record_result"
+                    && payload.get("task_id").and_then(Value::as_str)
+                        == Some("system-9-storage-backup")
+            }),
+            "an unanswered system.backup request must not record an outcome"
+        );
     }
 
     struct RecordingPort {
@@ -6492,8 +6722,29 @@ mod tests {
                 "unexpected wake brief: {:?}",
                 wakes[0].2
             );
+        }
 
-            // Verify storage_backup and storage_reclaim ran native storage commands directly.
+        // Verify storage_backup and storage_reclaim ran native storage commands
+        // directly. The backup waits for its epoch on its own task, so wait for
+        // the occurrence it dispatched to issue the command.
+        let wait = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if store
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(op, _)| op == "system.backup")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < wait,
+                "the claimed storage backup occurrence never issued system.backup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
             let cmds = store.commands.lock().unwrap();
             assert!(cmds.iter().any(|(op, _)| op == "system.backup"));
             assert!(cmds.iter().any(|(op, _)| op == "system.reclaim"));

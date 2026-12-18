@@ -873,6 +873,17 @@ pub(crate) async fn advance_due_timers_for_owners(
 }
 
 impl Composition {
+    /// Attach the non-blocking HTTP error-record sink while the host is unique.
+    pub fn attach_request_error_log(
+        &mut self,
+        log: Arc<dyn tofu_front_host::RequestErrorLog>,
+    ) -> Result<(), ServerError> {
+        let host = Arc::get_mut(&mut self.host)
+            .ok_or_else(|| ServerError::Host("front host is already shared".to_owned()))?;
+        host.set_request_error_log(log);
+        Ok(())
+    }
+
     pub(crate) fn uses_sql_sidecar(&self) -> bool {
         self._storage
             .client

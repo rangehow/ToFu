@@ -252,8 +252,10 @@ JSON report (`ETag` / conditional GET supported):
    `.<n>` rotation family). `source` becomes `managed_log_fallback` when a
    Rust stream produced records, else `error_log_fallback`.
 3. The fallback pass shares the 8 MiB scan budget with the journal pass; when
-   a parsed journal rotation consumed the whole budget, the budget is reset
-   once for the live managed streams. `scan_truncated` means retained source
+   parsed journal lines produced no in-window buckets and consumed the whole
+   budget (for example a stale rotation), the budget is reset once for the
+   live managed streams. A budget filled by unparseable bytes does not reset
+   it. The reset never clears `scan_truncated`, which means retained source
    bytes were omitted, not that a producer dropped events.
 4. Results sort by level (desc), count (desc), last seen (desc), fingerprint
    (asc). `evidence_paths` lists the files actually read in order.

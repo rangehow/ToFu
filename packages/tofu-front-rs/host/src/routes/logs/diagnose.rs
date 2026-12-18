@@ -427,6 +427,7 @@ pub(super) fn diagnose_logs_native(
     let mut buckets: HashMap<String, DiagBucket> = HashMap::new();
     let mut timeline: Vec<(f64, i64, Value)> = Vec::new();
     let mut invalid = 0i64;
+    let mut journal_parsed = 0i64;
     let mut records = 0i64;
     let mut corr_occ = [0i64; 4];
     let mut scan = DiagScan {
@@ -514,6 +515,7 @@ pub(super) fn diagnose_logs_native(
                 invalid += 1;
                 continue;
             };
+            journal_parsed += 1;
             let ts = parse_diag_timestamp(entry.get("timestamp"));
             if ts < cutoff {
                 continue;
@@ -561,11 +563,18 @@ pub(super) fn diagnose_logs_native(
         selectors.is_empty() && (requesting_user_id.is_empty() || include_all_users);
     let mut used_legacy = false;
     let mut used_managed = false;
-    if buckets.is_empty() && fallback_allowed && (scan.remaining > 0 || records > 0) {
-        // The fallback evidence pass owns the same bounded scan budget as the
-        // incident journal when a parsed journal rotation used it up: a large
-        // or stale journal must not hide the live Rust streams. A budget
-        // filled entirely by unparseable bytes keeps the original stop.
+    // The fallback evidence pass owns the same bounded scan budget as the
+    // incident journal. When the journal produced no in-window buckets, parsed
+    // journal lines (a large or stale journal rotation) may have consumed the
+    // whole budget; reset it once so they cannot hide the live Rust streams.
+    // A budget filled by unparseable bytes keeps the original stop, and
+    // `scan.truncated` stays set because those journal bytes were still
+    // omitted.
+    let journal_parsed_without_invalid = journal_parsed > 0 && invalid == 0;
+    if buckets.is_empty()
+        && fallback_allowed
+        && (scan.remaining > 0 || journal_parsed_without_invalid)
+    {
         if scan.remaining == 0 {
             scan.remaining = scan_limit;
         }
@@ -1175,5 +1184,72 @@ mod tests {
             .unwrap()
             .iter()
             .any(|row| row["family"] == "native_storage_host"));
+    }
+
+    #[test]
+    fn diagnose_stale_journal_budget_fallback_finds_live_streams() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let now_utc = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let stale_line =
+            json!({"timestamp": "2000-01-01T12:00:00+00:00", "fingerprint": "stale", "level": "ERROR"})
+                .to_string();
+        let mut stale = Vec::new();
+        while stale.len() <= 8 * 1024 * 1024 + 1024 {
+            stale.extend_from_slice(stale_line.as_bytes());
+            stale.push(b'\n');
+        }
+        std::fs::write(log_dir.path().join("incident.jsonl"), &stale).unwrap();
+        let live = format!(
+            "{{\"level\":\"error\",\"message\":\"Storage request 7 failed\",\"source\":\"tofu-db\",\"target\":\"request_error\",\"timestamp\":\"{now_utc}\"}}\n"
+        );
+        std::fs::write(log_dir.path().join("native-storage-host.log"), &live).unwrap();
+
+        let report = diagnose_logs_native(
+            log_dir.path(),
+            data_dir.path(),
+            24.0,
+            20,
+            64 * 1024,
+            &Map::new(),
+            "1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            report["summary"]["source"], "managed_log_fallback",
+            "{report}"
+        );
+        assert_eq!(report["summary"]["physical_checkpoints"], 1);
+        assert_eq!(report["summary"]["scan_truncated"], true);
+        assert_eq!(report["summary"]["invalid_lines"], 0);
+        assert!(
+            report["summary"]["bytes_scanned"].as_u64().unwrap() > 8 * 1024 * 1024,
+            "{report}"
+        );
+        let incidents = report["incidents"].as_array().unwrap();
+        assert_eq!(incidents.len(), 1, "{report}");
+        assert_eq!(incidents[0]["logger"], "request_error");
+        assert_eq!(incidents[0]["level"], "ERROR");
+
+        // A fully scanned journal with no omissions keeps the truncation flag
+        // honest (false) while still reporting the live stream.
+        let small_dir = tempfile::tempdir().unwrap();
+        std::fs::write(small_dir.path().join("incident.jsonl"), &stale_line).unwrap();
+        std::fs::write(small_dir.path().join("native-storage-host.log"), &live).unwrap();
+        let small = diagnose_logs_native(
+            small_dir.path(),
+            data_dir.path(),
+            24.0,
+            20,
+            64 * 1024,
+            &Map::new(),
+            "1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(small["summary"]["source"], "managed_log_fallback");
+        assert_eq!(small["summary"]["scan_truncated"], false);
+        assert_eq!(small["incidents"].as_array().unwrap().len(), 1);
     }
 }

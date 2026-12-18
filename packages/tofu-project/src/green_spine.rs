@@ -40,7 +40,6 @@ const GREEN_SPINE_GIT_TIMEOUT: Duration = crate::git_lanes_engine::METADATA_SUBP
 /// Matches the `AlreadyExists` retry bound in `git_landing_engine::TempDirGuard`.
 const PROBE_DIR_CREATE_ATTEMPTS: usize = 64;
 
-static RADAR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROBE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn radar_key_hash(input: &str) -> String {
@@ -131,18 +130,19 @@ fn write_radar_journal_touch(
     };
     let payload = serde_json::to_vec(&record)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let seq = RADAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path_dir.join(format!(".tmp-{}-{seq}.json", std::process::id()));
     let final_path = path_dir.join(format!("{}.json", radar_key_hash(actor)));
-    if let Err(err) = std::fs::write(&tmp_path, &payload) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+    match std::fs::symlink_metadata(&final_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to replace non-regular radar journal target",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
-    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    crate::state_file::write_atomic(&final_path, &payload)
 }
 
 fn scan_radar_journal_path_overlaps(
@@ -2016,5 +2016,55 @@ mod tests {
         std::fs::write(&cfg_path, valid_cfg).unwrap();
         let loaded = load_green_spine_config(&repo_cfg).expect("valid config loads");
         assert_eq!(loaded.check_command, "true");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn radar_journal_writes_atomically_and_rejects_symlink_or_fifo_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = crate::tempdir_guard::TempDirGuard::new("tofu-gs-radar-write-").expect("tempdir");
+        let radar_dir = tmp.path().join("radar");
+        let path_dir = radar_dir.join(radar_key_hash("src/lib.rs"));
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let actor = "worker-a";
+        let final_path = path_dir.join(format!("{}.json", radar_key_hash(actor)));
+
+        std::fs::write(&final_path, b"old").unwrap();
+        write_radar_journal_touch(&radar_dir, actor, "src/lib.rs", 1234).expect("atomic write");
+        let record: RadarTouchRecord =
+            serde_json::from_slice(&std::fs::read(&final_path).unwrap()).unwrap();
+        assert_eq!(record.actor, actor);
+        assert_eq!(record.path, "src/lib.rs");
+        assert_eq!(record.ts_ms, 1234);
+        assert_eq!(record.pid, std::process::id());
+        for entry in std::fs::read_dir(&path_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp") && !name.starts_with('.'),
+                "stray temporary radar journal file {name}"
+            );
+        }
+
+        std::fs::remove_file(&final_path).unwrap();
+        let target = tmp.path().join("untouched-target");
+        std::fs::write(&target, b"untouched").unwrap();
+        symlink(&target, &final_path).unwrap();
+        assert!(
+            write_radar_journal_touch(&radar_dir, actor, "src/lib.rs", 2345).is_err(),
+            "symlink target must be refused"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&final_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_file(&final_path).unwrap();
+
+        crate::fs_compat::make_fifo(&final_path);
+        assert!(
+            write_radar_journal_touch(&radar_dir, actor, "src/lib.rs", 3456).is_err(),
+            "FIFO target must be refused without blocking"
+        );
     }
 }

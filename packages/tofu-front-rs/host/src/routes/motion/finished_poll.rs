@@ -4,6 +4,8 @@ use super::*;
 use crate::routes::{tasks, v4_json_response, v4_problem_with_code, v4_service_unavailable};
 use http::StatusCode;
 use std::fs;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 
 pub(super) fn dispatch(
     routes: &NativeRoutes,
@@ -32,9 +34,8 @@ pub(super) fn dispatch(
         _ => return Some(not_found()),
     }
     let manifest_path = job.join("job.json");
-    let manifest = regular_file(&manifest_path)
-        .then(|| fs::read(manifest_path).ok())
-        .flatten()
+    let manifest = read_regular_nofollow_bounded(&manifest_path, MAX_FRAME_BODY_BYTES)
+        .ok()
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
     let Some(manifest) = manifest.filter(|value| {
         manifest_owner(value) == Some(owner) && motion_tenant_matches(routes, &task, tenant, value)
@@ -293,5 +294,94 @@ mod tests {
             );
         }
         fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_symlinked_fifo_and_oversized_job_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let job = data.join("motion_video/jobs/film");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("final.mp4"), b"published film").unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(DiskJobsOnly)).with_data_dir(data);
+        let headers = HeaderMap::new();
+        let poll = "/api/v4/motion/videos/poll/film";
+        let valid = r#"{"user_id":1,"state":"done","duration":8.0}"#;
+        let manifest_path = job.join("job.json");
+
+        let real_manifest = tmp.path().join("real-job.json");
+        fs::write(&real_manifest, valid).unwrap();
+        std::os::unix::fs::symlink(&real_manifest, &manifest_path).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            poll,
+            None,
+            &headers,
+            b"",
+            Some(&principal(1)),
+            "symlink-job",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        fs::remove_file(&manifest_path).unwrap();
+
+        fs::write(&manifest_path, valid).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            poll,
+            None,
+            &headers,
+            b"",
+            Some(&principal(1)),
+            "valid-job",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        fs::remove_file(&manifest_path).unwrap();
+
+        crate::test_fs_helpers::make_fifo(&manifest_path);
+        let resp = crate::test_fs_helpers::run_async_no_fifo_block(
+            &manifest_path,
+            false,
+            "finished_poll FIFO",
+            handle(
+                &routes,
+                &Method::GET,
+                poll,
+                None,
+                &headers,
+                b"",
+                Some(&principal(1)),
+                "fifo-job",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        fs::remove_file(&manifest_path).unwrap();
+
+        let mut payload =
+            serde_json::to_string(&json!({"user_id":1,"state":"done","duration":8.0})).unwrap();
+        payload.push_str(&" ".repeat(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1 - payload.len(),
+        ));
+        fs::write(&manifest_path, payload).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            poll,
+            None,
+            &headers,
+            b"",
+            Some(&principal(1)),
+            "oversize-job",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

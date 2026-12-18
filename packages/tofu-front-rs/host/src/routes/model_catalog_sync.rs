@@ -1823,18 +1823,21 @@ async fn fetch_bundle_with_etag(
     if_none_match: Option<&str>,
 ) -> Result<FetchOutcome, FetchError> {
     if let Some(path) = file_url_to_path(url) {
-        let meta = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| FetchError::Transport(format!("read {}: {e}", path.display())))?;
-        if meta.len() as usize > MAX_CATALOG_BUNDLE_BYTES {
-            return Err(FetchError::Transport(format!(
-                "{} exceeds {MAX_CATALOG_BUNDLE_BYTES}-byte catalog limit",
-                path.display()
-            )));
-        }
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| FetchError::Transport(format!("read {}: {e}", path.display())))?;
+        let read_path = path.clone();
+        let label = path.display().to_string();
+        let bytes = crate::spawn_blocking(move || {
+            read_regular_nofollow_bounded(&read_path, MAX_CATALOG_BUNDLE_BYTES)
+        })
+        .await
+        .map_err(|e| FetchError::Transport(format!("read {label}: {e}")))?
+        .map_err(|err| {
+            FetchError::Transport(match err {
+                BoundedReadError::TooLarge { .. } => {
+                    format!("{label} exceeds {MAX_CATALOG_BUNDLE_BYTES}-byte catalog limit")
+                }
+                other => format!("read {label}: {other}"),
+            })
+        })?;
         let computed_etag = format!("\"sha256:{}\"", sha256_hex(&bytes));
         if let Some(prev) = if_none_match {
             if prev.trim() == computed_etag {
@@ -1896,11 +1899,12 @@ async fn fetch_bundle_with_etag(
 async fn fetch_optional_detached_sig(feed_url: &str) -> Option<Vec<u8>> {
     let sig_url = format!("{feed_url}.sig");
     if let Some(path) = file_url_to_path(&sig_url) {
-        let meta = tokio::fs::metadata(&path).await.ok()?;
-        if meta.len() as usize > DETACHED_SIG_MAX_BYTES {
-            return None;
-        }
-        return tokio::fs::read(&path).await.ok();
+        return crate::spawn_blocking(move || {
+            read_regular_nofollow_bounded(&path, DETACHED_SIG_MAX_BYTES).ok()
+        })
+        .await
+        .ok()
+        .flatten();
     }
     let headers = vec![("Accept".to_owned(), "application/json".to_owned())];
     let resp = request_bytes_public_validated_redirects(
@@ -3852,6 +3856,82 @@ mod tests {
             )
             .await
             .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn file_url_catalog_bundle_and_signature_reads_are_bounded_and_nofollow() {
+        let _guard = CATALOG_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_path = tmp.path().join("bundle.json");
+        let bundle_bytes = br#"{"ok":true}"#;
+        std::fs::write(&bundle_path, bundle_bytes).unwrap();
+        let bundle_url = format!("file://{}", bundle_path.display());
+        let FetchOutcome::Updated { body, .. } =
+            fetch_bundle_with_etag(&bundle_url, None).await.unwrap()
+        else {
+            panic!("expected updated bundle from file URL");
+        };
+        assert_eq!(body, bundle_bytes);
+
+        let big_bundle = tmp.path().join("big-bundle.json");
+        std::fs::write(
+            &big_bundle,
+            padded_json(r#"{"pad":""#, r#""}"#, MAX_CATALOG_BUNDLE_BYTES + 1),
+        )
+        .unwrap();
+        assert!(matches!(
+            fetch_bundle_with_etag(&format!("file://{}", big_bundle.display()), None).await,
+            Err(FetchError::Transport(_))
+        ));
+
+        let sig_path = tmp.path().join("bundle.json.sig");
+        std::fs::write(&sig_path, b"sig").unwrap();
+        assert_eq!(
+            fetch_optional_detached_sig(&bundle_url).await,
+            Some(b"sig".to_vec())
+        );
+        let big_sig = tmp.path().join("big.sig");
+        std::fs::write(&big_sig, vec![b's'; DETACHED_SIG_MAX_BYTES + 1]).unwrap();
+        let big_sig_url = format!("file://{}", tmp.path().join("big").display());
+        assert_eq!(fetch_optional_detached_sig(&big_sig_url).await, None);
+
+        #[cfg(unix)]
+        {
+            let link_bundle = tmp.path().join("link-bundle.json");
+            std::os::unix::fs::symlink(&bundle_path, &link_bundle).unwrap();
+            assert!(
+                fetch_bundle_with_etag(&format!("file://{}", link_bundle.display()), None)
+                    .await
+                    .is_err()
+            );
+
+            let fifo_bundle = tmp.path().join("fifo-bundle.json");
+            make_fifo(&fifo_bundle);
+            let fifo_url = format!("file://{}", fifo_bundle.display());
+            let res = run_async_without_blocking(
+                &fifo_bundle,
+                "fetch_bundle_with_etag FIFO",
+                fetch_bundle_with_etag(&fifo_url, None),
+            )
+            .await;
+            assert!(res.is_err());
+
+            let link_sig = tmp.path().join("link.sig");
+            std::os::unix::fs::symlink(&sig_path, &link_sig).unwrap();
+            let link_sig_url = format!("file://{}", tmp.path().join("link").display());
+            assert_eq!(fetch_optional_detached_sig(&link_sig_url).await, None);
+
+            let fifo_sig = tmp.path().join("fifo.sig");
+            make_fifo(&fifo_sig);
+            let fifo_sig_url = format!("file://{}", tmp.path().join("fifo").display());
+            let sig_res = run_async_without_blocking(
+                &fifo_sig,
+                "fetch_optional_detached_sig FIFO",
+                fetch_optional_detached_sig(&fifo_sig_url),
+            )
+            .await;
+            assert_eq!(sig_res, None);
         }
     }
 }

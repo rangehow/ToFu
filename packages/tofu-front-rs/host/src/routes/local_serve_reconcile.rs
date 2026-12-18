@@ -3,10 +3,11 @@
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 
 const ORPHAN_ERROR: &str = "Tofu 服务重启导致部署中断；可重新发起部署";
 
@@ -278,7 +279,7 @@ pub(super) fn pid_is_alive_native(pid: i64) -> bool {
         return false;
     }
     let stat_path = format!("/proc/{pid}/stat");
-    match fs::read(&stat_path) {
+    match read_regular_nofollow_bounded(Path::new(&stat_path), MAX_FRAME_BODY_BYTES) {
         Ok(raw) => {
             if let Some(close_idx) = raw.iter().rposition(|&b| b == b')') {
                 let tail_start = close_idx + 2;
@@ -370,5 +371,11 @@ mod tests {
         assert_eq!(rec["status"]["diagnosis"]["kind"], "interrupted");
         assert!(pid_is_alive_native(std::process::id() as i64));
         assert!(!pid_is_alive_native(0));
+    }
+
+    #[test]
+    fn local_serve_reconcile_reads_proc_self_stat_as_alive() {
+        assert!(pid_is_alive_native(std::process::id() as i64));
+        assert!(!pid_is_alive_native(i64::MAX));
     }
 }

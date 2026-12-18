@@ -49,6 +49,8 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 const SHOT_RECIPES_JSON: &str = r#"{"contract_version":"motion-shot-v1","count":13,"recipes":[{"constraints":["one dominant truthful number","supporting evidence must not invent data","resolved number remains readable during the hold"],"contract_version":"motion-shot-v1","craft_role":"opening-hook","duration_s":[3.0,5.0],"energy":5,"hold_s":0.6,"id":"hook-counter-burst","motion_family":"metric-impact","phases":4,"qa_progresses":[0.05,0.46,0.78,0.94],"role":"hook","rule":"Open on one oversized proof point, then burst supporting evidence around it; establish value before explanation."},{"constraints":["few short phrases only","takeover subject visibly displaces the setup","do not repeat the same tagline later"],"contract_version":"motion-shot-v1","craft_role":"takeover","duration_s":[5.0,8.0],"energy":5,"hold_s":0.7,"id":"takeover-ticker-displace","motion_family":"kinetic-type","phases":4,"qa_progresses":[0.06,0.48,0.79,0.94],"role":"hook","rule":"Build a controlled phrase ticker, then let one subject displace it and own the frame; the takeover must advance the story."},{"constraints":["accumulation stays legible at its peak","one focal victim anchors the problem","the scene resolves instead of ending in clutter"],"contract_version":"motion-shot-v1","craft_role":"problem","duration_s":[4.0,6.0],"energy":3,"hold_s":0.55,"id":"problem-mockup-overwhelm","motion_family":"card-accumulation","phases":4,"qa_progresses":[0.08,0.52,0.8,0.94],"role":"problem","rule":"Show the concrete pain first, using controlled accumulation and one overwhelmed focal object instead of generic text."},{"constraints":["input, transformation and output are all visible","camera follows causality rather than wandering","final state explains the claim without narration"],"contract_version":"motion-shot-v1","craft_role":"concept-demo","duration_s":[6.0,10.0],"energy":3,"hold_s":0.65,"id":"concept-demo-decode-pan","motion_family":"causal-camera","phases":4,"qa_progresses":[0.07,0.5,0.79,0.94],"role":"mechanism","rule":"Reveal a mechanism in spatial stages: input, transformation, output. Camera movement must follow the causal chain."},{"constraints":["real interface evidence is preferred","camera lands on the exact feature being discussed","text remains sharp at the closest camera position"],"contract_version":"motion-shot-v1","craft_role":"demo","duration_s":[5.0,9.0],"energy":3,"hold_s":0.7,"id":"demo-page-scroll-spotlight","motion_family":"product-demo","phases":4,"qa_progresses":[0.06,0.5,0.8,0.95],"role":"mechanism","rule":"Use a real product or page view, travel to the claimed feature and hold on the exact visible evidence."},{"constraints":["metric is cited and truthful","visual evidence supports the same metric","number and unit remain readable together"],"contract_version":"motion-shot-v1","craft_role":"metric","duration_s":[5.0,8.0],"energy":4,"hold_s":0.65,"id":"metric-video-text-pivot","motion_family":"evidence-pivot","phases":4,"qa_progresses":[0.07,0.53,0.8,0.94],"role":"evidence","rule":"Let one truthful metric dominate, then pivot to the visual evidence that explains it. Never decorate invented data."},{"constraints":["every logo or source is authentic","the chain has one readable direction","proof resolves into a claim, not a logo wall"],"contract_version":"motion-shot-v1","craft_role":"social-proof","duration_s":[6.0,10.0],"energy":4,"hold_s":0.7,"id":"proof-logo-chain","motion_family":"social-proof-chain","phases":5,"qa_progresses":[0.06,0.5,0.8,0.95],"role":"evidence","rule":"Thread one proof claim through a small chain of recognisable sources or adopters, then resolve on the supported conclusion."},{"constraints":["both sides share a baseline and scale","the meaningful delta is visually explicit","labels cannot swap sides during motion"],"contract_version":"motion-shot-v1","craft_role":"comparison","duration_s":[4.0,6.0],"energy":4,"hold_s":0.65,"id":"comparison-split-cards","motion_family":"split-comparison","phases":3,"qa_progresses":[0.06,0.5,0.79,0.94],"role":"comparison","rule":"Use one shared baseline and a legible before/after split; animate the delta, not two unrelated card entrances."},{"constraints":["the interaction causes a visible state change","cursor and target make physical contact","resolved state is held long enough to verify"],"contract_version":"motion-shot-v1","craft_role":"workflow","duration_s":[4.0,6.0],"energy":3,"hold_s":0.65,"id":"workflow-approve-press","motion_family":"tactile-workflow","phases":4,"qa_progresses":[0.08,0.5,0.8,0.94],"role":"implication","rule":"Stage a real workflow state change and make the consequence visible; avoid a generic dashboard with decorative widgets."},{"constraints":["phrases are short and non-duplicative","one visual anchor persists across phrase changes","last phrase receives a clean reading hold"],"contract_version":"motion-shot-v1","craft_role":"messaging","duration_s":[7.0,8.0],"energy":3,"hold_s":0.8,"id":"messaging-multi-phrase","motion_family":"kinetic-type","phases":3,"qa_progresses":[0.06,0.46,0.8,0.95],"role":"implication","rule":"Sequence a small number of short phrases around one visual anchor; narration and on-screen copy must not duplicate."},{"constraints":["reuse a motif established earlier in the film","brand or takeaway lands only once","final lockup is completely still for the hold"],"contract_version":"motion-shot-v1","craft_role":"brand-reveal","duration_s":[4.0,6.0],"energy":4,"hold_s":1.0,"id":"brand-reveal-assemble-zoom","motion_family":"brand-resolve","phases":5,"qa_progresses":[0.06,0.52,0.76,0.95],"role":"cta","rule":"Resolve the film by assembling its established motif into one clear takeaway or mark, then hold long enough to read."},{"constraints":["orbiting items remain individually recognisable","collapse target is the single CTA","ambient orbit uses deterministic finite motion"],"contract_version":"motion-shot-v1","craft_role":"cta","duration_s":[5.0,8.0],"energy":5,"hold_s":0.85,"id":"cta-orbit-collapse","motion_family":"orbit-cta","phases":5,"qa_progresses":[0.05,0.5,0.79,0.95],"role":"cta","rule":"Orbit a deliberately small set of possibilities, then collapse them into one action or product truth."},{"constraints":["morph preserves a visible shared anchor","only one final action competes for attention","press completes before the final hold"],"contract_version":"motion-shot-v1","craft_role":"cta","duration_s":[4.0,6.0],"energy":4,"hold_s":0.9,"id":"cta-morph-press","motion_family":"tactile-cta","phases":4,"qa_progresses":[0.07,0.5,0.78,0.95],"role":"cta","rule":"Morph the established subject into one action target, then make one tactile press resolve the film."}]}"#;
 
@@ -243,6 +245,15 @@ pub fn valid_motion_job_id(id: &str) -> bool {
     valid_id(id)
 }
 
+fn valid_scene_segment(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid != "."
+        && sid != ".."
+        && !sid.contains('/')
+        && !sid.contains('\\')
+        && !sid.contains('\0')
+}
+
 // Lexical classification only; the media owner resolves and opens the file.
 fn names_owned_motion_artifact(path: &str, file: &str) -> bool {
     let path = Path::new(path);
@@ -308,7 +319,8 @@ fn owned_motion_job(
         return None;
     }
     let manifest_path = workdir.join("job.json");
-    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+    let Ok(text) = read_regular_nofollow_to_string_bounded(&manifest_path, MAX_FRAME_BODY_BYTES)
+    else {
         return None;
     };
     let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
@@ -1190,12 +1202,16 @@ pub(crate) async fn handle(
                 }
                 WorkdirCheck::Owned(dir) => dir,
             };
-            let scenes_file = workdir.join("scenes.json");
-            if !scenes_file.is_file() {
-                return Some(v4_not_found(method, "scenes_not_ready", path, request_id));
-            }
-            let Ok(text) = std::fs::read_to_string(&scenes_file) else {
-                return Some(v4_not_found(method, "scenes_not_ready", path, request_id));
+            let scene_read_path = workdir.join("scenes.json");
+            let text = match crate::spawn_blocking(move || {
+                read_regular_nofollow_to_string_bounded(&scene_read_path, MAX_FRAME_BODY_BYTES)
+            })
+            .await
+            {
+                Ok(Ok(text)) => text,
+                _ => {
+                    return Some(v4_not_found(method, "scenes_not_ready", path, request_id));
+                }
             };
             let Ok(Value::Array(scenes)) = serde_json::from_str::<Value>(&text) else {
                 return Some(v4_not_found(method, "scenes_not_ready", path, request_id));
@@ -1206,10 +1222,16 @@ pub(crate) async fn handle(
                     continue;
                 };
                 let sid = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                let sid_valid = valid_scene_segment(sid);
                 let scene_dir = workdir.join("scenes").join(sid);
-                let has_composition = scene_dir.join("index.html").is_file();
-                let has_video = scene_dir.join(format!("{sid}.mp4")).is_file();
-                let has_narration = workdir.join("audio").join(format!("{sid}.wav")).is_file();
+                let is_regular = |path: PathBuf| {
+                    sid_valid
+                        && std::fs::symlink_metadata(path)
+                            .is_ok_and(|metadata| metadata.file_type().is_file())
+                };
+                let has_composition = is_regular(scene_dir.join("index.html"));
+                let has_video = is_regular(scene_dir.join(format!("{sid}.mp4")));
+                let has_narration = is_regular(workdir.join("audio").join(format!("{sid}.wav")));
                 out.push(json!({
                     "scene_id": obj.get("id").cloned().unwrap_or(Value::Null),
                     "start": obj.get("start").cloned().unwrap_or(Value::Null),
@@ -1472,6 +1494,143 @@ pub(crate) async fn handle(
                 ))
             });
             Some(subtitle_task::respond(method, path, request_id, answer))
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    struct NullStore;
+
+    impl ApiStoragePort for NullStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    async fn read_scenes_response(resp: Option<Response<BoxBody>>) -> (StatusCode, Value) {
+        let resp = resp.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn motion_rejects_symlinked_job_scenes_manifests_and_traversal_sid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let job_dir = data.join("motion_video").join("jobs").join("task1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let real_job = tmp.path().join("real-job.json");
+        std::fs::write(&real_job, r#"{"user_id":1,"state":"done"}"#).unwrap();
+        let job_link = job_dir.join("job.json");
+        std::os::unix::fs::symlink(&real_job, &job_link).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(NullStore)).with_data_dir(data.clone());
+        assert!(owned_motion_job(&routes, "task1", 1, "").is_none());
+        std::fs::remove_file(&job_link).unwrap();
+        std::fs::write(&job_link, r#"{"user_id":1,"state":"done"}"#).unwrap();
+
+        let real_scenes = tmp.path().join("real-scenes.json");
+        std::fs::write(&real_scenes, r#"[{"id":"scene-1"}]"#).unwrap();
+        let scenes_link = job_dir.join("scenes.json");
+        std::os::unix::fs::symlink(&real_scenes, &scenes_link).unwrap();
+        let principal = crate::auth::local_admin_context();
+        let headers = HeaderMap::new();
+        let (status, _) = read_scenes_response(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/motion/videos/task1/scenes",
+                None,
+                &headers,
+                b"",
+                Some(&principal),
+                "motion-scenes-link",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        std::fs::remove_file(&scenes_link).unwrap();
+
+        let outside_html = tmp.path().join("outside.html");
+        std::fs::write(&outside_html, b"<html></html>").unwrap();
+        let outside_mp4 = tmp.path().join("outside.mp4");
+        std::fs::write(&outside_mp4, b"video").unwrap();
+        let outside_wav = tmp.path().join("outside.wav");
+        std::fs::write(&outside_wav, b"wav").unwrap();
+        let scene_dir = job_dir.join("scenes").join("scene-1");
+        std::fs::create_dir_all(&scene_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_html, scene_dir.join("index.html")).unwrap();
+        std::os::unix::fs::symlink(&outside_mp4, scene_dir.join("scene-1.mp4")).unwrap();
+        let audio_dir = job_dir.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_wav, audio_dir.join("scene-1.wav")).unwrap();
+        let escape_dir = job_dir.join("escape");
+        std::fs::create_dir_all(&escape_dir).unwrap();
+        std::fs::write(escape_dir.join("index.html"), b"escaped").unwrap();
+        std::fs::write(
+            job_dir.join("scenes.json"),
+            serde_json::to_vec(&json!([
+                {"id": "scene-1"},
+                {"id": "../escape"},
+                {"id": ".."},
+                {"id": "a/b"},
+                {"id": "a\\b"},
+                {"id": ""}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (status, body) = read_scenes_response(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/motion/videos/task1/scenes",
+                None,
+                &headers,
+                b"",
+                Some(&principal),
+                "motion-scenes",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let scenes = body["data"]["scenes"].as_array().unwrap();
+        let scene = scenes.iter().find(|s| s["scene_id"] == "scene-1").unwrap();
+        assert_eq!(scene["has_composition"], false);
+        assert_eq!(scene["has_video"], false);
+        assert_eq!(scene["has_narration"], false);
+        let escape = scenes
+            .iter()
+            .find(|s| s["scene_id"] == "../escape")
+            .unwrap();
+        assert_eq!(escape["has_composition"], false);
+        for bad in ["..", "a/b", "a\\b", ""] {
+            let entry = scenes.iter().find(|s| s["scene_id"] == bad).unwrap();
+            assert_eq!(entry["has_composition"], false);
+            assert_eq!(entry["has_video"], false);
+            assert_eq!(entry["has_narration"], false);
         }
     }
 }

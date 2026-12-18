@@ -12,6 +12,8 @@ use std::fs;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 use tofu_paper::podcast::{
     plan_podcast_audio_stitch, plan_podcast_audio_synthesis, MAX_AUDIO_INPUT_BYTES,
 };
@@ -258,10 +260,13 @@ impl SpeechRequest {
         uploads: PathBuf,
         config_dir: &Path,
     ) -> Self {
-        let config = fs::read_to_string(config_dir.join("tts.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .unwrap_or(Value::Null);
+        let config = read_regular_nofollow_to_string_bounded(
+            &config_dir.join("tts.json"),
+            MAX_FRAME_BODY_BYTES,
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
         let environment = std::env::var("TOFU_TTS_MAX_INPUT_CHARS").unwrap_or_default();
         Self {
             target,
@@ -457,5 +462,55 @@ mod tests {
         std::os::unix::fs::symlink(&foreign, podcasts.join("1")).unwrap();
         assert!(install(&uploads, 1, "abcdef01", "paper_podcast_a1", vec![1]).is_err());
         assert_eq!(fs::read_dir(foreign).unwrap().count(), 0);
+    }
+
+    fn sample_target() -> ResolvedProviderTarget {
+        ResolvedProviderTarget {
+            model_id: "m".to_owned(),
+            wire_model: "m".to_owned(),
+            provider_id: "p".to_owned(),
+            base_url: "http://127.0.0.1:9".to_owned(),
+            protocol: "openai".to_owned(),
+            api_key: String::new(),
+            extra_headers: Vec::new(),
+            paid_chat: None,
+        }
+    }
+
+    #[test]
+    fn podcast_speech_config_rejects_symlink_fifo_and_oversized_tts_json() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let uploads = root.path().join("uploads");
+        let tts_path = cfg.join("tts.json");
+
+        let target = root.path().join("real-tts.json");
+        fs::write(&target, r#"{"speed":2.0}"#).unwrap();
+        std::os::unix::fs::symlink(&target, &tts_path).unwrap();
+        let req = SpeechRequest::from_config(sample_target(), uploads.clone(), &cfg);
+        assert_eq!(req.speed, 1.0);
+        fs::remove_file(&tts_path).unwrap();
+
+        let mut payload = r#"{"speed":2.0}"#.to_owned();
+        payload.push_str(&" ".repeat(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1 - payload.len(),
+        ));
+        fs::write(&tts_path, payload).unwrap();
+        let req = SpeechRequest::from_config(sample_target(), uploads.clone(), &cfg);
+        assert_eq!(req.speed, 1.0);
+        fs::remove_file(&tts_path).unwrap();
+
+        crate::test_fs_helpers::make_fifo(&tts_path);
+        let fifo_cfg = cfg.clone();
+        let fifo_uploads = uploads.clone();
+        let fifo_path = tts_path.clone();
+        let speed = crate::test_fs_helpers::run_sync_no_fifo_block(
+            &fifo_path,
+            false,
+            "podcast tts config FIFO",
+            move || SpeechRequest::from_config(sample_target(), fifo_uploads, &fifo_cfg).speed,
+        );
+        assert_eq!(speed, 1.0);
     }
 }

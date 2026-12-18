@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 use tokio::sync::Semaphore;
 
 #[derive(Clone)]
@@ -89,6 +91,17 @@ pub(super) async fn flush_probe_snapshot(
     })
     .await
     .map_err(|err| format!("probe snapshot task failed: {err}"))?
+}
+
+async fn read_cached_probe_snapshot(path: PathBuf) -> Option<Value> {
+    crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&path, MAX_FRAME_BODY_BYTES)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn run_probe_cell(
@@ -866,17 +879,7 @@ pub(super) async fn handle_probe_cells_start(
     if !force_clear {
         let prior_raw = match live_probe_get(&cache_key) {
             Some(val) => Some(val),
-            None => {
-                let read_path = cache_path.clone();
-                crate::spawn_blocking(move || {
-                    std::fs::read_to_string(&read_path)
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                })
-                .await
-                .ok()
-                .flatten()
-            }
+            None => read_cached_probe_snapshot(cache_path.clone()).await,
         };
         if let Some(Value::Object(prior_obj)) = prior_raw {
             let aligned = align_probe_snapshot(&prior_obj, &credential_ids);
@@ -1469,4 +1472,42 @@ pub(super) async fn probe_provider_bundle(
         "listed_model_count": listed_rows.len(),
         "model_count": objects,
     }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_cache_snapshot_reads_are_bounded_and_nofollow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = tmp.path().join("valid.json");
+        std::fs::write(&valid, r#"{"cells":{},"status":"done"}"#).unwrap();
+        assert!(read_cached_probe_snapshot(valid.clone()).await.is_some());
+
+        let link = tmp.path().join("link.json");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        assert!(read_cached_probe_snapshot(link).await.is_none());
+
+        let mut big = r#"{"cells":{},"pad":""#.to_owned();
+        big.push_str(
+            &"a".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1 - big.len()),
+        );
+        big.push_str(r#""}"#);
+        let big_path = tmp.path().join("big.json");
+        std::fs::write(&big_path, big).unwrap();
+        assert!(read_cached_probe_snapshot(big_path).await.is_none());
+
+        let fifo = tmp.path().join("fifo.json");
+        crate::test_fs_helpers::make_fifo(&fifo);
+        let fifo_path = fifo.clone();
+        let snapshot = crate::test_fs_helpers::run_async_no_fifo_block(
+            &fifo_path,
+            false,
+            "probe cache snapshot FIFO",
+            read_cached_probe_snapshot(fifo_path.clone()),
+        )
+        .await;
+        assert!(snapshot.is_none());
+    }
 }

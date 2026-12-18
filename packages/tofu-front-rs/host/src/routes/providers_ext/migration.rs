@@ -18,6 +18,8 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 fn price_names_from_pricing_rows(rows: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
@@ -132,7 +134,7 @@ async fn load_legacy_migration_sources(
         _ => {
             let sc_path = routes.config_dir().join("server_config.json");
             crate::spawn_blocking(move || {
-                std::fs::read_to_string(&sc_path)
+                read_regular_nofollow_to_string_bounded(&sc_path, MAX_FRAME_BODY_BYTES)
                     .ok()
                     .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                     .filter(Value::is_object)
@@ -1260,4 +1262,94 @@ pub(super) async fn handle_listed_models_import(
         }),
         request_id,
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::Arc;
+
+    struct NullStore;
+
+    impl ApiStoragePort for NullStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    async fn load_sources(
+        routes: &NativeRoutes,
+        parsed: &Map<String, Value>,
+    ) -> Result<(Value, Vec<Value>), Response<BoxBody>> {
+        load_legacy_migration_sources(
+            routes,
+            &Method::POST,
+            "/api/v4/model-routing/migration/plan",
+            "migration-sources",
+            1,
+            "",
+            parsed,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn migration_server_config_read_rejects_symlink_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let cfg = data.join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(NullStore)).with_data_dir(data);
+        let mut parsed = Map::new();
+        parsed.insert("byo_providers".to_owned(), json!([]));
+        let sc_path = cfg.join("server_config.json");
+
+        std::fs::write(&sc_path, r#"{"providers":[]}"#).unwrap();
+        let (server_config, byo_providers) = load_sources(&routes, &parsed).await.unwrap();
+        assert_eq!(server_config["providers"], json!([]));
+        assert!(byo_providers.is_empty());
+        std::fs::remove_file(&sc_path).unwrap();
+
+        let target = tmp.path().join("real-server-config.json");
+        std::fs::write(&target, r#"{"providers":[{"id":"evil"}]}"#).unwrap();
+        std::os::unix::fs::symlink(&target, &sc_path).unwrap();
+        let (server_config, _) = load_sources(&routes, &parsed).await.unwrap();
+        assert_eq!(server_config, json!({}));
+        std::fs::remove_file(&sc_path).unwrap();
+
+        let mut payload = r#"{"providers":[{"id":"evil"}],"pad":""#.to_owned();
+        payload.push_str(&"a".repeat(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1 - payload.len(),
+        ));
+        payload.push_str(r#""}"#);
+        std::fs::write(&sc_path, payload).unwrap();
+        let (server_config, _) = load_sources(&routes, &parsed).await.unwrap();
+        assert_eq!(server_config, json!({}));
+        std::fs::remove_file(&sc_path).unwrap();
+
+        crate::test_fs_helpers::make_fifo(&sc_path);
+        let (server_config, _) = crate::test_fs_helpers::run_async_no_fifo_block(
+            &sc_path,
+            false,
+            "migration server_config FIFO",
+            load_sources(&routes, &parsed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(server_config, json!({}));
+    }
 }

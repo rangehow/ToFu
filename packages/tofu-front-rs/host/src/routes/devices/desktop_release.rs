@@ -11,6 +11,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self};
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 use super::node_registry::*;
 use super::policy::*;
@@ -516,9 +518,8 @@ pub(super) fn desktop_download_url() -> String {
     format!("https://github.com/{repo}/releases/latest")
 }
 
-pub(super) fn read_server_version(routes: &NativeRoutes) -> String {
-    let version_file = crate::routes::site_packs::repo_root_dir(routes).join("VERSION");
-    fs::read_to_string(version_file)
+fn read_version_file(path: &Path) -> String {
+    read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -750,7 +751,10 @@ pub(super) async fn handle_desktop_status(
         .unwrap_or("http");
     let server_url = format!("{scheme}://{host}");
     let reachability = host_reachability(host);
-    let server_version = read_server_version(routes);
+    let version_file = crate::routes::site_packs::repo_root_dir(routes).join("VERSION");
+    let server_version = crate::spawn_blocking(move || read_version_file(&version_file))
+        .await
+        .unwrap_or_else(|_| "0.0.0-dev".to_owned());
     let dist_dir = desktop_dist_dir(routes);
     let download_base = server_url.clone();
     let download_version = server_version.clone();
@@ -886,5 +890,40 @@ mod tests {
         oversized.push_str(valid_payload);
         fs::write(&manifest_path, oversized).unwrap();
         assert!(load_desktop_dist_manifest(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_release_version_reads_are_bounded_and_nofollow() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("VERSION");
+        fs::write(&version, " 1.2.3\n").unwrap();
+        assert_eq!(read_version_file(&version), "1.2.3");
+
+        let target = dir.path().join("real-version");
+        fs::write(&target, "9.9.9\n").unwrap();
+        fs::remove_file(&version).unwrap();
+        std::os::unix::fs::symlink(&target, &version).unwrap();
+        assert_eq!(read_version_file(&version), "0.0.0-dev");
+        fs::remove_file(&version).unwrap();
+
+        let mut oversized = "9.9.9\n".to_owned();
+        oversized.push_str(&" ".repeat(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1 - oversized.len(),
+        ));
+        fs::write(&version, oversized).unwrap();
+        assert_eq!(read_version_file(&version), "0.0.0-dev");
+        fs::remove_file(&version).unwrap();
+
+        crate::test_fs_helpers::make_fifo(&version);
+        let fifo = version.clone();
+        let fifo_for_read = version.clone();
+        let got = crate::test_fs_helpers::run_sync_no_fifo_block(
+            &fifo,
+            false,
+            "desktop release VERSION FIFO",
+            move || read_version_file(&fifo_for_read),
+        );
+        assert_eq!(got, "0.0.0-dev");
     }
 }

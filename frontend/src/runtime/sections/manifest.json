@@ -2966,6 +2966,7 @@
      "source": "frontend/src/conversation/presentation/turn-serving-route.ts",
      "bindings": [
       "agentApiRoundCount",
+      "isAgentApiRound",
       "latestAgentApiRoundUsage"
      ]
     },

@@ -423,7 +423,7 @@ fn to_anthropic(mut body: Msg, owned_images: bool) -> Result<Msg> {
     }
     let messages = match body.shift_remove("messages") {
         Some(Value::Array(messages)) => messages,
-        _ => panic!("canonical messages"),
+        _ => return conversion_error("canonical_messages"),
     };
     let mut out = Msg::new();
     out.insert(
@@ -785,7 +785,7 @@ fn to_responses(
         });
     let messages = match body.shift_remove("messages") {
         Some(Value::Array(messages)) => messages,
-        _ => panic!("canonical messages"),
+        _ => return conversion_error("canonical_messages"),
     };
     let mut out = Msg::new();
     out.insert(
@@ -1188,7 +1188,9 @@ fn gemini_text_from_content(content: Option<&Value>) -> String {
 }
 
 fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
-    let messages = body["messages"].as_array().expect("canonical messages");
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return conversion_error("canonical_messages");
+    };
     let mut out = Msg::new();
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
@@ -1831,6 +1833,26 @@ pub fn prepare_request_json(request: &Value) -> Result<SealedRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_canonical_messages_return_typed_error_not_panic() {
+        for protocol in ["anthropic", "responses", "gemini"] {
+            let request = json!({
+                "model": "gpt-5",
+                "protocol": protocol,
+                "base_url": "https://api.example.test/v1/",
+                "messages": [{"role": "user", "content": "hi"}],
+                "body_extra": {"messages": "not-an-array"},
+            });
+            let error =
+                prepare_request_json(&request).expect_err("malformed messages must be rejected");
+            let rendered = format!("{error}: {error:?}");
+            assert!(
+                rendered.contains("protocol_conversion:canonical_messages"),
+                "{protocol} returned {rendered}"
+            );
+        }
+    }
 
     #[test]
     fn persistent_is_scoped_to_declared_responses_routes_and_never_a_fixed_effort() {

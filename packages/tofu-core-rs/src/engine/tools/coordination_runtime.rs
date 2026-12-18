@@ -4429,6 +4429,29 @@ pub fn emit_worker_settlement_trace(trace: &WorkerSettlementTrace) {
 }
 
 #[cfg(test)]
+mod message_decision_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_stored_message_returns_typed_error_without_panicking() {
+        let mut malformed = json!("corrupt-message");
+        assert_eq!(
+            apply_message_decision(&mut malformed, "deferred", "note", 2),
+            Err("invalid_message_record")
+        );
+        assert_eq!(malformed, json!("corrupt-message"));
+
+        let mut stored = json!({"id": "m1", "revision": 2});
+        let updated = apply_message_decision(&mut stored, "deferred", "note", 2).unwrap();
+        assert_eq!(updated["decision"], json!("deferred"));
+        assert_eq!(updated["decisionNote"], json!("note"));
+        assert_eq!(updated["decisionAuto"], json!(false));
+        assert_eq!(updated["revision"], json!(3));
+        assert_eq!(stored["decision"], json!("deferred"));
+    }
+}
+
+#[cfg(test)]
 mod settlement_trace_tests {
     use super::*;
 
@@ -9207,6 +9230,26 @@ pub(super) fn tool_get_project_messages(cc: &CoordinationContext<'_>, args: &Val
     }
 }
 
+/// Applies a decision to one stored mailbox message record. A malformed stored
+/// record yields the typed `invalid_message_record` error instead of panicking
+/// on a non-object message value.
+fn apply_message_decision(
+    msg: &mut Value,
+    decision: &str,
+    note: &str,
+    current_rev: i64,
+) -> std::result::Result<Value, &'static str> {
+    let Some(obj) = msg.as_object_mut() else {
+        return Err("invalid_message_record");
+    };
+    obj.insert("decision".into(), json!(decision));
+    obj.insert("decisionNote".into(), json!(note));
+    obj.insert("decisionAuto".into(), json!(false));
+    obj.insert("revision".into(), json!(current_rev + 1));
+    obj.insert("decidedAtMs".into(), json!(now_unix_ms()));
+    Ok(Value::Object(obj.clone()))
+}
+
 pub(super) fn tool_consider_project_message(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
@@ -9277,14 +9320,14 @@ pub(super) fn tool_consider_project_message(cc: &CoordinationContext<'_>, args: 
                     };
                 }
             }
-            let updated_msg = {
-                let obj = msg.as_object_mut().expect("message object");
-                obj.insert("decision".into(), json!(decision));
-                obj.insert("decisionNote".into(), json!(note));
-                obj.insert("decisionAuto".into(), json!(false));
-                obj.insert("revision".into(), json!(current_rev + 1));
-                obj.insert("decidedAtMs".into(), json!(now_unix_ms()));
-                Value::Object(obj.clone())
+            let updated_msg = match apply_message_decision(msg, decision, note, current_rev) {
+                Ok(updated) => updated,
+                Err(code) => {
+                    return ToolRun::Finished {
+                        output: json!({"error": code, "message_id": msg_id}).to_string(),
+                        is_error: true,
+                    }
+                }
             };
             return match record_put(
                 cc.storage.client,
@@ -9337,15 +9380,17 @@ pub(super) fn tool_consider_project_message(cc: &CoordinationContext<'_>, args: 
                                 };
                             }
                         }
-                        let updated_msg = {
-                            let obj = msg.as_object_mut().expect("message object");
-                            obj.insert("decision".into(), json!(decision));
-                            obj.insert("decisionNote".into(), json!(note));
-                            obj.insert("decisionAuto".into(), json!(false));
-                            obj.insert("revision".into(), json!(current_rev + 1));
-                            obj.insert("decidedAtMs".into(), json!(now_unix_ms()));
-                            Value::Object(obj.clone())
-                        };
+                        let updated_msg =
+                            match apply_message_decision(msg, decision, note, current_rev) {
+                                Ok(updated) => updated,
+                                Err(code) => {
+                                    return ToolRun::Finished {
+                                        output: json!({"error": code, "message_id": msg_id})
+                                            .to_string(),
+                                        is_error: true,
+                                    }
+                                }
+                            };
                         return match record_put(
                             cc.storage.client,
                             cc.storage.owner_user_id,

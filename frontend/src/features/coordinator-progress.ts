@@ -47,6 +47,7 @@ import {
   coordinatorProgressHeadline,
   coordinatorTaskLimit,
   coordinatorTaskStatus,
+  isOrphanedProgressEvidence,
   isRevivableWaitKind,
   reviveModeForWaitKind,
 } from './coordinator-progress-summary';
@@ -566,7 +567,7 @@ export function analyzePrunableTasks(
     const key = keys[index];
     const evidence = key ? evidenceByKey?.get(key) : undefined;
     if (task.status === 'in_progress') {
-      if (evidence && (evidence.phase === 'orphaned' || evidence.live === false)) {
+      if (evidence && isOrphanedProgressEvidence(evidence)) {
         orphaned += 1;
         items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
       } else if (evidence && STALLED_IN_PROGRESS_PHASES.has(evidence.phase)) {
@@ -575,8 +576,7 @@ export function analyzePrunableTasks(
       }
       return;
     }
-    if (task.status === 'pending' && evidence
-      && (evidence.phase === 'orphaned' || evidence.waitKind === 'orphaned_dispatch')) {
+    if (task.status === 'pending' && evidence && isOrphanedProgressEvidence(evidence)) {
       orphaned += 1;
       items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
     }
@@ -740,7 +740,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const linked = key ? workersByKey.get(key) ?? [] : [];
       const evidence = key ? evidenceByKey?.get(key) : undefined;
       const waitKind = classifyPendingTask(task, evidence, openQuestionIds);
-      const orphaned = (status === 'in_progress' && !!evidence && (evidence.phase === 'orphaned' || evidence.live === false))
+      const orphaned = (status === 'in_progress' && isOrphanedProgressEvidence(evidence))
         || waitKind === 'orphaned_dispatch';
       const stalled = (status === 'in_progress' && orphaned) || (status === 'in_progress' && !!evidence
         && STALLED_IN_PROGRESS_PHASES.has(evidence.phase));

@@ -120,6 +120,101 @@ fn event(seq: u64) -> Value {
 }
 
 #[test]
+fn owner_request_source_reads_the_parent_human_turn_not_the_reply_turn() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.operation.as_str() {
+        "turn.get" => {
+            let turn_id = seen.payload["turn_id"].as_str().unwrap_or("");
+            Action::Ok(if turn_id == "owner-turn" {
+                json!({
+                    "turnId": "owner-turn",
+                    "conversationId": "conv",
+                    "actor": "human",
+                    "user_id": 7,
+                    "projection": {
+                        "role": "user",
+                        "content": "fix the welcome icons",
+                        "origin": {"initiator": "human"}
+                    }
+                })
+            } else {
+                json!({
+                    "turnId": turn_id,
+                    "conversationId": "conv",
+                    "actor": "assistant",
+                    "parentTurnId": "owner-turn",
+                    "projection": {}
+                })
+            })
+        }
+        _ => Action::Ok(json!({})),
+    });
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        daemon.port,
+        b"0123456789abcdef0123456789abcdef",
+        7,
+        Some(1),
+    ))
+    .unwrap();
+    let reply = json!({
+        "turnId": "reply-turn",
+        "conversationId": "conv",
+        "actor": "assistant",
+        "parentTurnId": "owner-turn",
+        "projection": {}
+    });
+    let source =
+        tofu_core_rs::engine::storage_v2::resolve_owner_request_source(&client, 7, "conv", &reply)
+            .expect("owner request source");
+    assert_eq!(source["turnId"], "owner-turn");
+    assert!(source.get("steerId").is_none());
+    let seen = daemon.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "turn.get");
+    assert_eq!(seen[0].payload["conversation_id"], "conv");
+    assert_eq!(seen[0].payload["turn_id"], "owner-turn");
+
+    // A nonhuman notice parent without a delivered human steer produces no owner source.
+    let notice_daemon = FakeDaemon::start(|seen, _| match seen.operation.as_str() {
+        "turn.get" => Action::Ok(json!({
+            "turnId": "notice-turn",
+            "conversationId": "conv",
+            "actor": "virtual_user",
+            "projection": {
+                "role": "user",
+                "content": "[Watchdog Notice]",
+                "origin": {"initiator": "proactive"}
+            }
+        })),
+        _ => Action::Ok(json!({})),
+    });
+    let notice_client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        notice_daemon.port,
+        b"0123456789abcdef0123456789abcdef",
+        7,
+        Some(1),
+    ))
+    .unwrap();
+    let notice_reply = json!({
+        "turnId": "notice-reply",
+        "conversationId": "conv",
+        "actor": "assistant",
+        "parentTurnId": "notice-turn",
+        "projection": {}
+    });
+    assert!(
+        tofu_core_rs::engine::storage_v2::resolve_owner_request_source(
+            &notice_client,
+            7,
+            "conv",
+            &notice_reply
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn terminal_and_full_host_projection_are_one_command_and_refusal_is_not_ack() {
     let daemon = FakeDaemon::start(|_, index| {
         Action::Ok(json!({"applied": index > 1, "task_event_count": 1}))

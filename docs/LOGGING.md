@@ -1312,8 +1312,14 @@ admitted occurrence deltas after all owner/selector filters; legacy text reports
 null because it cannot prove structured attribution. No field's absence alone
 establishes a defect: a process-wide engine event can have no request identity.
 When an unfiltered administrator query finds no matching incident, the native
-HTTP report can use `error.log` and its numeric rotations for the same time
-window. The journal and text scans share the report's byte budget.
+HTTP report reads the managed streams the Rust service writes:
+`native-storage-host.log` (engine JSON records with UTC timestamps and
+`YYYY-MM-DDTHH:MM:SS(.mmm)Z LEVEL [logger] msg` lines), `server-manager.log`
+(`YYYY-MM-DD HH:MM:SS,mmm LEVEL [logger] msg`), `server-console.log`
+(`ts=<epoch> level=LEVEL event=...`, raw engine and JSON lines), and legacy
+`error.log` with its numeric rotations, for the same time window. The journal
+and fallback text scans share the bounded scan limit; a parsed journal rotation
+that consumed the limit does not suppress the live managed streams.
 For a larger offline evidence window, use `--scan-bytes 67108864` (64 MiB maximum);
 retention and scan limits still prevent certifying an arbitrary historical window.
 Conversation storage failures record the operation, declared route conversation,

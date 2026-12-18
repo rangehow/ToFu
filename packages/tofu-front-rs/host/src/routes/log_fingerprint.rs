@@ -31,6 +31,9 @@ struct AggRegexes {
     num: Regex,
     ws: Regex,
     header: Regex,
+    manager_header: Regex,
+    console_header: Regex,
+    utc_header: Regex,
     frame: Regex,
     exc_token: Regex,
 }
@@ -59,6 +62,21 @@ fn regexes() -> &'static AggRegexes {
             r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] ([\w.\-]+) \[[^\]]*\]: (.*)$",
         )
         .expect("header regex"),
+        // Manager (`server-manager.log`) layout:
+        // `YYYY-MM-DD HH:MM:SS,mmm LEVEL [logger] message`.
+        manager_header: Regex::new(
+            r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3}) ([A-Za-z]+) \[([^\]]+)\] (.*)$",
+        )
+        .expect("manager_header regex"),
+        // Structured server console line: `ts=<epoch_seconds> level=LEVEL rest`.
+        console_header: Regex::new(r"^ts=(\d{1,19}) level=([A-Za-z]+) (.*)$")
+            .expect("console_header regex"),
+        // UTC-Z layout (`native-storage-host.log` text lines):
+        // `YYYY-MM-DDTHH:MM:SS(.mmm)?Z LEVEL [logger] message`.
+        utc_header: Regex::new(
+            r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z) ([A-Za-z]+) (?:\[([^\]]+)\] )?(.*)$",
+        )
+        .expect("utc_header regex"),
         frame: Regex::new(r#"File "([^"]+)", line \d+, in (\S+)"#).expect("frame regex"),
         exc_token: Regex::new(r"^([A-Za-z_][\w.]*)").expect("exc_token regex"),
     })
@@ -224,29 +242,212 @@ fn parse_local_log_ts_ms(ts_str: &str) -> i64 {
     }
 }
 
-pub(super) fn replay_log_lines_slice(lines: &[String]) -> Vec<(String, String, String, i64)> {
+/// Normalize a level token from any managed stream (`warn`/`WARN`/`warning`,
+/// `error`, `critical`, ...) onto the diagnostics level vocabulary.
+fn normalize_log_level(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" => "INFO".to_string(),
+        "WARN" | "WARNING" => "WARNING".to_string(),
+        "TRACE" | "DEBUG" => "DEBUG".to_string(),
+        "INFO" | "INFORMATION" => "INFO".to_string(),
+        "ERROR" | "ERR" => "ERROR".to_string(),
+        "CRITICAL" | "FATAL" | "PANIC" => "CRITICAL".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_epoch_secs_ms(raw: &str) -> i64 {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .and_then(|secs| secs.checked_mul(1000))
+        .unwrap_or(0)
+}
+
+fn parse_rfc3339_utc_ms(raw: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// One recognized log header line from any managed stream.
+struct ParsedHeader {
+    level: String,
+    logger: String,
+    message: String,
+    ts_ms: i64,
+}
+
+fn parse_header_line(line: &str) -> Option<ParsedHeader> {
     let re = regexes();
+    // Legacy layout: `YYYY-MM-DD HH:MM:SS [LEVEL] logger [thread]: message`.
+    if let Some(cap) = re.header.captures(line) {
+        return Some(ParsedHeader {
+            ts_ms: parse_local_log_ts_ms(cap.get(1).map(|m| m.as_str()).unwrap_or("")),
+            level: normalize_log_level(cap.get(2).map(|m| m.as_str()).unwrap_or("")),
+            logger: cap.get(3).map(|m| m.as_str()).unwrap_or("").to_string(),
+            message: cap.get(4).map(|m| m.as_str()).unwrap_or("").to_string(),
+        });
+    }
+    // Manager layout: `YYYY-MM-DD HH:MM:SS,mmm LEVEL [logger] message`.
+    if let Some(cap) = re.manager_header.captures(line) {
+        let base = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let millis = cap
+            .get(2)
+            .and_then(|m| m.as_str().parse::<i64>().ok())
+            .unwrap_or(0);
+        let ts_ms = parse_local_log_ts_ms(base).checked_add(millis).unwrap_or(0);
+        return Some(ParsedHeader {
+            ts_ms,
+            level: normalize_log_level(cap.get(3).map(|m| m.as_str()).unwrap_or("")),
+            logger: cap.get(4).map(|m| m.as_str()).unwrap_or("").to_string(),
+            message: cap.get(5).map(|m| m.as_str()).unwrap_or("").to_string(),
+        });
+    }
+    // Server console structured layout: `ts=<epoch_secs> level=LEVEL event=...`.
+    if let Some(cap) = re.console_header.captures(line) {
+        let rest = cap.get(3).map(|m| m.as_str()).unwrap_or("");
+        let logger = rest
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.strip_prefix("event="))
+            .filter(|ev| !ev.is_empty())
+            .map(|ev| {
+                ev.split('.')
+                    .next()
+                    .filter(|root| !root.is_empty())
+                    .unwrap_or("tofu-server")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "tofu-server".to_string());
+        return Some(ParsedHeader {
+            ts_ms: parse_epoch_secs_ms(cap.get(1).map(|m| m.as_str()).unwrap_or("")),
+            level: normalize_log_level(cap.get(2).map(|m| m.as_str()).unwrap_or("")),
+            logger,
+            message: rest.to_string(),
+        });
+    }
+    // UTC-Z layout: `YYYY-MM-DDTHH:MM:SS(.mmm)?Z LEVEL [logger] message`.
+    if let Some(cap) = re.utc_header.captures(line) {
+        return Some(ParsedHeader {
+            ts_ms: parse_rfc3339_utc_ms(cap.get(1).map(|m| m.as_str()).unwrap_or("")),
+            level: normalize_log_level(cap.get(2).map(|m| m.as_str()).unwrap_or("")),
+            logger: cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "native_storage_host".to_string()),
+            message: cap.get(4).map(|m| m.as_str()).unwrap_or("").to_string(),
+        });
+    }
+    None
+}
+
+/// Engine JSON record (`{"source":"tofu-db","timestamp":...,"level":...,
+/// "target":...,"message":...}`) as written to `native-storage-host.log` and
+/// raw engine lines mirrored into `server-console.log`.
+fn parse_json_log_line(line: &str) -> Option<ParsedHeader> {
+    if !line.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    let obj = value.as_object()?;
+    let ts_ms = obj
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(parse_rfc3339_utc_ms)
+        .filter(|ms| *ms > 0)?;
+    let level = normalize_log_level(obj.get("level").and_then(Value::as_str).unwrap_or(""));
+    let logger = obj
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("source").and_then(Value::as_str))
+        .unwrap_or("log")
+        .to_string();
+    let message = obj
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("event").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    if message.is_empty() {
+        return None;
+    }
+    Some(ParsedHeader {
+        level,
+        logger,
+        message,
+        ts_ms,
+    })
+}
+
+pub(super) fn replay_log_lines_slice(lines: &[String]) -> Vec<(String, String, String, i64)> {
     let mut out = Vec::new();
     let mut cur: Option<(String, String, i64, Vec<String>)> = None;
 
+    let flush = |cur: &mut Option<(String, String, i64, Vec<String>)>,
+                 out: &mut Vec<(String, String, String, i64)>| {
+        if let Some((level, name, ts_ms, parts)) = cur.take() {
+            out.push((level, name, parts.join("\n"), ts_ms));
+        }
+    };
+
     for raw in lines {
         let line = raw.trim_end_matches('\n');
-        if let Some(cap) = re.header.captures(line) {
-            if let Some((level, name, ts_ms, parts)) = cur.take() {
-                out.push((level, name, parts.join("\n"), ts_ms));
-            }
-            let ts_str = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            let level = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-            let name = cap.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
-            let msg = cap.get(4).map(|m| m.as_str()).unwrap_or("").to_string();
-            let ts_ms = parse_local_log_ts_ms(ts_str);
-            cur = Some((level, name, ts_ms, vec![msg]));
+        let parsed = parse_header_line(line).or_else(|| parse_json_log_line(line));
+        if let Some(ParsedHeader {
+            level,
+            logger,
+            message,
+            ts_ms,
+        }) = parsed
+        {
+            flush(&mut cur, &mut out);
+            cur = Some((level, logger, ts_ms, vec![message]));
         } else if let Some((_, _, _, ref mut parts)) = cur {
             parts.push(line.to_string());
         }
     }
-    if let Some((level, name, ts_ms, parts)) = cur {
-        out.push((level, name, parts.join("\n"), ts_ms));
-    }
+    flush(&mut cur, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_accepts_manager_legacy_console_and_utc_z_layouts() {
+        let lines: Vec<String> = vec![
+            "2026-12-18 13:10:26,971 WARNING [server_manager] worker restart failed for pid 42".to_string(),
+            "second line of the same manager record".to_string(),
+            "2026-12-18 13:10:27,100 INFO [supervisor] 127.0.0.1 \"GET /health HTTP/1.1\" 200 -".to_string(),
+            "2026-12-18 13:11:00 [ERROR] fixture.legacy [MainThread]: Storage request 101 failed".to_string(),
+            "ts=1797563448 level=WARN event=server.timer_recovery report=\"{\\\"service\\\":\\\"tofu-server\\\"}\"".to_string(),
+            "2026-12-18T05:12:13.507Z ERROR [tofu-db] step=mark_built roots=1 walked_pages=69178".to_string(),
+            "{\"level\":\"error\",\"message\":\"operation=turn.create_pair code=turn_in_progress\",\"source\":\"tofu-db\",\"target\":\"request_error\",\"timestamp\":\"2026-12-18T05:12:17.500Z\"}".to_string(),
+            "{\"level\":\"info\",\"message\":\"step=published source=derive publication=1288\",\"source\":\"tofu-db\",\"target\":\"catalog_locations\",\"timestamp\":\"2026-12-18T05:12:20.328+00:00\"}".to_string(),
+        ];
+        let parsed = replay_log_lines_slice(&lines);
+        assert_eq!(parsed.len(), 7, "{parsed:?}");
+        assert_eq!(parsed[0].0, "WARNING");
+        assert_eq!(parsed[0].1, "server_manager");
+        assert_eq!(
+            parsed[0].2,
+            "worker restart failed for pid 42\nsecond line of the same manager record"
+        );
+        assert!(parsed[0].3 > 0);
+        assert_eq!(parsed[1].1, "supervisor");
+        assert_eq!(parsed[2].0, "ERROR");
+        assert_eq!(parsed[2].1, "fixture.legacy");
+        assert_eq!(parsed[3].0, "WARNING");
+        assert_eq!(parsed[3].1, "server");
+        assert!(parsed[3].3 == 1_797_563_448_000);
+        assert_eq!(parsed[4].1, "tofu-db");
+        assert!(parsed[4].3 > 0);
+        assert_eq!(parsed[5].0, "ERROR");
+        assert_eq!(parsed[5].1, "request_error");
+        assert_eq!(parsed[6].1, "catalog_locations");
+        assert!(parsed[6].3 > 0);
+    }
 }

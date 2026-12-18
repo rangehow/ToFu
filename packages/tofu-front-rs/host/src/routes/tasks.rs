@@ -552,14 +552,24 @@ pub(crate) async fn handle(
             } else {
                 Vec::new()
             };
-            let kind = query_param(query, "kind").unwrap_or_default();
-            let status = query_param(query, "status").unwrap_or_default();
-            if !kind.is_empty() {
-                rows.retain(|row| row.get("kind").and_then(Value::as_str) == Some(kind.as_str()));
-            }
-            if !status.is_empty() {
+            let filter = |name| query_param(query, name).filter(|value| !value.is_empty());
+            let kind = filter("kind");
+            let status = filter("status");
+            let direction = filter("direction");
+            let lang = filter("lang");
+            if kind.is_some() || status.is_some() || direction.is_some() || lang.is_some() {
                 rows.retain(|row| {
-                    row.get("status").and_then(Value::as_str) == Some(status.as_str())
+                    kind.as_deref()
+                        .is_none_or(|kind| row["kind"].as_str() == Some(kind))
+                        && status
+                            .as_deref()
+                            .is_none_or(|status| row["status"].as_str() == Some(status))
+                        && direction.as_deref().is_none_or(|direction| {
+                            row["meta"]["direction"].as_str() == Some(direction)
+                        })
+                        && lang
+                            .as_deref()
+                            .is_none_or(|lang| row["meta"]["lang"].as_str() == Some(lang))
                 });
             }
             let total = rows.len();

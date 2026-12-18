@@ -640,7 +640,7 @@ it('retries once on transient failure, backs off repeated failures, and recovers
   }
 });
 
-it('stops automatic transient retries after MAX_RETRIES and lets user toggle reset backoff', async () => {
+it('keeps backoff bounded at MAX_RETRY_BACKOFF_MS instead of retiring after 7 failed reads', async () => {
   let now = 2_000_000;
   const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -674,17 +674,18 @@ it('stops automatic transient retries after MAX_RETRIES and lets user toggle res
       expect(readPage).toHaveBeenCalledTimes(retry + 2);
     }
 
-    // After 6 automatic retries (7 attempts total), further revalidate calls stay suppressed.
-    now += 120_000;
+    expect(readPage).toHaveBeenCalledTimes(7);
+    // The seventh failure caps backoff at 60s rather than suppressing retries forever.
+    now += 59_999;
     group.revalidate();
-    group.update('coordinator-1');
     await Promise.resolve();
     expect(readPage).toHaveBeenCalledTimes(7);
-
-    // Explicitly toggling the group clears transient backoff and retries once.
+    now += 1;
     readPage.mockResolvedValueOnce({ conversations: [], nextCursor: null, coverage: 'complete' });
-    host.querySelector<HTMLButtonElement>('.coordinator-conversations-toggle')!.click();
+    group.revalidate();
     await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(8));
+    await Promise.resolve();
+    expect(warn).toHaveBeenCalledTimes(7);
     group.destroy();
   } finally {
     nowSpy.mockRestore();
@@ -874,4 +875,103 @@ it('re-observes via unobserve+observe on true->true paging and skips if sentinel
     delete view.IntersectionObserver;
     rafSpy.mockRestore();
   }
+});
+
+it('clears transient backoff on online and force revalidates mounted groups after reconnect', async () => {
+  let now = 5_000_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    const host = document.createElement('div');
+    document.body.replaceChildren(host);
+    const rows: CoordinatorConversationRow[] = [];
+    const readPage = vi.fn()
+      .mockRejectedValueOnce(new Error('offline 1'))
+      .mockRejectedValueOnce(new Error('offline 2'))
+      .mockResolvedValue({
+        conversations: [{ conversationId: 'worker-recovered', title: 'Recovered', turnCount: 1,
+          coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
+        nextCursor: null, coverage: 'complete' as const,
+      });
+    const group = createCoordinatorConversationGroup({
+      host, rows: () => rows, readPage,
+      adoptPage: page => {
+        for (const item of page.conversations) {
+          if (!rows.some(row => row.id === item.conversationId)) rows.push({
+            id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+          });
+        }
+      },
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+      readExpanded: () => null, writeExpanded: vi.fn(),
+    });
+    group.update('coordinator-1');
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+    // Second failure enters the 2s backoff window.
+    group.revalidate();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+    group.revalidate();
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(2);
+    // Going online clears the backoff and retries immediately.
+    window.dispatchEvent(new Event('online'));
+    await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-recovered']));
+    expect(readPage).toHaveBeenCalledTimes(3);
+    group.destroy();
+    window.dispatchEvent(new Event('online'));
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(3);
+
+    // Mounted groups forward force revalidation, e.g. from push reconnect.
+    const groupedHost = document.createElement('div');
+    document.body.replaceChildren(groupedHost);
+    const groupsRead = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404 }))
+      .mockResolvedValue({ conversations: [], nextCursor: null, coverage: 'complete' as const });
+    const groups = createCoordinatorConversationGroups({
+      pinned: () => [{ id: 'coordinator-2', path: '/project', host: groupedHost }], historySettled: () => true, projectPath: () => '',
+      listHost: document.createElement('div'), rows: () => [], readPage: groupsRead,
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    });
+    groups.refresh();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(3));
+    groups.revalidate();
+    await Promise.resolve();
+    expect(groupsRead).toHaveBeenCalledTimes(1);
+    groups.revalidate({ force: true });
+    await vi.waitFor(() => expect(groupsRead).toHaveBeenCalledTimes(2));
+    groups.destroy();
+  } finally {
+    nowSpy.mockRestore();
+    warn.mockRestore();
+  }
+});
+
+it('stops paging when the server repeats a cursor and reports coverage', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const rows: CoordinatorConversationRow[] = [];
+  const readPage = vi.fn(async (): Promise<CoordinatorConversationPage> => ({
+    conversations: [{ conversationId: 'worker-stuck', title: 'Stuck', turnCount: 1,
+      coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
+    nextCursor: 'same-cursor', coverage: 'page' as const,
+  }));
+  const group = createCoordinatorConversationGroup({
+    host, rows: () => rows, readPage,
+    adoptPage: page => {
+      for (const item of page.conversations) {
+        if (!rows.some(row => row.id === item.conversationId)) rows.push({
+          id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+        });
+      }
+    },
+    open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    readExpanded: () => null, writeExpanded: vi.fn(),
+  });
+  group.update('coordinator-1');
+  await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-stuck']));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(readPage.mock.calls.length).toBeLessThanOrEqual(2);
+  expect(host.querySelector<HTMLElement>('.coordinator-conversations')?.dataset.coverage).toBe('page');
+  group.destroy();
 });

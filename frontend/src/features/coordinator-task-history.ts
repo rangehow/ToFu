@@ -82,7 +82,7 @@ const groupLabel = (filter: HistoryFilter) => t(`coordinatorHistory.group.${filt
 function historyState(filter: HistoryFilter, query: string) {
   return {
     filter, query, loaded: false, tasks: [] as CoordinatorProgressHistoryTask[],
-    counts: EMPTY_COUNTS, nextCursor: null as string | null, recorded: true,
+    counts: EMPTY_COUNTS, nextCursor: null as string | null, coverage: 'complete' as 'page' | 'complete', recorded: true,
     translation: undefined as CoordinatorProgressTranslation | undefined,
   };
 }
@@ -96,6 +96,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   const displayed = (text: string, own?: CoordinatorProgressTranslation) =>
     own?.texts.find(entry => entry.source === text)?.text ?? coordinatorProgressText(state.translation, text);
   let generation = 0, loading = false, loadingMore = false, failed = false, moreFailed = false, refreshQueued = false;
+  let seenCursors = new Set<string>();
   let alive = true;
   let details: ReturnType<typeof createDialog> | null = null;
   let reading: AbortController | null = null, readingMore: AbortController | null = null;
@@ -363,6 +364,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   }
 
   function showStatus() {
+    root.dataset.coverage = state.coverage;
     content.setAttribute('aria-busy', String(loading || loadingMore));
     for (const [filter, chip] of chips) {
       const label = groupLabel(filter);
@@ -391,11 +393,13 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     ...(cursor ? { cursor } : {}),
   });
 
-  function settle(page: CoordinatorProgressHistoryPage, tasks: CoordinatorProgressHistoryTask[]) {
+  function settle(page: CoordinatorProgressHistoryPage, tasks: CoordinatorProgressHistoryTask[],
+    nextCursor: string | null = page.nextCursor) {
     state.loaded = true;
     state.tasks = tasks;
     state.counts = page.counts;
-    state.nextCursor = page.nextCursor;
+    state.nextCursor = nextCursor;
+    state.coverage = page.coverage;
     state.recorded = page.recorded;
     state.translation = page.translation;
   }
@@ -414,13 +418,21 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     }
     try {
       let tasks: CoordinatorProgressHistoryTask[] = [], cursor: string | undefined, page: CoordinatorProgressHistoryPage;
-      do {
+      seenCursors = new Set<string>();
+      for (;;) {
         page = await ports.read(query(cursor), controller.signal);
         if (own !== generation) return;
+        const before = tasks.length;
         tasks = appendPage(tasks, page.tasks);
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor && tasks.length < wanted);
-      settle(page, tasks);
+        const next = page.nextCursor ?? undefined;
+        // A repeated cursor or a page adding no unseen task would page forever;
+        // stop on what is loaded and leave no cursor so the view settles.
+        const stalled = !!next && (seenCursors.has(next) || tasks.length === before);
+        if (!next || stalled) { settle(page, tasks, stalled ? null : next); break; }
+        if (tasks.length >= wanted) { settle(page, tasks, next); break; }
+        seenCursors.add(next);
+        cursor = next;
+      }
     } catch {
       if (own !== generation) return;
       failed = true;
@@ -442,7 +454,11 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     try {
       const page = await ports.read(query(cursor), controller.signal);
       if (own !== generation) return;
-      settle(page, appendPage(state.tasks, page.tasks));
+      const tasks = appendPage(state.tasks, page.tasks);
+      const next = page.nextCursor ?? undefined;
+      const stalled = tasks.length === state.tasks.length || (!!next && (next === cursor || seenCursors.has(next)));
+      if (next && !stalled) seenCursors.add(next);
+      settle(page, tasks, stalled ? null : next);
     } catch {
       if (own !== generation) return;
       moreFailed = true;
@@ -457,6 +473,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     // The server binds each cursor to both the search text and the group.
     // Retire the whole result before a new first page can fail or be superseded.
     state = historyState(filter, query);
+    seenCursors = new Set<string>();
     refreshQueued = false;
     void load();
   }

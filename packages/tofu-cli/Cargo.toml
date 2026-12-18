@@ -39,6 +39,9 @@ webpki-roots.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["net"] }
 
+[target.'cfg(not(unix))'.dependencies]
+fs2 = "0.4"
+
 # Uses unsafe code; intentionally does not inherit the workspace
 # unsafe_code = "forbid" lint.
 [lints.clippy]

@@ -1296,11 +1296,9 @@ fn ship_lock_serializes_callers_preserves_inode_and_skips_plan_only() {
         .write(true)
         .open(&lock_path)
         .unwrap();
-    #[allow(clippy::incompatible_msrv)]
-    let probe_res = probe.try_lock();
     assert!(
-        matches!(probe_res, Err(std::fs::TryLockError::WouldBlock)),
-        "expected WouldBlock while ship lock is held, got {probe_res:?}"
+        matches!(super::file_lock::try_lock_exclusive(&probe), Ok(false)),
+        "expected contention while ship lock is held"
     );
     drop(probe);
 
@@ -3625,4 +3623,42 @@ fn publish_snapshots_prev_frontend_on_reuse_and_archives_before_poll_digest() {
             None
         );
     }
+}
+
+#[test]
+fn msrv_file_locks_never_use_std_apis_newer_than_rust_version() {
+    // `Cargo.toml` declares `rust-version = "1.85"`, but `std::fs::File::{lock,
+    // try_lock, unlock}` stabilized in Rust 1.89. Every file lock must go through
+    // a Rust-1.85-compatible abstraction (`fs2::FileExt` / `rustix::fs::flock`).
+    let needles = [
+        format!(".{}{}", "lock", "()"),
+        format!(".{}{}", "try_", "lock()"),
+        format!(".{}{}", "un", "lock()"),
+    ];
+    let msrv_allow = concat!("clippy::", "incompatible_", "msrv");
+    let sources: [(&str, &str); 4] = [
+        ("src/ship/deploy.rs", include_str!("deploy.rs")),
+        ("src/ship/inspect.rs", include_str!("inspect.rs")),
+        (
+            "src/ship/tests_delivery.rs",
+            include_str!("tests_delivery.rs"),
+        ),
+        (
+            "packages/tofu-core-utils/src/server_config/lock.rs",
+            include_str!("../../../tofu-core-utils/src/server_config/lock.rs"),
+        ),
+    ];
+    for (path, source) in sources {
+        assert!(
+            !source.contains(msrv_allow),
+            "{path} still suppresses {msrv_allow}"
+        );
+        for needle in &needles {
+            assert!(
+                !source.contains(needle.as_str()),
+                "{path} calls `{needle}`; std File lock APIs stabilized in 1.89, above rust-version 1.85"
+            );
+        }
+    }
+    assert!(include_str!("../../../../Cargo.toml").contains("rust-version = \"1.85\""));
 }

@@ -15,14 +15,7 @@ pub(super) const DEFAULT_SERVER_PORT: u16 = 15000;
 pub(super) const DEFAULT_SUPERVISOR_PORT: u16 = 15001;
 
 pub(super) fn lock_exclusive(file: &fs::File, path: &Path) -> Result<(), String> {
-    loop {
-        #[allow(clippy::incompatible_msrv)]
-        match file.lock() {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("lock {}: {err}", path.display())),
-        }
-    }
+    super::file_lock::lock_exclusive(file, path)
 }
 
 /// Matches `packages/tofu-server/tests/server_binary.rs` startup bound.

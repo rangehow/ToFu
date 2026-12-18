@@ -24,6 +24,7 @@
 //!   (`--json` or concise summary).
 
 mod deploy;
+mod file_lock;
 mod inspect;
 mod planner;
 mod probe;

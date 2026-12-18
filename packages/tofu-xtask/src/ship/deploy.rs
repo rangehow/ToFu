@@ -1,5 +1,5 @@
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -81,18 +81,10 @@ impl ShipLockGuard {
             ));
         }
 
-        let contended = loop {
-            #[allow(clippy::incompatible_msrv)]
-            match file.try_lock() {
-                Ok(()) => break false,
-                Err(TryLockError::WouldBlock) => break true,
-                Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => {
-                    continue;
-                }
-                Err(TryLockError::Error(err)) => {
-                    return Err(format!("lock {}: {err}", lock_path.display()));
-                }
-            }
+        let contended = match super::file_lock::try_lock_exclusive(&file) {
+            Ok(true) => false,
+            Ok(false) => true,
+            Err(err) => return Err(format!("lock {}: {err}", lock_path.display())),
         };
 
         if contended {
@@ -151,8 +143,7 @@ impl ShipLockGuard {
 
 impl Drop for ShipLockGuard {
     fn drop(&mut self) {
-        #[allow(clippy::incompatible_msrv)]
-        let _ = self.file.unlock();
+        let _ = super::file_lock::unlock(&self.file);
     }
 }
 

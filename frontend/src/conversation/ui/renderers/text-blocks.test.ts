@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationTurnViewModel } from '../../presentation/conversation-view-model';
 import type { LiveStatusBlockViewModel, TextBlockViewModel, ThinkingBlockViewModel } from '../../presentation/view-model/types';
 import type { ClassicConversationRendererPorts } from './ports';
-import { renderLiveStatusBlock, renderTextBlock, renderThinkingBlock } from './text-blocks';
+import { renderTextBlock, renderThinkingBlock } from './text-blocks';
+import { renderLiveStatusBlock } from './live-status-block';
 
 afterEach(() => document.body.replaceChildren());
 function fixture(overrides: Partial<TextBlockViewModel> = {}) {
@@ -212,7 +213,7 @@ describe('live status wait tick', () => {
     delete document.body.dataset.workspace;
     delete document.body.dataset.conversationDock;
     delete document.documentElement.dataset.landing;
-    ({ renderLiveStatusBlock: render } = await import('./text-blocks'));
+    ({ renderLiveStatusBlock: render } = await import('./live-status-block'));
   });
   afterEach(() => {
     const pagehide = new Event('pagehide');
@@ -278,6 +279,7 @@ describe('live status wait tick', () => {
       value: { kind: 'attempt', phase: 'waiting_model', label: '', detail: '',
         detailKey: 'stream.phase.waitingForResponse', detailArgs: { model: 'm', elapsed: 1 } },
     }, { turn: undefined } as never);
+    await vi.dynamicImportSettled();
     expect(vi.getTimerCount()).toBe(1);
     renderers.disposeBlock!(node);
     expect(vi.getTimerCount()).toBe(0);

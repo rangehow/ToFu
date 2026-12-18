@@ -474,6 +474,124 @@ fn sqlite_turn_recovery_settles_older_orphans_for_one_owner_only() {
 }
 
 #[test]
+fn sqlite_worker_assignment_records_scope_legacy_rows_before_paging_and_preserve_cas() {
+    const NS: &str = "project.worker.assignment.v1";
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let neighbor = sidecar.client("sqlite", TOKEN, 12);
+    let put = |client: &StorageV2Client, key: &str, expected_version, status| {
+        let assignment = key.rsplit(':').next().unwrap();
+        let value = json!({"owner":client.owner_id(),"assignment_id":assignment,"status":status});
+        let body =
+            json!({"namespace":NS,"key":key,"value":value,"expected_version":expected_version});
+        client.command(
+            "record.put",
+            body.as_object(),
+            Some(&format!("assignment:{}:{key}:{status}", client.owner_id())),
+            None,
+        )
+    };
+    let read = |client: &StorageV2Client, key: &str| {
+        query(client, "record.get", json!({"namespace":NS,"key":key}))
+    };
+    for (client, key) in [
+        (&neighbor, "asgn-00-neighbor"),
+        (&neighbor, "12:asgn-modern"),
+        (&owner, "asgn-10-owner"),
+        (&owner, "asgn-11-owner"),
+        (&owner, "11:asgn-modern"),
+    ] {
+        assert_eq!(put(client, key, 0, "pending").unwrap()["version"], 1);
+    }
+    let page = |prefix: &str, after: &str| {
+        query(
+            &owner,
+            "record.list",
+            json!({"namespace":NS,"prefix":prefix,"after_key":after,"limit":1}),
+        )
+    };
+    assert_eq!(page("asgn-", "")[0]["key"], "asgn-10-owner");
+    assert_eq!(page("asgn-", "asgn-10-owner")[0]["key"], "asgn-11-owner");
+    assert_eq!(page("asgn-", "asgn-11-owner"), json!([]));
+    let all = query(&owner, "record.list", json!({"namespace":NS}));
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert!(read(&owner, "asgn-00-neighbor").is_null());
+    assert!(read(&owner, "12:asgn-modern").is_null());
+    assert_eq!(
+        put(&owner, "asgn-00-neighbor", 1, "failed")
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    assert_eq!(
+        put(&owner, "asgn-10-owner", 1, "failed").unwrap()["version"],
+        2
+    );
+    assert_eq!(
+        put(&owner, "asgn-10-owner", 1, "cancelled")
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    let removed = command(
+        &owner,
+        "record.delete",
+        "delete-own-legacy-assignment",
+        json!({"namespace":NS,"key":"asgn-10-owner","expected_version":2}),
+    );
+    assert_eq!(removed["deleted"], true);
+    let denied = command(
+        &owner,
+        "record.delete",
+        "delete-absent-assignment",
+        json!({"namespace":NS,"key":"asgn-00-neighbor"}),
+    );
+    assert_eq!(denied["deleted"], false);
+    assert_eq!(
+        read(&neighbor, "asgn-00-neighbor")["value"]["status"],
+        "pending"
+    );
+}
+
+#[test]
+fn sqlite_dispatchable_turns_are_owner_scoped_before_the_limit() {
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let neighbor = sidecar.client("sqlite", TOKEN, 12);
+    let seed = |client: &StorageV2Client, conversation: &str| {
+        command(
+            client,
+            "conversation.create",
+            conversation,
+            json!({"conv_id":conversation}),
+        );
+        command(
+            client,
+            "turn.create_pair",
+            &format!("birth:{conversation}"),
+            json!({
+                "conversation_id":conversation,"command_id":format!("birth:{conversation}"),
+                "expected_conversation_revision":0,"input_projection":{"content":"Run"},
+                "dispatch_mode":"conversation_executor",
+            }),
+        )
+    };
+    seed(&neighbor, "neighbor-dispatch");
+    let pending = seed(&owner, "owned-dispatch");
+    let page = query(
+        &owner,
+        "turn.attempt.dispatchable.list",
+        json!({"created_before_ms":i64::MAX,"limit":1}),
+    );
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["userId"], 11);
+    assert_eq!(
+        page[0]["attempt"]["attemptId"],
+        pending["attempt"]["attemptId"]
+    );
+}
+
+#[test]
 fn sqlite_turn_recovery_requires_a_writable_sidecar_capability() {
     let sidecar = Sidecar::start_with_preview(true);
     let owner = sidecar.client("sqlite", TOKEN, 11);

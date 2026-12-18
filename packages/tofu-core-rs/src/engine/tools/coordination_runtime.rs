@@ -27,7 +27,7 @@ use crate::engine::types::ToolRun;
 pub type ChannelOutboxWake = Arc<dyn Fn(u64) + Send + Sync>;
 
 pub const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
-pub const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+pub use tofu_contracts::worker_assignment::NAMESPACE as WORKER_ASSIGNMENT_NAMESPACE;
 pub const REVIEW_LOOP_NAMESPACE: &str = "project.review_loops.v1";
 pub const PROJECT_MAILBOX_NAMESPACE: &str = "project.conversation_messages.v1";
 pub const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
@@ -5776,7 +5776,12 @@ pub(super) fn list_owned_assignments(
         }
     }
     // Read fallback for legacy unprefixed `asgn-*` records.
-    if let Ok(legacy) = record_list_all(client, owner, WORKER_ASSIGNMENT_NAMESPACE, Some("asgn-")) {
+    if let Ok(legacy) = record_list_all(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        Some(tofu_contracts::worker_assignment::LEGACY_KEY_PREFIX),
+    ) {
         for row in legacy {
             let key = row["key"].as_str().unwrap_or("").to_owned();
             let val = row["value"].clone();

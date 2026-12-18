@@ -19,7 +19,7 @@ use tofu_turn_lifecycle::task_history::{
     scope_prefix,
 };
 
-const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+use tofu_contracts::worker_assignment::NAMESPACE as WORKER_ASSIGNMENT_NAMESPACE;
 /// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
 /// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
 const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;

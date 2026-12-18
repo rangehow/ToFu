@@ -211,6 +211,15 @@ pending tasks assigned to it or waiting on it as idle. A queued or active
 Worker clears those flags on the next read. The board keeps the same task
 keys, assignment IDs and dependency revisions throughout.
 
+SQL Sidecar exposes the Worker assignment namespace through an owner-scoped
+capability. Owner-prefixed records use their key and any stored owner as
+ownership evidence. Legacy unprefixed records require an explicit matching
+owner. The authority scopes records before pagination and checks ownership
+and the version when applying a conditional change. Resident reconciliation
+uses the same records, checks the owner's dispatchable Turns and the
+conversation queue before settling an orphan, then records the parent wake
+after delivery.
+
 ### Commitments on the task board (owner request 2026-11-08)
 
 A commitment is a durable board obligation with an owner, a due/attention

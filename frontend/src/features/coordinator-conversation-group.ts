@@ -57,7 +57,6 @@ function relativeTime(timestamp: number | undefined): string {
     .format(Math.trunc(difference / divisor), unit);
 }
 
-const MAX_RETRIES = 6;
 const BASE_RETRY_BACKOFF_MS = 2_000;
 const MAX_RETRY_BACKOFF_MS = 60_000;
 
@@ -266,15 +265,26 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     failed = false;
     const controller = new AbortController(); flight = controller;
     try {
-      let cursor: string | undefined;
-      do {
+      let cursor: string | undefined, coverage: 'page' | 'complete' = 'complete';
+      const seenCursors = new Set<string>(), seenConversations = new Set<string>();
+      for (;;) {
         const page = await ports.readPage(cursor, controller.signal);
         if (disposed || controller.signal.aborted) return;
         ports.adoptCoordinator?.(coordinatorId);
         ports.adoptPage?.(page);
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor);
+        coverage = page.coverage;
+        const before = seenConversations.size;
+        for (const item of page.conversations) seenConversations.add(item.conversationId);
+        const next = page.nextCursor ?? undefined;
+        // A repeated cursor or a page with no unseen conversation would page
+        // forever; stop and keep the coverage the server reported.
+        const stalled = !!next && (seenCursors.has(next) || seenConversations.size === before);
+        if (!next || stalled) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
       loaded = true;
+      root.dataset.coverage = coverage;
       resetFailureState();
       // Members this read adopted must not invalidate the read that found them.
       membership = membershipOf(coordinatorId);
@@ -306,6 +316,12 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     }
     paint(); void load();
   });
+  function resetBackoffOnOnline() {
+    failureCount = 0;
+    nextRetryAt = 0;
+    if (failed && !permanentFailure) void load();
+  }
+  window.addEventListener('online', resetBackoffOnOnline);
   return {
     update(id: string) {
       setStableData(root, 'coordinatorId', id);
@@ -334,10 +350,13 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
         void load();
         return;
       }
-      if (permanentFailure || failureCount > MAX_RETRIES || Date.now() < nextRetryAt) return;
+      if (permanentFailure || Date.now() < nextRetryAt) return;
       void load();
     },
-    destroy() { disposed = true; flight?.abort(); stopWindow(); root.remove(); },
+    destroy() {
+      disposed = true; flight?.abort(); stopWindow(); root.remove();
+      window.removeEventListener('online', resetBackoffOnOnline);
+    },
   };
 }
 
@@ -490,6 +509,10 @@ export function createCoordinatorConversationGroups(ports: {
         record.group.update(id);
         record.group.revalidate();
       }
+    },
+    /** Revalidates every mounted Coordinator inventory, e.g. after a push reconnect. */
+    revalidate(options?: { force?: boolean }) {
+      for (const record of mounted.values()) record.group.revalidate(options);
     },
     /** True when a replaced Coordinator's row is painted above the list instead of in it. */
     hasHistoryRow(id: string) { return Boolean(mounted.get(id)?.row); },

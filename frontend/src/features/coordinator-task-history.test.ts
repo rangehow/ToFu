@@ -534,3 +534,21 @@ it('shows a task that left the board in its own display translation', async () =
   expect(row.title).toBe('修复重启\nFix restart\n重启已修复');
   view.destroy();
 });
+
+it('stops paging when the server repeats a cursor or yields no new keys', async () => {
+  const tasks = [task(1), task(2)];
+  const read = vi.fn(async (): Promise<CoordinatorProgressHistoryPage> => ({
+    projectPath: '/project', conversationId: 'leader', bindingRevision: 1, recorded: true,
+    counts: countsOf(tasks), tasks, nextCursor: 'same-cursor', coverage: 'page',
+  }));
+  const view = createCoordinatorTaskHistory({ read, now: () => NOW, subscribe: () => () => {} });
+  document.body.append(view.el);
+  const viewport = view.el.querySelector<HTMLElement>('.coordinator-history-viewport')!;
+  Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => 600 });
+  await vi.waitFor(() => expect(view.el.querySelectorAll('.coordinator-history-task')).toHaveLength(2));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(read.mock.calls.length).toBeLessThanOrEqual(2);
+  expect(view.el.querySelector('.coordinator-history-status')?.textContent ?? '').not.toContain('loadingMore');
+  expect(view.el.dataset.coverage).toBe('page');
+  view.destroy();
+});

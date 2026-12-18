@@ -522,6 +522,39 @@ fn coordination_note_uses_owner_request_source_not_reply_turn_id() {
     });
     assert!(coordination_owner_source(&queued_steer, Some(&notice_turn), 1).is_none());
 
+    // A pending human steer on a human-parented reply is the current request
+    // and outranks both the reply Turn and the pairing human parent Turn.
+    let pending_human_steer = json!({
+        "turnId": "reply-turn-6",
+        "actor": "assistant",
+        "parentTurnId": "owner-turn-1",
+        "projection": {
+            "_userSteerInjects": [{
+                "blockId": "injection:user-steer:steer-12",
+                "commandId": "steer-12",
+                "deliveryState": "pending",
+                "author": {
+                    "actor": "human",
+                    "text": "also center the title",
+                    "origin": {"initiator": "human"}
+                }
+            }]
+        }
+    });
+    let source = coordination_owner_source(&pending_human_steer, Some(&owner_turn), 1)
+        .expect("pending steer source");
+    assert_eq!(source["steerId"], "steer-12");
+    assert!(source.get("turnId").is_none(), "{source}");
+    let note = compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&source)).unwrap();
+    assert!(note.contains("source_steer_id=\"steer-12\""), "{note}");
+    assert!(!note.contains("owner-turn-1"), "{note}");
+    assert!(!note.contains("reply-turn-6"), "{note}");
+
+    // An executed human Turn itself names its own turnId.
+    let human_self = coordination_owner_source(&owner_turn, None, 1).expect("human self source");
+    assert_eq!(human_self["turnId"], "owner-turn-1");
+    assert!(human_self.get("steerId").is_none());
+
     // Owner-scoped evidence, when present, must name the same owner.
     let foreign_owner_turn = json!({
         "turnId": "owner-turn-2",

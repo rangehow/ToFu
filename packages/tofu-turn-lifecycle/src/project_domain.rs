@@ -1046,26 +1046,36 @@ pub fn coordination_request_lines(source: &Value, router: bool) -> String {
     let mut lines = format!("\n{OWNER_TURN_GUIDANCE}");
     if router {
         let mut can_forward = false;
-        if let Some(sid) = source
+        let resolved_steer = source
             .get("steerId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            lines.push_str(&format!(
-                "\nYour current request is the owner's message steered into this reply (steer_id={sid}): route_to_project(source_steer_id=\"{sid}\") forwards it."
-            ));
+            .filter(|s| !s.is_empty());
+        if let Some(sid) = resolved_steer {
+            push_steer_forward(&mut lines, sid);
             can_forward = true;
+        } else if is_executed_turn_document(source) {
+            // Raw executed Turn provenance: a pending/delivered human steer on
+            // the reply outranks the reply's own id; a human Turn names itself;
+            // an assistant reply only ever names its paired human parentTurnId.
+            if let Some(sid) = human_steer_command_id(source) {
+                push_steer_forward(&mut lines, &sid);
+                can_forward = true;
+            } else if let Some(tid) = executed_turn_owner_id(source) {
+                if !turn_origin_forwarded(source) {
+                    push_turn_forward(&mut lines, tid);
+                    can_forward = true;
+                }
+            }
         } else {
             let tid = source
                 .get("turnId")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let forwarded = source.get("forwarded").and_then(Value::as_bool) == Some(true);
+            let forwarded = source.get("forwarded").and_then(Value::as_bool) == Some(true)
+                || turn_origin_forwarded(source);
             if !tid.is_empty() && !forwarded {
-                lines.push_str(&format!(
-                    "\nYour current request is the owner's message Turn {tid}: route_to_project(source_turn_id=\"{tid}\") forwards it; never search for it."
-                ));
+                push_turn_forward(&mut lines, tid);
                 can_forward = true;
             }
         }
@@ -1076,6 +1086,104 @@ pub fn coordination_request_lines(source: &Value, router: bool) -> String {
         }
     }
     lines
+}
+
+fn push_steer_forward(lines: &mut String, sid: &str) {
+    lines.push_str(&format!(
+        "\nYour current request is the owner's message steered into this reply (steer_id={sid}): route_to_project(source_steer_id=\"{sid}\") forwards it."
+    ));
+}
+
+fn push_turn_forward(lines: &mut String, tid: &str) {
+    lines.push_str(&format!(
+        "\nYour current request is the owner's message Turn {tid}: route_to_project(source_turn_id=\"{tid}\") forwards it; never search for it."
+    ));
+}
+
+/// `true` when `source` is a raw Turn document rather than a resolver-produced
+/// `{"turnId"}` / `{"steerId"}` owner source.
+fn is_executed_turn_document(source: &Value) -> bool {
+    source.get("actor").is_some()
+        || source.get("parentTurnId").is_some()
+        || source.get("projection").is_some()
+}
+
+fn turn_origin_forwarded(turn: &Value) -> bool {
+    turn.pointer("/projection/origin/forwardedFrom")
+        .is_some_and(|v| !v.is_null())
+}
+
+/// The owner source Turn for an executed raw Turn document: its own `turnId`
+/// only when the Turn itself is human, otherwise its paired `parentTurnId`;
+/// an assistant reply Turn's own id is never returned.
+fn executed_turn_owner_id(turn: &Value) -> Option<&str> {
+    let actor = turn.get("actor").and_then(Value::as_str).unwrap_or("");
+    let field = if actor == "human" {
+        "turnId"
+    } else {
+        "parentTurnId"
+    };
+    turn.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// A pending or delivered human steer already injected into the reply Turn.
+/// `queued` steers missed this Turn and belong to the next one.
+fn human_steer_command_id(turn: &Value) -> Option<String> {
+    let records = turn
+        .pointer("/projection/_userSteerInjects")
+        .and_then(Value::as_array)?;
+    for record in records.iter().rev() {
+        let Some(rec) = record.as_object() else {
+            continue;
+        };
+        let Some(command_id) = rec
+            .get("commandId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if rec.get("blockId").and_then(Value::as_str)
+            != Some(format!("injection:user-steer:{command_id}").as_str())
+        {
+            continue;
+        }
+        if !matches!(
+            rec.get("deliveryState").and_then(Value::as_str),
+            Some("pending" | "delivered")
+        ) {
+            continue;
+        }
+        let Some(author) = rec.get("author").and_then(Value::as_object) else {
+            continue;
+        };
+        if author.get("actor").and_then(Value::as_str) != Some("human") {
+            continue;
+        }
+        if author
+            .get("text")
+            .and_then(Value::as_str)
+            .is_none_or(|text| text.trim().is_empty())
+        {
+            continue;
+        }
+        if let Some(initiator) = author
+            .get("origin")
+            .and_then(Value::as_object)
+            .and_then(|origin| origin.get("initiator"))
+            .and_then(Value::as_str)
+        {
+            if initiator != "human" {
+                continue;
+            }
+        }
+        return Some(command_id.to_owned());
+    }
+    None
 }
 
 pub const OWNER_TURN_GUIDANCE: &str = "This Turn answers the owner's own message: first check get_project_workers (scope=project) so you never duplicate work; follow changed priorities and cancel obsolete Workers with cancel_project_work.";
@@ -1400,5 +1508,123 @@ mod tests {
         );
         assert!(coordination_request_lines(&json!({"turnId": "t-9"}), true)
             .contains("source_turn_id=\"t-9\""));
+    }
+
+    #[test]
+    fn coordination_note_names_the_human_source_never_the_assistant_reply_turn() {
+        // A resolver-preferred owner source (`{"turnId", "steerId"}`) is used verbatim.
+        let resolved = coordination_request_lines(&json!({"turnId": "47fe0e22-owner"}), true);
+        assert!(
+            resolved.contains("source_turn_id=\"47fe0e22-owner\""),
+            "{resolved}"
+        );
+
+        // Raw executed assistant reply Turn: its own turnId is never offered as
+        // source_turn_id; the paired human parentTurnId is.
+        let assistant_reply = json!({
+            "turnId": "caf4d5b6-reply",
+            "conversationId": "conv",
+            "actor": "assistant",
+            "parentTurnId": "47fe0e22-owner",
+            "projection": {"content": ""}
+        });
+        let note = coordination_request_lines(&assistant_reply, true);
+        assert!(note.contains("source_turn_id=\"47fe0e22-owner\""), "{note}");
+        assert!(!note.contains("caf4d5b6-reply"), "{note}");
+        assert!(note.contains(OWNER_TURN_GUIDANCE), "{note}");
+
+        // A pending human steer on the reply Turn takes precedence over both the
+        // reply turnId and the pairing parentTurnId.
+        let steered_reply = json!({
+            "turnId": "caf4d5b6-reply",
+            "conversationId": "conv",
+            "actor": "assistant",
+            "parentTurnId": "47fe0e22-owner",
+            "projection": {
+                "_userSteerInjects": [{
+                    "blockId": "injection:user-steer:steer-9",
+                    "commandId": "steer-9",
+                    "deliveryState": "pending",
+                    "author": {"actor": "human", "text": "顺便看看图标", "origin": {"initiator": "human"}}
+                }]
+            }
+        });
+        let steer_note = coordination_request_lines(&steered_reply, true);
+        assert!(
+            steer_note.contains("source_steer_id=\"steer-9\""),
+            "{steer_note}"
+        );
+        assert!(!steer_note.contains("47fe0e22-owner"), "{steer_note}");
+        assert!(!steer_note.contains("caf4d5b6-reply"), "{steer_note}");
+
+        // A nonhuman steer on the reply never wins over the human parent Turn.
+        let nonhuman_steer = json!({
+            "turnId": "caf4d5b6-reply",
+            "actor": "assistant",
+            "parentTurnId": "47fe0e22-owner",
+            "projection": {
+                "_userSteerInjects": [{
+                    "blockId": "injection:user-steer:notice-1",
+                    "commandId": "notice-1",
+                    "deliveryState": "pending",
+                    "author": {"actor": "virtual_user", "text": "[Notice]", "origin": {"initiator": "proactive"}}
+                }]
+            }
+        });
+        let parent_note = coordination_request_lines(&nonhuman_steer, true);
+        assert!(
+            parent_note.contains("source_turn_id=\"47fe0e22-owner\""),
+            "{parent_note}"
+        );
+        assert!(!parent_note.contains("notice-1"), "{parent_note}");
+
+        // An executed human Turn names its own turnId.
+        let human_turn = json!({
+            "turnId": "47fe0e22-owner",
+            "conversationId": "conv",
+            "actor": "human",
+            "projection": {"role": "user", "content": "fix the icons", "origin": {"initiator": "human"}}
+        });
+        let human_note = coordination_request_lines(&human_turn, true);
+        assert!(
+            human_note.contains("source_turn_id=\"47fe0e22-owner\""),
+            "{human_note}"
+        );
+
+        // A forwarded human Turn keeps the owner guidance but is never offered
+        // as a router route_to_project(source_turn_id=...) target.
+        let forwarded_human = json!({
+            "turnId": "forwarded-1",
+            "actor": "human",
+            "projection": {
+                "role": "user",
+                "content": "fix the icons",
+                "origin": {
+                    "initiator": "human",
+                    "forwardedFrom": {"conversationId": "router-conv", "turnId": "owner-0"}
+                }
+            }
+        });
+        let forwarded_note = coordination_request_lines(&forwarded_human, true);
+        assert!(
+            forwarded_note.contains(OWNER_TURN_GUIDANCE),
+            "{forwarded_note}"
+        );
+        assert!(
+            !forwarded_note.contains("source_turn_id"),
+            "{forwarded_note}"
+        );
+
+        // An assistant reply Turn with neither a human steer nor a parent never
+        // falls back to its own id.
+        let orphan_reply = json!({
+            "turnId": "caf4d5b6-reply",
+            "actor": "assistant",
+            "projection": {}
+        });
+        let orphan_note = coordination_request_lines(&orphan_reply, true);
+        assert!(!orphan_note.contains("caf4d5b6-reply"), "{orphan_note}");
+        assert!(!orphan_note.contains("source_turn_id"), "{orphan_note}");
+        assert!(orphan_note.contains(OWNER_TURN_GUIDANCE), "{orphan_note}");
     }
 }

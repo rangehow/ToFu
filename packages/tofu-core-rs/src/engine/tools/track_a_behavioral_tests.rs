@@ -4723,3 +4723,234 @@ fn record_delegated_worker_restart_handoff_and_settle_delegated_worker_attempt_p
         "stale old attempt must not emit a duplicate parent wake"
     );
 }
+
+/// The Layer-4 coordination note must name the owner's real human source Turn
+/// (pending human steer, own human Turn, or paired `parentTurnId`), never the
+/// assistant reply Turn; `route_to_project` then accepts that human source and
+/// refuses the assistant reply Turn with `source_turn_not_human` (R2).
+#[test]
+fn deliverable_9_coordination_note_names_human_source_and_route_to_project_accepts_it() {
+    use crate::engine::storage_v2::resolve_owner_request_source;
+    use crate::engine::tools::surface::compose_coordination_turn_note;
+
+    let owner = 199u64;
+    let db = IsolatedTofuDb::start("d9", owner);
+    let client = db.client();
+    let root = temp_dir("d9-data");
+    let home = router_home_path(&root, owner);
+    let proj = root.join("repo-note");
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-note",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-note");
+    create_conv(&client, owner, "router-0", &home, "global_router_l0");
+    let router_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "router-0",
+        SessionRole::GlobalRouterL0,
+    );
+
+    // Real TofuDB turn.create_pair: paired human input Turn + assistant reply Turn.
+    let owner_text = "把欢迎界面的图标居中，并补充测试";
+    let now = 1_750_000_000_000u64;
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "router-0",
+                "user_id": owner,
+                "command_id": "router-owner-pair-1",
+                "input_projection": {
+                    "content": owner_text,
+                    "origin": {"initiator": "human"}
+                },
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "Router",
+                    "createdAt": now,
+                    "settings": {}
+                }
+            })
+            .as_object(),
+            Some("router-owner-pair-1"),
+            None,
+        )
+        .unwrap();
+    let human_turn_id = pair["submittedTurn"]["turnId"].as_str().unwrap().to_owned();
+    let reply_turn_id = pair["turn"]["turnId"].as_str().unwrap().to_owned();
+    let reply_attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    assert_ne!(human_turn_id, reply_turn_id);
+    client
+        .command(
+            "turn.attempt.bind",
+            json!({
+                "attempt_id": reply_attempt_id,
+                "task_id": "task-router-note",
+                "user_id": owner
+            })
+            .as_object(),
+            Some("bind-router-note"),
+            None,
+        )
+        .unwrap();
+    let turn_get = |turn_id: &str| {
+        client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": "router-0",
+                    "user_id": owner,
+                    "turn_id": turn_id,
+                    "include_projection": true
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let human_doc = turn_get(&human_turn_id);
+    let reply_doc = turn_get(&reply_turn_id);
+    assert_eq!(human_doc["actor"], json!("human"));
+    assert_eq!(reply_doc["actor"], json!("assistant"));
+    assert_eq!(reply_doc["parentTurnId"], json!(human_turn_id));
+
+    // 1. Assistant reply Turn resolves to the paired human parentTurnId, and the
+    //    Layer-4 note names that human Turn (never the reply Turn's own id).
+    let source = resolve_owner_request_source(&client, owner, "router-0", &reply_doc)
+        .expect("human parent owner source");
+    assert_eq!(source["turnId"], json!(human_turn_id));
+    let note = compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&source)).unwrap();
+    assert!(
+        note.contains(&format!("source_turn_id=\"{human_turn_id}\"")),
+        "{note}"
+    );
+    assert!(!note.contains(&reply_turn_id), "{note}");
+
+    // 2. route_to_project refuses the assistant reply Turn id with R2 and accepts
+    //    the human Turn id the note names.
+    let (e, refused) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({
+            "project_path": proj_str,
+            "source_turn_id": reply_turn_id,
+            "owner_excerpt": "补充测试"
+        }),
+    );
+    assert!(e, "assistant reply turn must be refused: {refused}");
+    assert_eq!(
+        refused["error"],
+        json!("source_turn_not_human"),
+        "{refused}"
+    );
+    assert_eq!(refused["actor"], json!("assistant"), "{refused}");
+
+    let (e, accepted) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({
+            "project_path": proj_str,
+            "source_turn_id": human_turn_id,
+            "owner_excerpt": "补充测试"
+        }),
+    );
+    assert!(!e, "human source turn must be accepted: {accepted}");
+    assert_eq!(accepted["ok"], json!(true), "{accepted}");
+    assert_eq!(
+        accepted["forwarded_from"]["turnId"],
+        json!(human_turn_id),
+        "{accepted}"
+    );
+
+    // 3. A pending human steer committed to the live reply Turn is the current
+    //    owner request: the note emits source_steer_id and route_to_project
+    //    accepts it.
+    let steer_text = "也把图标和标题对齐";
+    let steer = client
+        .command(
+            "turn.steer.commit",
+            json!({
+                "conversation_id": "router-0",
+                "user_id": owner,
+                "attempt_id": reply_attempt_id,
+                "command_id": "router-steer-1",
+                "text": steer_text,
+                "author": {
+                    "actor": "human",
+                    "text": steer_text,
+                    "origin": {"initiator": "human"}
+                }
+            })
+            .as_object(),
+            Some("router-steer-1"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(steer["steered"], json!(true), "{steer}");
+    let steered_doc = turn_get(&reply_turn_id);
+    let steer_record = steered_doc
+        .pointer("/projection/_userSteerInjects/0")
+        .expect("committed steer record on reply turn");
+    assert_eq!(steer_record["commandId"], json!("router-steer-1"));
+    assert_eq!(steer_record["author"]["actor"], json!("human"));
+
+    let steered_source = resolve_owner_request_source(&client, owner, "router-0", &steered_doc)
+        .expect("pending human steer source");
+    assert_eq!(
+        steered_source["steerId"],
+        json!("router-steer-1"),
+        "{steered_source}"
+    );
+    let steered_note =
+        compose_coordination_turn_note(SessionRole::GlobalRouterL0, Some(&steered_source)).unwrap();
+    assert!(
+        steered_note.contains("source_steer_id=\"router-steer-1\""),
+        "{steered_note}"
+    );
+    assert!(!steered_note.contains(&human_turn_id), "{steered_note}");
+    assert!(!steered_note.contains(&reply_turn_id), "{steered_note}");
+
+    // Second idle project so the steer forward lands on its own Coordinator.
+    let proj2 = root.join("repo-note-steer");
+    init_git_repo(&proj2);
+    let proj2_str = normalize_project_path(&proj2.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-note-steer",
+        &proj2_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj2_str, "coord-note-steer");
+    let (e, steered_accepted) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({
+            "project_path": proj2_str,
+            "source_steer_id": "router-steer-1",
+            "owner_excerpt": steer_text
+        }),
+    );
+    assert!(
+        !e,
+        "pending human steer must be accepted: {steered_accepted}"
+    );
+    assert_eq!(
+        steered_accepted["forwarded_from"]["steerId"],
+        json!("router-steer-1"),
+        "{steered_accepted}"
+    );
+}

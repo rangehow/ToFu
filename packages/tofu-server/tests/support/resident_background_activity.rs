@@ -100,14 +100,19 @@ fn quiescence_reports_the_resident_engines_attempts_or_an_honest_unknown() {
     let handler = ResidentControlHandler::new(std::sync::Arc::clone(&registry));
     let control = CommandControlServer::start("quiescence-fixture", handler, None).unwrap();
     let endpoint = control.endpoint();
-    let state_path = publish_service_record(&root, endpoint);
+    let state_path = publish_service_record(&root.join("manager-runtime"), endpoint);
+    let legacy_path = publish_service_record(&root, endpoint);
     let server = start_server_at_connection(
         root,
         json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
         |_, command| {
             command
                 .env("TOFU_PROCESS_ROLE", "api")
-                .env_remove("TOFU_PROJECT_PATH");
+                .env_remove("TOFU_PROJECT_PATH")
+                .env(
+                    tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV,
+                    &state_path,
+                );
         },
     );
 
@@ -146,6 +151,7 @@ fn quiescence_reports_the_resident_engines_attempts_or_an_honest_unknown() {
     // so instead of claiming an idle engine.
     drop(guards);
     std::fs::remove_file(&state_path).unwrap();
+    assert!(legacy_path.is_file());
     let gone = json_response(&get(server.address, "/health/quiescence"), 200);
     assert_eq!(gone["state"], "unknown", "{gone}");
     assert_eq!(gone["quiet"], serde_json::Value::Null, "{gone}");

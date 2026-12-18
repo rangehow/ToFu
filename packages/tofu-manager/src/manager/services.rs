@@ -9,6 +9,7 @@ use crate::native_engine;
 use crate::resident::{ServiceError, NATIVE_SERVICE_STOP_SECONDS};
 use crate::resource_policy::{configured_storage_connection, deployment_storage_backend};
 use serde_json::{json, Value};
+use tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV;
 
 impl LifecycleManager {
     // ── resident services ──────────────────────────────────────────────
@@ -145,6 +146,8 @@ impl LifecycleManager {
         reset_failed: bool,
     ) -> Result<Env, SpawnError> {
         let mut env = prepared.environment.clone();
+        // This path is a launch binding issued by this manager, never forwarded.
+        env.remove(MANAGED_EXECUTION_STATE_FILE_ENV);
         let storage_changes = self
             .storage
             .needs_replacement(prepared.storage_plan.as_ref(), reset_failed);
@@ -189,8 +192,9 @@ impl LifecycleManager {
             env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), connection);
         }
         if let Some(plan) = &prepared.execution_plan {
-            self.execution.ensure(plan, &env).map_err(failed)?;
+            let state_file = self.execution.ensure(plan, &env).map_err(failed)?;
             env.insert("TOFU_PROCESS_ROLE".into(), "api".into());
+            env.insert(MANAGED_EXECUTION_STATE_FILE_ENV.into(), state_file);
         }
         Ok(env)
     }
@@ -284,6 +288,36 @@ mod tests {
             source_root: None,
             generation: "gen-test".into(),
         }
+    }
+
+    #[test]
+    fn worker_without_a_manager_resident_does_not_inherit_a_state_file_binding() {
+        let fx = ScratchManager::new("no-execution-control");
+        let prepared = Prepared {
+            environment: Env::from([
+                ("TOFU_PROCESS_ROLE".into(), "api".into()),
+                (
+                    MANAGED_EXECUTION_STATE_FILE_ENV.into(),
+                    "/foreign/execution-service.json".into(),
+                ),
+            ]),
+            storage_plan: None,
+            execution_plan: None,
+            server: None,
+            runtime: None,
+        };
+        let mut state = fx.mgr.lock();
+        let Ok(env) = fx
+            .mgr
+            .ensure_resident_services(&mut state, &prepared, false)
+        else {
+            panic!("preparation without resident hosts must succeed");
+        };
+        assert_eq!(
+            env.get("TOFU_PROCESS_ROLE").map(String::as_str),
+            Some("api")
+        );
+        assert!(!env.contains_key(MANAGED_EXECUTION_STATE_FILE_ENV));
     }
 
     #[test]

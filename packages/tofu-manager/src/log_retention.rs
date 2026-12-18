@@ -473,19 +473,34 @@ fn direct_regular_file(path: &Path) -> Option<fs::Metadata> {
     Some(info)
 }
 
-fn shift_numbered_backups(path: &Path, backups: usize, now: f64) {
+fn shift_numbered_backups(path: &Path, backups: usize, now: f64) -> io::Result<()> {
     let slots = numbered_backup_slots(path, backups, now);
     let oldest = numbered_backup_path(path, slots);
     if direct_regular_file(&oldest).is_some() {
-        let _ = fs::remove_file(&oldest);
+        fs::remove_file(&oldest).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("remove oldest log backup {}: {error}", oldest.display()),
+            )
+        })?;
     }
     for index in (1..slots).rev() {
         let source = numbered_backup_path(path, index);
         let target = numbered_backup_path(path, index + 1);
         if direct_regular_file(&source).is_some() {
-            let _ = fs::rename(&source, &target);
+            fs::rename(&source, &target).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "rename log backup {} to {}: {error}",
+                        source.display(),
+                        target.display()
+                    ),
+                )
+            })?;
         }
     }
+    Ok(())
 }
 
 /// Exact port of `lib.logging_pkg.log_retention._bounded_complete_tail_range`.
@@ -622,7 +637,7 @@ pub fn copytruncate_if_oversize(
 
     let (tail_start, tail_end) =
         bounded_complete_tail_range(source_fd.as_raw_fd(), opened_size, ceiling)?;
-    shift_numbered_backups(path, backups, now);
+    shift_numbered_backups(path, backups, now)?;
 
     let (mut temp_file, temp_path) = create_temp_rotation_file(directory, &file_name)?;
     let copy_result = (|| -> io::Result<()> {
@@ -708,7 +723,7 @@ pub fn copytruncate_if_oversize(
         }
         let start = size.saturating_sub(ceiling);
         source.seek(SeekFrom::Start(start))?;
-        shift_numbered_backups(path, backups, now);
+        shift_numbered_backups(path, backups, now)?;
         let (mut temp_file, temp_path) = create_temp_rotation_file(directory, &file_name)?;
         let copy_res = (|| -> io::Result<()> {
             let mut remaining = size.saturating_sub(start);

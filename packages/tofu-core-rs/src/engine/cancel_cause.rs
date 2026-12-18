@@ -207,6 +207,126 @@ pub fn parse(raw: &str) -> Option<CancelRecord> {
     })
 }
 
+/// Map a control-frame reason to the closed cancellation vocabulary plus the
+/// caller's original prose as a note. `cancel`/`stop`/`abort` frames from the
+/// engine and control tools all resolve through this one table.
+pub fn control_cause_and_note(raw: Option<&str>) -> (&'static str, String) {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (UNSPECIFIED, String::new());
+    };
+    if let Some(cause) = CANCEL_CAUSES.iter().copied().find(|cause| *cause == raw) {
+        return (cause, String::new());
+    }
+    match raw {
+        "user_abort"
+        | "human_stop"
+        | "stop"
+        | "interrupt"
+        | "conversation_aborted_by_user"
+        | "user_command_interrupt"
+        | "control_conversation_stop" => (USER_STOP, raw.to_owned()),
+        "dag_abort" => (COORDINATOR_CANCEL, raw.to_owned()),
+        _ => (UNSPECIFIED, raw.to_owned()),
+    }
+}
+
+/// Structured `engine.turn_control` trace: runtime-derived actor, closed-set
+/// reason kind and optional prose note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnControlRecord {
+    pub owner: u64,
+    pub method: String,
+    pub task_id: String,
+    pub actor: CancelActor,
+    pub reason_kind: String,
+    pub note: String,
+}
+
+impl TurnControlRecord {
+    pub fn new(
+        owner: u64,
+        method: impl Into<String>,
+        task_id: impl Into<String>,
+        actor: CancelActor,
+        reason_kind: impl Into<String>,
+        note: impl Into<String>,
+    ) -> Self {
+        Self {
+            owner,
+            method: method.into(),
+            task_id: task_id.into(),
+            actor,
+            reason_kind: reason_kind.into(),
+            note: note.into(),
+        }
+    }
+    pub fn record(&self) -> Value {
+        json!({
+            "event": "engine.turn_control",
+            "owner": self.owner,
+            "method": self.method,
+            "task_id": self.task_id,
+            "actor": self.actor.to_json(),
+            "reason_kind": self.reason_kind,
+            "note": self.note,
+        })
+    }
+    pub fn log_line(&self) -> String {
+        format!("event=engine.turn_control owner={} method={} task_id={} actor_conversation={} actor_turn={} actor_tool={} reason_kind={}",
+            self.owner, self.method, self.task_id,
+            escape_field(&self.actor.conversation_id),
+            escape_field(&self.actor.turn_id),
+            escape_field(&self.actor.tool), self.reason_kind)
+    }
+}
+
+#[cfg(test)]
+mod turn_control_tests {
+    use super::*;
+    #[test]
+    fn control_reasons_reuse_closed_cancel_vocabulary_and_record_fields() {
+        let (kind, note) = control_cause_and_note(Some("conversation_aborted_by_user"));
+        assert_eq!(kind, USER_STOP);
+        assert_eq!(note, "conversation_aborted_by_user");
+        let rec = CancelRecord::new(
+            kind,
+            CancelActor::new("c", "t", "command_control:abort"),
+            note.clone(),
+        );
+        assert_eq!(cause_of(&rec.encode()), Some(USER_STOP));
+        assert_eq!(control_cause_and_note(None), (UNSPECIFIED, String::new()));
+        assert_eq!(
+            control_cause_and_note(Some("budget")),
+            (BUDGET, String::new())
+        );
+        let trace = TurnControlRecord::new(
+            7,
+            "abort",
+            "task-1",
+            CancelActor::new("conv-a", "turn-1", "command_control:abort"),
+            kind,
+            note,
+        );
+        let value = trace.record();
+        assert_eq!(value["event"], json!("engine.turn_control"));
+        assert_eq!(value["owner"], json!(7));
+        assert_eq!(value["method"], json!("abort"));
+        assert_eq!(value["task_id"], json!("task-1"));
+        assert_eq!(value["actor"]["conversation_id"], json!("conv-a"));
+        assert_eq!(value["actor"]["turn_id"], json!("turn-1"));
+        assert_eq!(value["actor"]["tool"], json!("command_control:abort"));
+        assert_eq!(value["reason_kind"], json!(USER_STOP));
+        assert_eq!(value["note"], json!("conversation_aborted_by_user"));
+        let line = trace.log_line();
+        assert!(line.contains("method=abort"), "{line}");
+        assert!(line.contains("actor_conversation=conv-a"), "{line}");
+        assert!(
+            line.contains(format!("reason_kind={USER_STOP}").as_str()),
+            "{line}"
+        );
+    }
+}
+
 /// The cause token of a recorded cancellation; `None` for legacy prose.
 pub fn cause_of(raw: &str) -> Option<&'static str> {
     let cause = parse(raw)?.cause;

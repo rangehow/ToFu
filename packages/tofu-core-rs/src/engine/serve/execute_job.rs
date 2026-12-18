@@ -4178,8 +4178,23 @@ fn execute_conversation_attempt(
                 // the worker job while the Turn remains unsettled — defer the
                 // job so lease takeover / `recover_crashed_running_attempt` can
                 // cleanly retire it once storage is reachable.
-                eprintln!(
-                    "tofu-engine serve: attempt {attempt_id} returned with terminal_committed=false; deferring worker job {task_id} instead of orphaning live Turn"
+                let deferred_assignment_id = attempt_config
+                    .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                    .and_then(|scope| scope.get("assignmentId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                super::super::tools::coordination_runtime::emit_worker_settlement_trace(
+                    &super::super::tools::coordination_runtime::worker_settlement_trace(
+                        "worker.deferred",
+                        ctx.owner_user_id,
+                        deferred_assignment_id,
+                        attempt_id,
+                        conversation_id,
+                        turn_id,
+                        task_id,
+                        "suspended",
+                        false,
+                    ),
                 );
                 ctx.registry.set_status(task_id, "deferred");
                 integration::defer_claimed_effect(ctx, &job, &claim);

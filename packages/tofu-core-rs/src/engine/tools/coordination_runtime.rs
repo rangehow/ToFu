@@ -4287,6 +4287,137 @@ fn needs_parent_wake(doc: &Value) -> bool {
     !(notified_attempt == settled_attempt || matches!(status, "completed" | "cancelled"))
 }
 
+/// One structured, correlatable worker-settlement trace record. The deferral
+/// emission (`serve/execute_job.rs`) and the later settlement/orphan
+/// classification share this exact field set and the same correlation ids so a
+/// deferred attempt can be followed from `worker.deferred` to `worker.settled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSettlementTrace {
+    pub event: &'static str,
+    pub owner: u64,
+    pub assignment_id: String,
+    pub attempt_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub task_id: String,
+    pub target_state: String,
+    pub wake_queued: bool,
+}
+
+impl WorkerSettlementTrace {
+    pub fn record(&self) -> Value {
+        json!({
+            "event": self.event,
+            "owner": self.owner,
+            "assignment_id": self.assignment_id,
+            "attempt_id": self.attempt_id,
+            "conversation_id": self.conversation_id,
+            "turn_id": self.turn_id,
+            "task_id": self.task_id,
+            "target_state": self.target_state,
+            "wake_queued": self.wake_queued,
+        })
+    }
+
+    /// Stable `key=value` engine log line; no new log subsystem, just fields.
+    pub fn log_line(&self) -> String {
+        format!(
+            "event={} owner={} assignment_id={} attempt_id={} conversation_id={} turn_id={} task_id={} target_state={} wake_queued={}",
+            self.event,
+            self.owner,
+            self.assignment_id,
+            self.attempt_id,
+            self.conversation_id,
+            self.turn_id,
+            self.task_id,
+            self.target_state,
+            if self.wake_queued { "yes" } else { "no" },
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn worker_settlement_trace(
+    event: &'static str,
+    owner: u64,
+    assignment_id: &str,
+    attempt_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    task_id: &str,
+    target_state: &str,
+    wake_queued: bool,
+) -> WorkerSettlementTrace {
+    WorkerSettlementTrace {
+        event,
+        owner,
+        assignment_id: assignment_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        task_id: task_id.to_owned(),
+        target_state: target_state.to_owned(),
+        wake_queued,
+    }
+}
+
+pub fn emit_worker_settlement_trace(trace: &WorkerSettlementTrace) {
+    eprintln!("tofu-engine serve: {}", trace.log_line());
+}
+
+#[cfg(test)]
+mod settlement_trace_tests {
+    use super::*;
+
+    #[test]
+    fn worker_settlement_trace_carries_correlation_fields_for_deferral_and_settlement() {
+        let deferred = worker_settlement_trace(
+            "worker.deferred",
+            7,
+            "asgn-1",
+            "att-1",
+            "conv-worker",
+            "turn-1",
+            "conversation-attempt:att-1",
+            "suspended",
+            false,
+        );
+        let settled = worker_settlement_trace(
+            "worker.settled",
+            7,
+            "asgn-1",
+            "att-1",
+            "conv-worker",
+            "turn-1",
+            "conversation-attempt:att-1",
+            "failed",
+            true,
+        );
+        for trace in [&deferred, &settled] {
+            let rec = trace.record();
+            assert_eq!(rec["assignment_id"], json!("asgn-1"));
+            assert_eq!(rec["attempt_id"], json!("att-1"));
+            assert_eq!(rec["conversation_id"], json!("conv-worker"));
+            assert_eq!(rec["turn_id"], json!("turn-1"));
+            assert_eq!(rec["task_id"], json!("conversation-attempt:att-1"));
+            assert_eq!(rec["owner"], json!(7));
+        }
+        assert_eq!(deferred.record()["target_state"], json!("suspended"));
+        assert_eq!(deferred.record()["wake_queued"], json!(false));
+        assert_eq!(settled.record()["target_state"], json!("failed"));
+        assert_eq!(settled.record()["wake_queued"], json!(true));
+        let line = settled.log_line();
+        assert!(line.contains("event=worker.settled"), "{line}");
+        assert!(line.contains("assignment_id=asgn-1"), "{line}");
+        assert!(line.contains("attempt_id=att-1"), "{line}");
+        assert!(line.contains("conversation_id=conv-worker"), "{line}");
+        assert!(line.contains("turn_id=turn-1"), "{line}");
+        assert!(line.contains("target_state=failed"), "{line}");
+        assert!(line.contains("wake_queued=yes"), "{line}");
+        assert!(deferred.log_line().contains("wake_queued=no"));
+    }
+}
+
 struct ParentWakeContext<'a> {
     assignment_id: &'a str,
     worker_conv_id: &'a str,
@@ -4591,12 +4722,16 @@ pub fn settle_delegated_worker_attempt(
     let mut proj_for_cleanup = scope["projectPath"].as_str().unwrap_or("").to_owned();
     let mut just_settled = true;
     let mut settled_record: Option<(String, Value, Option<u64>)> = None;
+    let mut trace_turn_id = String::new();
+    let mut trace_task_id = String::new();
 
     if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
     {
         if let Some(p) = doc["project_path"].as_str().filter(|s| !s.is_empty()) {
             proj_for_cleanup = p.to_owned();
         }
+        trace_turn_id = doc["turn_id"].as_str().unwrap_or("").to_owned();
+        trace_task_id = doc["task_id"].as_str().unwrap_or("").to_owned();
         cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
         if resolved_attempt_key.is_none() {
             resolved_attempt_key = doc
@@ -4759,7 +4894,19 @@ pub fn settle_delegated_worker_attempt(
         auto_launched_deps: &auto_launched_deps,
         blocked_deps: &blocked_deps,
     };
-    let _ = send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record);
+    let wake_queued =
+        send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record).is_some();
+    emit_worker_settlement_trace(&worker_settlement_trace(
+        "worker.settled",
+        owner,
+        assignment_id,
+        attempt_token,
+        worker_conv_id,
+        &trace_turn_id,
+        &trace_task_id,
+        mapped_status,
+        wake_queued,
+    ));
 }
 
 /// Inspect the bound Coordinator's current `project.coordinator.progress.v1`
@@ -7274,13 +7421,20 @@ pub(super) fn append_owner_delegation_audit(
     );
     if let Some(root) = cc.data_root {
         let history_path = root.join("lifecycle_approvals.delegated-history.jsonl");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&history_path)
-        {
+        let written = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let _ = writeln!(file, "{record}");
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&history_path)?;
+            writeln!(file, "{record}")?;
+            file.flush()
+        })();
+        if let Err(error) = written {
+            eprintln!(
+                "tofu-engine serve: delegated history append failed path={} action={action}: {error}",
+                history_path.display()
+            );
         }
     }
 }
@@ -7922,20 +8076,33 @@ pub(super) fn tool_control_conversation(cc: &CoordinationContext<'_>, args: &Val
             super::conversation_supervision::tool_conversation_intervene(cc, args)
         }
         "stop" | "abort" => {
-            let reason = args
-                .get("reason")
+            let raw_cause = args
+                .get("cause")
                 .and_then(Value::as_str)
-                .unwrap_or("control_conversation_stop");
+                .or_else(|| args.get("reason").and_then(Value::as_str));
+            let (reason_kind, note) = cancel_cause::control_cause_and_note(raw_cause);
+            let actor = cc.actor("control_conversation");
+            let record = CancelRecord::new(reason_kind, actor.clone(), note.clone());
+            let reason = record.encode();
+            let trace = cancel_cause::TurnControlRecord::new(
+                cc.storage.owner_user_id,
+                action,
+                conv_id,
+                actor,
+                reason_kind,
+                note,
+            );
+            eprintln!("tofu-engine serve: {}", trace.log_line());
             match cancel_conversation_execution(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 conv_id,
                 cc.registry,
-                reason,
+                &reason,
                 &cc.storage.cmd_id(&format!("ctrl-stop:{conv_id}")),
             ) {
                 Ok(res) => ToolRun::Finished {
-                    output: json!({"ok": true, "action": "stop", "result": res}).to_string(),
+                    output: json!({"ok": true, "action": action, "cancel_cause": reason_kind, "result": res}).to_string(),
                     is_error: false,
                 },
                 Err(err) => ToolRun::Finished {

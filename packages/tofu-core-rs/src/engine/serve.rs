@@ -1347,8 +1347,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        let _ = writeln!(out, "{readiness}");
-        let _ = out.flush();
+        if let Err(error) = writeln!(out, "{readiness}").and_then(|()| out.flush()) {
+            eprintln!("tofu-engine serve: failed writing readiness line: {error}");
+        }
     }
 
     let wake_hook_for_ctx: Arc<dyn Fn() + Send + Sync> = {

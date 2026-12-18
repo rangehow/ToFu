@@ -1777,12 +1777,34 @@ pub(super) fn tool_conversation_intervene(cc: &CoordinationContext<'_>, args: &V
 
     let outcome_res: Result<(Value, Option<String>), Value> = match action {
         InterventionAction::Stop | InterventionAction::Abort => {
+            let raw_cause = args
+                .get("cause")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("reason").and_then(Value::as_str));
+            let (reason_kind, note) =
+                crate::engine::cancel_cause::control_cause_and_note(raw_cause);
+            let actor = cc.actor("conversation_intervene");
+            let stop_record = crate::engine::cancel_cause::CancelRecord::new(
+                reason_kind,
+                actor.clone(),
+                note.clone(),
+            );
+            let stop_reason = stop_record.encode();
+            let trace = crate::engine::cancel_cause::TurnControlRecord::new(
+                owner,
+                action.as_str(),
+                target_conv_id,
+                actor,
+                reason_kind,
+                note,
+            );
+            eprintln!("tofu-engine serve: {}", trace.log_line());
             match cancel_conversation_execution(
                 cc.storage.client,
                 owner,
                 target_conv_id,
                 cc.registry,
-                reason,
+                &stop_reason,
                 &cmd_id,
             ) {
                 Ok(res) => Ok((

@@ -143,9 +143,7 @@ fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     directory.sync_all()?;
-    if let Ok(parent) = log_dir_parent(log_dir) {
-        let _ = File::open(parent).and_then(|d| d.sync_all());
-    }
+    File::open(log_dir_parent(log_dir)?)?.sync_all()?;
     Ok(())
 }
 

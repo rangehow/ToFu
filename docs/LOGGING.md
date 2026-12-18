@@ -71,6 +71,24 @@ registry in `packages/tofu-server/src/logging.rs`, the incident record schema in
    bounded to 512 characters. The record goes through a bounded non-blocking
    queue to the composition `Logger`; request threads never perform durable
    log I/O.
+9. Native correlation records never lose the ids that join emission to
+   settlement. The engine's worker-deferral path (`serve/execute_job.rs`) and
+   its settlement/orphan classification (`tools/coordination_runtime.rs`) emit
+   the same `worker.deferred` / `worker.settled` fields: `owner`,
+   `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`,
+   `target_state`, and `wake_queued` (`yes`/`no`). Turn-control frames
+   (`engine/resident/control_server.rs`) and engine control tools emit
+   `engine.turn_control` records carrying the runtime-derived `actor`
+   (`conversation_id`, `turn_id`, `tool`) and a closed-set `reason_kind` from
+   `engine::cancel_cause::CANCEL_CAUSES`; the caller's prose stays a separate
+   `note`, and no placeholder `human` author or magic cancel reason is written.
+10. A discarded log write is a defect. Manager `server-manager.log` append
+   failures, the console relay thread/read failures, native audit-log append
+   failures, delegated-history appends, the engine readiness/stdout write,
+   `tofu-server` `Logger` file writes, log-backup rotation renames, and the
+   frontend log relay's parent-directory sync surface the target path, stage
+   and OS error once instead of disappearing with `let _ =`; backup-shift
+   failure aborts rotation before the active log can be truncated.
 
 HTTP route registration retains only the bounded adapters. The log-clean regex
 pipeline, tool-round file-change projection, and text-language cascade import

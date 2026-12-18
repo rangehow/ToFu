@@ -656,7 +656,18 @@ impl LifecycleManager {
         s: &mut Inner,
         source: &str,
         keep_desired_running: bool,
+        drain: (Object, f64),
+    ) -> Object {
+        self.stop_with_settings(s, source, keep_desired_running, drain, |_| {})
+    }
+
+    fn stop_with_settings(
+        &self,
+        s: &mut Inner,
+        source: &str,
+        keep_desired_running: bool,
         (mut status, shutdown_hard_seconds): (Object, f64),
+        configure: impl FnOnce(&mut Inner),
     ) -> Object {
         let foreign_owner = if status.truthy("running") {
             String::new()
@@ -678,54 +689,39 @@ impl LifecycleManager {
             }
         }
         let was_running = status.truthy("running");
-        let planned_reason = if was_running {
-            Self::remember_worker(s, &status, "");
-            if keep_desired_running {
-                "restart"
-            } else {
-                "manual"
-            }
-        } else {
+        if !was_running {
             self.settle_departed_worker(s);
-            ""
-        };
-        s.state.insert(
-            "desired".into(),
-            json!(if keep_desired_running {
-                "running"
-            } else {
-                "stopped"
-            }),
-        );
-        s.state.insert("launchSource".into(), json!(source));
-        let recovery = if keep_desired_running {
-            "manager-restart"
-        } else {
-            ""
-        };
-        s.state.insert(
-            "pendingWorkerExitIntent".into(),
-            if was_running {
-                json!({"pid": status.get("pid"), "host": hostname(), "reason": planned_reason, "requestedAt": now(), "recoverySource": recovery})
-            } else {
-                json!({})
-            },
-        );
-        if !keep_desired_running {
-            s.state.insert("storageBlocker".into(), json!({}));
-            s.state.insert("replacementRetry".into(), json!({}));
-            s.replacement_inputs = None;
         }
-        Self::set_observed(s, if was_running { "stopping" } else { "stopped" }, "");
-        self.disable_legacy_guard();
-        // desired=stopped must win before the signal is sent.
-        if let Err(error) = self.save(s) {
-            mlog!(
-                Error,
-                "could not persist the stop intent to {}: {error}",
-                self.state_path.display()
+        let (desired, planned_reason, recovery) = if keep_desired_running {
+            ("running", "restart", "manager-restart")
+        } else {
+            ("stopped", "manual", "")
+        };
+        let commit = self.persist_stop_intent(s, &status, planned_reason, recovery, |s| {
+            if was_running {
+                Self::remember_worker(s, &status, "");
+            }
+            configure(s);
+            s.state.insert("desired".into(), json!(desired));
+            s.state.insert("launchSource".into(), json!(source));
+            if !keep_desired_running {
+                s.state.insert("storageBlocker".into(), json!({}));
+                s.state.insert("replacementRetry".into(), json!({}));
+            }
+        });
+        if let Err(message) = commit {
+            return merge(
+                obj(
+                    json!({"ok": false, "wasRunning": was_running, "exitCode": 1,
+                           "stage": "state persistence", "message": message}),
+                ),
+                self.status_locked(s, false),
             );
         }
+        if !keep_desired_running {
+            s.replacement_inputs = None;
+        }
+        self.disable_legacy_guard();
         let (mut ok, killed, mut message) = self.terminate(s, &status, shutdown_hard_seconds);
         if ok && !keep_desired_running {
             if let Err(error) = self.stop_resident_services(s) {
@@ -764,6 +760,40 @@ impl LifecycleManager {
             ),
             self.status_locked(s, false),
         )
+    }
+
+    /// Publish the exit intent and any launch settings before signaling the worker.
+    pub(super) fn persist_stop_intent(
+        &self,
+        s: &mut Inner,
+        status: &Object,
+        reason: &str,
+        recovery: &str,
+        configure: impl FnOnce(&mut Inner),
+    ) -> Result<(), String> {
+        let previous_state = s.state.clone();
+        let previous_project_env = s.project_env.clone();
+        configure(s);
+        let running = status.truthy("running");
+        let intent = if running {
+            json!({"pid": status.get("pid"), "host": hostname(), "reason": reason,
+                   "requestedAt": now(), "recoverySource": recovery})
+        } else {
+            json!({})
+        };
+        s.state.insert("pendingWorkerExitIntent".into(), intent);
+        Self::set_observed(s, if running { "stopping" } else { "stopped" }, "");
+        if let Err(error) = self.save(s) {
+            s.state = previous_state;
+            s.project_env = previous_project_env;
+            let message = format!(
+                "could not persist the stop intent to {}: {error}",
+                self.state_path.display()
+            );
+            mlog!(Error, "{message}");
+            return Err(message);
+        }
+        Ok(())
     }
 
     pub(super) fn worker_drain(&self, s: &Inner) -> (Object, f64) {
@@ -1134,24 +1164,10 @@ impl LifecycleManager {
             }
         }
         let verified = Instant::now();
-        // Stop and replacement must persist this state file; a volume refusing
-        // its write (EDQUOT/ENOSPC) refuses here, while the old worker serves.
-        if let Err(error) = self.save(&mut s) {
-            return self.refuse_restart(
-                &mut s,
-                "state persistence",
-                &format!(
-                    "the server manager cannot write its state file {}: {error}; free space on that volume and retry",
-                    self.state_path.display()
-                ),
-                Object::new(),
-            );
-        }
-        let persisted = Instant::now();
         Self::set_restart_preparation(&mut s, "prepared", started.elapsed().as_secs());
         mlog!(
             Info,
-            "restart preparation: server {:.1}s, storage-engine {:.1}s, resident {:.1}s, storage-probe {:.1}s, frontend {:.1}s, verify {:.1}s, persist {:.1}s",
+            "restart preparation: server {:.1}s, storage-engine {:.1}s, resident {:.1}s, storage-probe {:.1}s, frontend {:.1}s, verify {:.1}s",
             server_prepared
                 .duration_since(preparation_started)
                 .as_secs_f64(),
@@ -1168,7 +1184,6 @@ impl LifecycleManager {
                 .duration_since(probe_prepared)
                 .as_secs_f64(),
             verified.duration_since(frontend_prepared).as_secs_f64(),
-            persisted.duration_since(verified).as_secs_f64(),
         );
         let target_data_dir = persistent_data_path(&self.project, &prepared.environment);
         let drain = match self.prepare_restart_drain(&s, &target_data_dir) {
@@ -1180,57 +1195,57 @@ impl LifecycleManager {
         } else {
             None
         };
-        if server_args.is_some() {
-            s.state.insert("serverArgs".into(), json!(preparation_args));
-        }
-        let retention = if retention_reason.is_empty() {
-            json!({})
-        } else {
-            json!({"reason": retention_reason, "since": now(),
-                   "engineSha256": prepared.storage_plan.as_ref().and_then(|p| p.get("binarySha256")).and_then(Value::as_str).unwrap_or("")})
-        };
-        s.state.insert("storageRetention".into(), retention);
-        if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
-            record.insert("serverBinarySha256".into(), json!(server.sha256));
-            record.insert("serverSourceRevision".into(), json!(server.source_revision));
-            record.insert("runtimeGeneration".into(), json!(runtime.generation));
-            record.insert("engineBinarySha256".into(), json!(runtime.engine.sha256));
-            record.insert(
-                "sqlAuthorityBinarySha256".into(),
-                json!(runtime
-                    .sql_authority
-                    .as_ref()
-                    .map(|sql| sql.sha256.as_str())),
-            );
-            record.insert(
-                "storageBinarySha256".into(),
-                json!(prepared
-                    .storage_plan
-                    .as_ref()
-                    .and_then(|plan| plan.get("binarySha256"))
-                    .and_then(Value::as_str)),
-            );
-            if !retention_reason.is_empty() {
-                record.insert("storageRetained".into(), json!(retention_reason));
-            }
-            if !engine_decision.is_empty() {
-                record.insert(
-                    "engineDecision".into(),
-                    json!({"decision": engine_decision.get("decision"), "message": engine_decision.get("message")}),
-                );
-            }
-        }
-        Self::set_server_environment(&mut s, project_environment.unwrap_or_default(), &forwarded);
-        self.refresh_port(&mut s);
-        Self::remember_replacement_data_directory(&mut s, &target_data_dir);
-        Self::remember_replacement_storage_selection(
-            &mut s,
-            &storage_selection.fingerprint,
-            Some(storage_selection.local_lease),
-        );
-        // The commit point.
         let stop_started = Instant::now();
-        let stopped = self.stop_locked(&mut s, source, true, drain);
+        let stopped = self.stop_with_settings(&mut s, source, true, drain, |s| {
+            if server_args.is_some() {
+                s.state.insert("serverArgs".into(), json!(preparation_args));
+            }
+            let retention = if retention_reason.is_empty() {
+                json!({})
+            } else {
+                json!({"reason": retention_reason, "since": now(),
+                       "engineSha256": prepared.storage_plan.as_ref().and_then(|p| p.get("binarySha256")).and_then(Value::as_str).unwrap_or("")})
+            };
+            s.state.insert("storageRetention".into(), retention);
+            if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+                record.insert("serverBinarySha256".into(), json!(server.sha256));
+                record.insert("serverSourceRevision".into(), json!(server.source_revision));
+                record.insert("runtimeGeneration".into(), json!(runtime.generation));
+                record.insert("engineBinarySha256".into(), json!(runtime.engine.sha256));
+                record.insert(
+                    "sqlAuthorityBinarySha256".into(),
+                    json!(runtime
+                        .sql_authority
+                        .as_ref()
+                        .map(|sql| sql.sha256.as_str())),
+                );
+                record.insert(
+                    "storageBinarySha256".into(),
+                    json!(prepared
+                        .storage_plan
+                        .as_ref()
+                        .and_then(|plan| plan.get("binarySha256"))
+                        .and_then(Value::as_str)),
+                );
+                if !retention_reason.is_empty() {
+                    record.insert("storageRetained".into(), json!(retention_reason));
+                }
+                if !engine_decision.is_empty() {
+                    record.insert(
+                        "engineDecision".into(),
+                        json!({"decision": engine_decision.get("decision"), "message": engine_decision.get("message")}),
+                    );
+                }
+            }
+            Self::set_server_environment(s, project_environment.unwrap_or_default(), &forwarded);
+            self.refresh_port(s);
+            Self::remember_replacement_data_directory(s, &target_data_dir);
+            Self::remember_replacement_storage_selection(
+                s,
+                &storage_selection.fingerprint,
+                Some(storage_selection.local_lease),
+            );
+        });
         let stop_finished = Instant::now();
         if !stopped.truthy("ok") {
             let message = if stopped.str_of("message").is_empty() {
@@ -1238,6 +1253,12 @@ impl LifecycleManager {
             } else {
                 stopped.str_of("message").to_owned()
             };
+            if stopped.str_of("stage") == "state persistence" {
+                let mut refused =
+                    self.refuse_restart(&mut s, "state persistence", &message, stopped);
+                refused.insert("lastRestart".into(), json!(s.state.obj_of("lastRestart")));
+                return refused;
+            }
             mlog!(
                 Error,
                 "worker restart failed at stop stage after {:.1}s{}: {message}",

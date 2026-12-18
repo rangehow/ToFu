@@ -29,6 +29,10 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode,
 };
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::{
+    read_regular_nofollow_to_string_bounded, write_private_bytes_atomic,
+};
 use tofu_media_studio::{
     motion::cinema::{
         budget::{
@@ -538,19 +542,19 @@ pub(crate) fn build_workspace_snapshot(
     }
 
     let taste_path = project_dir.join("taste_summary.json");
-    let taste_json: Value = if taste_path.is_file() {
-        std::fs::read_to_string(&taste_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Value::Null)
-    } else if let Some(ref fallback) = flags.taste_summary_path {
-        std::fs::read_to_string(fallback)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    let taste_json: Value =
+        match read_regular_nofollow_to_string_bounded(&taste_path, MAX_FRAME_BODY_BYTES) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or(Value::Null),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => flags
+                .taste_summary_path
+                .as_deref()
+                .and_then(|fallback| {
+                    read_regular_nofollow_to_string_bounded(fallback, MAX_FRAME_BODY_BYTES).ok()
+                })
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
 
     let has_final = flags.has_final_video || !flags.cut_versions.is_empty();
     let stage_flags = [
@@ -598,10 +602,8 @@ pub(crate) fn build_workspace_snapshot(
     let slide_meta_for = |rel_pptx: &str| -> (bool, Option<usize>, Option<String>, Option<Value>) {
         let full = workspace.join(rel_pptx);
         let sidecar = deck_composer::sidecar_path_for_pptx(&full);
-        if !sidecar.is_file() {
-            return (false, None, None, None);
-        }
-        let Ok(raw) = std::fs::read_to_string(&sidecar) else {
+        let Ok(raw) = read_regular_nofollow_to_string_bounded(&sidecar, MAX_FRAME_BODY_BYTES)
+        else {
             return (false, None, None, None);
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -963,10 +965,11 @@ pub(crate) async fn handle_taste(
         None => workspace.join(".tofu_cinema"),
     };
     let _ = std::fs::create_dir_all(&project_dir);
-    let _ = std::fs::write(
-        project_dir.join("taste_ratings.json"),
-        serde_json::to_vec_pretty(&ratings).unwrap_or_default(),
-    );
+    let ratings_path = project_dir.join("taste_ratings.json");
+    let ratings_bytes = serde_json::to_vec_pretty(&ratings).unwrap_or_default();
+    let _ =
+        crate::spawn_blocking(move || write_private_bytes_atomic(&ratings_path, &ratings_bytes))
+            .await;
     let out_path = project_dir.join("taste_summary.json");
     let summary = match summarize_taste_ratings(&ratings, Some(&out_path)) {
         Ok(s) => s,
@@ -1786,6 +1789,8 @@ pub(crate) async fn handle_video_subtitles_post(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::Arc;
     use tofu_media_studio::motion::cinema::budget::{
         load_approval_record, record_spend_and_check_budget, verify_approval_token, LedgerEntry,
         MediaSpendKind,
@@ -2004,5 +2009,131 @@ mod tests {
         let stages = snap["stages"].as_array().unwrap();
         assert_eq!(stages.len(), 6);
         assert!(stages.iter().all(|s| s["status"] == "done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cinema_snapshot_rejects_symlinked_fifo_and_oversized_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let proj = ws.join(".tofu_cinema");
+        std::fs::create_dir_all(&proj).unwrap();
+        let max_bytes = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        let taste_target = tmp.path().join("taste-target.json");
+        std::fs::write(&taste_target, r#"{"liked":7}"#).unwrap();
+        let taste_path = proj.join("taste_summary.json");
+        std::os::unix::fs::symlink(&taste_target, &taste_path).unwrap();
+        assert!(build_workspace_snapshot("conv-taste-link", &ws, &proj)["taste"].is_null());
+        std::fs::remove_file(&taste_path).unwrap();
+
+        let mut oversized_taste = r#"{"liked":7,"pad":""#.to_owned();
+        oversized_taste.push_str(&"a".repeat(max_bytes + 1 - oversized_taste.len()));
+        oversized_taste.push_str(r#""}"#);
+        std::fs::write(&taste_path, oversized_taste).unwrap();
+        assert!(build_workspace_snapshot("conv-taste-big", &ws, &proj)["taste"].is_null());
+        std::fs::remove_file(&taste_path).unwrap();
+
+        crate::test_fs_helpers::make_fifo(&taste_path);
+        let fifo_ws = ws.clone();
+        let fifo_proj = proj.clone();
+        let snap = crate::test_fs_helpers::run_sync_no_fifo_block(
+            &taste_path,
+            false,
+            "cinema taste FIFO",
+            move || build_workspace_snapshot("conv-taste-fifo", &fifo_ws, &fifo_proj),
+        );
+        assert!(snap["taste"].is_null());
+        std::fs::remove_file(&taste_path).unwrap();
+
+        let slides_dir = ws.join("slides");
+        std::fs::create_dir_all(&slides_dir).unwrap();
+        let pptx = slides_dir.join("deck.pptx");
+        std::fs::write(&pptx, b"PK\x03\x04dummy").unwrap();
+        let sidecar = deck_composer::sidecar_path_for_pptx(&pptx);
+        let sidecar_target = tmp.path().join("real-sidecar.json");
+        std::fs::write(
+            &sidecar_target,
+            r#"{"pages":[{"title":"A"},{"title":"B"}],"theme_preset":"midnight_tech"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&sidecar_target, &sidecar).unwrap();
+        let snap = build_workspace_snapshot("conv-side-link", &ws, &proj);
+        assert_eq!(snap["slides"][0]["editable"], false);
+        std::fs::remove_file(&sidecar).unwrap();
+
+        let mut oversized_sidecar =
+            r#"{"pages":[{"title":"A"}],"theme_preset":"midnight_tech","pad":""#.to_owned();
+        oversized_sidecar.push_str(&"a".repeat(max_bytes + 1 - oversized_sidecar.len()));
+        oversized_sidecar.push_str(r#""}"#);
+        std::fs::write(&sidecar, oversized_sidecar).unwrap();
+        let snap = build_workspace_snapshot("conv-side-big", &ws, &proj);
+        assert_eq!(snap["slides"][0]["editable"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cinema_taste_write_refuses_symlinked_taste_ratings() {
+        struct ConvStore;
+
+        impl ApiStoragePort for ConvStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "conversation.get" {
+                    Ok(json!({"settings": {}}))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let proj = data.join("deliverables").join("conv1").join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let victim = tmp.path().join("victim.json");
+        std::fs::write(&victim, "victim-sentinel").unwrap();
+        let ratings_link = proj.join("taste_ratings.json");
+        std::os::unix::fs::symlink(&victim, &ratings_link).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(ConvStore)).with_data_dir(data);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let body = json!({
+            "conv_id": "conv1",
+            "project_dir": "proj",
+            "ratings": [{"candidate_id": "p1", "score": 5}]
+        })
+        .to_string();
+        let resp = handle_taste(
+            &routes,
+            crate::auth::PERSONAL_USER_ID,
+            &Method::POST,
+            "/api/v4/motion/cinema/taste",
+            &headers,
+            body.as_bytes(),
+            "taste-link",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim-sentinel");
+        assert!(std::fs::symlink_metadata(&ratings_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }

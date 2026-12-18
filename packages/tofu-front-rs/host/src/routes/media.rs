@@ -24,6 +24,8 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 
@@ -755,7 +757,8 @@ pub(crate) async fn handle(
             let reg_path = routes.data_dir().join("video_analysis.json");
             let vid_clone = video_id.clone();
             let rec: Option<Map<String, Value>> = crate::spawn_blocking(move || {
-                let text = std::fs::read_to_string(&reg_path).ok()?;
+                let text = read_regular_nofollow_to_string_bounded(&reg_path, MAX_FRAME_BODY_BYTES)
+                    .ok()?;
                 let Value::Object(reg) = serde_json::from_str::<Value>(&text).ok()? else {
                     return None;
                 };
@@ -826,5 +829,121 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::Arc;
+
+    struct NullStore;
+
+    impl ApiStoragePort for NullStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn video_status_rejects_symlink_fifo_and_oversized_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(NullStore)).with_data_dir(data.clone());
+        let principal = crate::auth::local_admin_context();
+        let headers = HeaderMap::new();
+        let path = "/api/v4/videos/vid1";
+        let reg_path = data.join("video_analysis.json");
+        let valid = r#"{"vid1":{"user_id":1,"status":"ready"}}"#;
+
+        let target = tmp.path().join("real-registry.json");
+        std::fs::write(&target, valid).unwrap();
+        std::os::unix::fs::symlink(&target, &reg_path).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            path,
+            None,
+            &headers,
+            b"",
+            Some(&principal),
+            "registry-symlink",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_file(&reg_path).unwrap();
+
+        std::fs::write(&reg_path, valid).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            path,
+            None,
+            &headers,
+            b"",
+            Some(&principal),
+            "registry-valid",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        std::fs::remove_file(&reg_path).unwrap();
+
+        crate::test_fs_helpers::make_fifo(&reg_path);
+        let resp = crate::test_fs_helpers::run_async_no_fifo_block(
+            &reg_path,
+            false,
+            "media video status FIFO",
+            handle(
+                &routes,
+                &Method::GET,
+                path,
+                None,
+                &headers,
+                b"",
+                Some(&principal),
+                "registry-fifo",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_file(&reg_path).unwrap();
+
+        let mut payload =
+            serde_json::to_string(&json!({"vid1":{"user_id":1,"status":"ready"}})).unwrap();
+        payload.push_str(&" ".repeat(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1 - payload.len(),
+        ));
+        std::fs::write(&reg_path, payload).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            path,
+            None,
+            &headers,
+            b"",
+            Some(&principal),
+            "registry-oversize",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

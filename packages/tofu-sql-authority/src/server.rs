@@ -451,6 +451,13 @@ impl Server {
             };
             return nc.dispatch(&kind, &operation, &payload_value, deadline);
         }
+        if kind == "maintenance" && self.read_only_preview {
+            return Err(read_only());
+        }
+        let admitted_command_id = request.get("command_id").and_then(Value::as_str);
+        if kind == "command" && !crate::receipt::command_id_valid(admitted_command_id) {
+            return Err(StorageError::protocol("A valid command_id is required"));
+        }
         match (kind.as_str(), operation.as_str()) {
             ("health", "system.health") => {
                 let mut health = self.backend.health(deadline);
@@ -568,9 +575,6 @@ impl Server {
         }
         if !matches!(kind.as_str(), "maintenance" | "query" | "command") {
             return Err(StorageError::protocol("Invalid storage request kind"));
-        }
-        if kind == "maintenance" && self.read_only_preview {
-            return Err(read_only());
         }
         let Value::Object(payload) = &payload_value else {
             return Err(StorageError::protocol("Storage payload must be an object"));
@@ -884,5 +888,7 @@ impl Server {
     }
 }
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod direct_wallet_tests;

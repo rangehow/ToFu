@@ -1717,8 +1717,35 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             .rev()
             .find(|m| m.role == tofu_core_rs::engine::types::Role::User && !m.is_meta)
             .map(|m| m.content.clone());
-        let synthetic_turn =
-            (!task.identity.turn_id.is_empty()).then(|| json!({"turnId": task.identity.turn_id}));
+        let owner_request = matches!(
+            role,
+            SessionRole::GlobalRouterL0
+                | SessionRole::AttendedCoordinator
+                | SessionRole::ProjectCoordinatorL1
+        )
+        .then(|| {
+            let client = self.config.storage_client.as_deref()?;
+            if task.identity.owner_user_id == 0
+                || task.identity.conversation_id.is_empty()
+                || task.identity.turn_id.is_empty()
+            {
+                return None;
+            }
+            let reply = tofu_core_rs::engine::storage_v2::read_turn_record(
+                client,
+                task.identity.owner_user_id,
+                &task.identity.conversation_id,
+                &task.identity.turn_id,
+            )
+            .ok()?;
+            tofu_core_rs::engine::storage_v2::resolve_owner_request_source(
+                client,
+                task.identity.owner_user_id,
+                &task.identity.conversation_id,
+                &reply,
+            )
+        })
+        .flatten();
         if let Some(note_msg) = tofu_core_rs::engine::agent_runner::assemble_layer4_turn_context(
             tofu_core_rs::engine::agent_runner::Layer4TailInput {
                 storage_client: self.config.storage_client.as_deref(),
@@ -1726,7 +1753,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 workspace: workspace_opt,
                 owner_user_id: task.identity.owner_user_id,
                 role,
-                turn: synthetic_turn.as_ref(),
+                owner_request: owner_request.as_ref(),
                 config: ctx_obj,
                 last_user_text: last_user.as_deref(),
                 memory_enabled,

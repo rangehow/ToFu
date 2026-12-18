@@ -1045,6 +1045,7 @@ pub fn coordination_request_lines(source: &Value, router: bool) -> String {
     }
     let mut lines = format!("\n{OWNER_TURN_GUIDANCE}");
     if router {
+        let mut can_forward = false;
         if let Some(sid) = source
             .get("steerId")
             .and_then(Value::as_str)
@@ -1053,15 +1054,26 @@ pub fn coordination_request_lines(source: &Value, router: bool) -> String {
             lines.push_str(&format!(
                 "\nYour current request is the owner's message steered into this reply (steer_id={sid}): route_to_project(source_steer_id=\"{sid}\") forwards it."
             ));
+            can_forward = true;
         } else {
-            let tid = source.get("turnId").and_then(Value::as_str).unwrap_or("");
-            lines.push_str(&format!(
-                "\nYour current request is the owner's message Turn {tid}: route_to_project(source_turn_id=\"{tid}\") forwards it; never search for it."
-            ));
+            let tid = source
+                .get("turnId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let forwarded = source.get("forwarded").and_then(Value::as_bool) == Some(true);
+            if !tid.is_empty() && !forwarded {
+                lines.push_str(&format!(
+                    "\nYour current request is the owner's message Turn {tid}: route_to_project(source_turn_id=\"{tid}\") forwards it; never search for it."
+                ));
+                can_forward = true;
+            }
         }
-        lines.push_str(
-            "\nIf this owner message contains work for several projects, forward each project only its own exact verbatim part with owner_excerpt (one call per non-contiguous part); parts that belong to no project stay with you. Never send the whole message to an unrelated project.",
-        );
+        if can_forward {
+            lines.push_str(
+                "\nIf this owner message contains work for several projects, forward each project only its own exact verbatim part with owner_excerpt (one call per non-contiguous part); parts that belong to no project stay with you. Never send the whole message to an unrelated project.",
+            );
+        }
     }
     lines
 }

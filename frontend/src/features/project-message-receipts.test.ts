@@ -36,3 +36,14 @@ it('shows an unavailable mailbox instead of fabricating zero messages', async ()
   expect(node.textContent).toContain('Store unavailable');
   expect(node.textContent).not.toContain('projectCoordination.empty');
 });
+
+it('offers no retry button after a successful page and renders every message in it', async () => {
+  const messages: ProjectMessagePage['messages'] = Array.from({ length: 25 }, (_, index) => ({ id: `m${index}`,
+    sender: 'worker', kind: 'report', state: 'input_confirmed', decision: 'accepted', revision: 1, content: `Message ${index}` }));
+  const node = createProjectMessageReceipts(async () => ({ messages, next_before_id: 'm0' }), () => true);
+  document.body.append(node); node.querySelector('button')!.click();
+  await vi.waitFor(() => expect(node.querySelectorAll('article.ui-card')).toHaveLength(25));
+  expect(node.textContent).toContain('Message 24');
+  expect([...node.querySelectorAll('button')].some(button => button.textContent === 'projectCoordination.retry')).toBe(false);
+  expect([...node.querySelectorAll('button')].some(button => button.textContent === 'projectCoordination.olderMessages')).toBe(true);
+});

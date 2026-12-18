@@ -267,18 +267,18 @@ function waitKindLabelKey(kind?: CoordinatorProgressWaitKind): (typeof WAIT_KIND
 const OPEN: ReadonlySet<RowStatus> = new Set(['in_progress', 'pending', 'waiting', 'limited', 'dropped', 'unknown']);
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+/* Formats for the document's current language only: a language switch replaces the cache rather
+ * than accumulating one entry per locale ever seen. Each form is built on first use. */
+let dateFormats: { lang: string; day: Intl.DateTimeFormat | null; date: Intl.DateTimeFormat | null } | null = null;
 
 function cachedDateFormat(lang: string | undefined, sameDay: boolean): Intl.DateTimeFormat {
-  const key = `${lang ?? ''}|${sameDay ? 't' : 'd'}`;
-  let fmt = dateFormatCache.get(key);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat(lang || undefined, sameDay
-      ? { hour: '2-digit', minute: '2-digit' }
-      : { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    dateFormatCache.set(key, fmt);
+  const key = lang ?? '';
+  if (!dateFormats || dateFormats.lang !== key) dateFormats = { lang: key, day: null, date: null };
+  if (sameDay) {
+    return dateFormats.day ??= new Intl.DateTimeFormat(lang || undefined, { hour: '2-digit', minute: '2-digit' });
   }
-  return fmt;
+  return dateFormats.date ??= new Intl.DateTimeFormat(lang || undefined,
+    { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
 function updatedLabel(updatedAt: number, now: number): string {

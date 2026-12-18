@@ -89,7 +89,7 @@ function historyState(filter: HistoryFilter, query: string) {
 
 export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts): CoordinatorTaskHistoryView {
   const now = () => ports.now?.() ?? Date.now();
-  const when = timeFormatter();
+  let when = timeFormatter();
   let state = historyState('all', '');
   // A task on the board shows its board text, so the board's display translation covers it;
   // a task off the board carries its own.
@@ -112,6 +112,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   root.style.setProperty('--coordinator-history-group-height', `${ROW_HEIGHTS.group}px`);
   root.style.setProperty('--coordinator-history-task-height', `${ROW_HEIGHTS.task}px`);
   const search = createField({ label: t('coordinatorHistory.search'), size: 'sm' });
+  const searchLabel = search.el.querySelector('.ui-field__label')!;
   search.el.classList.add('coordinator-history-search');
   const input = search.control as HTMLInputElement;
   input.type = 'search';
@@ -490,6 +491,21 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     if (!alive) return;
     if (loading) refreshQueued = true; else void load();
   });
+  // Labels, chips and dates are baked into the DOM; a language switch rebuilds them in place.
+  function relabel() {
+    if (!alive) return;
+    when = timeFormatter();
+    searchLabel.textContent = t('coordinatorHistory.search');
+    input.placeholder = t('coordinatorHistory.searchPlaceholder');
+    filters.setAttribute('aria-label', t('coordinatorHistory.filterLabel'));
+    viewport.setAttribute('aria-label', t('coordinatorHistory.title'));
+    mounted.clear();
+    content.replaceChildren();
+    mountedFirst = 0; mountedEnd = 0;
+    showStatus();
+    layout();
+  }
+  window.addEventListener('tofu:language-change', relabel);
   void load();
 
   return {
@@ -497,6 +513,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     paint,
     destroy() {
       alive = false; generation++;
+      window.removeEventListener('tofu:language-change', relabel);
       reading?.abort(); readingMore?.abort();
       details?.close();
       resize.disconnect(); unsubscribe();

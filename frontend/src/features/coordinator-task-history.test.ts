@@ -4,7 +4,13 @@ import type { CoordinatorProgressHistoryPage, CoordinatorProgressHistoryTask } f
 import { createCoordinatorTaskHistory, type CoordinatorTaskHistoryQuery } from './coordinator-task-history';
 import { appendPage, historyRows, rowOffsets, visibleRange } from './coordinator-task-history-model';
 
-vi.mock('../i18n', () => ({ t: (key: string, args?: Record<string, unknown>) => (args ? `${key}:${JSON.stringify(args)}` : key) }));
+const i18n = vi.hoisted(() => ({ tag: '' }));
+vi.mock('../i18n', () => ({
+  t: (key: string, args?: Record<string, unknown>) => {
+    const body = args ? `${key}:${JSON.stringify(args)}` : key;
+    return i18n.tag ? `${i18n.tag}${body}` : body;
+  },
+}));
 
 const NOW = Date.UTC(2026, 10, 11, 12, 0);
 const PAGE = 64;
@@ -551,4 +557,26 @@ it('stops paging when the server repeats a cursor or yields no new keys', async 
   expect(view.el.querySelector('.coordinator-history-status')?.textContent ?? '').not.toContain('loadingMore');
   expect(view.el.dataset.coverage).toBe('page');
   view.destroy();
+});
+
+it('relabels chips and re-renders dates in the new locale after a language change', async () => {
+  const tasks = [task(1, { onBoard: true })];
+  document.documentElement.lang = 'en-US';
+  const m = mount(() => tasks, 600);
+  try {
+    await vi.waitFor(() => expect(m.rows()).toHaveLength(1));
+    const chip = () => m.view.el.querySelector<HTMLButtonElement>('[data-history-filter="all"]')!;
+    const facts = () => m.rows()[0].querySelector('.coordinator-history-task-facts')!.textContent!;
+    const beforeFacts = facts();
+    expect(chip().textContent).toBe('coordinatorHistory.chip:{"label":"coordinatorHistory.group.all","n":1}');
+    i18n.tag = '中文:';
+    document.documentElement.lang = 'zh-CN';
+    window.dispatchEvent(new Event('tofu:language-change'));
+    expect(chip().textContent).toBe('中文:coordinatorHistory.chip:{"label":"中文:coordinatorHistory.group.all","n":1}');
+    expect(facts()).not.toBe(beforeFacts);
+  } finally {
+    m.view.destroy();
+    document.documentElement.lang = '';
+    i18n.tag = '';
+  }
 });

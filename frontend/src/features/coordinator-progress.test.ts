@@ -48,6 +48,28 @@ function actions(): CoordinatorProgressActions { return { history: vi.fn(), retr
 const titles = (root: ParentNode) => [...root.querySelectorAll('.coordinator-progress-task-title')].map(node => node.textContent);
 const visibleButtons = (root: ParentNode) => [...root.querySelectorAll('button')].filter(button => !button.hidden);
 
+it('keeps one locale of cached date formats, rebuilding them when the document language changes', () => {
+  const spy = vi.spyOn(Intl, 'DateTimeFormat');
+  const { render } = createCoordinatorProgress(ports());
+  const paint = () => render({ kind: 'board', board }, actions());
+  try {
+    document.documentElement.lang = 'en-US';
+    paint();
+    const afterFirst = spy.mock.calls.length;
+    paint();
+    expect(spy.mock.calls.length - afterFirst).toBe(0);
+    document.documentElement.lang = 'zh-CN';
+    paint();
+    expect(spy.mock.calls.length - afterFirst).toBe(1);
+    document.documentElement.lang = 'en-US';
+    paint();
+    expect(spy.mock.calls.length - afterFirst).toBe(2);
+  } finally {
+    document.documentElement.lang = '';
+    spy.mockRestore();
+  }
+});
+
 it('lists one line per task behind a status glyph: in-progress work first, finished work folded', () => {
   const { el: card, render } = createCoordinatorProgress(ports());
   render({ kind: 'board', board }, actions());

@@ -3381,6 +3381,10 @@ enum AlpnDialOutcome {
 
 enum H2SendError {
     StaleBeforeSend(String),
+    /// The HTTP/2 stream closed while the request body was still incomplete
+    /// (END_STREAM was never sent). The peer could not have dispatched an
+    /// incomplete request, so the POST may be retried on a fresh connection.
+    ClosedBeforeBodyComplete(String),
     Cancelled,
     Dropped(String),
     Internal(String),
@@ -3590,6 +3594,7 @@ fn send_on_h2(
             };
         let mut response_fut = Box::pin(response_fut);
         let mut early_response = None;
+        let mut body_complete = payload.is_empty();
         if !payload.is_empty() {
             let mut remaining = payload;
             while !remaining.is_empty() {
@@ -3630,13 +3635,17 @@ fn send_on_h2(
                     H2SendStep::Capacity(cap) => match cap {
                         Some(Ok(n)) => n,
                         Some(Err(err)) => {
-                            let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                                "h2 send capacity failed: {err}"
-                            ))));
+                            // Still inside the upload loop: END_STREAM has not
+                            // been sent, so the peer cannot have dispatched this
+                            // request. Safe to retry on a fresh connection.
+                            let _ =
+                                head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(format!(
+                                    "h2 send capacity failed before request body completed: {err}"
+                                ))));
                             return;
                         }
                         None => {
-                            let _ = head_tx.send(Err(H2SendError::Dropped(
+                            let _ = head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(
                                 "h2 send stream closed before request body completed".into(),
                             )));
                             return;
@@ -3649,10 +3658,13 @@ fn send_on_h2(
                 let chunk = remaining.split_to(cap.min(remaining.len()));
                 let end = remaining.is_empty();
                 if let Err(err) = send_stream.send_data(chunk, end) {
-                    let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                        "h2 request body write failed: {err}"
+                    let _ = head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(format!(
+                        "h2 request body write failed before END_STREAM was sent: {err}"
                     ))));
                     return;
+                }
+                if end {
+                    body_complete = true;
                 }
             }
         }
@@ -3672,9 +3684,15 @@ fn send_on_h2(
         let response = match resp_res {
             Ok(resp) => resp,
             Err(err) => {
-                let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                    "h2 response head failed: {err}"
-                ))));
+                let _ = head_tx.send(Err(if body_complete {
+                    // The full request body (END_STREAM) reached the peer, so
+                    // the server may have dispatched the POST: never replay.
+                    H2SendError::Dropped(format!("h2 response head failed: {err}"))
+                } else {
+                    H2SendError::ClosedBeforeBodyComplete(format!(
+                        "h2 response head failed before request body completed: {err}"
+                    ))
+                }));
                 return;
             }
         };
@@ -4217,7 +4235,8 @@ impl HttpStreamingTransport {
                     H2Acquire::Ready { conn_id, send } => {
                         match send_on_h2(send, target, request, trace_id, cancel) {
                             Ok(body) => return Ok(body),
-                            Err(H2SendError::StaleBeforeSend(_)) => {
+                            Err(H2SendError::StaleBeforeSend(_))
+                            | Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                 self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                 continue;
                             }
@@ -4243,6 +4262,10 @@ impl HttpStreamingTransport {
                                     Err(H2SendError::StaleBeforeSend(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                         return Err(TransportFailure::Dropped(detail));
+                                    }
+                                    Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                                        self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                        continue;
                                     }
                                     Err(H2SendError::Cancelled) => {
                                         return Err(TransportFailure::Cancelled);
@@ -4574,7 +4597,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     received(&body);
                                     return Ok(body);
                                 }
-                                Err(H2SendError::StaleBeforeSend(_)) => {
+                                Err(H2SendError::StaleBeforeSend(_))
+                                | Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                     self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                     continue;
                                 }
@@ -4612,6 +4636,10 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                             last_err = Some(TransportFailure::Dropped(detail));
                                             route_failed_advance = true;
                                             break;
+                                        }
+                                        Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                            continue;
                                         }
                                         Err(H2SendError::Cancelled) => {
                                             return Err(TransportFailure::Cancelled);

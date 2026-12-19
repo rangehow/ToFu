@@ -49,6 +49,29 @@ The public task wire is generated from `contracts/api_v1.yaml`. Event and
 Turn vocabulary is generated from `contracts/events_v1.json` and
 `contracts/conversation_sync_v3.yaml`; do not hand-write a second vocabulary.
 
+## Owner-scoped storage capabilities
+
+**Problem.** `tofu-engine serve` derived every Coordinator, device-wait, and
+advertised durable-job gate from one boot-time `client.health(None)` probe.
+When the authority was still starting or the probe failed with
+`probe_error: database_unavailable`, those gates pinned a boot-time negative
+and permanently refused Coordinator Turns even after the authority became
+ready.
+
+**Decision.** `packages/tofu-core-rs/src/engine/serve/storage_capabilities.rs`
+is the single resolver for owner-scoped capabilities. Every gate resolves
+through `StorageCapabilities::has_owner_scoped_capability` (including implicit
+TofuDB capabilities). The boot probe is only an initial cache entry: a
+completed ready probe is authoritative, while an unavailable or not-ready
+probe is refreshed on demand against the same client and the refreshed result
+drives both the per-Turn gates and the advertised durable job kinds. No
+timeout, sleep, or retry knob is added.
+
+**Alternatives considered.** Re-running the boot probe on a timer or adding
+retry knobs was rejected (Design Principle 5) and still races startup.
+Comparing raw health JSON fields per gate was rejected because it bypassed the
+declarative capability contract and its implicit-backend semantics.
+
 ## Workspace checkpoint costs
 
 **Problem.** The first mutating tool and turn finalization staged every

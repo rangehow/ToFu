@@ -202,7 +202,7 @@ pub(super) fn prepare(
     attempt: &str,
     claim: &WorkerClaim,
 ) -> Option<LaunchPort> {
-    if !ctx.native_swarm
+    if !ctx.storage_capabilities().native_swarm
         || config.get("planMode").or_else(|| config.get("plan_mode")) == Some(&json!(true))
     {
         return None;

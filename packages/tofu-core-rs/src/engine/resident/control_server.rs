@@ -239,7 +239,7 @@ pub struct ResidentControlHandler {
     mcp_catalog: OnceLock<Arc<super::super::tools::McpHostClient>>,
     manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
     storage_client: OnceLock<Arc<StorageV2Client>>,
-    durable_job_kinds: OnceLock<Vec<&'static str>>,
+    durable_job_kinds: OnceLock<Arc<dyn Fn() -> Vec<&'static str> + Send + Sync>>,
     wake_hook: OnceLock<WakeCallback>,
     shutdown_hook: OnceLock<ShutdownCallback>,
     pub(super) endpoint: OnceLock<ControlEndpoint>,
@@ -336,8 +336,13 @@ impl ResidentControlHandler {
         }
     }
 
-    pub(in crate::engine) fn bind_durable_job_kinds(&self, kinds: &[&'static str]) {
-        Self::bind_once(&self.durable_job_kinds, "durable_job_kinds", kinds.to_vec());
+    /// Bind a live durable-job-kind resolver so a boot-time capability probe
+    /// that ran before the authority was ready cannot pin the advertised kinds.
+    pub(in crate::engine) fn bind_durable_job_kinds_source(
+        &self,
+        source: Arc<dyn Fn() -> Vec<&'static str> + Send + Sync>,
+    ) {
+        Self::bind_once(&self.durable_job_kinds, "durable_job_kinds", source);
     }
 
     /// Bind a wake callback invoked by the resident `wake` RPC to unblock `worker_watch`.
@@ -509,7 +514,7 @@ impl ControlHandler for ResidentControlHandler {
                     .filter(|client| !closing && client.owner_id() == request.owner_id);
                 let durable_jobs = storage_scope.zip(self.durable_job_kinds.get()).map(|(client, kinds)| {
                     let (host, port) = client.endpoint();
-                    json!({"storageEndpoint":[host,port],"storageTenantId":client.tenant_id(),"kinds":kinds})
+                    json!({"storageEndpoint":[host,port],"storageTenantId":client.tenant_id(),"kinds":kinds()})
                 });
                 Ok(json!({
                     "state": if closing { "closing" } else { "ready" },

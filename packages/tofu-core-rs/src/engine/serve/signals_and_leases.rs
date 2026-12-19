@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) struct StorageAuthority {
-    pub(super) backend: StorageBackend,
     pub(super) client: Arc<StorageV2Client>,
     pub(super) owner_user_id: u64,
 }
@@ -16,13 +15,11 @@ pub(super) fn load_storage_config(
     let config =
         tofu_storage_client::read_admitted_connection_file(path, expected_owner, admitted_scope)?;
     let owner_user_id = config.owner_id;
-    let backend = config.backend;
     let client = Arc::new(
         StorageV2Client::new(config)
             .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
     );
     Ok(StorageAuthority {
-        backend,
         client,
         owner_user_id,
     })

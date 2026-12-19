@@ -7,16 +7,8 @@ pub(super) struct ServeContext {
     pub(super) owner_user_id: u64,
     pub(super) data_root: PathBuf,
     pub(super) provider_base_url: Option<String>,
-    pub(super) research_harvest_available: bool,
-    pub(super) native_swarm: bool,
-    pub(super) automation_execution: bool,
-    pub(super) coordinator_report_available: bool,
+    pub(super) storage_capabilities: Arc<StorageCapabilityAuthority>,
     pub(super) trading_replay: Option<trading_replay::Runner>,
-    pub(super) coordinator_board_available: bool,
-    pub(super) coordinator_deadline_available: bool,
-    pub(super) coordinator_report_files_available: bool,
-    pub(super) device_wait_available: bool,
-    pub(super) device_wait_selector_available: bool,
     pub(super) worker_id: String,
     pub(super) registry: Arc<ActiveTurnRegistry>,
     pub(super) swarms: Arc<super::super::resident::SwarmSessionRegistry>,
@@ -57,6 +49,10 @@ impl ServeContext {
             child.cancel(&reason);
         });
         (cancel, guard)
+    }
+
+    pub(super) fn storage_capabilities(&self) -> StorageCapabilitySnapshot {
+        self.storage_capabilities.snapshot()
     }
 
     pub(super) fn shared_compaction_pool(&self) -> &Arc<ResidentCompactionWorker> {
@@ -3124,16 +3120,11 @@ mod attended_usage_tests {
                 owner_user_id: owner,
                 data_root: root_path.clone(),
                 provider_base_url: None,
-                research_harvest_available: false,
-                native_swarm: false,
-                automation_execution: false,
-                coordinator_report_available: false,
+                storage_capabilities: Arc::new(StorageCapabilityAuthority::fixed(
+                    tofu_storage_client::StorageBackend::Sqlite.capabilities(),
+                    json!({"ready": true}),
+                )),
                 trading_replay: None,
-                coordinator_board_available: false,
-                coordinator_deadline_available: false,
-                coordinator_report_files_available: false,
-                device_wait_available: false,
-                device_wait_selector_available: false,
                 worker_id: "bootstrap-test-worker".into(),
                 registry: ActiveTurnRegistry::new(),
                 swarms: super::super::super::resident::SwarmSessionRegistry::new(),
@@ -3361,16 +3352,11 @@ mod attended_usage_tests {
             owner_user_id: owner_a,
             data_root: root_path.clone(),
             provider_base_url: None,
-            research_harvest_available: false,
-            native_swarm: false,
-            automation_execution: false,
-            coordinator_report_available: false,
+            storage_capabilities: Arc::new(StorageCapabilityAuthority::fixed(
+                tofu_storage_client::StorageBackend::Sqlite.capabilities(),
+                json!({"ready": true}),
+            )),
             trading_replay: None,
-            coordinator_board_available: false,
-            coordinator_deadline_available: false,
-            coordinator_report_files_available: false,
-            device_wait_available: false,
-            device_wait_selector_available: false,
             worker_id: "bootstrap-owner-cb-worker".into(),
             registry: ActiveTurnRegistry::new(),
             swarms: super::super::super::resident::SwarmSessionRegistry::new(),

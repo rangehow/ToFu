@@ -6852,6 +6852,209 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     }
 }
 
+fn review_refusal(error: tofu_project::error::ProjectError) -> ToolRun {
+    ToolRun::Finished {
+        output: error.to_json_string(),
+        is_error: true,
+    }
+}
+
+fn review_input_error(code: &str, message: impl Into<String>) -> ToolRun {
+    ToolRun::Finished {
+        output: json!({
+            "ok": false,
+            "error": code,
+            "detail": message.into(),
+        })
+        .to_string(),
+        is_error: true,
+    }
+}
+
+/// Acceptance checks declared on a delegated assignment. Newer dispatch
+/// records carry `request.acceptance` (numbered checks); legacy flat records
+/// carry `acceptance_criteria` (one concrete requirement string).
+fn assignment_acceptance_checks(doc: &Value) -> Vec<String> {
+    let mut checks: Vec<String> = Vec::new();
+    for pointer in ["/request/acceptance", "/acceptance"] {
+        if let Some(items) = doc.pointer(pointer).and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    checks.push(text.to_owned());
+                }
+            }
+            if !checks.is_empty() {
+                return checks;
+            }
+        }
+    }
+    for key in ["acceptance_criteria", "acceptance"] {
+        if let Some(text) = doc
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            checks.push(text.to_owned());
+            break;
+        }
+    }
+    checks
+}
+
+fn parse_acceptance_results(args: &Value) -> Result<Vec<Value>, String> {
+    let Some(raw) = args.get("acceptance_results") else {
+        return Ok(Vec::new());
+    };
+    let items = raw
+        .as_array()
+        .ok_or_else(|| "acceptance_results must be an array".to_owned())?;
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("acceptance_results[{idx}] must be an object"))?;
+        if let Some(extra) = obj
+            .keys()
+            .find(|key| !matches!(key.as_str(), "check" | "verdict" | "evidence"))
+        {
+            return Err(format!(
+                "acceptance_results[{idx}] has unknown field {extra:?}"
+            ));
+        }
+        let check = obj
+            .get("check")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| {
+                format!("acceptance_results[{idx}].check must be an integer >= 1")
+            })?;
+        let verdict = obj
+            .get("verdict")
+            .and_then(Value::as_str)
+            .filter(|v| matches!(*v, "met" | "unmet" | "unknown"))
+            .ok_or_else(|| {
+                format!(
+                    "acceptance_results[{idx}].verdict must be one of met, unmet, unknown"
+                )
+            })?;
+        let evidence = obj
+            .get("evidence")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("acceptance_results[{idx}].evidence must be a nonblank string")
+            })?;
+        if evidence.chars().count() > 2048 {
+            return Err(format!(
+                "acceptance_results[{idx}].evidence exceeds 2048 characters"
+            ));
+        }
+        out.push(json!({
+            "check": check,
+            "verdict": verdict,
+            "evidence": evidence,
+        }));
+    }
+    Ok(out)
+}
+
+fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<(), ToolRun> {
+    let outcome = args
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("complete");
+    if outcome != "complete" {
+        return Ok(());
+    }
+    let project_path = effective_project_path(cc, args);
+    if project_path.is_empty() {
+        return Ok(());
+    }
+    let quoted = serde_json::to_string(&project_path).unwrap_or_else(|_| project_path.clone());
+    let head_key = format!(
+        "{}:{}",
+        cc.storage.owner_user_id,
+        sha256_hex(quoted.as_bytes())
+    );
+    let row = match record_get(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        tofu_contracts::coordinator_board::namespace(),
+        &head_key,
+    ) {
+        Ok(row) => row,
+        Err(err) => {
+            return Err(ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "completion_evidence_unverifiable",
+                    "detail": format!("Could not read the Coordinator task board before completing: {err}"),
+                })
+                .to_string(),
+                is_error: true,
+            });
+        }
+    };
+    let head = &row["value"];
+    let scope = &head["scope"];
+    let owns_board = scope["owner"] == json!(cc.storage.owner_user_id)
+        && scope["projectPath"] == json!(project_path)
+        && scope["coordinatorId"] == json!(cc.storage.conversation_id);
+    if !owns_board {
+        return Ok(());
+    }
+    let Some(tasks) = head["board"]["tasks"].as_array() else {
+        return Ok(());
+    };
+    let mut missing_evidence: Vec<Value> = Vec::new();
+    let mut incomplete_tasks: Vec<Value> = Vec::new();
+    for task in tasks {
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        if status != "completed" {
+            incomplete_tasks.push(json!({"title": title, "status": status}));
+            continue;
+        }
+        if !tofu_turn_lifecycle::progress::task_completion_evidence_valid(task) {
+            missing_evidence.push(json!({
+                "title": title,
+                "detail": "completed row has no evidence (changed files, commit SHA, verification/test result, or `verified-free: <reason>`)",
+            }));
+        }
+    }
+    if missing_evidence.is_empty() && incomplete_tasks.is_empty() {
+        return Ok(());
+    }
+    let detail = if !missing_evidence.is_empty() {
+        format!(
+            "Cannot finish the project request as complete: {} completed task(s) carry no verification evidence. Add evidence with update_task_progress before finishing.",
+            missing_evidence.len()
+        )
+    } else {
+        format!(
+            "Cannot finish the project request as complete: {} task(s) are not completed. Complete or cancel the board before finishing.",
+            incomplete_tasks.len()
+        )
+    };
+    Err(ToolRun::Finished {
+        output: json!({
+            "ok": false,
+            "error": if !missing_evidence.is_empty() {
+                "completion_evidence_missing"
+            } else {
+                "tasks_not_completed"
+            },
+            "detail": detail,
+            "missing_evidence": missing_evidence,
+            "incomplete_tasks": incomplete_tasks,
+        })
+        .to_string(),
+        is_error: true,
+    })
+}
+
 pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
@@ -6869,9 +7072,14 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
     };
     let action = args
         .get("action")
+        .or_else(|| args.get("decision"))
         .and_then(Value::as_str)
         .unwrap_or("inspect");
-    let feedback = args.get("feedback").and_then(Value::as_str).unwrap_or("");
+    let feedback = args
+        .get("feedback")
+        .or_else(|| args.get("note"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let land = args.get("land").and_then(Value::as_bool).unwrap_or(false);
 
     let (key, mut doc, version) =
@@ -6891,6 +7099,24 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             }
         };
     let assignment_id = doc["assignment_id"].as_str().unwrap_or(&key).to_owned();
+    let acceptance_checks = assignment_acceptance_checks(&doc);
+    let has_raw_acceptance_results = args.get("acceptance_results").is_some();
+    let acceptance_results = match parse_acceptance_results(args) {
+        Ok(results) => results,
+        Err(message) => return review_input_error("acceptance_results_invalid", message),
+    };
+    let judged_acceptance = if action == "accept" || has_raw_acceptance_results {
+        match tofu_project::dispatch_core::acc_judged(
+            &acceptance_checks,
+            action,
+            &acceptance_results,
+        ) {
+            Ok(items) => items,
+            Err(error) => return review_refusal(error),
+        }
+    } else {
+        Vec::new()
+    };
 
     match action {
         "inspect" => tool_get_project_assignment(
@@ -6916,6 +7142,9 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
         "reject" => {
             doc["review_status"] = json!("rejected");
             doc["review_feedback"] = json!(feedback);
+            if !judged_acceptance.is_empty() {
+                doc["acceptance_results"] = json!(judged_acceptance);
+            }
             doc["updated_at"] = json!(now_iso());
             let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
             let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
@@ -7078,10 +7307,14 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             }
             let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
             let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
+            let doc_acceptance_results = judged_acceptance.clone();
             doc["review_status"] = json!("accepted");
             doc["review_feedback"] = json!(feedback);
             doc["landed"] = json!(landed);
             doc["landed_sha"] = json!(landed_sha);
+            doc["acceptance_results"] = json!(judged_acceptance);
+            doc["acceptance_counts"] =
+                tofu_project::dispatch_core::acc_counts(acceptance_checks.len(), &judged_acceptance);
             doc["updated_at"] = json!(now_iso());
             if let Err(err) = record_put(
                 cc.storage.client,
@@ -7139,6 +7372,11 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     "land_note": land_note,
                     "dirty_worktree_files": dirty_in_worktree.len(),
                     "worktree_cleanup": worktree_cleanup,
+                    "acceptance_results": judged_acceptance,
+                    "acceptance_counts": tofu_project::dispatch_core::acc_counts(
+                        acceptance_checks.len(),
+                        &doc_acceptance_results,
+                    ),
                 })
                 .to_string(),
                 is_error: false,
@@ -7154,6 +7392,9 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
 pub(super) fn tool_finish_project_request(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
+    }
+    if let Err(refusal) = finish_board_gate(cc, args) {
+        return refusal;
     }
     let outcome = args
         .get("outcome")

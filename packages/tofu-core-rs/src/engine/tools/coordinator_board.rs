@@ -110,7 +110,7 @@ fn validate_progress_texts(args: &Value) -> Result<(), ToolRun> {
         args.get("read").and_then(|read| read.get("title")),
     ];
     let removals = args["remove_titles"].as_array().into_iter().flatten();
-    let row_fields = ["title", "progress", "reason"];
+    let row_fields = ["title", "progress", "reason", "evidence"];
     let rows = ["tasks", "changes"]
         .into_iter()
         .flat_map(|field| args[field].as_array().into_iter().flatten());

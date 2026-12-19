@@ -730,6 +730,74 @@ pub fn closest_board_titles(tasks: &[Value], needle: &str) -> Vec<String> {
     scored.into_iter().take(3).map(|(_, _, t)| t).collect()
 }
 
+/// Whether text explicitly records that no completion verification was needed.
+///
+/// Accepted forms are `verified-free: <reason>` (the documented form) or
+/// `verified-free <reason>`, case-insensitively, with a non-empty reason.
+pub fn is_explicit_verified_free(text: &str) -> bool {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("verified-free") else {
+        return false;
+    };
+    let rest = rest.trim();
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    !rest.is_empty()
+}
+
+/// Whether a task row carries valid completion evidence.
+///
+/// A completed row is verified when it carries a non-blank single-line
+/// `evidence` value (changed files, commit SHA, verification/test result) or
+/// an explicit verified-free reason in `reason`.
+pub fn task_completion_evidence_valid(task: &Value) -> bool {
+    if let Some(evidence) = task.get("evidence").and_then(Value::as_str) {
+        let trimmed = evidence.trim();
+        if !trimmed.is_empty() && !trimmed.contains(['\r', '\n']) {
+            return true;
+        }
+    }
+    task.get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(is_explicit_verified_free)
+}
+
+/// Refuse any completed row that neither carries completion evidence nor is a
+/// legacy completed row carried from `previous` without evidence.
+fn validate_completion_evidence(previous: &Value, next: &[Value]) -> Result<(), RpcError> {
+    let mut legacy_completed: HashMap<String, usize> = HashMap::new();
+    if let Some(prev_tasks) = previous.get("tasks").and_then(Value::as_array) {
+        for task in prev_tasks {
+            if task.get("status").and_then(Value::as_str) == Some("completed")
+                && !task_completion_evidence_valid(task)
+            {
+                if let Some(title) = task.get("title").and_then(Value::as_str) {
+                    *legacy_completed.entry(title.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for task in next {
+        if task.get("status").and_then(Value::as_str) != Some("completed")
+            || task_completion_evidence_valid(task)
+        {
+            continue;
+        }
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        if let Some(remaining) = legacy_completed.get_mut(title) {
+            if *remaining > 0 {
+                *remaining -= 1;
+                continue;
+            }
+        }
+        return Err(crate::error::value(format!(
+            "task {} cannot be marked completed without evidence: add evidence with changed files, commit SHA, or verification/test result, or state an explicit verified-free reason (`verified-free: <reason>`)",
+            py_repr_str(title)
+        )));
+    }
+    Ok(())
+}
+
 /// Summary of rows pruned or removed during a patch-mode `update_task_progress` call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardPatchSummary {
@@ -761,6 +829,10 @@ pub fn board_from_update_with_orphans(
             .get("summary")
             .cloned()
             .ok_or_else(|| crate::error::value("summary is required"))?;
+        let task_rows = tasks
+            .as_array()
+            .ok_or_else(|| crate::error::value("tasks must be an array"))?;
+        validate_completion_evidence(previous, task_rows)?;
         return Ok((
             json!({"summary": summary, "tasks": tasks}),
             BoardPatchSummary::default(),
@@ -832,7 +904,7 @@ pub fn board_from_update_with_orphans(
                     }
                     let mut new_task = Map::new();
                     for (k, v) in ch {
-                        if (k != "reason" && k != "blocker") || !v.is_null() {
+                        if (k != "reason" && k != "blocker" && k != "evidence") || !v.is_null() {
                             new_task.insert(k.clone(), v.clone());
                         }
                     }
@@ -861,11 +933,18 @@ pub fn board_from_update_with_orphans(
                     {
                         updated.remove("blocker");
                     }
+                    if updated.get("evidence").is_some_and(Value::is_null)
+                        || (!ch.contains_key("evidence") && status_changed)
+                    {
+                        updated.remove("evidence");
+                    }
                     tasks[*idx] = Value::Object(updated);
                 }
             }
         }
     }
+
+    validate_completion_evidence(previous, &tasks)?;
 
     let mut patch_summary = BoardPatchSummary::default();
 
@@ -1046,7 +1125,7 @@ pub fn board_texts(board: &Value) -> Vec<String> {
             if let Some(t) = task.get("title").and_then(Value::as_str) {
                 push(t);
             }
-            for field in ["progress", "reason"] {
+            for field in ["progress", "reason", "evidence"] {
                 if let Some(v) = task.get(field).and_then(Value::as_str) {
                     push(v);
                 }
@@ -1173,7 +1252,7 @@ pub fn board_from_plan(
         task.insert("title".to_owned(), Value::String(title.to_owned()));
         task.insert("status".to_owned(), Value::String(status.to_owned()));
         if let Some(earlier) = notes.get(&(title.to_owned(), status.to_owned())).copied() {
-            for field in ["progress", "reason", "blocker"] {
+            for field in ["progress", "reason", "blocker", "evidence"] {
                 if let Some(val) = earlier.get(field) {
                     task.insert(field.to_owned(), val.clone());
                 }
@@ -1212,10 +1291,15 @@ pub fn check_task_reasons(tasks: &[Value]) -> Result<(), RpcError> {
         if let Some(obj) = task.as_object() {
             if obj.contains_key("reason") {
                 let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-                if !REASON_STATUSES.contains(&status) {
+                let verified_free_completed = status == "completed"
+                    && obj
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_explicit_verified_free);
+                if !REASON_STATUSES.contains(&status) && !verified_free_completed {
                     let title = obj.get("title").and_then(Value::as_str).unwrap_or("");
                     return Err(crate::error::value(format!(
-                        "task {}: reason is only for pending (a note beside its blocker) or cancelled (why it stopped)",
+                        "task {}: reason is only for pending (a note beside its blocker) or cancelled (why it stopped), or `verified-free: <reason>` for a completed row without other evidence",
                         py_repr_str(title)
                     )));
                 }
@@ -1700,12 +1784,16 @@ mod tests {
         let updated = board_from_update(
             &prev,
             &json!({"changes": [
-                {"title": "T1", "status": "completed"},
+                {"title": "T1", "status": "completed", "evidence": "src/lib.rs; cargo test -p t passed"},
                 {"title": "T2", "status": "in_progress", "reason": null}
             ]}),
         )
         .unwrap();
         assert_eq!(updated["tasks"][0]["status"], "completed");
+        assert_eq!(
+            updated["tasks"][0]["evidence"],
+            "src/lib.rs; cargo test -p t passed"
+        );
         assert!(updated["tasks"][0].get("blocker").is_none());
         assert!(updated["tasks"][0].get("reason").is_none());
         assert_eq!(updated["tasks"][1]["title"], "T2");
@@ -1787,8 +1875,16 @@ mod tests {
         assert_eq!(
             check_task_reasons(&[json!({"title": "A", "status": "completed", "reason": "done"})]),
             Err(crate::error::value(
-                "task 'A': reason is only for pending (a note beside its blocker) or cancelled (why it stopped)"
+                "task 'A': reason is only for pending (a note beside its blocker) or cancelled (why it stopped), or `verified-free: <reason>` for a completed row without other evidence"
             ))
+        );
+        assert_eq!(
+            check_task_reasons(&[json!({
+                "title": "A",
+                "status": "completed",
+                "reason": "verified-free: docs-only change, no executable path"
+            })]),
+            Ok(())
         );
         assert_eq!(
             check_task_reasons(&[json!({"title": "A", "status": "pending", "reason": "note"})]),
@@ -1831,6 +1927,84 @@ mod tests {
         assert!(
             attach_board_translation_pure(&tr_head, &json!({"owner": 1}), "zh", &tr_map).is_none()
         );
+    }
+
+    #[test]
+    fn completion_evidence_is_required_for_moving_rows_and_stale_evidence_clears() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [
+                {"title": "Build", "status": "in_progress"},
+                {"title": "Legacy done", "status": "completed"}
+            ]
+        });
+        // Moving to completed without evidence is refused and names the row.
+        let err = board_from_update(
+            &prev,
+            &json!({"changes": [{"title": "Build", "status": "completed"}]}),
+        )
+        .expect_err("completed row without evidence must be refused");
+        assert!(
+            err.message.contains("Build") && err.message.contains("evidence"),
+            "{}",
+            err.message
+        );
+        // A complete replacement introducing an unverified completed row is refused.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [{"title": "New done", "status": "completed"}]
+            }),
+        )
+        .expect_err("new completed row without evidence must be refused");
+        assert!(err.message.contains("New done"), "{}", err.message);
+        // Concrete evidence succeeds.
+        let ok = board_from_update(
+            &prev,
+            &json!({"changes": [{
+                "title": "Build",
+                "status": "completed",
+                "evidence": "commit abc123; cargo test -p foo passed"
+            }]}),
+        )
+        .unwrap();
+        assert_eq!(
+            ok["tasks"][0]["evidence"],
+            "commit abc123; cargo test -p foo passed"
+        );
+        // Explicit verified-free reason is accepted instead.
+        let ok_free = board_from_update(
+            &prev,
+            &json!({"changes": [{
+                "title": "Build",
+                "status": "completed",
+                "reason": "verified-free: prose-only change"
+            }]}),
+        )
+        .unwrap();
+        assert!(task_completion_evidence_valid(&ok_free["tasks"][0]));
+        // Legacy untouched completed row stays allowed, and stale evidence is
+        // cleared on a status change so re-completing requires fresh evidence.
+        let reopened = board_from_update(
+            &ok,
+            &json!({"changes": [{"title": "Build", "status": "in_progress"}]}),
+        )
+        .unwrap();
+        assert!(reopened["tasks"][0].get("evidence").is_none());
+        let err = board_from_update(
+            &reopened,
+            &json!({"changes": [{"title": "Build", "status": "completed"}]}),
+        )
+        .expect_err("re-completing after stale evidence cleared must be refused");
+        assert!(err.message.contains("Build") && err.message.contains("evidence"));
+        let legacy_kept = board_from_update(
+            &prev,
+            &json!({"changes": [{"title": "Build", "status": "completed", "evidence": "file.rs"}]}),
+        )
+        .unwrap();
+        assert_eq!(legacy_kept["tasks"][1]["status"], "completed");
+        assert!(legacy_kept["tasks"][1].get("evidence").is_none());
     }
 
     #[test]

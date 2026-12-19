@@ -6021,7 +6021,8 @@ pub(super) fn drain_next_queued_turn(
         }
     }
     if !next_config.contains_key(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION) {
-        if let Some(val) = settled_config.get(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION)
+        if let Some(val) =
+            settled_config.get(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION)
         {
             next_config.insert(
                 tofu_contracts::router_report_notice::ATTEMPT_DESTINATION.to_owned(),

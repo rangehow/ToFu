@@ -4,9 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE;
-use tofu_contracts::router_report_notice::{
-    self, Delivery, Reservation, SteerWitness, JOB_KIND,
-};
+use tofu_contracts::router_report_notice::{self, Delivery, Reservation, SteerWitness, JOB_KIND};
 
 use crate::error::{fail, OpResult, StorageError};
 use crate::ops::worker_jobs::{claimed_job, complete_job, has_live_router_attempt_job, worker_job_enqueue_owned};
@@ -50,11 +48,7 @@ fn resolve_router_destination(session: &Session<'_>, source: &ReportScope) -> Op
         let binding = crate::codec::load(row.get("value_json"))?;
         let project_path = binding.get("projectPath").and_then(Value::as_str).unwrap_or("");
         let conv_id = binding.get("conversationId").and_then(Value::as_str).unwrap_or("");
-        let settings = if conv_id.is_empty() {
-            None
-        } else {
-            conversation_settings(session, owner_i64, conv_id)?
-        };
+        let settings = if conv_id.is_empty() { None } else { conversation_settings(session, owner_i64, conv_id)? };
         if !router_report_notice::is_global_router_binding(&binding, settings.as_ref(), project_path, owner) {
             continue;
         }
@@ -75,12 +69,8 @@ fn resolve_router_destination(session: &Session<'_>, source: &ReportScope) -> Op
             coordinator_id: conv_id.to_owned(),
             binding_revision: version,
         };
-        if binding
-            .get("availability")
-            .is_some_and(|availability| availability != "available")
-            || !settings
-                .as_ref()
-                .is_some_and(|settings| destination.matches_conversation_settings(settings))
+        if binding.get("availability").is_some_and(|availability| availability != "available")
+            || !settings.as_ref().is_some_and(|settings| destination.matches_conversation_settings(settings))
         {
             return fail("database_conflict", "Project report relay destination is unavailable");
         }
@@ -89,9 +79,7 @@ fn resolve_router_destination(session: &Session<'_>, source: &ReportScope) -> Op
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|role| role.eq_ignore_ascii_case("global_router_l0"))
-            || settings
-                .as_ref()
-                .is_some_and(router_report_notice::settings_mark_global_router);
+            || settings.as_ref().is_some_and(router_report_notice::settings_mark_global_router);
         if marked {
             explicit.push(destination);
         } else {

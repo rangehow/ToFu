@@ -121,7 +121,11 @@ fn verify_router_binding_resolution(
         binding_revision: 1,
     };
     for (conv, path, settings) in [
-        (source_conv, source_path, json!({"projectPath": source_path})),
+        (
+            source_conv,
+            source_path,
+            json!({"projectPath": source_path}),
+        ),
         (
             router_conv,
             router_path,

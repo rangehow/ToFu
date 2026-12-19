@@ -827,7 +827,10 @@ fn wake_router_report_destination(
         &binding_key(owner, &home),
     )
     .ok()?;
-    let version = row.get("version").and_then(Value::as_u64).filter(|v| *v > 0)?;
+    let version = row
+        .get("version")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)?;
     let binding = row.get("value")?;
     let router_conv = binding
         .get("conversationId")
@@ -956,9 +959,9 @@ fn build_wake_execution_config(
                 wake_cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
         }
-        if let Some(destination) = wake_router_report_destination(
-            client, owner, project_path, target_doc, data_root,
-        ) {
+        if let Some(destination) =
+            wake_router_report_destination(client, owner, project_path, target_doc, data_root)
+        {
             wake_cfg.insert(
                 tofu_contracts::router_report_notice::ATTEMPT_DESTINATION.into(),
                 json!(destination),
@@ -12929,6 +12932,193 @@ mod supply_and_liveness_tests {
                 "expected empty/null `{omitted}` to be omitted: {empty_cfg}"
             );
         }
+    }
+
+    #[test]
+    fn worker_settlement_wake_report_creates_router_notice_job() {
+        let db = IsolatedDb::start("wake-report-router-notice");
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                db.port,
+                SECRET,
+                OWNER_ID,
+                Some(TENANT_ID),
+            ))
+            .expect("storage client"),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let data_root = ScratchDir::new("wake-report-data");
+        let proj = data_root.0.join("repo-wake-report");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        let router_home = router_home_path(&data_root.0, OWNER_ID);
+        std::fs::create_dir_all(&router_home).expect("mkdir router home");
+        create_conv_with_settings(
+            &client,
+            "lead-wake-report",
+            json!({"model": "test-model", "projectPath": proj_str, "sessionRole": "project_coordinator_l1"}),
+        );
+        create_conv_with_settings(
+            &client,
+            "global-router-wake",
+            json!({
+                "model": "test-model", "projectPath": router_home,
+                "sessionRole": "global_router_l0", "_globalRouter": true,
+            }),
+        );
+        let rev_lead = bind_lead(&client, &proj_str, "lead-wake-report");
+        let rev_router = bind_lead(&client, &router_home, "global-router-wake");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-wake-report"),
+            json!({
+                "owner": OWNER_ID, "assignment_id": "asgn-wake-report",
+                "parent_conversation_id": "lead-wake-report",
+                "worker_conversation_id": "worker-wake-report",
+                "project_path": proj_str, "workspace": proj_str,
+                "title": "Wake report", "status": "running", "attempt_id": "att-wake-report",
+            }),
+        );
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-wake-report",
+            Some("att-wake-report"),
+            &json!({
+                "assignmentId": "asgn-wake-report",
+                "parentConversationId": "lead-wake-report",
+                "projectPath": proj_str, "workspace": proj_str, "title": "Wake report",
+            }),
+            "completed",
+            "ok",
+            None,
+            &data_root.0,
+            None,
+        );
+        let turns = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "lead-wake-report", "user_id": OWNER_ID, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.list");
+        let reply = turns
+            .as_array()
+            .expect("turns array")
+            .iter()
+            .rev()
+            .find(|t| t["kind"] == json!("reply"))
+            .expect("wake reply turn");
+        let wake_turn_id = reply["turnId"].as_str().expect("wake turnId").to_owned();
+        let wake_attempt = reply["currentAttemptId"]
+            .as_str()
+            .expect("wake attempt")
+            .to_owned();
+        let attempt = client
+            .query(
+                "turn.attempt.get",
+                json!({"user_id": OWNER_ID, "attempt_id": wake_attempt, "include_execution_config": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.attempt.get");
+        assert_eq!(
+            attempt["config"][tofu_contracts::router_report_notice::ATTEMPT_DESTINATION],
+            json!({
+                "owner": OWNER_ID, "projectPath": router_home,
+                "coordinatorId": "global-router-wake", "bindingRevision": rev_router,
+            }),
+            "Worker-Settlement wake config must stamp the Router destination"
+        );
+        let claim = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": OWNER_ID, "task_kinds": ["conversation-attempt"],
+                    "worker_id": "wake-report-worker", "lease_ms": 300_000,
+                    "now_ms": now_unix_ms(),
+                })
+                .as_object(),
+                Some("claim-wake-report"),
+                None,
+            )
+            .expect("claim wake attempt");
+        assert_eq!(claim["payload"]["conversationId"], "lead-wake-report");
+        let task_id = claim["taskId"].as_str().expect("taskId").to_owned();
+        let fence = claim["fencingToken"].as_u64().expect("fencing token");
+        client
+            .command(
+                "turn.attempt.start",
+                json!({
+                    "user_id": OWNER_ID, "attempt_id": wake_attempt, "task_id": task_id,
+                    "worker_claim": {"worker_id": "wake-report-worker", "fencing_token": fence},
+                })
+                .as_object(),
+                Some("start-wake-report"),
+                None,
+            )
+            .expect("start wake attempt");
+        let scope = tofu_contracts::coordinator_report::ReportScope {
+            owner: OWNER_ID,
+            project_path: proj_str.clone(),
+            coordinator_id: "lead-wake-report".to_owned(),
+            binding_revision: rev_lead,
+        };
+        let publication = json!({
+            "scope": scope,
+            "request": {
+                "kind": "progress", "title": "Worker settled",
+                "message": "Wake-turn report relayed", "idempotency_key": "wake-report-relay",
+            },
+            "turn_id": wake_turn_id, "attempt_id": wake_attempt, "task_id": task_id,
+            "worker_claim": {"worker_id": "wake-report-worker", "fencing_token": fence},
+        });
+        let receipt = client
+            .command(
+                tofu_contracts::coordinator_report::PUBLISH_OPERATION,
+                publication.as_object(),
+                Some("publish-wake-report"),
+                None,
+            )
+            .expect("publish report from Worker-Settlement wake turn");
+        let report_turn_id = receipt["turnId"].as_str().expect("report turnId");
+        let router_scope = tofu_contracts::coordinator_report::ReportScope {
+            owner: OWNER_ID,
+            project_path: router_home,
+            coordinator_id: "global-router-wake".to_owned(),
+            binding_revision: rev_router,
+        };
+        let expected = tofu_contracts::router_report_notice::Reservation::from_destination(
+            &scope,
+            report_turn_id,
+            router_scope,
+        )
+        .expect("valid reservation")
+        .task_id(|input| super::sha256_hex(input.as_bytes()));
+        let notice = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": OWNER_ID,
+                    "task_kinds": [tofu_contracts::router_report_notice::JOB_KIND],
+                    "worker_id": "wake-report-router-worker", "lease_ms": 300_000,
+                    "now_ms": now_unix_ms(),
+                })
+                .as_object(),
+                Some("claim-wake-report-notice"),
+                None,
+            )
+            .expect("claim router notice job");
+        assert_eq!(notice["taskId"], expected, "{notice}");
+        assert_eq!(
+            notice["taskKind"],
+            tofu_contracts::router_report_notice::JOB_KIND,
+            "{notice}"
+        );
     }
 
     fn complete_worker_turn(

@@ -5,9 +5,7 @@ use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE;
-use tofu_contracts::router_report_notice::{
-    self, Delivery, Reservation, SteerWitness, JOB_KIND,
-};
+use tofu_contracts::router_report_notice::{self, Delivery, Reservation, SteerWitness, JOB_KIND};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TurnDefaults;
@@ -42,16 +40,10 @@ fn resolve_router_destination(
 ) -> io::Result<Option<ReportScope>> {
     let owner = source.owner;
     let prefix = format!("{owner}:");
-    let composite = versioned_document::record_composite_key(
-        COORDINATION_BINDING_NAMESPACE,
-        &prefix,
-    )?;
-    let (start, end) = EntityKey::prefix_range(
-        tx.tenant_id(),
-        owner,
-        RECORD_DOCUMENT_NAMESPACE,
-        &composite,
-    )?;
+    let composite =
+        versioned_document::record_composite_key(COORDINATION_BINDING_NAMESPACE, &prefix)?;
+    let (start, end) =
+        EntityKey::prefix_range(tx.tenant_id(), owner, RECORD_DOCUMENT_NAMESPACE, &composite)?;
     let raw = versioned_document::list(
         database,
         tx,
@@ -130,11 +122,17 @@ fn resolve_router_destination(
             shaped.push(destination);
         }
     }
-    let candidates = if !explicit.is_empty() { explicit } else { shaped };
+    let candidates = if !explicit.is_empty() {
+        explicit
+    } else {
+        shaped
+    };
     match candidates.len() {
         0 => Ok(None),
         1 => Ok(candidates.into_iter().next()),
-        _ => Err(conflict_fence("Project report relay destination is ambiguous")),
+        _ => Err(conflict_fence(
+            "Project report relay destination is ambiguous",
+        )),
     }
 }
 

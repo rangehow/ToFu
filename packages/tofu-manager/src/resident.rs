@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -781,11 +781,31 @@ impl StorageReady {
     }
 }
 
+/// Byte position where the next storage process's log output begins. The log
+/// is append-retained across restarts, so readiness must only accept a record
+/// published after the current process spawned; a previous boot's
+/// `storage.ready` would otherwise pass immediately while authority open and
+/// trash migration are still running.
+fn storage_log_offset(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|meta| meta.len()).unwrap_or(0)
+}
+
+fn read_storage_log_since(log: &Path, from_offset: u64) -> Option<String> {
+    let mut file = File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = if len < from_offset { 0 } else { from_offset };
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Wait for the same structured readiness record during probe and live startup.
 fn await_storage_ready(
     log: &Path,
     backend: &str,
     timeout: f64,
+    from_offset: u64,
     mut try_exit: impl FnMut() -> Result<Option<String>, ServiceError>,
 ) -> Result<StorageReady, ServiceError> {
     let deadline = Deadline::after(timeout);
@@ -796,7 +816,7 @@ fn await_storage_ready(
                 log.display()
             )));
         }
-        if let Ok(text) = std::fs::read_to_string(log) {
+        if let Some(text) = read_storage_log_since(log, from_offset) {
             if let Some(record) = text
                 .lines()
                 .rev()
@@ -1979,6 +1999,7 @@ impl ResidentService {
                 crate::log_retention::maintain_stream_log(&log, "native_storage_host").map_err(
                     |e| ServiceError::Failed(format!("cannot open {}: {e}", log.display())),
                 )?;
+                let log_offset = storage_log_offset(&log);
                 let token = format!("{}{}", new_service_id()?, new_service_id()?);
                 let mut storage_env = env.clone();
                 storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
@@ -2041,6 +2062,7 @@ impl ResidentService {
                         &log,
                         backend,
                         NATIVE_SERVICE_PREPARATION_SECONDS,
+                        log_offset,
                         || Ok(self.try_reap_status()),
                     )?;
                     let document = storage_connection_document(
@@ -2231,6 +2253,7 @@ impl ResidentService {
             let log_err = log_file
                 .try_clone()
                 .map_err(|e| ServiceError::Failed(format!("clone storage log: {e}")))?;
+            let log_offset = storage_log_offset(&log);
             let token = format!("{}{}", new_service_id()?, new_service_id()?);
             let mut storage_env = env.clone();
             storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
@@ -2267,10 +2290,13 @@ impl ResidentService {
                 _lease: Some(lease),
             });
             let publish_ready = || {
-                let ready =
-                    await_storage_ready(&log, backend, NATIVE_SERVICE_PREPARATION_SECONDS, || {
-                        Ok(self.try_reap_status())
-                    })?;
+                let ready = await_storage_ready(
+                    &log,
+                    backend,
+                    NATIVE_SERVICE_PREPARATION_SECONDS,
+                    log_offset,
+                    || Ok(self.try_reap_status()),
+                )?;
                 let document = storage_connection_document(
                     &self.project,
                     plan,
@@ -2929,6 +2955,7 @@ impl ResidentService {
             );
             // The disposable init and serve probes launch separate processes.
             verify_storage_binary(plan)?;
+            let log_offset = storage_log_offset(&log_path);
             let mut serve_cmd = std::process::Command::new(binary);
             serve_cmd
                 .args(&args[1..])
@@ -2946,16 +2973,21 @@ impl ResidentService {
                 .map_err(|error| format!("candidate engine did not start: {error}"))?;
             #[cfg(windows)]
             crate::win32::assign_to_process_job(&child);
-            let readiness =
-                await_storage_ready(&log_path, backend, NATIVE_GENERATION_PROBE_SECONDS, || {
+            let readiness = await_storage_ready(
+                &log_path,
+                backend,
+                NATIVE_GENERATION_PROBE_SECONDS,
+                log_offset,
+                || {
                     child
                         .try_wait()
                         .map(|status| status.map(|status| status.to_string()))
                         .map_err(|error| {
                             ServiceError::Failed(format!("candidate engine wait failed: {error}"))
                         })
-                })
-                .map_err(|error| error.to_string());
+                },
+            )
+            .map_err(|error| error.to_string());
             // The probe owns only disposable data. Reap even a candidate that
             // ignores graceful shutdown before removing its temporary authority.
             let _ = child.kill();
@@ -4074,6 +4106,39 @@ exec -a "$0" /bin/bash -c '
             "{failure}"
         );
         assert!(failure.contains("error=pipe closed"), "{failure}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_readiness_ignores_a_stale_ready_record_from_a_previous_boot() {
+        let root = temp_dir("storage-stale-ready");
+        let log = root.join("native-storage-host.log");
+        std::fs::write(
+            &log,
+            "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":1111}\n",
+        )
+        .unwrap();
+        let log_offset = storage_log_offset(&log);
+        let accepted = await_storage_ready(&log, "tofudb", 0.2, log_offset, || Ok(None)).is_ok();
+        assert!(
+            !accepted,
+            "a retained storage.ready from a previous boot must not satisfy readiness"
+        );
+
+        let writer_log = log.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let mut file = OpenOptions::new().append(true).open(&writer_log).unwrap();
+            use std::io::Write;
+            writeln!(
+                file,
+                "{{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":2222}}"
+            )
+            .unwrap();
+        });
+        let ready = await_storage_ready(&log, "tofudb", 2.0, log_offset, || Ok(None)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(ready.port, 2222);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

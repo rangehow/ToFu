@@ -172,6 +172,27 @@ fn component(configured: bool, healthy: bool) -> Value {
     json!({"configured": configured, "healthy": !configured || healthy})
 }
 
+/// The online backup component carries the typed last-epoch outcome and its
+/// recency beside driver liveness, so a manager sees a failed or interrupted
+/// backup (`lastOutcome` + timestamps) without reading the engine log or the
+/// native storage's own metrics endpoint. Backup failure never flips `ready`.
+fn online_backup_component(observer: Option<&OnlineBackupObserver>, healthy: bool) -> Value {
+    let configured = observer.is_some();
+    let mut payload = component(configured, healthy);
+    if let Some(observer) = observer {
+        let metrics = observer.metrics();
+        payload["lastOutcome"] = json!(metrics.last_outcome);
+        payload["epochInProgress"] = json!(metrics.epoch_in_progress);
+        payload["epochsFailed"] = json!(metrics.epochs_failed);
+        payload["epochsInterrupted"] = json!(metrics.epochs_interrupted);
+        payload["lastSuccessUnixMs"] = json!(metrics.last_success_unix_ms);
+        payload["lastFailureUnixMs"] = json!(metrics.last_failure_unix_ms);
+        payload["lastInterruptionUnixMs"] = json!(metrics.last_interruption_unix_ms);
+        payload["resumingInterruptedEpoch"] = json!(metrics.resuming_interrupted_epoch);
+    }
+    payload
+}
+
 /// Re-reads the search projection's current availability into the frozen
 /// launch `resourceBudget` copy. Contention keeps the launch value: a busy
 /// index mutex is not evidence about availability.
@@ -279,7 +300,10 @@ fn health_payload(observers: &ControlObservers) -> Value {
             "backgroundPacker": component(observers.packer.is_some(), packer_healthy),
             "onlineGarbageCollector": online_gc_component,
             "searchGarbageCollector": component(observers.search_gc.is_some(), search_gc_healthy),
-            "onlineBackup": component(observers.online_backup.is_some(), online_backup_healthy),
+            "onlineBackup": online_backup_component(
+                observers.online_backup.as_ref(),
+                online_backup_healthy,
+            ),
             "authority": component(authority_configured, authority_healthy),
         },
     });

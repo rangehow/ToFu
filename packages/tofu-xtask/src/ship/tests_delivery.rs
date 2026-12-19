@@ -12,9 +12,9 @@ use serde_json::json;
 
 use super::deploy::{
     acquire_ship_lock_if_needed, attempt_release_rollback_with, build_ship_verdict_json,
-    emit_ship_verdict, execute_in_place_ship_with, read_receipt_frontend_manifest_sha,
-    run_frontend_only_refresh, FrontendRefreshHooks, InPlaceShipContext, RollbackContext,
-    ShipLockGuard, SHIP_LOCK_REL_PATH,
+    emit_ship_verdict, enqueue_green_spine_sweep_request, execute_in_place_ship_with,
+    read_receipt_frontend_manifest_sha, run_frontend_only_refresh, FrontendRefreshHooks,
+    InPlaceShipContext, RollbackContext, ShipLockGuard, SHIP_LOCK_REL_PATH,
 };
 use super::inspect::*;
 use super::planner::*;
@@ -3712,4 +3712,48 @@ fn msrv_file_locks_never_use_std_apis_newer_than_rust_version() {
             );
         }
     }
+}
+
+#[test]
+fn ship_verified_revision_writes_one_idempotent_green_spine_sweep_marker() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "ToFu")
+            .env("GIT_AUTHOR_EMAIL", "tofu@example.com")
+            .env("GIT_COMMITTER_NAME", "ToFu")
+            .env("GIT_COMMITTER_EMAIL", "tofu@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(repo.join("file"), "base\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let head = git_head(&repo).unwrap();
+
+    // A verified ship for the revision publishes the marker; repeated
+    // verification for the same unchanged revision overwrites the same
+    // revision-named marker instead of creating a second request.
+    enqueue_green_spine_sweep_request(&repo, &head);
+    enqueue_green_spine_sweep_request(&repo, &head);
+    let requests = repo.join(".git/tofu-green-spine/requests");
+    let entries: Vec<String> = fs::read_dir(&requests)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![head.clone()]);
+
+    // A non-commit revision is ignored rather than producing a junk marker.
+    enqueue_green_spine_sweep_request(&repo, "not-a-commit");
+    let after: Vec<String> = fs::read_dir(&requests)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(after, vec![head]);
 }

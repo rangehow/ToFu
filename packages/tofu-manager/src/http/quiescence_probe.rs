@@ -278,12 +278,15 @@ pub(super) fn log_restart_trigger(decision: &RestartTriggerDecision) {
         "quiet-now" => slog!(Info, "restart trigger: {}", decision.log_line()),
         "deadline" => slog!(
             Warning,
-            "restart trigger released at its deadline with attempts still in flight; proceeding to the planned-restart drain: {}",
+            "restart trigger released at its deadline with attempts still in flight; explicitly force-settling {} live attempt(s) under cause {}: {}",
+            decision.in_flight_at_release.unwrap_or(0),
+            decision.proceed_reason(),
             decision.log_line()
         ),
         "deadline-unobserved" => slog!(
             Warning,
-            "restart trigger reached its deadline without a current attempt count; proceeding without an idle reading: {}",
+            "restart trigger reached its deadline without a current attempt count; proceeding without an idle reading (proceedReason={}): {}",
+            decision.proceed_reason(),
             decision.log_line()
         ),
         "not-serving" => slog!(

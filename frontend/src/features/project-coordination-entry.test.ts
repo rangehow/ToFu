@@ -919,8 +919,9 @@ it('names the owning coordinator from one shared summary read per push frame', a
   const reads = { ...coordinatorReads(), coordinationSummary: vi.fn(async () => summary) };
   const push = await mountCoordinatorProject(reads);
   try {
-    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress-owner')?.textContent).toBe('ToFu 负责人'));
-    expect(document.querySelector('#projectCoordinatorEntry .coordination-leader-label')?.textContent).toBe('ToFu 负责人');
+    // Project owners are named by their project path plus coordinator title.
+    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress-owner')?.textContent).toBe('project · ToFu 负责人'));
+    expect(document.querySelector('#projectCoordinatorEntry .coordination-leader-label')?.textContent).toBe('project · ToFu 负责人');
     // Canvas and sidebar surfaces joined one owner-wide summary read.
     expect(reads.coordinationSummary).toHaveBeenCalledTimes(1);
     push.deliver();
@@ -929,4 +930,84 @@ it('names the owning coordinator from one shared summary read per push frame', a
     await nextTask();
     expect(reads.coordinationSummary).toHaveBeenCalledTimes(2);
   } finally { window.dispatchEvent(new Event('pagehide')); push.close(); info.mockRestore(); }
+});
+
+it('adds a dispatched Worker to the originator group on the dispatch frame and counts its server-busy live job', async () => {
+  document.body.innerHTML = '<div id="convList"></div><div id="presenceStrip"></div>';
+  const reads = coordinatorReads();
+  const conversations: Array<Record<string, unknown>> = [];
+  const pages = [
+    { conversations: [], nextCursor: null, coverage: 'complete' as const },
+    {
+      conversations: [
+        { conversationId: 'worker-dispatched', title: 'Just dispatched', turnCount: 1,
+          coordinatorId: 'leader', folderId: null, createdAt: 10, updatedAt: 20, busy: true },
+        { conversationId: 'worker-idle', title: 'Idle', turnCount: 2,
+          coordinatorId: 'leader', folderId: null, createdAt: 5, updatedAt: 30, busy: false },
+      ],
+      nextCursor: null, coverage: 'complete' as const,
+    },
+  ];
+  reads.workerConversations = vi.fn(async () => pages.shift() ?? pages[0]);
+  const projectPushHandlers: Array<(frame: Record<string, unknown>) => void> = [];
+  const pushSubscribe = vi.fn((channel: string, _task: string, handler: (frame: Record<string, unknown>) => void) => {
+    if (channel === 'project') projectPushHandlers.push(handler);
+    return () => {};
+  });
+  const pushUnsubscribe = vi.fn();
+  const mergeConversationCatalogRows = (batch: Array<Record<string, any>>) => {
+    let added = 0;
+    for (const row of batch) {
+      if (!row?.id || conversations.some(item => item.id === row.id)) continue;
+      conversations.push({
+        ...row,
+        _coordinatorSource: row.settings?._coordinatorSource,
+        _serverBusy: row.busy === true,
+      });
+      added += 1;
+    }
+    return added;
+  };
+  const runtime: Record<string, any> = {};
+  const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return ""; } });\n'
+    + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ""; }, conversationId() { return ""; } });\n'
+    + 'const _convStatusFlags = () => ({});\n';
+  new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
+    'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
+    'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', '_promptRenameFolder',
+    'conversations', 'mergeConversationCatalogRows', 'renderConversationList',
+    stub + source)(
+    runtime, pushSubscribe, pushUnsubscribe, createProjectCoordinationSurface, createSameTaskReadJoin, vi.fn(),
+    () => ({ id: 'ordinary', projectPath: '/project' }), { project: reads },
+    () => [{ id: 'folder', projectPaths: ['/project'] }], () => 'folder', vi.fn(),
+    createProjectConversationNavigation(), createCoordinatorConversationGroups, vi.fn(),
+    conversations, mergeConversationCatalogRows, () => {},
+  );
+  try {
+    await vi.waitFor(() => expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="leader"]')).not.toBeNull());
+    // The sidebar render mounts the bound Coordinator's group.
+    runtime.presenceRefresh();
+    await vi.waitFor(() => expect(reads.workerConversations).toHaveBeenCalledTimes(1));
+    await nextTask();
+    expect(document.querySelector('.coordinator-conversations-count')?.textContent).toBe('');
+
+    // Delegating through the Coordinator emits this project frame when the
+    // tool completes; the already-loaded inventory is refreshed immediately.
+    const dispatchFrame = { channel: 'project', type: 'project_brain_changed', kind: 'coordinator_progress',
+      conversationId: 'leader', tool: 'delegate_project_work' };
+    projectPushHandlers.forEach(handler => handler(dispatchFrame));
+    await vi.waitFor(() => expect(document.querySelector('.coordinator-conversations-count')?.textContent).toBe('2'));
+    expect(reads.workerConversations).toHaveBeenCalledTimes(2);
+    expect(conversations.some(row => row.id === 'worker-dispatched')).toBe(true);
+    // The live job's server busy flag counts even before its Turn hydrates.
+    expect(document.querySelector('.coordinator-conversations-live')?.textContent)
+      .toBe('projectCoordination.running');
+
+    // An ordinary project frame does not storm the full Worker inventory.
+    projectPushHandlers.forEach(handler => handler({ channel: 'project', type: 'project.changed' }));
+    await nextTask();
+    expect(reads.workerConversations).toHaveBeenCalledTimes(2);
+  } finally {
+    window.dispatchEvent(new Event('pagehide'));
+  }
 });

@@ -2282,14 +2282,39 @@ restore, prune) and `backup_copy.rs` (graph copy).
   `next_fallback_due_unix_ms`, `fallback_held`, `epoch_in_progress` and
   `current_epoch`
   (`phase` anchor/open/copy/publish/prune plus copy counters),
-  `last_report`, `last_error`, `last_failure_unix_ms`, and
-  `recorded_last_epoch` (the store's `LAST_EPOCH` file, which survives
-  restarts). Engine log lines carry `"target":"online_backup"`:
+  `last_report`, `last_error`, `last_failure_unix_ms`,
+  `last_outcome` (`published` | `paused` | `interrupted` | `failed`),
+  `epochs_interrupted`, `last_interruption_unix_ms`,
+  `resuming_interrupted_epoch`, and `recorded_last_epoch` (the store's
+  `LAST_EPOCH` file, which survives restarts). Engine log lines carry
+  `"target":"online_backup"`:
   `epoch=start trigger=...`, `epoch=published durable_sequence=...
   copied_blocks=... present_subgraphs=... elapsed_ms=...`,
   `epoch=failed phase=... error=...` (also mirrored to the application error
-  log) and `prune=failed ...`. A failed scheduled run records the engine's
-  reason, including the newest complete generation and its age.
+  log), `epoch=interrupted reason=shutdown phase=... copied_blocks=...`
+  ( the shutdown stop is not a backup failure and
+  leaves `epochs_failed` / `last_error` untouched) and `prune=failed ...`.
+  A failed scheduled run records the engine's reason, including the newest
+  complete generation and its age.
+- **Shutdown interruption and resume.** A driver stop (daemon shutdown) ends a
+  running epoch at its next block or scheduling step with the typed outcome
+  `interrupted`: the copier checkpoints every finished block shard
+  (`Shared::checkpoint_unbarriered` + destination shard sync) before it
+  unwinds, `LAST_EPOCH` records `outcome=interrupted` with the copied block
+  count and no manifest, and the driver starts no fallback epoch while a stop
+  is pending (a stop raised before scheduling wins over a due fallback, and
+  one raised during an epoch prevents the post-epoch poll from starting
+  another). Driver startup reads `LAST_EPOCH`; an `interrupted` outcome
+  schedules the next fallback within `ONLINE_GC_BOOT_GRACE` and exposes
+  `resuming_interrupted_epoch`, and the next epoch skips the blocks the
+  checkpointed closed store already holds. Only `failed` increments
+  `epochs_failed` and sets `last_error`.
+- **Health.** `system.health.components.onlineBackup` carries `configured`,
+  `healthy` (the driver thread has not stopped unexpectedly), and the recency /
+  outcome fields `lastOutcome`, `epochsFailed`, `epochsInterrupted`,
+  `epochInProgress`, `lastSuccessUnixMs`, `lastFailureUnixMs`,
+  `lastInterruptionUnixMs`, and `resumingInterruptedEpoch`, so a failed or
+  interrupted backup is visible without reading engine logs.
 - Every OS error of a real filesystem call names the call and its path
   (`vfs::PathIoError`; the error keeps its kind), for example
   `error=Remote I/O error (os error 121) op=create_new

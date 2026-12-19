@@ -494,6 +494,37 @@ fn drift_warnings_fire_once_per_condition_and_reset_on_recovery() {
     assert!(again[0].contains("ccc"));
 }
 
+#[test]
+fn drift_snapshot_records_source_and_binary_drift_together() {
+    let both = drift_snapshot(
+        "aaa",
+        Some("bbb"),
+        crate::self_image::IDENTITY_PATH_REPLACED,
+        true,
+        serde_json::json!({"sha256": "deadbeef"}),
+        false,
+    );
+    assert_eq!(both["source"]["drifted"], true, "{both}");
+    assert_eq!(both["source"]["installed"], "aaa");
+    assert_eq!(both["source"]["checkout"], "bbb");
+    assert_eq!(both["binary"]["drifted"], true, "{both}");
+    assert_eq!(both["binary"]["identity"], "path-replaced");
+    assert_eq!(both["drifted"], true, "{both}");
+    assert_eq!(both["warnings"], serde_json::Value::Null);
+
+    let healthy = drift_snapshot(
+        "aaa",
+        Some("aaa"),
+        crate::self_image::IDENTITY_RUNNING,
+        false,
+        serde_json::json!({"sha256": "deadbeef"}),
+        true,
+    );
+    assert_eq!(healthy["source"]["drifted"], false, "{healthy}");
+    assert_eq!(healthy["binary"]["drifted"], false, "{healthy}");
+    assert_eq!(healthy["drifted"], false, "{healthy}");
+}
+
 fn stop_with_unwritable_state(reconcile: bool) {
     let fx = ScratchManager::new("unwritable-stop");
     let intent_at_signal = fx.dir.join("state-at-signal.json");

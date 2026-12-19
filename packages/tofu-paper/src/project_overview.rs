@@ -447,6 +447,9 @@ pub struct PaperBriefSummary {
     pub page_count: usize,
     pub main_tex_path: Option<String>,
     pub pdf_url: Option<String>,
+    /// Honest submission readiness verdict (`green|amber|red|unknown`).
+    #[serde(default)]
+    pub verdict: String,
 }
 
 /// Lightweight project-level summary for Paper Mode's "Project Papers" switcher.
@@ -468,6 +471,9 @@ pub struct PaperProjectSummary {
     pub citation_count: usize,
     pub review_score: Option<String>,
     pub open_blocker_count: usize,
+    /// Honest submission readiness verdict for the primary paper.
+    #[serde(default)]
+    pub verdict: String,
     pub manuscript_count: usize,
     #[serde(default)]
     pub excluded_aux_count: usize,
@@ -498,6 +504,8 @@ pub struct PaperManuscriptOverview {
     pub sections: Vec<PaperSectionItem>,
     pub figures: Vec<PaperVisualAsset>,
     pub check_health: PaperCheckHealth,
+    #[serde(default)]
+    pub submission_readiness: SubmissionReadiness,
     pub recent_changes: PaperRecentChanges,
     pub reading_guide: Vec<ReadingGuideStep>,
 }
@@ -547,6 +555,103 @@ pub struct SimulatedReview {
     pub revision_plan: String,
 }
 
+/// Venue-policy gate result for one manuscript, driven by the shipped pinned
+/// venue catalogue (`tofu_research::research::venue::audit_venue_conformance`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VenueGateSummary {
+    pub venue: Option<String>,
+    pub stage: Option<String>,
+    pub paper_type: Option<String>,
+    pub passed: Option<bool>,
+    pub page_limit: Option<u32>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Simulated peer-review summary projected from the existing `paper_review`
+/// receipt / cached Paper Mode review. Always `simulated: true`; never
+/// presented as a real reviewer verdict.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SimulatedReviewSummary {
+    pub simulated: bool,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_score: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub axes: Value,
+    #[serde(default)]
+    pub revision_plan: String,
+    #[serde(default)]
+    pub weaknesses: Vec<String>,
+}
+
+/// User override recorded for one manuscript. `force_submit` records the
+/// user's "force submit" decision ("投炸弹"); it never rewrites the honest
+/// gate-derived verdict.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SubmissionOverride {
+    #[serde(default)]
+    pub force_submit: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SubmissionGateSummary {
+    pub blockers: usize,
+    pub warnings: usize,
+    pub passed_checks: bool,
+    pub compile_status: String,
+    pub has_source_checks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<String>,
+}
+
+/// Per-paper submission readiness verdict for the target venue.
+///
+/// `verdict` is one of `green` (ready to submit), `amber` (needs revision or
+/// unverified venue/review), `red` (blocking gate failures) or `unknown` (no
+/// evaluation signal yet). Derived deterministically from existing source/LaTeX
+/// checks, `paper_review` receipts and the venue-policy gate — never from
+/// fabricated numbers.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SubmissionReadiness {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    pub verdict: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub blocking_gaps: Vec<String>,
+    #[serde(default)]
+    pub next_actions: Vec<String>,
+    #[serde(default)]
+    pub gate_summary: SubmissionGateSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_policy: Option<VenueGateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated_review: Option<SimulatedReviewSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_override: Option<SubmissionOverride>,
+}
+
+/// Project-relative path of the user submission-override document.
+pub const SUBMISSION_OVERRIDE_REL_PATH: &str = ".tofu/paper_submission_overrides.json";
+/// Schema id written into the submission-override document.
+pub const SUBMISSION_OVERRIDE_SCHEMA: &str = "tofu.paper.submission-override/v1";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaperCheckHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,6 +661,8 @@ pub struct PaperCheckHealth {
     pub review_score: Option<String>,
     pub review_venue: Option<String>,
     pub review_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<String>,
     pub open_blocker_count: usize,
     pub warning_count: usize,
     pub passed_checks: bool,
@@ -3469,6 +3576,7 @@ struct ParsedReviewReceipts {
     review_score: Option<String>,
     review_venue: Option<String>,
     review_summary: Option<String>,
+    review_decision: Option<String>,
     issues: Vec<PaperCheckIssue>,
     has_local_review_venue: bool,
     has_local_review_issues: bool,
@@ -3540,6 +3648,7 @@ fn parse_review_receipts(
     let mut review_score: Option<String> = None;
     let mut review_venue: Option<String> = None;
     let mut review_summary: Option<String> = None;
+    let mut review_decision: Option<String> = None;
     let mut issues: Vec<PaperCheckIssue> = Vec::new();
 
     // 1. Check persisted project receipt files (`.tofu/paper_review.json`, `paper_review.md`, etc.)
@@ -3578,6 +3687,14 @@ fn parse_review_receipts(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| first_sentences(s, 2));
+                }
+                if review_decision.is_none() {
+                    review_decision = val
+                        .get("decision")
+                        .or_else(|| val.get("recommendation"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
                 }
                 for key in ["blockers", "issues", "weaknesses", "rows"] {
                     if let Some(arr) = val.get(key).and_then(Value::as_array) {
@@ -3705,6 +3822,13 @@ fn parse_review_receipts(
         if review_summary.is_none() {
             review_summary = cached_summary;
         }
+        if review_decision.is_none() {
+            review_decision = extract_review_values(&cached.review_body, "")
+                .get("recommendation")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+        }
         if issues.is_empty() {
             issues.extend(cached_issues);
         }
@@ -3714,6 +3838,7 @@ fn parse_review_receipts(
         review_score,
         review_venue,
         review_summary,
+        review_decision,
         issues,
         has_local_review_venue,
         has_local_review_issues,
@@ -4470,6 +4595,470 @@ pub fn apply_manuscript_review(ms: &mut PaperManuscriptOverview, hint: &CachedRe
             .unwrap_or("");
         *step5 = build_reading_guide_step5(rel, &ms.check_health);
     }
+    recompute_submission_readiness(ms);
+}
+
+fn value_string_list(val: &Value, key: &str) -> Vec<String> {
+    val.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn truncate_text(raw: &str, max_chars: usize) -> String {
+    let clean = raw.trim();
+    if clean.chars().count() <= max_chars {
+        return clean.to_owned();
+    }
+    let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn parse_year_token(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+            if let Ok(year) = text[i..i + 4].parse::<u32>() {
+                if (2000..=2099).contains(&year) {
+                    return Some(year);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Load the optional `.tofu_paper_meta.json` written by `paper_frame`
+/// (manuscript directory first, then project root) while recording both paths
+/// in the watch manifest so metadata edits invalidate cached overviews.
+fn load_paper_meta_for(root: &Path, main_dir: &Path, recorder: &mut WatchRecorder) -> Value {
+    for path in [
+        main_dir.join(".tofu_paper_meta.json"),
+        root.join(".tofu_paper_meta.json"),
+    ] {
+        recorder.record_file(&path);
+        let Some(bytes) = safe_read_file_inside(root, &path) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            if val.as_object().is_some_and(|obj| !obj.is_empty()) {
+                return val;
+            }
+        }
+    }
+    Value::Null
+}
+
+/// Load the per-project user submission override document (`.tofu/paper_submission_overrides.json`).
+fn load_submission_overrides(
+    root: &Path,
+    recorder: &mut WatchRecorder,
+) -> HashMap<String, SubmissionOverride> {
+    let path = root.join(SUBMISSION_OVERRIDE_REL_PATH);
+    recorder.record_file(&path);
+    if let Some(parent) = path.parent() {
+        recorder.record_dir(parent);
+    }
+    let Some(bytes) = safe_read_file_inside(root, &path) else {
+        return HashMap::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    if let Some(manuscripts) = val.get("manuscripts").and_then(Value::as_object) {
+        for (id, row) in manuscripts {
+            let force_submit = row
+                .get("force_submit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reason = row
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if !force_submit && reason.is_empty() {
+                continue;
+            }
+            out.insert(
+                id.clone(),
+                SubmissionOverride {
+                    force_submit,
+                    reason,
+                    updated_at_ms: row.get("updated_at_ms").and_then(Value::as_i64),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Run the pinned venue-policy gate (`audit_venue_conformance`) for a manuscript
+/// when both a venue target and TeX sources exist. Returns `(venue, year, gate)`.
+fn compute_venue_gate(
+    meta: &Value,
+    venue_hint: Option<&str>,
+    main_raw: &str,
+    sources: &[(String, String)],
+    log_text: Option<&str>,
+) -> (Option<String>, Option<u32>, Option<VenueGateSummary>) {
+    let meta_venue = meta
+        .get("venue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let venue = meta_venue
+        .map(str::to_owned)
+        .or_else(|| venue_hint.map(str::to_owned));
+    let year = meta
+        .get("year")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| venue.as_deref().and_then(parse_year_token));
+    let Some(venue_label) = venue.as_deref() else {
+        return (None, year, None);
+    };
+    if main_raw.trim().is_empty() {
+        return (venue, year, None);
+    }
+    let stage = meta
+        .get("stage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("submission");
+    let paper_type = meta
+        .get("paper_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("long");
+    let compile_qa =
+        log_text.map(|log| tofu_research::research::document::parse_compile_logs(log, None, None));
+    let catalogue = tofu_research::research::venue::shipped_catalogue();
+    let audit = tofu_research::research::venue::audit_venue_conformance(
+        venue_label,
+        stage,
+        Some(paper_type),
+        main_raw,
+        sources,
+        compile_qa.as_ref(),
+        None,
+        &catalogue,
+    );
+    let errors = value_string_list(&audit, "errors");
+    let warnings = value_string_list(&audit, "warnings");
+    let passed = audit
+        .get("passed")
+        .and_then(Value::as_bool)
+        .unwrap_or(errors.is_empty());
+    let page_limit = audit
+        .get("page_limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let gate = VenueGateSummary {
+        venue: Some(venue_label.to_owned()),
+        stage: Some(stage.to_owned()),
+        paper_type: Some(paper_type.to_owned()),
+        passed: Some(passed),
+        page_limit,
+        errors,
+        warnings,
+    };
+    (venue, year, Some(gate))
+}
+
+fn normalize_review_decision(raw: Option<&str>) -> Option<&'static str> {
+    let text = raw?.trim().to_ascii_lowercase();
+    let collapsed = text.replace(['-', ' '], "_");
+    match collapsed.as_str() {
+        "accept" | "accept_poster" | "accept_posters" => Some("accept"),
+        "borderline_accept" | "weak_accept" => Some("borderline_accept"),
+        "borderline_reject" | "weak_reject" => Some("borderline_reject"),
+        "reject" | "strong_reject" => Some("reject"),
+        _ => None,
+    }
+}
+
+fn simulated_review_from_health(check_health: &PaperCheckHealth) -> Option<SimulatedReviewSummary> {
+    let existing = check_health.simulated_review.as_ref();
+    let has_review = existing.is_some()
+        || check_health.review_score.is_some()
+        || check_health.review_summary.is_some()
+        || check_health.review_decision.is_some()
+        || check_health
+            .issues
+            .iter()
+            .any(|iss| iss.source == "paper_review");
+    if !has_review {
+        return None;
+    }
+    let venue = existing
+        .map(|review| review.venue.trim())
+        .filter(|venue| !venue.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            check_health
+                .review_venue
+                .clone()
+                .filter(|venue| !venue.trim().is_empty())
+        });
+    let weaknesses: Vec<String> = check_health
+        .issues
+        .iter()
+        .filter(|iss| iss.source == "paper_review")
+        .map(|iss| truncate_text(&iss.message, 240))
+        .filter(|msg| !msg.is_empty())
+        .take(8)
+        .collect();
+    Some(SimulatedReviewSummary {
+        simulated: true,
+        source: if existing.is_some() {
+            "cached_paper_review".to_owned()
+        } else {
+            "paper_review_receipt".to_owned()
+        },
+        venue,
+        overall_score: check_health.review_score.clone(),
+        decision: check_health.review_decision.clone(),
+        summary: check_health.review_summary.clone(),
+        axes: existing
+            .map(|review| review.axes.clone())
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+        revision_plan: existing
+            .map(|review| review.revision_plan.clone())
+            .unwrap_or_default(),
+        weaknesses,
+    })
+}
+
+/// Derive the honest per-paper submission verdict from existing check/review/venue gates.
+pub fn derive_submission_readiness(
+    venue: Option<String>,
+    year: Option<u32>,
+    check_health: &PaperCheckHealth,
+    compile_status: &str,
+    has_source_checks: bool,
+    venue_policy: Option<&VenueGateSummary>,
+    user_override: Option<SubmissionOverride>,
+) -> SubmissionReadiness {
+    let blockers = check_health.open_blocker_count;
+    let warnings = check_health.warning_count;
+    let venue_errors = venue_policy.map_or(0, |gate| gate.errors.len());
+    let venue_warnings = venue_policy.map_or(0, |gate| gate.warnings.len());
+    let decision = normalize_review_decision(check_health.review_decision.as_deref());
+    let simulated_review = simulated_review_from_health(check_health);
+    let review_present = simulated_review.is_some();
+    let evaluated = has_source_checks || review_present || venue_policy.is_some();
+    let review_negative = matches!(decision, Some("reject" | "borderline_reject"));
+    let review_score_without_decision =
+        check_health.review_score.is_some() && check_health.review_decision.is_none();
+    let venue_policy_clean =
+        venue_policy.is_some_and(|gate| gate.passed == Some(true) && gate.errors.is_empty());
+    let verdict = if !evaluated {
+        "unknown"
+    } else if blockers > 0 || compile_status == "error" || venue_errors > 0 || review_negative {
+        "red"
+    } else if venue.is_none()
+        || venue_policy.is_none()
+        || !venue_policy_clean
+        || !check_health.passed_checks
+        || warnings > 0
+        || venue_warnings > 0
+        || decision.is_some_and(|dec| dec != "accept")
+        || review_score_without_decision
+    {
+        "amber"
+    } else {
+        "green"
+    };
+
+    let mut blocking_gaps: Vec<String> = Vec::new();
+    for issue in check_health
+        .issues
+        .iter()
+        .filter(|iss| iss.severity == "error")
+        .take(8)
+        .map(|iss| iss.message.clone())
+        .chain(
+            venue_policy
+                .into_iter()
+                .flat_map(|gate| gate.errors.iter().take(8).cloned()),
+        )
+    {
+        let clean = truncate_text(&issue, 240);
+        if !clean.is_empty() && !blocking_gaps.contains(&clean) && blocking_gaps.len() < 12 {
+            blocking_gaps.push(clean);
+        }
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    reasons.push(format!(
+        "{blockers} blocking error(s), {warnings} warning(s) from source/LaTeX/review checks"
+    ));
+    reasons.push(format!(
+        "compile_status={compile_status}; passed_checks={}",
+        check_health.passed_checks
+    ));
+    if let Some(gate) = venue_policy {
+        reasons.push(format!(
+            "venue policy {} for {}: {} error(s), {} warning(s)",
+            if gate.passed == Some(true) {
+                "passed"
+            } else {
+                "failed"
+            },
+            gate.venue.as_deref().unwrap_or("venue"),
+            gate.errors.len(),
+            gate.warnings.len()
+        ));
+    } else if let Some(venue_name) = venue.as_deref() {
+        reasons.push(format!(
+            "venue policy gate unavailable for {venue_name} (compiled/source input required)"
+        ));
+    } else {
+        reasons.push("no target venue specified; venue policy gate not evaluated".to_owned());
+    }
+    if let Some(review) = &simulated_review {
+        let parts = [
+            review.venue.clone(),
+            review.overall_score.clone(),
+            review.decision.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        reasons.push(if parts.is_empty() {
+            "simulated review present (not a real reviewer verdict)".to_owned()
+        } else {
+            format!("simulated review (not a real reviewer verdict): {parts}")
+        });
+    }
+    if let Some(user) = &user_override {
+        if user.force_submit {
+            reasons.push(format!(
+                "user override: force_submit=true ({})",
+                truncate_text(&user.reason, 160)
+            ));
+        }
+    }
+
+    let mut next_actions: Vec<String> = Vec::new();
+    if blockers > 0 {
+        let first = check_health
+            .issues
+            .iter()
+            .find(|iss| iss.severity == "error")
+            .map(|iss| truncate_text(&iss.message, 160))
+            .unwrap_or_default();
+        next_actions.push(if first.is_empty() {
+            format!("Resolve {blockers} blocking check error(s) and re-run paper_audit.")
+        } else {
+            format!("Resolve {blockers} blocking check error(s); start with: {first}")
+        });
+    }
+    if let Some(gate) = venue_policy {
+        if let Some(first) = gate.errors.first() {
+            next_actions.push(format!(
+                "Fix venue conformance for {}: {}",
+                gate.venue.as_deref().unwrap_or("target venue"),
+                truncate_text(first, 160)
+            ));
+        }
+    } else if venue.is_none() {
+        next_actions.push(
+            "Set the target venue (paper_frame venue or venue_hint) so venue policy gates can run."
+                .to_owned(),
+        );
+    }
+    if warnings > 0 || venue_warnings > 0 {
+        let count = warnings + venue_warnings;
+        next_actions.push(format!(
+            "Review {count} warning(s) in Checks & Review and re-run paper_audit."
+        ));
+    }
+    if let Some(review) = &simulated_review {
+        let weakness = review.weaknesses.first().cloned().or_else(|| {
+            review
+                .revision_plan
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        });
+        if let Some(weakness) = weakness {
+            next_actions.push(format!(
+                "Address simulated review weakness: {}",
+                truncate_text(&weakness, 160)
+            ));
+        }
+    }
+    if !has_source_checks {
+        next_actions.push(
+            "Compile a current PDF with readable text and keep the LaTeX source so checks can run."
+                .to_owned(),
+        );
+    }
+    if user_override.as_ref().is_some_and(|user| user.force_submit) {
+        next_actions.push(format!(
+            "User override recorded: force submit while verdict stays {verdict}."
+        ));
+    }
+    if verdict == "green" {
+        let venue_label = venue.as_deref().unwrap_or("the target venue");
+        next_actions.push(format!(
+            "Ready for {venue_label}: run paper_audit once more before submission."
+        ));
+    }
+
+    SubmissionReadiness {
+        venue,
+        year,
+        verdict: verdict.to_owned(),
+        reasons,
+        blocking_gaps,
+        next_actions,
+        gate_summary: SubmissionGateSummary {
+            blockers,
+            warnings,
+            passed_checks: check_health.passed_checks,
+            compile_status: compile_status.to_owned(),
+            has_source_checks,
+            review_decision: check_health.review_decision.clone(),
+        },
+        venue_policy: venue_policy.cloned(),
+        simulated_review,
+        user_override,
+    }
+}
+
+/// Recompute only the review/check-derived fields while preserving the venue
+/// policy gate and recorded user override. Called after a cached review is
+/// patched into an already-analyzed overview.
+pub fn recompute_submission_readiness(ms: &mut PaperManuscriptOverview) {
+    let prev = ms.submission_readiness.clone();
+    ms.submission_readiness = derive_submission_readiness(
+        prev.venue,
+        prev.year,
+        &ms.check_health,
+        &ms.compile_status,
+        ms.main_tex_path.is_some(),
+        prev.venue_policy.as_ref(),
+        prev.user_override,
+    );
 }
 
 fn is_valid_pdf_header_inside(root: &Path, pdf_path: &Path) -> bool {
@@ -4698,6 +5287,7 @@ struct SummaryTexCandidate {
     sources: Vec<(String, String, Option<i64>)>,
     retained_error_count: usize,
     log_error_count: usize,
+    log_text: Option<String>,
     workspace_pdf: Option<PathBuf>,
 }
 
@@ -4794,6 +5384,7 @@ fn analyze_tex_manuscript_summary_brief(
             page_count,
             main_tex_path: Some(main_rel),
             pdf_url,
+            verdict: "unknown".to_owned(),
         },
         compiled_at_ms,
         pdf_is_stale,
@@ -4801,6 +5392,7 @@ fn analyze_tex_manuscript_summary_brief(
         sources,
         retained_error_count: retained.map_or(0, |r| r.error_messages.len()),
         log_error_count: log_errors.len(),
+        log_text,
         workspace_pdf: workspace_pdf.clone(),
     })
 }
@@ -5081,6 +5673,7 @@ fn analyze_tex_manuscript(
         review_score: parsed_review.review_score,
         review_venue: parsed_review.review_venue.or_else(|| venue_hint.clone()),
         review_summary: parsed_review.review_summary,
+        review_decision: parsed_review.review_decision,
         open_blocker_count,
         warning_count,
         passed_checks: open_blocker_count == 0 && compile_status != "error",
@@ -5088,6 +5681,29 @@ fn analyze_tex_manuscript(
         has_local_review_venue: parsed_review.has_local_review_venue,
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
+    let manuscript_id = stable_manuscript_id(&main_rel);
+    let meta = load_paper_meta_for(root, main_dir, recorder);
+    let venue_sources: Vec<(String, String)> = sources
+        .iter()
+        .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
+        .collect();
+    let (submission_venue, submission_year, venue_policy) = compute_venue_gate(
+        &meta,
+        venue_hint.as_deref(),
+        main_raw,
+        &venue_sources,
+        log_text.as_deref(),
+    );
+    let overrides = load_submission_overrides(root, recorder);
+    let submission_readiness = derive_submission_readiness(
+        submission_venue,
+        submission_year,
+        &check_health,
+        &compile_status,
+        true,
+        venue_policy.as_ref(),
+        overrides.get(&manuscript_id).cloned(),
+    );
 
     let recent_changes = if include_recent_changes {
         collect_recent_changes(git_snapshot, &sources, &sections)
@@ -5139,7 +5755,7 @@ fn analyze_tex_manuscript(
     }
 
     Some(PaperManuscriptOverview {
-        id: stable_manuscript_id(&main_rel),
+        id: manuscript_id,
         title,
         authors,
         venue_hint,
@@ -5160,6 +5776,7 @@ fn analyze_tex_manuscript(
         sections,
         figures,
         check_health,
+        submission_readiness,
         recent_changes,
         reading_guide,
     })
@@ -5173,6 +5790,7 @@ fn analyze_pdf_only_manuscript(
     review_files: &[PathBuf],
     git_snapshot: Option<&GitRepoSnapshot>,
     include_recent_changes: bool,
+    recorder: &mut WatchRecorder,
 ) -> Option<PaperManuscriptOverview> {
     let bytes = safe_read_file_inside(root, pdf_path)?;
     if !bytes.starts_with(b"%PDF-") {
@@ -5216,6 +5834,7 @@ fn analyze_pdf_only_manuscript(
         review_score: parsed_review.review_score,
         review_venue: parsed_review.review_venue,
         review_summary: parsed_review.review_summary,
+        review_decision: parsed_review.review_decision,
         open_blocker_count,
         warning_count,
         // A PDF and even a reviewer rating cannot establish source checks.
@@ -5224,6 +5843,17 @@ fn analyze_pdf_only_manuscript(
         has_local_review_venue: parsed_review.has_local_review_venue,
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
+    let pdf_manuscript_id = stable_manuscript_id(&rel);
+    let overrides = load_submission_overrides(root, recorder);
+    let submission_readiness = derive_submission_readiness(
+        None,
+        None,
+        &check_health,
+        "compiled",
+        false,
+        None,
+        overrides.get(&pdf_manuscript_id).cloned(),
+    );
 
     let recent_changes = if include_recent_changes {
         collect_recent_changes(git_snapshot, &[], &[])
@@ -5246,7 +5876,7 @@ fn analyze_pdf_only_manuscript(
     };
 
     Some(PaperManuscriptOverview {
-        id: stable_manuscript_id(&rel),
+        id: pdf_manuscript_id,
         title,
         authors: Vec::new(),
         venue_hint: None,
@@ -5267,6 +5897,7 @@ fn analyze_pdf_only_manuscript(
         sections: Vec::new(),
         figures: Vec::new(),
         check_health,
+        submission_readiness,
         recent_changes,
         reading_guide,
     })
@@ -5341,9 +5972,113 @@ pub fn analyze_paper_project_summary_with_manifest(
                 std::cmp::Reverse(m.compiled_at_ms.unwrap_or(0)),
             )
         });
+        let manuscript_count = tex_candidates.len();
+        let mut dir_counts: HashMap<PathBuf, usize> = HashMap::new();
+        for cand in &tex_candidates {
+            *dir_counts.entry(cand.main_dir.clone()).or_insert(0) += 1;
+        }
+        let mut primary_verdict = String::from("unknown");
+        for (idx, cand) in tex_candidates.iter_mut().enumerate() {
+            let tex_pairs: Vec<(String, String)> = cand
+                .sources
+                .iter()
+                .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
+                .collect();
+            let check_val = run_pure_source_checks(&tex_pairs, &[]);
+            let count_sev = |target: &str| -> usize {
+                check_val
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map_or(0, |rows| {
+                        rows.iter()
+                            .filter(|row| {
+                                row.get("severity")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(target))
+                                    && row
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|m| !m.trim().is_empty())
+                            })
+                            .count()
+                    })
+            };
+            let siblings = dir_counts.get(&cand.main_dir).copied().unwrap_or(1);
+            let parsed = parse_review_receipts(
+                &canon_root,
+                &local_receipts(
+                    &discovered.review_files,
+                    &cand.main_dir,
+                    manuscript_count,
+                    siblings,
+                ),
+                if idx == 0 {
+                    input.cached_review.as_ref()
+                } else {
+                    None
+                },
+            );
+            let review_error_count = parsed
+                .issues
+                .iter()
+                .filter(|iss| iss.severity == "error")
+                .count();
+            let review_warning_count = parsed
+                .issues
+                .iter()
+                .filter(|iss| iss.severity == "warning")
+                .count();
+            let blockers = cand.retained_error_count
+                + cand.log_error_count
+                + count_sev("error")
+                + review_error_count;
+            let warnings = count_sev("warning");
+            let check_health = PaperCheckHealth {
+                paper_hash: None,
+                simulated_review: None,
+                review_score: parsed.review_score,
+                review_venue: parsed
+                    .review_venue
+                    .or_else(|| cand.brief.venue_hint.clone()),
+                review_summary: parsed.review_summary,
+                review_decision: parsed.review_decision,
+                open_blocker_count: blockers,
+                warning_count: warnings + review_warning_count,
+                passed_checks: blockers == 0 && cand.brief.compile_status != "error",
+                issues: parsed.issues,
+                has_local_review_venue: parsed.has_local_review_venue,
+                has_local_review_issues: parsed.has_local_review_issues,
+            };
+            let meta = load_paper_meta_for(&canon_root, &cand.main_dir, &mut recorder);
+            let main_raw = cand
+                .sources
+                .first()
+                .map(|(_, raw, _)| raw.as_str())
+                .unwrap_or("");
+            let (venue, year, venue_policy) = compute_venue_gate(
+                &meta,
+                cand.brief.venue_hint.as_deref(),
+                main_raw,
+                &tex_pairs,
+                cand.log_text.as_deref(),
+            );
+            let overrides = load_submission_overrides(&canon_root, &mut recorder);
+            let readiness = derive_submission_readiness(
+                venue,
+                year,
+                &check_health,
+                &cand.brief.compile_status,
+                true,
+                venue_policy.as_ref(),
+                overrides.get(&cand.brief.id).cloned(),
+            );
+            cand.brief.verdict = readiness.verdict.clone();
+            if idx == 0 {
+                primary_verdict = readiness.verdict;
+            }
+        }
         let papers: Vec<PaperBriefSummary> =
             tex_candidates.iter().map(|c| c.brief.clone()).collect();
-        let manuscript_count = tex_candidates.len();
         let primary = &tex_candidates[0];
         if let Some(pdf) = &primary.workspace_pdf {
             recorder.record_file(pdf);
@@ -5427,6 +6162,7 @@ pub fn analyze_paper_project_summary_with_manifest(
             citation_count,
             review_score: parsed_review.review_score,
             open_blocker_count,
+            verdict: primary_verdict,
             manuscript_count,
             excluded_aux_count: discovered.excluded_aux_count,
             papers,
@@ -5487,6 +6223,7 @@ pub fn analyze_paper_project_summary_with_manifest(
             page_count: pages,
             main_tex_path: None,
             pdf_url: Some(build_asset_url(&input.asset_url_prefix, &rel)),
+            verdict: "unknown".to_owned(),
         };
         pdf_entries.push((brief, mtime, pdf));
     }
@@ -5542,6 +6279,7 @@ pub fn analyze_paper_project_summary_with_manifest(
         citation_count: bib_entries,
         review_score: parsed_review.review_score,
         open_blocker_count,
+        verdict: primary_brief.verdict.clone(),
         manuscript_count,
         excluded_aux_count: discovered.excluded_aux_count,
         papers,
@@ -5871,6 +6609,7 @@ fn analyze_paper_project_inner(
                     if single_pdf { &review_files } else { &[] },
                     git_snapshot.as_ref(),
                     include_recent_changes,
+                    recorder,
                 ) {
                     manuscripts.push(ms);
                 }
@@ -5945,6 +6684,7 @@ pub fn summarize_paper_project(overview: &PaperProjectOverview) -> Option<PaperP
             page_count: m.page_count,
             main_tex_path: m.main_tex_path.clone(),
             pdf_url: m.pdf_url.clone(),
+            verdict: m.submission_readiness.verdict.clone(),
         })
         .collect();
     Some(PaperProjectSummary {
@@ -5964,6 +6704,7 @@ pub fn summarize_paper_project(overview: &PaperProjectOverview) -> Option<PaperP
         citation_count: primary.citation_count,
         review_score: primary.check_health.review_score.clone(),
         open_blocker_count: primary.check_health.open_blocker_count,
+        verdict: primary.submission_readiness.verdict.clone(),
         manuscript_count: overview.manuscripts.len(),
         excluded_aux_count: overview.excluded_aux_count,
         papers,
@@ -8000,5 +8741,230 @@ Body text that must never be swallowed into the title.
             marker,
             BuildCacheMarker::InvalidTag(ref p, s) if p == &fifo && s == fifo_stamp
         ));
+    }
+    const CLEAN_ICML_TEX: &str = r#"\documentclass[10pt,twocolumn]{article}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{icml2026}
+\title{Deterministic Submission Readiness}
+\author{Anonymous}
+\begin{document}
+\maketitle
+\begin{abstract}
+We present a deterministic submission readiness projection for research manuscripts with hyperparameter reporting.
+\end{abstract}
+\section{Introduction}
+This paper evaluates readiness using reproducible batch size and random seed reporting.
+\label{tofu-pipeline-body-end}
+\bibliography{refs}
+\end{document}
+"#;
+
+    fn write_readiness_fixture(tmp: &TempDir, main_tex: &str, meta: Option<&str>) {
+        fs::write(tmp.path().join("main.tex"), main_tex).expect("write main.tex");
+        fs::write(tmp.path().join("refs.bib"), "").expect("write refs.bib");
+        if let Some(meta) = meta {
+            fs::create_dir_all(tmp.path().join(".tofu")).expect("mkdir .tofu");
+            fs::write(tmp.path().join(".tofu_paper_meta.json"), meta).expect("write meta");
+        }
+    }
+
+    fn readiness_overview(tmp: &TempDir) -> PaperManuscriptOverview {
+        let input = test_overview_input("readiness", &fs::canonicalize(tmp.path()).unwrap());
+        let overview = analyze_paper_project(&input);
+        assert!(overview.is_paper_project, "fixture must be a paper project");
+        overview.manuscripts.into_iter().next().expect("manuscript")
+    }
+
+    #[test]
+    fn submission_readiness_green_amber_red_and_unknown_come_from_real_gates() {
+        let icml_meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#;
+
+        // Green: clean source/latex/review gates and a passing venue-policy gate.
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(&tmp, CLEAN_ICML_TEX, Some(icml_meta));
+        let ms = readiness_overview(&tmp);
+        assert_eq!(
+            ms.submission_readiness.verdict, "green",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        assert_eq!(ms.submission_readiness.venue.as_deref(), Some("ICML 2026"));
+        assert_eq!(ms.submission_readiness.year, Some(2026));
+        assert_eq!(
+            ms.submission_readiness
+                .venue_policy
+                .as_ref()
+                .map(|g| g.passed),
+            Some(Some(true))
+        );
+
+        // Amber: a real venue-policy warning (missing microtype) without blocking errors.
+        let tmp = TempDir::new().expect("tempdir");
+        let amber_tex = CLEAN_ICML_TEX.replace("\\usepackage{microtype}\n", "");
+        write_readiness_fixture(&tmp, &amber_tex, Some(icml_meta));
+        let ms = readiness_overview(&tmp);
+        assert_eq!(
+            ms.submission_readiness.verdict, "amber",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        assert!(ms
+            .submission_readiness
+            .venue_policy
+            .as_ref()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("microtype")));
+
+        // Red: a real venue-policy error (single column for a two-column venue).
+        let tmp = TempDir::new().expect("tempdir");
+        let red_tex =
+            CLEAN_ICML_TEX.replace("\\begin{document}", "\\linespread{0.9}\n\\begin{document}");
+        write_readiness_fixture(&tmp, &red_tex, Some(icml_meta));
+        let ms = readiness_overview(&tmp);
+        assert_eq!(
+            ms.submission_readiness.verdict, "red",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        assert!(!ms.submission_readiness.blocking_gaps.is_empty());
+        assert!(ms
+            .submission_readiness
+            .reasons
+            .iter()
+            .any(|r| r.contains("venue policy failed")));
+
+        // Unknown: a PDF-only project with no review has no evaluation signal.
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join("paper.pdf"), sample_pdf_bytes(2)).expect("write pdf");
+        fs::write(
+            tmp.path().join("refs.bib"),
+            "@article{demo, title={Demo}, author={A. Author}, year={2020}}\n",
+        )
+        .expect("write bib");
+        let input = test_overview_input("pdf-unknown", &fs::canonicalize(tmp.path()).unwrap());
+        let overview = analyze_paper_project(&input);
+        let ms = overview
+            .manuscripts
+            .into_iter()
+            .next()
+            .expect("pdf manuscript");
+        assert_eq!(
+            ms.submission_readiness.verdict, "unknown",
+            "{:#?}",
+            ms.submission_readiness
+        );
+    }
+
+    #[test]
+    fn submission_override_records_force_submit_without_rewriting_red_verdict() {
+        let tmp = TempDir::new().expect("tempdir");
+        let red_tex =
+            CLEAN_ICML_TEX.replace("\\begin{document}", "\\linespread{0.9}\n\\begin{document}");
+        write_readiness_fixture(
+            &tmp,
+            &red_tex,
+            Some(r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#),
+        );
+        let canon = fs::canonicalize(tmp.path()).unwrap();
+        let before = readiness_overview(&tmp);
+        assert_eq!(before.submission_readiness.verdict, "red");
+        assert!(before.submission_readiness.user_override.is_none());
+
+        let doc = fs::canonicalize(tmp.path())
+            .unwrap()
+            .join(SUBMISSION_OVERRIDE_REL_PATH);
+        fs::create_dir_all(doc.parent().unwrap()).expect("mkdir");
+        fs::write(
+            &doc,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": SUBMISSION_OVERRIDE_SCHEMA,
+                "manuscripts": {
+                    before.id.clone(): {
+                        "force_submit": true,
+                        "reason": "紧急截止，先投出去（投炸弹）",
+                        "updated_at_ms": 1_700_000_001_000i64,
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write override");
+        let overview = analyze_paper_project(&test_overview_input("override", &canon));
+        let ms = overview.manuscripts.into_iter().next().expect("manuscript");
+        assert_eq!(ms.submission_readiness.verdict, "red");
+        let user = ms
+            .submission_readiness
+            .user_override
+            .as_ref()
+            .expect("override");
+        assert!(user.force_submit);
+        assert!(user.reason.contains("投炸弹"));
+        assert!(ms
+            .submission_readiness
+            .reasons
+            .iter()
+            .any(|r| r.contains("force_submit=true")));
+        assert!(ms
+            .submission_readiness
+            .next_actions
+            .iter()
+            .any(|a| a.contains("verdict stays red")));
+    }
+
+    #[test]
+    fn submission_readiness_passes_through_simulated_review_and_drives_red_from_rejection() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(
+            &tmp,
+            CLEAN_ICML_TEX,
+            Some(r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#),
+        );
+        fs::create_dir_all(tmp.path().join(".tofu")).expect("mkdir .tofu");
+        fs::write(
+            tmp.path().join(".tofu/paper_review.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "venue": "ICML",
+                "overall_rating": "3/10",
+                "summary": "The core claim is unsupported by the ablation.",
+                "decision": "reject",
+                "blockers": ["Main ablation table is missing."]
+            }))
+            .unwrap(),
+        )
+        .expect("write review");
+        let ms = readiness_overview(&tmp);
+        assert_eq!(
+            ms.submission_readiness.verdict, "red",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        let review = ms
+            .submission_readiness
+            .simulated_review
+            .as_ref()
+            .expect("simulated review");
+        assert!(review.simulated);
+        assert_eq!(review.source, "paper_review_receipt");
+        assert_eq!(review.venue.as_deref(), Some("ICML"));
+        assert_eq!(review.overall_score.as_deref(), Some("3/10"));
+        assert_eq!(review.decision.as_deref(), Some("reject"));
+        assert!(review
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("unsupported"));
+        assert!(review
+            .weaknesses
+            .iter()
+            .any(|w| w.contains("ablation table")));
+        assert!(ms
+            .submission_readiness
+            .reasons
+            .iter()
+            .any(|r| r.contains("simulated review")));
     }
 }

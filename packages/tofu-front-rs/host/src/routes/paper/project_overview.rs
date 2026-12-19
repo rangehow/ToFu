@@ -1353,6 +1353,159 @@ pub(super) async fn handle_paper_projects_list(
     v4_conditional_read_response(method, headers, &payload, request_id)
 }
 
+/// `POST /api/v4/projects/{project_id}/paper-submission-override`
+///
+/// Record or clear one manuscript's user submission override in the project's
+/// `.tofu/paper_submission_overrides.json`. A `force_submit` override records
+/// the user's "force submit" decision; it never changes the honest
+/// gate-derived verdict projected by `paper-overview`.
+pub(super) async fn handle_paper_submission_override(
+    routes: &NativeRoutes,
+    project_id_param: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !paper_document_tenant_matches(routes, principal) {
+        return v4_not_found(method, "Project not found", path, request_id);
+    }
+    let data = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["manuscript_id", "force_submit", "reason", "project_path"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let manuscript_id = data
+        .get("manuscript_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if manuscript_id.is_empty()
+        || manuscript_id.len() > 128
+        || !manuscript_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return v4_bad_request(method, "manuscript_id is required", path, request_id);
+    }
+    let force_submit = data
+        .get("force_submit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reason = data
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if reason.chars().count() > 500 {
+        return v4_bad_request(method, "reason is too long", path, request_id);
+    }
+    if force_submit && reason.is_empty() {
+        return v4_bad_request(
+            method,
+            "reason is required for force submit",
+            path,
+            request_id,
+        );
+    }
+    let project_path = data.get("project_path").and_then(Value::as_str);
+    let project = match resolve_authorized_project(
+        routes,
+        owner_id,
+        project_id_param,
+        project_path,
+        method,
+        path,
+        request_id,
+    )
+    .await
+    {
+        Ok(project) => project,
+        Err(resp) => return resp,
+    };
+
+    let root = project.canon_path.clone();
+    let mid = manuscript_id.to_owned();
+    let now_ms = now_millis();
+    let written = crate::spawn_blocking(move || -> Result<Value, String> {
+        let tofu_dir = root.join(".tofu");
+        match std::fs::symlink_metadata(&tofu_dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err("project .tofu path is not a directory".to_owned()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&tofu_dir).map_err(|e| e.to_string())?;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        let target = root.join(tofu_paper::project_overview::SUBMISSION_OVERRIDE_REL_PATH);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if !meta.file_type().is_file() {
+                return Err("override path is not a regular file".to_owned());
+            }
+        }
+        let mut doc = std::fs::read(&target)
+            .ok()
+            .filter(|bytes| bytes.len() <= 256 * 1024)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        doc.insert(
+            "schema".to_owned(),
+            Value::String(tofu_paper::project_overview::SUBMISSION_OVERRIDE_SCHEMA.to_owned()),
+        );
+        let mut manuscripts = doc
+            .get("manuscripts")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let override_value = if force_submit {
+            let row = json!({
+                "force_submit": true,
+                "reason": reason,
+                "updated_at_ms": now_ms,
+            });
+            manuscripts.insert(mid.clone(), row.clone());
+            row
+        } else {
+            manuscripts.remove(&mid);
+            Value::Null
+        };
+        doc.insert("manuscripts".to_owned(), Value::Object(manuscripts));
+        let rendered =
+            serde_json::to_string_pretty(&Value::Object(doc)).map_err(|err| err.to_string())?;
+        let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", std::process::id()));
+        let tmp = tofu_dir.join(format!(".paper_submission_overrides.{suffix}.tmp"));
+        std::fs::write(&tmp, rendered.as_bytes()).map_err(|err| err.to_string())?;
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+        Ok(json!({"manuscript_id": mid, "user_override": override_value}))
+    })
+    .await;
+    match written {
+        Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
+        Ok(Err(detail)) => v4_bad_request(method, &detail, path, request_id),
+        Err(_) => v4_internal_error(
+            method,
+            "Failed to record submission override",
+            path,
+            request_id,
+        ),
+    }
+}
+
 pub(super) async fn handle_paper_project_asset(
     routes: &NativeRoutes,
     method: &Method,

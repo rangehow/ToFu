@@ -304,3 +304,167 @@ async fn paper_overview_lists_manuscripts_supports_etag_304_and_serves_assets_sa
         .expect("traversal block handled");
     assert_eq!(trav_resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn paper_submission_override_persists_force_submit_and_keeps_honest_verdict() {
+    let paper_dir = tempfile::tempdir().unwrap();
+    build_sample_paper_dir(paper_dir.path());
+    let paper_canon = std::fs::canonicalize(paper_dir.path()).unwrap();
+    let paper_id = stable_project_id(paper_canon.to_string_lossy().trim_end_matches('/'));
+    let routes = NativeRoutes::with_store(Arc::new(MockProjectStore {
+        recent_paths: vec![paper_canon.clone()],
+    }));
+    let auth = owner_principal(42);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+    // Read the manuscript id and the gate-derived verdict before any override.
+    let resp = routes
+        .handle(
+            &Method::GET,
+            &format!("/api/v4/projects/{paper_id}/paper-overview"),
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&auth),
+            "req-override-before",
+        )
+        .await
+        .expect("overview handled");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ms = &body["data"]["manuscripts"][0];
+    let manuscript_id = ms["id"].as_str().expect("manuscript id").to_owned();
+    let verdict_before = ms["submission_readiness"]["verdict"]
+        .as_str()
+        .expect("verdict")
+        .to_owned();
+    assert_ne!(
+        verdict_before, "green",
+        "sample fixture is not a venue-clean green paper"
+    );
+
+    // Unauthenticated override is refused.
+    let unauth = routes
+        .handle(
+            &Method::POST,
+            &format!("/api/v4/projects/{paper_id}/paper-submission-override"),
+            None,
+            &headers,
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "manuscript_id": manuscript_id,
+                    "force_submit": true,
+                    "reason": "deadline"
+                }))
+                .unwrap(),
+            ),
+            None,
+            "req-override-unauth",
+        )
+        .await
+        .expect("unauth override handled");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Force submit without a reason is refused.
+    let no_reason = routes
+        .handle(
+            &Method::POST,
+            &format!("/api/v4/projects/{paper_id}/paper-submission-override"),
+            None,
+            &headers,
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "manuscript_id": manuscript_id,
+                    "force_submit": true
+                }))
+                .unwrap(),
+            ),
+            Some(&auth),
+            "req-override-no-reason",
+        )
+        .await
+        .expect("no-reason override handled");
+    assert_eq!(no_reason.status(), StatusCode::BAD_REQUEST);
+
+    // Record the force-submit override.
+    let saved = routes
+        .handle(
+            &Method::POST,
+            &format!("/api/v4/projects/{paper_id}/paper-submission-override"),
+            None,
+            &headers,
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "manuscript_id": manuscript_id,
+                    "force_submit": true,
+                    "reason": "紧急截止，先投出去（投炸弹）"
+                }))
+                .unwrap(),
+            ),
+            Some(&auth),
+            "req-override-save",
+        )
+        .await
+        .expect("override save handled");
+    assert_eq!(saved.status(), StatusCode::OK, "{:?}", saved.status());
+    let saved_body: Value =
+        serde_json::from_slice(&saved.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(saved_body["data"]["user_override"]["force_submit"], true);
+
+    // The override file exists under `.tofu/` and the overview projects the
+    // override while keeping the honest gate-derived verdict unchanged.
+    assert!(paper_canon
+        .join(".tofu/paper_submission_overrides.json")
+        .is_file());
+    let after = routes
+        .handle(
+            &Method::GET,
+            &format!("/api/v4/projects/{paper_id}/paper-overview"),
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&auth),
+            "req-override-after",
+        )
+        .await
+        .expect("overview after override handled");
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_body: Value =
+        serde_json::from_slice(&after.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let after_ms = &after_body["data"]["manuscripts"][0];
+    assert_eq!(after_ms["submission_readiness"]["verdict"], verdict_before);
+    assert_eq!(
+        after_ms["submission_readiness"]["user_override"]["force_submit"],
+        true
+    );
+    assert!(after_ms["submission_readiness"]["user_override"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("投炸弹"));
+
+    // Clearing the override restores the absence of user_override.
+    let cleared = routes
+        .handle(
+            &Method::POST,
+            &format!("/api/v4/projects/{paper_id}/paper-submission-override"),
+            None,
+            &headers,
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "manuscript_id": manuscript_id,
+                    "force_submit": false
+                }))
+                .unwrap(),
+            ),
+            Some(&auth),
+            "req-override-clear",
+        )
+        .await
+        .expect("override clear handled");
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let cleared_body: Value =
+        serde_json::from_slice(&cleared.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(cleared_body["data"]["user_override"].is_null());
+}

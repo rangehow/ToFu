@@ -535,6 +535,34 @@ export function formatShortSourceLoc(rawPath: string | null | undefined, line?: 
 
 const NOISY_LOG_BULLET_RE = /^\[(?:added|modified|deleted)\]\s+(?:results|logs|checkpoints|runs|outputs?)\/.*\.log\b/i;
 
+export type SubmissionVerdict = 'green' | 'amber' | 'red' | 'unknown';
+
+/**
+ * Backend-projected submission readiness. The browser never derives the verdict
+ * from raw checks: a missing readiness block renders as explicitly unknown.
+ */
+export function submissionVerdictState(ms: PaperManuscriptOverview): {
+  verdict: SubmissionVerdict;
+  tone: 'good' | 'warn' | 'bad' | 'unknown';
+  label: string;
+} {
+  const verdict = ms.submission_readiness?.verdict;
+  switch (verdict) {
+    case 'green':
+      return { verdict, tone: 'good', label: t('paper.submission.verdictGreen') };
+    case 'amber':
+      return { verdict, tone: 'warn', label: t('paper.submission.verdictAmber') };
+    case 'red':
+      return { verdict, tone: 'bad', label: t('paper.submission.verdictRed') };
+    default:
+      return { verdict: 'unknown', tone: 'unknown', label: t('paper.submission.verdictUnknown') };
+  }
+}
+
+export function submissionOverrideActive(ms: PaperManuscriptOverview): boolean {
+  return Boolean(ms.submission_readiness?.user_override?.force_submit);
+}
+
 /** A rating is reviewer text. Only an explicit source-check verdict earns a pass. */
 export function paperCheckStatus(ms: PaperManuscriptOverview) {
   const health = ms.check_health;

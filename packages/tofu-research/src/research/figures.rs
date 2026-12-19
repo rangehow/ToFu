@@ -3132,26 +3132,67 @@ fn strip_leading_sublabel(s: &str) -> &str {
 /// Render a guaranteed-collision-free two-row Figure 1 Paradigm-Contrast TikZ diagram
 /// with symmetric container widths, inset left vertical accent stripes, equal-height boxes
 /// per row, optional compact teaser mode, and math-aware labels.
+/// Wrap a block label to the measured line capacity and escape each line for LaTeX.
+fn format_block_label_wrapped(b: &DiagramBlock, max_chars: usize) -> String {
+    let wrap = |raw: &str| -> String {
+        let clean = raw.replace(['\n', '\r'], " ");
+        let trimmed = clean.trim();
+        if trimmed.chars().count() <= max_chars {
+            return tex_escape_math_aware(trimmed);
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        let mut in_math = false;
+        for word in trimmed.split_whitespace() {
+            let wlen = word.chars().count();
+            if !cur.is_empty() && cur_len + 1 + wlen > max_chars && !in_math {
+                lines.push(std::mem::take(&mut cur));
+                cur_len = 0;
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            cur.push_str(word);
+            cur_len += wlen;
+            if word.chars().filter(|&c| c == '$').count() % 2 == 1 {
+                in_math = !in_math;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        lines
+            .iter()
+            .map(|l| tex_escape_math_aware(l))
+            .collect::<Vec<_>>()
+            .join("\\\\")
+    };
+    let title = wrap(&b.title);
+    match b
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sub) if !title.is_empty() => format!(
+            "\\textbf{{{title}}}\\\\[1.8pt]{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            wrap(sub)
+        ),
+        Some(sub) => format!(
+            "{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            wrap(sub)
+        ),
+        None => format!("\\textbf{{{title}}}"),
+    }
+}
+
 pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
     let n_prior = spec.prior_steps.len().clamp(2, 5);
     let n_ours = spec.ours_steps.len().clamp(2, 5);
     let n_cols = n_prior.max(n_ours);
     let compact = spec.compact;
-    let base_box_w = if compact {
-        match n_cols {
-            2 => 2.85,
-            3 => 2.25,
-            4 => 1.82,
-            _ => 1.55,
-        }
-    } else {
-        match n_cols {
-            2 => 4.2,
-            3 => 3.55,
-            4 => 2.90,
-            _ => 2.40,
-        }
-    };
     let all_pc_blocks: Vec<DiagramBlock> = spec
         .prior_steps
         .iter()
@@ -3160,11 +3201,19 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
         .cloned()
         .collect();
     let pad_w = if compact { 0.24 } else { 0.35 };
-    let text_w = if compact {
-        min_block_text_width_cm(&all_pc_blocks, base_box_w - pad_w).min(2.45)
-    } else {
-        min_block_text_width_cm(&all_pc_blocks, base_box_w - pad_w)
-    };
+    // Derive width from actual label length; same 6.2 chars/cm density as uniform_row_height_cm.
+    let max_label_chars = all_pc_blocks.iter().fold(1usize, |m, b| {
+        let t = b.title.chars().count();
+        let s = b
+            .subtitle
+            .as_deref()
+            .map(|s| s.trim().chars().count())
+            .unwrap_or(0);
+        m.max(t.max(s))
+    });
+    let text_w =
+        (max_label_chars as f64 / 6.2).clamp(min_block_text_width_cm(&all_pc_blocks, 0.0), 4.4);
+    let chars_per_line = ((text_w * 6.2).round() as usize).max(12);
     let box_w = text_w + pad_w;
     let step_x = box_w + if compact { 0.56 } else { 0.92 };
     let half_span_x = ((n_cols - 1) as f64) * step_x * 0.5 + box_w * 0.5;
@@ -3238,14 +3287,15 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
         let name = format!("p{i}");
         out.push_str(&format!(
             "  \\node[{style}, text width={text_w:.2}cm, minimum height={p_h:.2}cm] ({name}) at ({x:.2}, 0) {{{}}};\n",
-            format_block_label(b)
+            format_block_label_wrapped(b, chars_per_line)
         ));
         prior_names.push(name);
     }
-    for pair in prior_names.windows(2) {
+    for i in 0..prior_names.len().saturating_sub(1) {
+        let x0 = p_x0 + (i as f64) * step_x + box_w * 0.5;
+        let x1 = p_x0 + ((i + 1) as f64) * step_x - box_w * 0.5;
         out.push_str(&format!(
-            "  \\draw[flowArrow] ({}.east) -- ({}.west);\n",
-            pair[0], pair[1]
+            "  \\draw[flowArrow] ({x0:.2}, 0.00) -- ({x1:.2}, 0.00);\n"
         ));
     }
     let prior_heading = if spec.suppress_sublabels {
@@ -3287,14 +3337,15 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
         let name = format!("o{i}");
         out.push_str(&format!(
             "  \\node[{style}, text width={text_w:.2}cm, minimum height={o_h:.2}cm] ({name}) at ({x:.2}, {y_ours:.2}) {{{}}};\n",
-            format_block_label(b)
+            format_block_label_wrapped(b, chars_per_line)
         ));
         ours_names.push(name);
     }
-    for pair in ours_names.windows(2) {
+    for i in 0..ours_names.len().saturating_sub(1) {
+        let x0 = o_x0 + (i as f64) * step_x + box_w * 0.5;
+        let x1 = o_x0 + ((i + 1) as f64) * step_x - box_w * 0.5;
         out.push_str(&format!(
-            "  \\draw[flowArrow, color=tofuPrimary] ({}.east) -- ({}.west);\n",
-            pair[0], pair[1]
+            "  \\draw[flowArrow, color=tofuPrimary] ({x0:.2}, {y_ours:.2}) -- ({x1:.2}, {y_ours:.2});\n"
         ));
     }
     let ours_heading = if spec.suppress_sublabels {
@@ -5883,5 +5934,116 @@ mod tests {
         bad_role["stages"][0]["role"] = json!("process");
         let err = render_figure_spec_json(&bad_role).unwrap_err();
         assert!(err.contains("role"), "{err}");
+    }
+
+    #[test]
+    fn paradigm_contrast_edges_are_axis_aligned() {
+        let spec: ParadigmContrastSpec = serde_json::from_value(json!({
+            "prior_title": "Prior",
+            "prior_steps": ["Input", "Fold", "Drop"],
+            "ours_title": "Ours",
+            "ours_steps": ["Input", "Fold", "Keep"]
+        }))
+        .unwrap();
+        let tex = render_paradigm_contrast_tex(&spec);
+        let mut edges = 0;
+        for line in tex.lines().filter(|l| l.contains("\\draw[flowArrow")) {
+            edges += 1;
+            let pts: Vec<(f64, f64)> = line
+                .split('(')
+                .skip(1)
+                .filter_map(|seg| {
+                    let end = seg.find(')')?;
+                    let mut it = seg[..end].split(',');
+                    Some((
+                        it.next()?.trim().parse().ok()?,
+                        it.next()?.trim().parse().ok()?,
+                    ))
+                })
+                .collect();
+            assert_eq!(pts.len(), 2, "edge must be a two-endpoint path: {line}");
+            assert!(
+                (pts[0].0 - pts[1].0).abs() < 1e-6 || (pts[0].1 - pts[1].1).abs() < 1e-6,
+                "edge must be strictly horizontal or vertical: {line}"
+            );
+        }
+        assert!(edges >= 4, "expected row edges, got {edges}");
+        assert!(!tex.contains("++("), "relative diagonal edges are forbidden");
+    }
+
+    #[test]
+    fn paradigm_contrast_box_width_tracks_labels_wraps_long_and_never_overlaps() {
+        let short: ParadigmContrastSpec = serde_json::from_value(json!({
+            "prior_title": "Prior", "prior_steps": ["A", "B"],
+            "ours_title": "Ours", "ours_steps": ["C", "D"]
+        }))
+        .unwrap();
+        let long: ParadigmContrastSpec = serde_json::from_value(json!({
+            "prior_title": "Prior",
+            "prior_steps": [
+                "A deliberately long paradigm step label that must wrap across multiple lines",
+                "B"
+            ],
+            "ours_title": "Ours",
+            "ours_steps": ["C", "D"]
+        }))
+        .unwrap();
+        let short_tex = render_paradigm_contrast_tex(&short);
+        let long_tex = render_paradigm_contrast_tex(&long);
+        let boxes = |tex: &str| -> Vec<(f64, f64, f64, f64)> {
+            tex.lines()
+                .filter(|l| l.contains("text width=") && l.contains(" at ("))
+                .filter_map(|l| {
+                    let w = l
+                        .split("text width=")
+                        .nth(1)?
+                        .split("cm")
+                        .next()?
+                        .parse()
+                        .ok()?;
+                    let h = l
+                        .split("minimum height=")
+                        .nth(1)?
+                        .split("cm")
+                        .next()?
+                        .parse()
+                        .ok()?;
+                    let at = l.split(" at (").nth(1)?;
+                    let end = at.find(')')?;
+                    let mut it = at[..end].split(',');
+                    let x = it.next()?.trim().parse().ok()?;
+                    let y = it.next()?.trim().parse().ok()?;
+                    Some((x, y, w, h))
+                })
+                .collect()
+        };
+        let short_b = boxes(&short_tex);
+        let long_b = boxes(&long_tex);
+        assert_eq!(short_b.len(), 4);
+        assert_eq!(long_b.len(), 4);
+        assert!(
+            long_b[0].2 > short_b[0].2,
+            "long label must widen the box: {:?} vs {:?}",
+            long_b,
+            short_b
+        );
+        let linebreak: String = ['\\', '\\'].iter().collect();
+        assert!(
+            long_tex.contains(&linebreak),
+            "long label must be wrapped with LaTeX line breaks: {long_tex}"
+        );
+        for row in [&short_b, &long_b] {
+            for i in 0..row.len() {
+                for j in (i + 1)..row.len() {
+                    let (x0, y0, w0, h0) = row[i];
+                    let (x1, y1, w1, h1) = row[j];
+                    assert!(
+                        (x0 - x1).abs() >= (w0 + w1) * 0.5 - 1e-6
+                            || (y0 - y1).abs() >= (h0 + h1) * 0.5 - 1e-6,
+                        "boxes overlap: {row:?}"
+                    );
+                }
+            }
+        }
     }
 }

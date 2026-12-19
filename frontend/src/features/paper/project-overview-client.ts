@@ -91,6 +91,57 @@ export interface PaperRecentChanges {
   recent_commits: PaperRecentCommit[];
 }
 
+export interface VenueGateSummary {
+  venue: string | null;
+  stage: string | null;
+  paper_type: string | null;
+  passed: boolean | null;
+  page_limit: number | null;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface SimulatedReviewSummary {
+  simulated: boolean;
+  source: string;
+  venue?: string | null;
+  overall_score?: string | null;
+  decision?: string | null;
+  summary?: string | null;
+  axes: Partial<Record<ReviewAxis, { score: number; reason: string }>> | Record<string, unknown>;
+  revision_plan: string;
+  weaknesses: string[];
+}
+
+export interface SubmissionOverride {
+  force_submit: boolean;
+  reason: string;
+  updated_at_ms?: number | null;
+}
+
+export interface SubmissionGateSummary {
+  blockers: number;
+  warnings: number;
+  passed_checks: boolean;
+  compile_status: string;
+  has_source_checks: boolean;
+  review_decision?: string | null;
+}
+
+/** Backend-derived submission verdict; the browser never computes it. */
+export interface SubmissionReadiness {
+  venue?: string | null;
+  year?: number | null;
+  verdict: 'green' | 'amber' | 'red' | 'unknown' | string;
+  reasons: string[];
+  blocking_gaps: string[];
+  next_actions: string[];
+  gate_summary: SubmissionGateSummary;
+  venue_policy?: VenueGateSummary | null;
+  simulated_review?: SimulatedReviewSummary | null;
+  user_override?: SubmissionOverride | null;
+}
+
 export interface ReadingGuideStep {
   step: number;
   id: string;
@@ -128,6 +179,8 @@ export interface PaperManuscriptOverview {
   sections: PaperSectionItem[];
   figures: PaperVisualAsset[];
   check_health: PaperCheckHealth;
+  /** Backend-derived honest submission readiness. Absent on older payloads. */
+  submission_readiness?: SubmissionReadiness;
   recent_changes: PaperRecentChanges;
   reading_guide: ReadingGuideStep[];
   /** Optional classification emitted by newer backend versions. */
@@ -164,6 +217,7 @@ export interface PaperProjectSummary {
   citation_count: number;
   review_score: string | null;
   open_blocker_count: number;
+  verdict?: string;
   manuscript_count: number;
 }
 
@@ -246,6 +300,39 @@ export function getCachedPaperProjects(): PaperProjectSummary[] | null {
 
 export function getCachedPdfThumbnail(pdfUrl: string): string | null {
   return thumbnailCache.get(pdfUrl) ?? null;
+}
+
+/** Record or clear one manuscript's submission override through the backend owner. */
+export async function recordPaperSubmissionOverride(
+  project: { project_id: string; project_path: string },
+  manuscriptId: string,
+  forceSubmit: boolean,
+  reason: string,
+  signal?: AbortSignal,
+): Promise<{ user_override: SubmissionOverride | null } | null> {
+  try {
+    const data = await transportRequest<{ manuscript_id: string; user_override: SubmissionOverride | null } | null>(
+      `/api/v4/projects/${encodeURIComponent(project.project_id)}/paper-submission-override`,
+      {
+        method: 'POST',
+        json: { manuscript_id: manuscriptId, force_submit: forceSubmit, reason },
+        signal,
+        onError: 'null',
+      },
+    );
+    if (!data || typeof data !== 'object') return null;
+    const pathKey = normalizeKey(project.project_path);
+    if (pathKey) overviewCache.delete(pathKey);
+    overviewCache.delete(project.project_id);
+    for (const [key, value] of [...overviewCache]) {
+      if (value.project_id === project.project_id || value.project_path === project.project_path) {
+        overviewCache.delete(key);
+      }
+    }
+    return { user_override: data.user_override ?? null };
+  } catch {
+    return null;
+  }
 }
 
 export function clearPaperProjectOverviewCaches(): void {

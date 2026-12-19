@@ -15276,6 +15276,29 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/projects/<project_id>/paper-submission-override",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Record or clear a manuscript user submission override (force submit) while preserving the honest gate verdict",
+      "tags": [
+        "paper",
+        "project"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+      "handler": "paper_submission_override",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/projects/dags",
       "transport": "http",
       "responseContract": "tofu.api/v4",

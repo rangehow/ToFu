@@ -98,9 +98,11 @@ export type CoordinatorProgressView =
       orphanedTaskKeys?: CoordinatorProgressState['orphanedTaskKeys'];
       unverifiedTaskKeys?: CoordinatorProgressState['unverifiedTaskKeys'];
       /** Project path owning this board; enables direct 1-click owner prune & revive fallbacks. */
-      projectPath?: string }
-  | { kind: 'empty' }
-  | { kind: 'unavailable' };
+      projectPath?: string;
+      /** Owning coordinator's display name (Global Router / watchdog / project name). */
+      ownerLabel?: string }
+  | { kind: 'empty'; ownerLabel?: string }
+  | { kind: 'unavailable'; ownerLabel?: string };
 
 type BoardView = Extract<CoordinatorProgressView, { kind: 'board' }>;
 type WorkerPhase = NonNullable<CoordinatorProgressState['workEvidence']>['rows'][number]['phase'];
@@ -224,6 +226,8 @@ export interface CoordinatorProgressActions {
   revive?(request: Omit<CoordinatorProgressReviveRequest, 'path'>): Promise<CoordinatorProgressReviveResponse | void>;
   /** Jump directly to a linked live ask_human question card in the Coordinator chat. */
   openQuestion?(question: Pick<CoordinatorProgressOpenQuestion, 'conversationId' | 'turnId' | 'ordinal' | 'guidanceId'>): void;
+  /** Opens the all-coordinators overview from the card header's 全部负责人 entry. */
+  openOverview?(): void;
 }
 
 export interface CoordinatorProgressCard {
@@ -899,8 +903,28 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     card.dataset.state = view.kind;
     const title = document.createElement('span');
     title.className = 'coordinator-progress-title';
-    title.textContent = t('coordinatorProgress.title');
+    title.append(t('coordinatorProgress.title'));
+    const ownerLabel = typeof view.ownerLabel === 'string' ? view.ownerLabel.trim() : '';
+    if (ownerLabel) {
+      title.append(document.createTextNode(' · '));
+      const owner = document.createElement('span');
+      owner.className = 'coordinator-progress-owner';
+      owner.textContent = ownerLabel;
+      title.append(owner);
+    }
     const headNodes: Node[] = [title];
+    if (actionPorts.openOverview) {
+      const overview = createButton({
+        label: t('coordinatorProgress.overviewEntry'), size: 'sm', variant: 'ghost',
+        onClick: () => actionPorts.openOverview?.(),
+      });
+      overview.classList.add('coordinator-progress-overview-entry');
+      overview.dataset.coordinationFocus = 'overview';
+      overview.setAttribute('aria-haspopup', 'dialog');
+      // The header is a <summary>: opening the overview must not also fold the card.
+      overview.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); });
+      headNodes.push(overview);
+    }
     const headline = (text: string) => {
       const line = document.createElement('span');
       line.className = 'coordinator-progress-summary';

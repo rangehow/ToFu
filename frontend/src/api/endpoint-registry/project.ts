@@ -63,6 +63,8 @@ export interface CoordinationSummaryProgress {
 export interface CoordinationProjectSummary {
   kind: 'router' | 'watchdog' | 'project';
   projectPath: string;
+  /** Owner-facing name of this coordinator (nullable, and omitted by older servers). */
+  coordinatorTitle?: string | null;
   conversationId: string;
   bindingRevision: number;
   availability: 'unbound' | 'available' | 'unavailable';

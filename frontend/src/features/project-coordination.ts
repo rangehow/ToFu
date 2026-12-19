@@ -32,6 +32,7 @@ export interface CoordinationWork {
   resultSummary?: string; changedPaths?: string[];
 }
 import type {
+  CoordinationSummary,
   FollowUpAction,
   ProjectFollowUp,
   CoordinatorProgressPruneRequest,
@@ -66,6 +67,8 @@ export interface ProjectCoordinationPorts {
     prune?(body: CoordinatorProgressPruneRequest): Promise<CoordinatorProgressPruneResponse>;
     revive?(body: CoordinatorProgressReviveRequest): Promise<CoordinatorProgressReviveResponse>;
   };
+  /** Owner-wide coordinator summary (names every coordinator and each open board). */
+  summary?(signal?: AbortSignal): Promise<CoordinationSummary>;
   /** A lead conversation's deliverables, the task board expands each task to (Lead deliverables). */
   deliverables?: {
     read(conversationId: string, path: string, query: { task?: string; cursor?: string },

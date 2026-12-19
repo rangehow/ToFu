@@ -85,6 +85,11 @@
             return function () { projectReadListeners.delete(refresh); };
           },
           binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
+          // One owner-wide summary read per epoch, joined by the canvas and sidebar
+          // surfaces and shared with the task board's owner names + all-coordinators overview.
+          summary: typeof api.coordinationSummary === 'function'
+            ? function (signal) { return sharedRead('coordinationSummary', [], signal); }
+            : undefined,
           followUp: { read: api.projectFollowUp, change: api.changeProjectFollowUp },
 
           workerConversations: function (path, cursor, signal) { return sharedRead('workerConversations', [path, cursor], signal); },
@@ -238,7 +243,7 @@
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
-  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
+  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true, coordinationSummary: true };
   var epochReadCache = new Map();
   var projectReadEpoch = 0;
   var projectReadRecovery = false;
@@ -305,6 +310,19 @@
     canvas: sidebarOnly ? document.createElement('div') : host,
     mode: sidebarOnly ? 'sidebar' : 'canvas',
     scope: function () { return scope(sidebarOnly); }, sidebarPath: sidebarPath,
+    // Who owns a directory: the Global Router's home, the Watchdog location, or a project folder.
+    owner: function (path) {
+      if (isRouterHome(path)) return { kind: 'router' };
+      if (isRouterWatchdog(path)) return { kind: 'watchdog' };
+      var root = norm(path);
+      var folders = typeof getFolders === 'function' ? (getFolders() || []) : [];
+      var folder = folders.find(function (item) {
+        if (!root || !item) return false;
+        if (typeof item.projectPath === 'string' && norm(item.projectPath) === root) return true;
+        return Array.isArray(item.projectPaths) && item.projectPaths.some(function (p) { return norm(p) === root; });
+      });
+      return { kind: 'project', folderName: folder && folder.name ? String(folder.name) : '' };
+    },
     // A selected folder that names no directory has no project to bind yet;
     // its Coordinator row opens that folder's settings, where one is added.
     folderSetup: sidebarOnly ? function () {

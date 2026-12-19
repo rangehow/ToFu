@@ -847,3 +847,35 @@ pre code.hljs {
     animation: none;
   }
 }
+
+/* ── 9. Sidebar-visible reading column anchors beside the sidebar ──────────
+ * With a pinned project sidebar visible the constrained reading grid starts
+ * at the pane's left edge instead of centering in the surplus width; the
+ * readable width cap stays authoritative, so the prose never stretches. The
+ * composer and scroll control follow the same column. A collapsed sidebar,
+ * drawer/mobile widths, non-chat workspaces, and the world dock keep their
+ * existing centered placement. */
+@media (min-width: 1025px) {
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .chat-inner {
+    margin-left: 0;
+    margin-right: auto;
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .input-inner {
+    margin-left: var(--space-6);
+    margin-right: auto;
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .chat-wrapper:has(#chatInner > .welcome) {
+    background: radial-gradient(ellipse at calc(var(--space-6) + min(calc(100% - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) / 2) 35%, var(--accent-subtle), transparent 58%);
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .chat-wrapper:has(#chatInner > .welcome) .input-inner {
+    margin-left: max(var(--space-6), calc(var(--space-6) + (min(calc(100% - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) - min(var(--msg-measure), calc(100% - var(--space-8)))) / 2));
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .scroll-to-bottom-btn {
+    left: calc(var(--space-6) + min(calc(100% - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) / 2);
+  }
+}
+@media (min-width: 1100px) {
+  body[data-workspace="chat"].conv-dock-open:not(.ri-open) .sidebar:not(.collapsed) ~ .main .scroll-to-bottom-btn {
+    left: calc(var(--space-6) + min(calc(100% - var(--conv-dock-w) - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) / 2);
+  }
+}

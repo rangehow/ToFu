@@ -51,6 +51,9 @@ pub fn run_paper_studio_tool(
         "paper_algorithm" => run_paper_algorithm(workspace, args),
         "paper_compile" => run_paper_compile(workspace, owner_user_id, args),
         "paper_audit" => run_paper_audit(workspace, args).map(|out| (out, None)),
+        "venue_submission_policy" => {
+            super::submission_policy::run_tool(workspace, args).map(|out| (out, None))
+        }
         other => Err(format!("unsupported Paper Studio tool '{other}'")),
     }
 }
@@ -2199,8 +2202,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         ));
     }
 
+    let submission_policy = super::submission_policy::evaluate_optional(workspace, args, false)?;
     let ready = errors.is_empty();
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "ready_for_submission": ready,
         "errors": errors,
@@ -2223,8 +2227,11 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         } else {
             "Fix every item in `errors` (LaTeX syntax, unsourced numbers, missing citations, venue conformance, visual overlaps, or required ablation arms) and re-run `paper_compile` + `paper_audit`."
         }
-    })
-    .to_string())
+    });
+    if let Some(policy) = submission_policy {
+        out["submission_policy"] = policy;
+    }
+    Ok(out.to_string())
 }
 
 #[cfg(test)]

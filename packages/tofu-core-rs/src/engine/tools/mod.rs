@@ -69,6 +69,7 @@ pub(super) mod response_documents;
 pub(crate) mod router_channel_watchdog;
 pub mod search;
 pub mod storage_tools;
+pub(crate) mod submission_policy;
 pub mod surface;
 pub(in crate::engine) mod swarm_archive;
 mod swarm_current;
@@ -2552,7 +2553,8 @@ impl ProductionToolPort {
                 | "paper_table"
                 | "paper_algorithm"
                 | "paper_compile"
-                | "paper_audit" => {
+                | "paper_audit"
+                | "venue_submission_policy" => {
                     let deliverable_ws = self.deliverable_workspace();
                     match paper_studio::run_paper_studio_tool(
                         &deliverable_ws,

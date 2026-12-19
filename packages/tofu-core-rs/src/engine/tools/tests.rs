@@ -3707,3 +3707,179 @@ fn linked_worktree_worker_gets_canonical_repo_read_only_root() {
     let _ = fs::remove_dir_all(&main_repo);
     let _ = fs::remove_dir_all(&worktree);
 }
+
+fn venue_policy_fixture(limit: u32) -> serde_json::Value {
+    json!({
+        "schema": "tofu.venue_submission_policies.v1",
+        "document_status": "verified",
+        "venues": [{
+            "venue_id": "venue-a",
+            "display_name": "Venue A",
+            "edition": "2027",
+            "status": "verified",
+            "rules": [{
+                "rule_id": "total",
+                "limit": limit,
+                "counted_roles": ["first", "coauthor"],
+                "counted_states": ["submitted"],
+                "status": "verified"
+            }]
+        }]
+    })
+}
+
+#[test]
+fn venue_submission_policy_tool_is_registered_and_evaluates_through_production_port() {
+    assert_eq!(
+        registry::route_for_tool("venue_submission_policy"),
+        Some(registry::ToolRoute::Native)
+    );
+    assert_eq!(
+        registry::effect_class_for_tool("venue_submission_policy"),
+        crate::engine::types::EffectClass::ReadOnly
+    );
+    let spec = surface::all_tool_specifications_ref()
+        .get("venue_submission_policy")
+        .expect("venue_submission_policy spec must be registered");
+    assert_eq!(spec["function"]["name"], "venue_submission_policy");
+
+    let ws = temp_workspace("venue-policy-tool");
+    let port = ProductionToolPort::new(ws.clone(), 1, "venue-policy-tool", None, None);
+
+    // Bundled policy is partially verified and lacks rule data: unknown, never 0.
+    let (out, is_err) = run_tool_call(
+        &port,
+        "venue_submission_policy",
+        json!({
+            "venue": "acl-arr",
+            "authors": [{"author_id": "alice", "orcid": "0000-0001"}]
+        }),
+    );
+    assert!(!is_err, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["status"], "unknown", "{v}");
+    assert_eq!(v["unknown"], true);
+    assert_eq!(v["limit_exceeded"], false);
+    assert_eq!(v["policy_document_status"], "partially_verified");
+    assert!(v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["kind"] == "unverified_policy"));
+    assert!(v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["kind"] == "missing_rule_data"));
+    assert!(v["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["counted"].is_null()));
+
+    // Verified inline policy + ledger over the limit -> limit_exceeded with real counts.
+    let (out, is_err) = run_tool_call(
+        &port,
+        "venue_submission_policy",
+        json!({
+            "venue": "venue-a",
+            "authors": [{"author_id": "alice", "orcid": "0000-0001"}],
+            "ledger": [{
+                "venue": "venue-a",
+                "cycle": "2027",
+                "authors_roles": [{"author_ref": "orcid:0000-0001", "role": "first"}],
+                "state": "submitted"
+            }],
+            "policy": venue_policy_fixture(1)
+        }),
+    );
+    assert!(!is_err, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["status"], "limit_exceeded", "{v}");
+    assert_eq!(v["limit_exceeded"], true);
+    assert_eq!(v["counts"][0]["counted"], 1);
+    assert_eq!(v["findings"][0]["kind"], "limit_exceeded");
+
+    // Missing venue is a typed error, not a silently clean evaluation.
+    let (err_out, is_err) = run_tool_call(&port, "venue_submission_policy", json!({}));
+    assert!(is_err && err_out.contains("venue is required"), "{err_out}");
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn paper_audit_and_paper_review_report_submission_policy_without_changing_legacy_calls() {
+    let ws = temp_workspace("venue-policy-paper");
+    fs::create_dir_all(ws.join("paper")).unwrap();
+    fs::write(ws.join("paper/main.tex"), "We use post-cutoff documents.").unwrap();
+    fs::write(ws.join("refs.bib"), "").unwrap();
+
+    // paper_audit legacy call (no venue/authors): no submission_policy key.
+    let (legacy_out, _) = paper_studio::run_paper_studio_tool(
+        &ws,
+        1,
+        "paper_audit",
+        &json!({"project_dir": "paper"}),
+    )
+    .unwrap();
+    let legacy: Value = serde_json::from_str(&legacy_out).unwrap();
+    assert!(legacy.get("submission_policy").is_none(), "{legacy}");
+    assert_eq!(legacy["ok"], true);
+
+    // paper_audit with venue + authors reports the same evaluator's findings/unknown.
+    let (audit_out, _) = paper_studio::run_paper_studio_tool(
+        &ws,
+        1,
+        "paper_audit",
+        &json!({
+            "project_dir": "paper",
+            "venue": "acl-arr",
+            "authors": [{"author_id": "alice", "orcid": "0000-0001"}]
+        }),
+    )
+    .unwrap();
+    let audit: Value = serde_json::from_str(&audit_out).unwrap();
+    let policy = &audit["submission_policy"];
+    assert_eq!(policy["status"], "unknown", "{audit}");
+    assert_eq!(policy["unknown"], true);
+    assert!(policy["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["kind"] == "missing_rule_data"));
+    assert!(policy["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["counted"].is_null()));
+    assert_eq!(audit["ok"], true);
+
+    // paper_review legacy call: no submission_policy key.
+    let legacy_review =
+        super::paper_domain::dispatch_paper("paper_review", &json!({"action": "venues"})).unwrap();
+    assert!(legacy_review.get("submission_policy").is_none());
+
+    // paper_review with venue + authors reports policy findings and over-limit counts.
+    let review = super::paper_domain::dispatch_paper(
+        "paper_review",
+        &json!({
+            "action": "venues",
+            "venue": "venue-a",
+            "authors": [{"author_id": "alice", "orcid": "0000-0001"}],
+            "ledger": [{
+                "venue": "venue-a",
+                "cycle": "2027",
+                "authors_roles": [{"author_ref": "orcid:0000-0001", "role": "first"}],
+                "state": "submitted"
+            }],
+            "policy": venue_policy_fixture(1)
+        }),
+    )
+    .unwrap();
+    let policy = &review["submission_policy"];
+    assert_eq!(policy["status"], "limit_exceeded", "{review}");
+    assert_eq!(policy["limit_exceeded"], true);
+    assert_eq!(policy["counts"][0]["counted"], 1);
+    assert!(review["venues"].as_array().is_some());
+
+    let _ = fs::remove_dir_all(&ws);
+}

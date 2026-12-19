@@ -2868,7 +2868,7 @@
           },
           "venue": {
             "type": "string",
-            "description": "Target venue override (defaults to venue recorded by paper_frame)."
+            "description": "Venue id or display name (e.g. 'acl-arr', 'iclr-2027', 'icml-2027')."
           },
           "stage": {
             "type": "string",
@@ -2902,6 +2902,24 @@
             "items": {
               "type": "string"
             }
+          },
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Authors to check: strings or {author_id, orcid?, openreview_email?} objects."
+          },
+          "ledger": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Historical submission ledger entries ({venue, cycle?, authors_roles:[{author_ref, role}], state})."
+          },
+          "policy_file": {
+            "type": "string",
+            "description": "Optional workspace-relative policy JSON file; defaults to the bundled venue submission policy."
           }
         }
       }
@@ -3375,6 +3393,32 @@
               "classify_openreview",
               "scaffold"
             ]
+          },
+          "venue": {
+            "type": "string",
+            "description": "Venue id or display name (e.g. 'acl-arr', 'iclr-2027', 'icml-2027')."
+          },
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Authors to check: strings or {author_id, orcid?, openreview_email?} objects."
+          },
+          "ledger": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Historical submission ledger entries ({venue, cycle?, authors_roles:[{author_ref, role}], state})."
+          },
+          "policy_file": {
+            "type": "string",
+            "description": "Optional workspace-relative policy JSON file; defaults to the bundled venue submission policy."
+          },
+          "submission_policy": {
+            "type": "boolean",
+            "description": "Evaluate venue submission policy even without authors."
           }
         }
       }
@@ -5628,6 +5672,47 @@
         "required": [
           "path",
           "content"
+        ]
+      }
+    }
+  },
+  "venue_submission_policy": {
+    "type": "function",
+    "function": {
+      "name": "venue_submission_policy",
+      "description": "Evaluate venue submission policy limits (per-author submission limits, first-author limits, eligibility rules) against a submission ledger. Missing or unverified policy data returns explicit unknown findings and counts — never 0 or a clean pass.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "venue": {
+            "type": "string",
+            "description": "Venue id or display name (e.g. 'acl-arr', 'iclr-2027', 'icml-2027')."
+          },
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Authors to check: strings or {author_id, orcid?, openreview_email?} objects."
+          },
+          "ledger": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Historical submission ledger entries ({venue, cycle?, authors_roles:[{author_ref, role}], state})."
+          },
+          "policy_file": {
+            "type": "string",
+            "description": "Optional workspace-relative policy JSON file; defaults to the bundled venue submission policy."
+          },
+          "policy": {
+            "type": "object",
+            "description": "Optional inline policy document overriding the bundled policy file."
+          }
+        },
+        "required": [
+          "venue"
         ]
       }
     }

@@ -855,6 +855,7 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "paper_algorithm",
     "paper_compile",
     "paper_audit",
+    "venue_submission_policy",
     "inspect_image",
     "inspect_video",
     "cinema_analyze_reference",
@@ -917,6 +918,7 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
 /// reviewer workers with zero eager wire token bloat.
 const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
     "paper_audit",
+    "venue_submission_policy",
     "inspect_image",
     "inspect_video",
     "slides_plan",

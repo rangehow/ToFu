@@ -506,6 +506,12 @@ pub struct PaperManuscriptOverview {
     pub check_health: PaperCheckHealth,
     #[serde(default)]
     pub submission_readiness: SubmissionReadiness,
+    /// Deterministic venue submission-policy projection. Only present when the
+    /// manuscript declares a venue and at least one author; missing or
+    /// unverified policy data stays explicit `unknown` / `partial`, never green
+    /// or a numeric 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_policy: Option<SubmissionPolicySummary>,
     pub recent_changes: PaperRecentChanges,
     pub reading_guide: Vec<ReadingGuideStep>,
 }
@@ -645,6 +651,101 @@ pub struct SubmissionReadiness {
     pub simulated_review: Option<SimulatedReviewSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_override: Option<SubmissionOverride>,
+}
+
+/// Machine-readable venue submission-policy projection mounted on the
+/// manuscript overview. `status` is one of `ok`, `partial`, `unknown`, or
+/// `limit_exceeded`; missing policy facts never collapse to green or 0.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubmissionPolicySummary {
+    pub venue: String,
+    pub status: String,
+    pub unknown: bool,
+    pub limit_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_status: Option<String>,
+    #[serde(default)]
+    pub findings: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub counts: Vec<serde_json::Value>,
+}
+
+/// Project-relative path of the optional historical submission ledger.
+pub const SUBMISSION_LEDGER_REL_PATH: &str = ".tofu/venue_submission_ledger.json";
+
+/// Evaluate venue submission policy through the pure `tofu-research` evaluator
+/// and project its report deterministically. Missing/unverified policy data is
+/// preserved as `unknown`/`partial` findings with `null` counts.
+pub fn derive_submission_policy_summary(
+    venue: &str,
+    authors: &[tofu_research::research::submission_policy::AuthorIdentity],
+    ledger: &[tofu_research::research::submission_policy::HistoryEntry],
+    policy_file: Option<&tofu_research::research::submission_policy::PolicyFile>,
+) -> SubmissionPolicySummary {
+    let report = tofu_research::research::submission_policy::evaluate_submission(
+        policy_file,
+        venue,
+        authors,
+        ledger,
+    );
+    let status = serde_json::to_value(report.status())
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let document_status = policy_file
+        .map(|file| file.document_status)
+        .and_then(|d| serde_json::to_value(d).ok())
+        .and_then(|v| v.as_str().map(str::to_owned));
+    SubmissionPolicySummary {
+        venue: report.venue.clone(),
+        status,
+        unknown: report.has_unknown(),
+        limit_exceeded: report.has_limit_exceeded(),
+        document_status,
+        findings: report
+            .findings
+            .iter()
+            .map(|f| serde_json::to_value(f).unwrap_or(Value::Null))
+            .collect(),
+        counts: report
+            .counts
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+            .collect(),
+    }
+}
+
+/// Mount the submission-policy block only when the manuscript declares a venue
+/// and at least one author; otherwise return `None` (legacy overview unchanged).
+fn derive_overview_submission_policy(
+    root: &Path,
+    venue: Option<&str>,
+    authors: &[String],
+) -> Option<SubmissionPolicySummary> {
+    use tofu_research::research::submission_policy::{AuthorIdentity, HistoryEntry};
+    let venue = venue.map(str::trim).filter(|s| !s.is_empty())?;
+    if authors.is_empty() {
+        return None;
+    }
+    let identities: Vec<AuthorIdentity> = authors
+        .iter()
+        .map(|name| AuthorIdentity {
+            author_id: name.trim().to_owned(),
+            orcid: None,
+            openreview_email: None,
+        })
+        .collect();
+    let ledger: Vec<HistoryEntry> = fs::read_to_string(root.join(SUBMISSION_LEDGER_REL_PATH))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let policy_file = tofu_research::research::submission_policy::bundled_policy_file().ok();
+    Some(derive_submission_policy_summary(
+        venue,
+        &identities,
+        &ledger,
+        policy_file.as_ref(),
+    ))
 }
 
 /// Project-relative path of the user submission-override document.
@@ -5695,6 +5796,8 @@ fn analyze_tex_manuscript(
         log_text.as_deref(),
     );
     let overrides = load_submission_overrides(root, recorder);
+    let submission_policy =
+        derive_overview_submission_policy(root, submission_venue.as_deref(), &authors);
     let submission_readiness = derive_submission_readiness(
         submission_venue,
         submission_year,
@@ -5777,6 +5880,7 @@ fn analyze_tex_manuscript(
         figures,
         check_health,
         submission_readiness,
+        submission_policy,
         recent_changes,
         reading_guide,
     })
@@ -5898,6 +6002,7 @@ fn analyze_pdf_only_manuscript(
         figures: Vec::new(),
         check_health,
         submission_readiness,
+        submission_policy: None,
         recent_changes,
         reading_guide,
     })
@@ -8966,5 +9071,148 @@ This paper evaluates readiness using reproducible batch size and random seed rep
             .reasons
             .iter()
             .any(|r| r.contains("simulated review")));
+    }
+
+    fn policy_fixture_json(document_status: &str, rules: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "tofu.venue_submission_policies.v1",
+            "document_status": document_status,
+            "venues": [{
+                "venue_id": "venue-a",
+                "display_name": "Venue A",
+                "edition": "2027",
+                "status": "verified",
+                "rules": rules
+            }]
+        })
+    }
+
+    fn fulfilled_rule(id: &str, limit: u32) -> serde_json::Value {
+        serde_json::json!({
+            "rule_id": id,
+            "limit": limit,
+            "counted_roles": ["first", "coauthor"],
+            "counted_states": ["submitted"],
+            "status": "verified"
+        })
+    }
+
+    #[test]
+    fn submission_policy_summary_marks_unknown_partial_and_limit_exceeded() {
+        use tofu_research::research::submission_policy::{
+            AuthorIdentity, AuthorRole, HistoryEntry, LedgerAuthor, PolicyFile, SubmissionState,
+        };
+        let authors = vec![AuthorIdentity {
+            author_id: "alice".to_owned(),
+            orcid: Some("0000-0001".to_owned()),
+            openreview_email: None,
+        }];
+        let ledger_one = vec![HistoryEntry {
+            venue: "venue-a".to_owned(),
+            cycle: Some("2027".to_owned()),
+            authors_roles: vec![LedgerAuthor {
+                author_ref: "orcid:0000-0001".to_owned(),
+                role: AuthorRole::First,
+            }],
+            state: SubmissionState::Submitted,
+        }];
+
+        // Unknown: bundled policy is only partially verified and lacks rule data —
+        // counts must stay null, never 0, and the status is never green/ok.
+        let bundled = tofu_research::research::submission_policy::bundled_policy_file()
+            .expect("bundled policy");
+        let unknown = derive_submission_policy_summary("acl-arr", &authors, &[], Some(&bundled));
+        assert_eq!(unknown.status, "unknown", "{unknown:?}");
+        assert!(unknown.unknown && !unknown.limit_exceeded);
+        assert!(unknown
+            .counts
+            .iter()
+            .all(|c| c["counted"].is_null() && c["status"] == "unknown"));
+
+        // Partial: one verified rule with real counts plus one rule missing data.
+        let partial_file: PolicyFile = serde_json::from_value(policy_fixture_json(
+            "verified",
+            serde_json::json!([
+                fulfilled_rule("total", 5),
+                {"rule_id": "no_limit", "status": "verified"}
+            ]),
+        ))
+        .expect("partial fixture");
+        let partial =
+            derive_submission_policy_summary("venue-a", &authors, &[], Some(&partial_file));
+        assert_eq!(partial.status, "partial", "{partial:?}");
+        assert!(partial.unknown && !partial.limit_exceeded);
+        assert!(partial.counts.iter().any(|c| c["counted"] == 0));
+        assert!(partial.counts.iter().any(|c| c["counted"].is_null()));
+
+        // Limit exceeded: verified rule with limit 1 and one counted submission.
+        let limit_file: PolicyFile = serde_json::from_value(policy_fixture_json(
+            "verified",
+            serde_json::json!([fulfilled_rule("total", 1)]),
+        ))
+        .expect("limit fixture");
+        let exceeded =
+            derive_submission_policy_summary("venue-a", &authors, &ledger_one, Some(&limit_file));
+        assert_eq!(exceeded.status, "limit_exceeded", "{exceeded:?}");
+        assert!(exceeded.limit_exceeded && !exceeded.unknown);
+        assert!(exceeded
+            .findings
+            .iter()
+            .any(|f| f["kind"] == "limit_exceeded"));
+    }
+
+    #[test]
+    fn overview_mounts_submission_policy_only_when_venue_and_authors_exist() {
+        // Venue + extracted author -> deterministic block; unknown venue policy stays unknown.
+        let named_tex = CLEAN_ICML_TEX.replace("\\author{Anonymous}", "\\author{Alice Zhang}");
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(
+            &tmp,
+            &named_tex,
+            Some(r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#),
+        );
+        let ms = readiness_overview(&tmp);
+        let policy = ms
+            .submission_policy
+            .as_ref()
+            .expect("venue + authors must mount submission_policy");
+        assert_eq!(policy.venue, "ICML 2026", "{policy:?}");
+        assert_eq!(policy.status, "unknown", "{policy:?}");
+        assert!(policy.unknown && !policy.limit_exceeded);
+        assert!(policy
+            .findings
+            .iter()
+            .any(|f| f["kind"] == "missing_venue_policy"));
+        assert!(!policy.counts.iter().any(|c| c["counted"] == 0));
+
+        // No venue -> no policy block (legacy overview unchanged).
+        let no_venue_tex = r#"\documentclass{article}
+\title{Neutral Manuscript}
+\author{Alice Zhang}
+\begin{document}
+\maketitle
+\begin{abstract}
+A neutral manuscript without any venue reference.
+\end{abstract}
+\section{Introduction}
+This paper reports readiness checks.
+\label{tofu-pipeline-body-end}
+\bibliography{refs}
+\end{document}
+"#;
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(&tmp, no_venue_tex, None);
+        let ms = readiness_overview(&tmp);
+        assert!(ms.submission_policy.is_none(), "{:?}", ms.submission_policy);
+
+        // PDF-only manuscript -> no authors -> no policy block.
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join("paper.pdf"), sample_pdf_bytes(2)).expect("write pdf");
+        let input = test_overview_input("policy-none", &fs::canonicalize(tmp.path()).unwrap());
+        let overview = analyze_paper_project(&input);
+        assert!(overview
+            .manuscripts
+            .iter()
+            .all(|m| m.submission_policy.is_none()));
     }
 }

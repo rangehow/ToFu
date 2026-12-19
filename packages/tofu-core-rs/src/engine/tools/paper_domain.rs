@@ -1660,6 +1660,16 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
         }
 
         "paper_review" => {
+            let policy_ws = payload
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let policy_summary =
+                super::submission_policy::evaluate_optional(&policy_ws, payload, true)
+                    .map_err(paper_err)?;
             if payload.get("action").is_none()
                 && (payload.get("path").is_some()
                     || payload.get("focus").is_some()
@@ -1722,13 +1732,17 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                                 dossier
                                     .push_str(&format!("\n\n## Requested review focus\n{focus}\n"));
                             }
-                            return Ok(json!({
+                            let mut out = json!({
                                 "ok": true,
                                 "main_file": main_file,
                                 "tex_file_count": tex_sources.len(),
                                 "bib_file_count": bib_sources.len(),
                                 "dossier": dossier,
-                            }));
+                            });
+                            if let Some(policy) = policy_summary {
+                                out["submission_policy"] = policy;
+                            }
+                            return Ok(out);
                         }
                     }
                 }
@@ -1738,7 +1752,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or("venues");
-            match action {
+            let mut out = match action {
                 "venues" => Ok(json!({
                     "ok": true,
                     "venues": tofu_paper::review::list_venues(None),
@@ -1796,7 +1810,11 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     }))
                 }
                 other => Err(paper_err(format!("unknown paper_review action {other:?}"))),
+            }?;
+            if let Some(policy) = policy_summary {
+                out["submission_policy"] = policy;
             }
+            Ok(out)
         }
 
         "paper_search" => {

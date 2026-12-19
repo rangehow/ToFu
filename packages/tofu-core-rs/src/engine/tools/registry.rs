@@ -162,6 +162,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "paper_propose_edits"
         | "paper_scaffold"
         | "paper_audit"
+        | "venue_submission_policy"
         | "research_search"
         | "research_status"
         | "channels_list"
@@ -364,7 +365,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "paper_table"
         | "paper_algorithm"
         | "paper_compile"
-        | "paper_audit" => Some(ToolRoute::Native),
+        | "paper_audit"
+        | "venue_submission_policy" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",

@@ -155,6 +155,9 @@ pub(crate) fn from_wire(
         }
     };
     let mut error = StorageError::new(code, message).with_operation(operation);
+    if wire_code != code {
+        error.wire_code = wire_code.to_owned();
+    }
     if retryable && !legacy_resource_bound {
         error.retryable = true;
         error.retry_after_ms = Some(if wire_code == "database_resource_exhausted" {
@@ -181,8 +184,18 @@ mod tests {
     fn wire_mapping_splits_resource_exhaustion_by_retry_policy() {
         let shed = from_wire(Some("database_resource_exhausted"), Some("x"), true, "op");
         assert_eq!(
-            (shed.code.as_str(), shed.retry_after_ms),
-            ("database_unavailable", Some(500))
+            (
+                shed.code.as_str(),
+                shed.wire_code.as_str(),
+                shed.message.as_str(),
+                shed.retry_after_ms,
+            ),
+            (
+                "database_unavailable",
+                "database_resource_exhausted",
+                "x",
+                Some(500)
+            )
         );
         let bound = from_wire(Some("database_resource_exhausted"), Some("x"), false, "op");
         assert_eq!(
@@ -247,5 +260,37 @@ mod tests {
         assert_eq!(legacy.code, "database_resource_exhausted");
         assert!(!legacy.retryable);
         assert_eq!(legacy.retry_after_ms, None);
+    }
+
+    #[test]
+    fn retryable_refusal_keeps_literal_and_wire_code_in_diagnostics_and_payload() {
+        let error = from_wire(
+            Some("database_resource_exhausted"),
+            Some("compaction archive collection is full"),
+            true,
+            "compaction_archive.create",
+        );
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.wire_code.as_str(),
+                error.message.as_str(),
+                error.retryable,
+                error.retry_after_ms,
+            ),
+            (
+                "database_unavailable",
+                "database_resource_exhausted",
+                "compaction archive collection is full",
+                true,
+                Some(500),
+            )
+        );
+        let payload = error.to_payload();
+        assert_eq!(payload["wire_code"], "database_resource_exhausted");
+        assert_eq!(payload["message"], "compaction archive collection is full");
+        assert!(error
+            .diagnostic()
+            .contains("wire_code=database_resource_exhausted"));
     }
 }

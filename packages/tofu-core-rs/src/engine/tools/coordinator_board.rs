@@ -130,12 +130,13 @@ fn validate_progress_texts(args: &Value) -> Result<(), ToolRun> {
 pub(super) fn execute(
     ctx: &StorageToolContext<'_>,
     binding: &Binding,
+    data_root: Option<&std::path::Path>,
     observed: &Mutex<Option<Value>>,
     checklist: &Mutex<Vec<Value>>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
-    match run(ctx, binding, observed, checklist, args, cancel) {
+    match run(ctx, binding, data_root, observed, checklist, args, cancel) {
         Ok(output) => result(output),
         Err(tool_run) => tool_run,
     }
@@ -434,6 +435,7 @@ fn collect_orphaned_active_dispatch_ids(
 fn run(
     ctx: &StorageToolContext<'_>,
     binding: &Binding,
+    data_root: Option<&std::path::Path>,
     observed: &Mutex<Option<Value>>,
     checklist: &Mutex<Vec<Value>>,
     args: &Value,
@@ -812,8 +814,32 @@ fn run(
     if has("tasks") || observed.as_ref() == Some(old_board) {
         *observed = Some(board.clone());
     }
+    let old_updated_at = old_board["updatedAt"].as_u64().unwrap_or(0);
+    let terminal_transition = board_has_open_task(old_board)
+        && board["tasks"]
+            .as_array()
+            .is_some_and(|tasks| !tasks.is_empty())
+        && !board_has_open_task(&board);
+    if terminal_transition {
+        let _ = super::coordination_runtime::emit_board_terminal_owner_attention(
+            ctx.client,
+            scope,
+            &board,
+            old_updated_at,
+            data_root,
+        );
+    }
     adopt(checklist, &board);
     Ok(receipt(true, &board, &patch_summary))
+}
+
+fn board_has_open_task(board: &Value) -> bool {
+    board["tasks"].as_array().into_iter().flatten().any(|task| {
+        matches!(
+            task["status"].as_str().unwrap_or(""),
+            "pending" | "in_progress"
+        )
+    })
 }
 
 fn adopt(checklist: &Mutex<Vec<Value>>, board: &Value) {
@@ -1708,5 +1734,263 @@ mod tests {
                 "expected {dep} to be fetched once and reused across dependents, got {gets}"
             );
         }
+    }
+
+    struct TerminalFixture {
+        db: TestDb,
+        client: Arc<StorageV2Client>,
+        port: ProductionToolPort,
+        scope: tofu_contracts::coordinator_report::ReportScope,
+        proj_str: String,
+    }
+
+    fn terminal_fixture(label: &str, owner: u64) -> TerminalFixture {
+        let db = TestDb::start(label, owner);
+        let client = db.client();
+        let proj_dir = db._root.join(format!("project-{label}"));
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_str = normalize_project_path(&proj_dir.to_string_lossy());
+        let router_home = super::super::coordination_runtime::router_home_path(&db._root, owner);
+        create_conv(&client, owner, "coord-term", &proj_str);
+        create_conv(&client, owner, "router-home", &router_home);
+        record_put(
+            &client,
+            owner,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(owner, &router_home),
+            json!({"owner": owner, "user_id": owner, "projectPath": router_home, "conversationId": "router-home", "lifecycleState": "active"}),
+            None,
+            "bind-router-home",
+        )
+        .unwrap();
+        let binding_rec = record_put(
+            &client,
+            owner,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(owner, &proj_str),
+            json!({"owner": owner, "user_id": owner, "projectPath": proj_str, "conversationId": "coord-term", "lifecycleState": "active"}),
+            None,
+            "bind-project-term",
+        )
+        .unwrap();
+        let binding_rev = binding_rec["version"].as_u64().unwrap();
+        let (coord_turn, coord_attempt, coord_task, coord_fence) =
+            start_live_attempt(&client, owner, "coord-term", &proj_str, "coord-worker");
+        let scope = tofu_contracts::coordinator_report::ReportScope {
+            owner,
+            project_path: proj_str.clone(),
+            coordinator_id: "coord-term".to_owned(),
+            binding_revision: binding_rev,
+        };
+        let port = ProductionToolPort::new(proj_dir, owner, coord_task, None, None)
+            .with_storage(Arc::clone(&client), "coord-term".to_owned())
+            .with_data_root(db._root.clone())
+            .with_session_role(SessionRole::ProjectCoordinatorL1)
+            .with_coordinator_report(Binding {
+                accepts_files: false,
+                accepts_board_updates: true,
+                accepts_board_deadlines: false,
+                scope: scope.clone(),
+                turn_id: coord_turn,
+                attempt_id: coord_attempt,
+                worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                    worker_id: "coord-worker".to_owned(),
+                    fencing_token: coord_fence,
+                },
+            });
+        TerminalFixture {
+            db,
+            client,
+            port,
+            scope,
+            proj_str,
+        }
+    }
+
+    fn attention_records(client: &StorageV2Client, owner: u64) -> Vec<Value> {
+        client
+            .query(
+                "record.list",
+                json!({
+                    "namespace": tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE,
+                    "user_id": owner,
+                    "prefix": format!("{owner}:"),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    fn router_home_turns(client: &StorageV2Client, owner: u64) -> Vec<Value> {
+        client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "router-home", "user_id": owner}).as_object(),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    fn seed_open_task(f: &TerminalFixture) -> Value {
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "work running",
+                "tasks": [{"title": "Finish fix", "status": "pending", "blocker": {"kind": "next_action", "action": "run tests"}}],
+            }),
+        );
+        assert!(!is_err, "seeding open board must succeed: {res}");
+        res
+    }
+
+    fn finish_open_task(f: &TerminalFixture) -> Value {
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "Finish fix", "status": "completed", "progress": "verified"}]}),
+        );
+        assert!(!is_err, "completing board task must succeed: {res}");
+        res
+    }
+
+    #[test]
+    fn board_terminal_without_delivery_emits_one_owner_attention_and_router_wake() {
+        let owner = 701u64;
+        let f = terminal_fixture("terminal-notice", owner);
+        seed_open_task(&f);
+        finish_open_task(&f);
+        let records = attention_records(&f.client, owner);
+        assert_eq!(
+            records.len(),
+            1,
+            "expected exactly one attention record: {records:?}"
+        );
+        let record = &records[0]["value"];
+        assert_eq!(record["coordinatorId"], json!("coord-term"));
+        assert_eq!(
+            record["kind"],
+            json!(tofu_contracts::router_report_notice::BOARD_TERMINAL_ATTENTION_KIND)
+        );
+        assert_eq!(record["projectPath"], json!(f.proj_str));
+        assert_eq!(record["terminalTaskCount"], json!(1));
+        let turns = router_home_turns(&f.client, owner);
+        assert!(
+            !turns.is_empty(),
+            "Global Router home must receive a wake turn"
+        );
+        let all = serde_json::to_string(&turns).unwrap();
+        assert!(
+            all.contains("coord-term"),
+            "wake must name the coordinator: {all}"
+        );
+        assert!(
+            all.contains("board terminal notice"),
+            "wake must be the typed notice: {all}"
+        );
+    }
+
+    #[test]
+    fn published_delivery_report_suppresses_owner_attention() {
+        let owner = 702u64;
+        let f = terminal_fixture("terminal-delivered", owner);
+        let head_key = tofu_contracts::coordinator_report::head_key(owner, &f.proj_str, digest);
+        record_put(
+            &f.client,
+            owner,
+            tofu_contracts::coordinator_report::head_namespace(),
+            &head_key,
+            json!({
+                "scope": f.scope,
+                "latest": {
+                    "kind": "delivery", "turnId": "coordinator-report:x", "ordinal": 1,
+                    "title": "Done", "createdAt": 4_000_000_000_000u64,
+                },
+                "readOrdinal": -1,
+            }),
+            None,
+            "seed-delivery-report",
+        )
+        .unwrap();
+        seed_open_task(&f);
+        finish_open_task(&f);
+        assert!(
+            attention_records(&f.client, owner).is_empty(),
+            "a delivery report covering the transition must suppress owner attention"
+        );
+        assert!(
+            router_home_turns(&f.client, owner).is_empty(),
+            "no Router wake when a delivery report covered the transition"
+        );
+    }
+
+    #[test]
+    fn empty_board_transition_emits_no_owner_attention() {
+        let owner = 703u64;
+        let f = terminal_fixture("terminal-empty", owner);
+        let (is_err, res) = call_board(&f.port, json!({"summary": "nothing yet", "tasks": []}));
+        assert!(!is_err, "empty board write must succeed: {res}");
+        assert!(attention_records(&f.client, owner).is_empty());
+        seed_open_task(&f);
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"summary": "cleared", "tasks": [], "remove_titles": ["Finish fix"]}),
+        );
+        assert!(!is_err, "clearing board must succeed: {res}");
+        assert!(
+            attention_records(&f.client, owner).is_empty(),
+            "empty board must not emit owner attention"
+        );
+        assert!(router_home_turns(&f.client, owner).is_empty());
+    }
+
+    #[test]
+    fn repeated_terminal_settlement_is_idempotent() {
+        let owner = 704u64;
+        let f = terminal_fixture("terminal-idempotent", owner);
+        seed_open_task(&f);
+        finish_open_task(&f);
+        let records = attention_records(&f.client, owner);
+        let turns = router_home_turns(&f.client, owner);
+        assert_eq!(records.len(), 1);
+        assert!(!turns.is_empty());
+        let head = f
+            .client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": contract::namespace(),
+                    "key": contract::head_key(&f.scope, digest),
+                    "user_id": owner,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let board = head["value"]["board"].clone();
+        let again = super::super::coordination_runtime::emit_board_terminal_owner_attention(
+            &f.client,
+            &f.scope,
+            &board,
+            0,
+            Some(&f.db._root),
+        );
+        assert!(
+            again.is_none(),
+            "repeated settlement must not emit a second record"
+        );
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "Finish fix", "progress": "verified twice"}]}),
+        );
+        assert!(!is_err, "all-terminal board edit must succeed: {res}");
+        assert_eq!(attention_records(&f.client, owner).len(), 1);
+        assert_eq!(router_home_turns(&f.client, owner).len(), turns.len());
     }
 }

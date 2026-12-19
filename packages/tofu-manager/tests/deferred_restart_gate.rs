@@ -204,13 +204,21 @@ fn a_deferred_restart_over_live_attempts_is_not_released_by_the_front_door_const
     );
     assert!(decision.observed, "a read count is evidence: {decision:?}");
     assert!(!decision.settles_quietly(), "{decision:?}");
-    assert_eq!(decision.settlement(), "planned_restart", "{decision:?}");
+    assert_eq!(
+        decision.settlement(),
+        "live_attempts_force_settled",
+        "{decision:?}"
+    );
     assert_eq!(decision.door, RestartTriggerDoor::Deferred);
 
     let json = decision.to_json();
     assert_eq!(json["door"], "deferred");
     assert_eq!(json["engineAtStart"], 4);
-    assert_eq!(json["settlement"], "planned_restart");
+    assert_eq!(json["settlement"], "live_attempts_force_settled");
+    assert_eq!(
+        json["proceedReason"],
+        "deadline-live-attempts-force-settled"
+    );
     let line = decision.log_line();
     assert!(line.contains("outcome=deadline"), "{line}");
     assert!(line.contains("engine=4"), "{line}");

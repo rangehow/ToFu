@@ -1177,8 +1177,7 @@ fn green_spine_sweep_dir(repo_root: &Path) -> Option<PathBuf> {
 
 fn normalize_green_spine_sweep_revision(revision: &str) -> ProjectResult<String> {
     let revision = revision.trim();
-    if !matches!(revision.len(), 40 | 64)
-        || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(ProjectError::value(format!(
             "invalid green-spine sweep revision: {revision:?}"
@@ -1224,10 +1223,7 @@ fn load_green_spine_sweep_ledger(dir: &Path) -> ProjectResult<GreenSpineSweepLed
     Ok(loaded.value)
 }
 
-fn save_green_spine_sweep_ledger(
-    dir: &Path,
-    ledger: &GreenSpineSweepLedger,
-) -> ProjectResult<()> {
+fn save_green_spine_sweep_ledger(dir: &Path, ledger: &GreenSpineSweepLedger) -> ProjectResult<()> {
     let path = dir.join(GREEN_SPINE_SWEEP_LEDGER_FILE);
     let bytes = serde_json::to_vec(ledger)
         .map_err(|error| ProjectError::runtime(format!("serialize sweep ledger: {error}")))?;
@@ -2458,5 +2454,112 @@ mod tests {
             write_radar_journal_touch(&radar_dir, actor, "src/lib.rs", 3456).is_err(),
             "FIFO target must be refused without blocking"
         );
+    }
+
+    fn sweep_test_repo(prefix: &str) -> (crate::tempdir_guard::TempDirGuard, PathBuf, String) {
+        let tmp = crate::tempdir_guard::TempDirGuard::new(prefix).expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "ToFu")
+                .env("GIT_AUTHOR_EMAIL", "tofu@example.com")
+                .env("GIT_COMMITTER_NAME", "ToFu")
+                .env("GIT_COMMITTER_EMAIL", "tofu@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(repo.join(".tofu")).unwrap();
+        std::fs::write(
+            repo.join(".tofu/green-spine.json"),
+            br#"{"checkCommand":"true"}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join("health.txt"), "ok\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base green"]);
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+        (tmp, repo, head)
+    }
+
+    #[test]
+    fn green_spine_sweep_enqueues_once_per_revision_and_unchanged_revision_never_reruns() {
+        let (_tmp, repo, head) = sweep_test_repo("tofu-gs-sweep-idem-");
+
+        let enqueued = enqueue_green_spine_sweep(&repo, &head, GreenSpineSweepTrigger::Land)
+            .expect("enqueue land sweep");
+        let GreenSpineSweepEnqueue::Enqueued(receipt) = enqueued else {
+            panic!("expected a new pending receipt, got {enqueued:?}");
+        };
+        assert_eq!(receipt.revision, head);
+        assert_eq!(receipt.trigger, GreenSpineSweepTrigger::Land);
+        assert_eq!(receipt.status, GreenSpineSweepStatus::Pending);
+
+        let duplicate = enqueue_green_spine_sweep(&repo, &head, GreenSpineSweepTrigger::Ship)
+            .expect("duplicate enqueue");
+        match duplicate {
+            GreenSpineSweepEnqueue::Duplicate(existing) => {
+                assert_eq!(existing.revision, head);
+                assert_eq!(
+                    existing.trigger,
+                    GreenSpineSweepTrigger::Land,
+                    "the first trigger owns the receipt"
+                );
+                assert_eq!(existing.status, GreenSpineSweepStatus::Pending);
+            }
+            other => panic!("expected duplicate receipt, got {other:?}"),
+        }
+        assert_eq!(
+            green_spine_sweep_receipts(&repo).len(),
+            1,
+            "one durable receipt per revision"
+        );
+
+        let completed = drain_pending_green_spine_sweeps(&repo);
+        assert_eq!(completed.len(), 1, "the accepted land runs the sweep once");
+        assert_eq!(completed[0].revision, head);
+        assert_eq!(completed[0].status, GreenSpineSweepStatus::Passed);
+        assert!(completed[0].report.as_ref().is_some_and(|r| r.passed));
+
+        let second_drain = drain_pending_green_spine_sweeps(&repo);
+        assert!(
+            second_drain.is_empty(),
+            "an unchanged revision must not schedule a duplicate run: {second_drain:?}"
+        );
+        let stored = green_spine_sweep_receipt(&repo, &head).expect("durable receipt");
+        assert_eq!(stored.status, GreenSpineSweepStatus::Passed);
+    }
+
+    #[test]
+    fn ship_request_markers_are_ingested_once_and_existing_receipts_suppress_duplicates() {
+        let (_tmp, repo, head) = sweep_test_repo("tofu-gs-sweep-request-");
+        let common = resolve_git_common_dir(repo.to_str().unwrap()).expect("git common dir");
+        let requests = common.join("tofu-green-spine").join("requests");
+        std::fs::create_dir_all(&requests).unwrap();
+        let marker = requests.join(&head);
+
+        std::fs::write(&marker, b"").unwrap();
+        let completed = drain_pending_green_spine_sweeps(&repo);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].trigger, GreenSpineSweepTrigger::Ship);
+        assert_eq!(completed[0].status, GreenSpineSweepStatus::Passed);
+        assert!(!marker.exists(), "an ingested marker is consumed");
+
+        // A second ship verification for the same revision writes another
+        // marker; ingestion removes it without scheduling a second run.
+        std::fs::write(&marker, b"").unwrap();
+        let second = drain_pending_green_spine_sweeps(&repo);
+        assert!(second.is_empty(), "unchanged revision must not run again");
+        assert!(!marker.exists(), "a duplicate marker is consumed");
+        assert_eq!(green_spine_sweep_receipts(&repo).len(), 1);
     }
 }

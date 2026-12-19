@@ -3409,6 +3409,12 @@ mod tests {
             ),
         )
         .unwrap();
+        fs::create_dir_all(top.join(".tofu")).unwrap();
+        fs::write(
+            top.join(".tofu/green-spine.json"),
+            br#"{"checkCommand":"true"}"#,
+        )
+        .unwrap();
         git(top, &["add", "-A"]);
         git(top, &["commit", "-qm", "base with the landing source"]);
         git(top, &["switch", "-c", "topic"]);
@@ -3461,6 +3467,49 @@ mod tests {
         .unwrap();
         assert_eq!(receipt["status"], json!("landed"), "{receipt}");
         assert_eq!(git(root, &["show", "main:one.txt"]), "topic");
+    }
+
+    #[test]
+    fn accepted_land_enqueues_the_green_spine_regression_sweep_once_per_commit() {
+        use crate::green_spine::{
+            green_spine_sweep_receipt, green_spine_sweep_receipts, GreenSpineSweepEnqueue,
+            GreenSpineSweepStatus, GreenSpineSweepTrigger,
+        };
+
+        let directory = checkout_with_landing_source();
+        let root = directory.path();
+        let env = HashMap::new();
+        let receipt = publish_with_pin(
+            root,
+            "topic",
+            PublicationMode::Publish,
+            &env,
+            &SourcePin::running(),
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], json!("landed"), "{receipt}");
+        let landed_commit = receipt["commit"].as_str().expect("landed commit");
+
+        let sweep = green_spine_sweep_receipt(root, landed_commit)
+            .expect("accepted land must enqueue a Green Spine sweep receipt");
+        assert_eq!(sweep.revision, landed_commit);
+        assert_eq!(sweep.trigger, GreenSpineSweepTrigger::Land);
+        assert_eq!(sweep.status, GreenSpineSweepStatus::Pending);
+        assert_eq!(green_spine_sweep_receipts(root).len(), 1);
+
+        // The same merged commit, re-reported by the publisher, is a duplicate
+        // request and creates no second receipt.
+        let duplicate = crate::green_spine::enqueue_green_spine_sweep(
+            root,
+            landed_commit,
+            GreenSpineSweepTrigger::Land,
+        )
+        .unwrap();
+        assert!(
+            matches!(duplicate, GreenSpineSweepEnqueue::Duplicate(_)),
+            "{duplicate:?}"
+        );
+        assert_eq!(green_spine_sweep_receipts(root).len(), 1);
     }
 
     #[test]

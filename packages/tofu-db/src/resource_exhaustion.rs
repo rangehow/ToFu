@@ -185,10 +185,12 @@ pub(crate) fn semantic_refusal(error: &io::Error) -> Option<SemanticExecutionErr
         .and_then(|inner| inner.downcast_ref::<Refusal>())
         .map_or(reason_label, |refusal| refusal.message);
     if NATIVE_RESOURCE_EXHAUSTION_REASON_RETRYABLE[reason as usize] {
-        return Some(SemanticExecutionError::ResourceExhausted(TransientRefusal {
-            reason: reason_label,
-            message,
-        }));
+        return Some(SemanticExecutionError::ResourceExhausted(
+            TransientRefusal {
+                reason: reason_label,
+                message,
+            },
+        ));
     }
     Some(SemanticExecutionError::ResourceBound(BoundRefusal(message)))
 }

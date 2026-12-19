@@ -190,7 +190,12 @@ mod tests {
                 shed.message.as_str(),
                 shed.retry_after_ms,
             ),
-            ("database_unavailable", "database_resource_exhausted", "x", Some(500))
+            (
+                "database_unavailable",
+                "database_resource_exhausted",
+                "x",
+                Some(500)
+            )
         );
         let bound = from_wire(Some("database_resource_exhausted"), Some("x"), false, "op");
         assert_eq!(
@@ -284,10 +289,8 @@ mod tests {
         let payload = error.to_payload();
         assert_eq!(payload["wire_code"], "database_resource_exhausted");
         assert_eq!(payload["message"], "compaction archive collection is full");
-        assert!(
-            error
-                .diagnostic()
-                .contains("wire_code=database_resource_exhausted")
-        );
+        assert!(error
+            .diagnostic()
+            .contains("wire_code=database_resource_exhausted"));
     }
 }

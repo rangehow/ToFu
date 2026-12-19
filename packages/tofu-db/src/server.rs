@@ -2927,9 +2927,7 @@ fn error_response(
                 }
                 SemanticExecutionError::StorageFull => "storage_full".to_owned(),
                 SemanticExecutionError::ResourceBound(bound) => bound.message().to_owned(),
-                SemanticExecutionError::ResourceExhausted(refusal) => {
-                    refusal.message().to_owned()
-                }
+                SemanticExecutionError::ResourceExhausted(refusal) => refusal.message().to_owned(),
                 _ => code.to_owned(),
             };
             (status, code, execution.retryable(), error_message)

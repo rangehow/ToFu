@@ -457,7 +457,10 @@ mod tests {
             payload["resourceExhaustionReasons"]["contract"],
             json!(crate::generated_storage_v2::NATIVE_RESOURCE_EXHAUSTION_CONTRACT)
         );
-        assert_eq!(payload["resourceExhaustionReasons"]["fixedCounterBytes"], 72);
+        assert_eq!(
+            payload["resourceExhaustionReasons"]["fixedCounterBytes"],
+            72
+        );
         assert_eq!(
             payload["resourceExhaustionReasons"]["counters"]
                 .as_array()

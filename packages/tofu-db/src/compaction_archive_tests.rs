@@ -78,24 +78,20 @@ fn full_collection_rotates_oldest_archive_and_replays_identical_create() {
     assert_eq!(ids.len(), capacity);
     assert_eq!(ids.first().unwrap(), "archive-0001");
     assert_eq!(ids.last().unwrap(), "archive-1000");
-    assert!(
-        load_value(
-            &database,
-            &mut transaction,
-            COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
-            "archive-0000"
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        load_value(
-            &database,
-            &mut transaction,
-            COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
-            "archive-1000"
-        )
-        .unwrap()
-        .is_some()
-    );
+    assert!(load_value(
+        &database,
+        &mut transaction,
+        COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+        "archive-0000"
+    )
+    .unwrap()
+    .is_none());
+    assert!(load_value(
+        &database,
+        &mut transaction,
+        COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+        "archive-1000"
+    )
+    .unwrap()
+    .is_some());
 }

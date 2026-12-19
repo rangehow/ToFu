@@ -207,13 +207,7 @@ fn resource_exhaustion_splits_by_retry_policy() {
             error.retry_after_ms,
             error.is_transient()
         ),
-        (
-            "database_resource_exhausted",
-            "",
-            "bound",
-            None,
-            false
-        )
+        ("database_resource_exhausted", "", "bound", None, false)
     );
     assert_eq!(bound.seen().len(), 1);
 }

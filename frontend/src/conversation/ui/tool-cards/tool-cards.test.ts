@@ -619,6 +619,88 @@ describe('Worker rows from the live assignment payload', () => {
   });
 });
 
+/* The current tool schemas use `objective`/`acceptance_criteria` and flat assignment records. */
+describe('live Coordinator tool argument and result shapes', () => {
+  const liveDelegate = (): Round => ({
+    toolName: 'delegate_project_work', status: 'done', roundNum: 5,
+    toolArgs: JSON.stringify({
+      title: 'Audit the progress panel',
+      objective: 'Read the progress panel and report its data sources.',
+      acceptance_criteria: '1) List every data source with file:line 2) Name the owner of each label',
+      idempotency_key: 'opt-live-1',
+    }),
+    toolContent: JSON.stringify({
+      status: 'running', assignment_id: 'asgn-live-delegate', worker_conversation_id: 'worker-live-delegate',
+    }),
+  });
+
+  const liveAssignment = (): Round => ({
+    toolName: 'get_project_assignment', status: 'done', roundNum: 21,
+    toolArgs: JSON.stringify({ assignment_id: 'asgn-live-read' }),
+    toolContent: JSON.stringify({
+      assignment_id: 'asgn-live-read',
+      worker_conversation_id: 'worker-live-read',
+      title: 'Audit the progress panel',
+      status: 'completed',
+      objective: 'Read the progress panel and report its data sources.',
+      acceptance_criteria: '1) List every data source with file:line 2) Name the owner of each label',
+      review_status: 'accepted',
+      review_feedback: 'Both checks have evidence.',
+      final_answer: 'The panel reads from two endpoints.',
+    }),
+  });
+
+  it('renders the delegate objective, numbered acceptance criteria and Worker conversation', () => {
+    const host = render(liveDelegate(), 'zh');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).toContain('List every data source with file:line');
+    expect(host.textContent).toContain('Name the owner of each label');
+    expect(host.querySelector('[data-tool-open-conversation]')!.getAttribute('data-tool-open-conversation'))
+      .toBe('worker-live-delegate');
+  });
+
+  it('renders the flat assignment record: status, verdict, checks, brief, review note and final answer', () => {
+    const host = render(liveAssignment(), 'zh');
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('已完成');
+    expect(host.textContent).toContain('采纳');
+    expect(host.textContent).toContain('List every data source with file:line');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).toContain('Both checks have evidence.');
+    expect(host.textContent).toContain('The panel reads from two endpoints.');
+  });
+
+  it('renders review_project_work(action="inspect") as an assignment read, not a pending review', () => {
+    const host = render({
+      ...liveAssignment(),
+      toolName: 'review_project_work',
+      toolArgs: JSON.stringify({ assignment_id: 'asgn-live-read', action: 'inspect' }),
+    }, 'zh');
+    expect(host.textContent).toContain('查看任务详情');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).not.toContain('负责人正在逐项对照验收标准检查工作者的结果');
+  });
+
+  it('shows the delegated acceptance criterion in a later review check', () => {
+    const cards = presentation('zh');
+    cards.headerText(liveDelegate());
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml({
+      toolName: 'review_project_work', status: 'done', roundNum: 6,
+      toolArgs: JSON.stringify({
+        assignment_id: 'asgn-live-delegate', decision: 'accept',
+        acceptance_results: [{ check: 2, verdict: 'met', evidence: 'The label owner is named.' }],
+      }),
+      toolContent: JSON.stringify({
+        assignment_id: 'asgn-live-delegate', decision: 'accept',
+        acceptance_counts: { met: 1, unmet: 0, unknown: 0 },
+        delivery: { status: 'delivered' }, canonical_delivery: true,
+      }),
+    }, chrome);
+    expect(host.textContent).toContain('Name the owner of each label');
+  });
+});
+
 describe('free text follows the conversation translation setting', () => {
   const round = first('review_project_work');
   const reviewArgs = args(round);

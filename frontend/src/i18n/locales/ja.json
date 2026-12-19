@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "ブラウザーのタブ",
   "toolCard.assignment.explain": "リーダーがこのタスクの指示内容、検収基準、現在の状態を読み直しました。",
   "toolCard.assignment.partial": "記録全体が長いため、冒頭部分のみ表示しています。",
+  "toolCard.assignment.result": "最終回答",
   "toolCard.assignment.title": "タスクの詳細を確認",
   "toolCard.await.title": "ワーカーの結果を待機",
   "toolCard.board.active": "{n}件進行中",

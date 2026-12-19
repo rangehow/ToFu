@@ -34,8 +34,9 @@ use tofu_storage_client::StorageV2Client;
 use super::coordination_runtime::{
     cancel_conversation_execution, enqueue_live_turn, enqueue_or_steer_live_turn, job_attempt_id,
     job_conversation_id, job_task_id, list_active_conversation_jobs, normalize_project_path,
-    now_iso, now_unix_ms, read_conversation_doc, record_delete, record_get, record_list_all,
-    record_put, resolve_conversation_model, short_id, CoordinationContext, QUESTIONS_NAMESPACE,
+    now_iso, now_unix_ms, read_conversation_doc, read_conversation_doc_tail_window, record_delete,
+    record_get, record_list_all, record_put, resolve_conversation_model, short_id,
+    CoordinationContext, QUESTIONS_NAMESPACE,
 };
 use super::storage_tools::storage_err_run;
 use super::tool_role_policy::SessionRole;
@@ -1115,8 +1116,13 @@ pub(super) fn tool_conversation_tail(cc: &CoordinationContext<'_>, args: &Value)
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Metadata only: deriving the full message transcript here hydrates the
+    // whole history and is refused as `database_resource_exhausted` once a
+    // long conversation exceeds the authority response bound. Tail Turns come
+    // from the bounded `turn.sync.*` contract below; legacy message-only
+    // conversations read a bounded `message_window` tail only when needed.
     let doc =
-        match read_conversation_doc(cc.storage.client, cc.storage.owner_user_id, conv_id, true) {
+        match read_conversation_doc(cc.storage.client, cc.storage.owner_user_id, conv_id, false) {
             Ok(d) if !d.is_null() => d,
             Ok(_) => {
                 return ToolRun::Finished {
@@ -1160,6 +1166,20 @@ pub(super) fn tool_conversation_tail(cc: &CoordinationContext<'_>, args: &Value)
 
     let (turns, total_turns_opt) =
         read_conversation_tail_turns(cc.storage.client, owner, conv_id, tail_turns);
+    let (doc, total_turns_opt) = if turns.is_empty() {
+        match read_conversation_doc_tail_window(cc.storage.client, owner, conv_id, tail_turns) {
+            Ok(Some(window_doc)) => {
+                let total = window_doc
+                    .pointer("/message_page/total_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                (window_doc, total.or(total_turns_opt))
+            }
+            _ => (doc, total_turns_opt),
+        }
+    } else {
+        (doc, total_turns_opt)
+    };
     let snap = build_single_conversation_snapshot_from_turns(
         Some(cc.storage.conversation_id),
         &doc,

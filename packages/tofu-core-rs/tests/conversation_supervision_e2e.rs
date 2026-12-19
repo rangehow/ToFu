@@ -917,3 +917,84 @@ fn decision_question_answer_and_stalled_resume_and_stop() {
         "unexpected resume status: {resume_res}"
     );
 }
+
+#[test]
+fn conversation_tail_returns_recent_turns_for_oversized_turn_history() {
+    let db = IsolatedTofuDb::start("oversized-tail", 1);
+    let client = db.client_for(1);
+    let ws = db.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    create_conv(&client, 1, "conv-caller", "Coordinator");
+    create_conv(&client, 1, "conv-oversized", "Long Coordinator");
+
+    // Seed a history larger than the authority's single-response bound via the
+    // real storage protocol. Every turn is below the per-turn snapshot bound;
+    // only the whole-transcript read exceeds MAX_TURN_RESPONSE_BYTES.
+    let chunk = "x".repeat(3_000_000);
+    let turn_count = tofu_db::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES / chunk.len() + 1;
+    let latest_turn_id = format!("oversized-turn-{}", turn_count - 1);
+    for ordinal in 0..turn_count {
+        let turn_id = format!("oversized-turn-{ordinal}");
+        let content = if ordinal + 1 == turn_count {
+            format!("LATEST-TAIL-MARKER {chunk}")
+        } else {
+            chunk.clone()
+        };
+        let command_id = format!("oversized-append-{ordinal}");
+        client
+            .command(
+                "turn.append_settled",
+                json!({
+                    "conversation_id": "conv-oversized",
+                    "user_id": 1,
+                    "command_id": command_id,
+                    "turn_id": turn_id,
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "projection": {"content": content},
+                })
+                .as_object(),
+                Some(&command_id),
+                None,
+            )
+            .expect("append oversized settled turn");
+    }
+
+    // Precondition: the old unbounded whole-transcript read is refused at the
+    // native response bound with the exact observed failure.
+    let refused = client
+        .query(
+            "conversation.get",
+            json!({"conv_id": "conv-oversized", "user_id": 1, "derive_messages": true}).as_object(),
+            None,
+            None,
+        )
+        .expect_err("unbounded derived transcript must exceed the response bound");
+    assert_eq!(refused.code, "database_resource_exhausted", "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("turn list exceeds its bounded streamed payload"),
+        "{refused:?}"
+    );
+
+    let port = ProductionToolPort::new(ws, 1, "task-tail", None, None)
+        .with_storage(Arc::clone(&client), "conv-caller")
+        .with_data_root(db.root.clone())
+        .with_session_role(SessionRole::Unspecified);
+    let (ok, tail) = call_tool_json(
+        &port,
+        "tail-oversized",
+        "conversation_tail",
+        json!({"conversation_id": "conv-oversized", "turns": 4}),
+    );
+    assert!(ok, "conversation_tail failed on oversized history: {tail}");
+    let turns = tail["turns"].as_array().expect("turns array");
+    assert_eq!(turns.len(), 4, "{tail}");
+    assert_eq!(turns.last().unwrap()["turn_id"], json!(latest_turn_id));
+    assert!(turns.last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("LATEST-TAIL-MARKER"));
+    assert_eq!(tail["total_turns"], json!(turn_count));
+}

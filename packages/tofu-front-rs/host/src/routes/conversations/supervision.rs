@@ -572,6 +572,48 @@ async fn read_turns(store: &Arc<dyn ApiStoragePort>, owner_id: i64, conv_id: &st
         .0
 }
 
+/// Bounded tail of legacy message-only conversations. `conversation.get`
+/// with `derive_messages: true` and no `message_window` hydrates the complete
+/// transcript and is refused as `database_resource_exhausted` once a long
+/// history exceeds the authority response bound; a positive `message_window`
+/// is the bounded tail contract. Halve the window on a resource-bound
+/// refusal so the newest messages stay readable without dropping the tail.
+async fn read_tail_messages(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    conv_id: &str,
+    tail_turns: usize,
+) -> (Vec<Value>, Option<usize>) {
+    let mut window = tail_turns
+        .clamp(1, MAX_TAIL_TURNS)
+        .min(super::MAX_WINDOW as usize);
+    loop {
+        let mut payload = Map::new();
+        payload.insert("conv_id".into(), json!(conv_id));
+        payload.insert("user_id".into(), json!(owner_id));
+        payload.insert("derive_messages".into(), json!(true));
+        payload.insert("message_window".into(), json!(window));
+        match port_query_async(store, "conversation.get", payload).await {
+            Ok(Value::Object(mut obj)) => {
+                let messages = match obj.remove("messages") {
+                    Some(Value::Array(items)) => items,
+                    _ => Vec::new(),
+                };
+                let total = obj
+                    .get("message_page")
+                    .and_then(|page| page.get("total_count"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                return (messages, total);
+            }
+            Err(err) if err.is_resource_bound_refusal() && window > 1 => {
+                window = (window / 2).max(1);
+            }
+            _ => return (Vec::new(), None),
+        }
+    }
+}
+
 async fn read_conv_docs_batch(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
@@ -1673,6 +1715,11 @@ pub(super) async fn handle_conversation_tail(
         )
     });
 
+    let (legacy_messages, legacy_total_opt) = if turns.is_empty() {
+        read_tail_messages(&store, owner_id, conv_id, tail_turns).await
+    } else {
+        (Vec::new(), None)
+    };
     let projected_turns: Vec<Value> = if !turns.is_empty() {
         let start = turns.len().saturating_sub(tail_turns);
         turns[start..]
@@ -1701,26 +1748,20 @@ pub(super) async fn handle_conversation_tail(
             })
             .collect()
     } else {
-        doc.get("messages")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                let start = arr.len().saturating_sub(tail_turns);
-                arr[start..]
-                    .iter()
-                    .map(|m| {
-                        json!({
-                            "turn_id": m.get("_msgId"),
-                            "role": m.get("role"),
-                            "status": "done",
-                            "timestamp": m.get("timestamp"),
-                            "content": excerpt_text(m.get("content").and_then(Value::as_str).unwrap_or(""), 1600),
-                            "tools": [],
-                            "error": Value::Null,
-                        })
-                    })
-                    .collect()
+        legacy_messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "turn_id": m.get("_msgId"),
+                    "role": m.get("role"),
+                    "status": "done",
+                    "timestamp": m.get("timestamp"),
+                    "content": excerpt_text(m.get("content").and_then(Value::as_str).unwrap_or(""), 1600),
+                    "tools": [],
+                    "error": Value::Null,
+                })
             })
-            .unwrap_or_default()
+            .collect()
     };
 
     let blocking_point = if let Some(first_q) =
@@ -1774,7 +1815,7 @@ pub(super) async fn handle_conversation_tail(
         "active_bg_commands": snap["active_bg_commands"],
         "pending_questions": snap["pending_questions"],
         "blocking_point": blocking_point,
-        "total_turns": total_turns_opt.unwrap_or(turns.len()),
+        "total_turns": legacy_total_opt.or(total_turns_opt).unwrap_or(turns.len()),
         "turns": projected_turns,
     });
     v4_conditional_read_response(method, headers, &data, request_id)
@@ -3220,6 +3261,7 @@ pub(super) async fn handle_watch_events_sse(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     struct BoundedFallbackStore {
         turn_list_calls: AtomicUsize,
@@ -3579,6 +3621,83 @@ mod tests {
         );
     }
 
+    struct LegacyTailStore {
+        conv_gets: Mutex<Vec<Map<String, Value>>>,
+    }
+
+    impl ApiStoragePort for LegacyTailStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "conversation.get" => {
+                    self.conv_gets.lock().unwrap().push(payload.clone());
+                    let metadata = json!({
+                        "id": "conv-legacy", "title": "Legacy", "msg_count": 3, "rev": 1,
+                        "created_at": 1, "updated_at": 2, "settings": {},
+                    });
+                    if payload.get("derive_messages") == Some(&json!(true)) {
+                        let window = payload
+                            .get("message_window")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        assert!(
+                            window > 0,
+                            "unbounded derived conversation.get: {payload:?}"
+                        );
+                        if window > 2 {
+                            return Err(RouteStorageError::new(
+                                "database_resource_exhausted",
+                                "turn list exceeds its bounded streamed payload",
+                                false,
+                                None,
+                                Some("conversation.get".to_owned()),
+                            ));
+                        }
+                        let messages: Vec<Value> = (3 - window..3)
+                            .map(|i| {
+                                json!({
+                                    "role": "user",
+                                    "_msgId": format!("m-{i}"),
+                                    "content": format!("msg-{i}"),
+                                    "timestamp": i,
+                                })
+                            })
+                            .collect();
+                        Ok(json!({
+                            "metadata": metadata,
+                            "messages": messages,
+                            "message_page": {"total_count": 3, "start": 3 - window, "end": 3},
+                        }))
+                    } else {
+                        assert_eq!(
+                            payload.get("derive_messages"),
+                            Some(&json!(false)),
+                            "metadata conversation.get: {payload:?}"
+                        );
+                        Ok(json!({"metadata": metadata, "messages": []}))
+                    }
+                }
+                "turn.sync.snapshot" => Ok(json!({
+                    "turns": [],
+                    "turnWindow": {"laneId": "main", "totalTurns": 0, "hasMore": false},
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _idempotency_key: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
     #[tokio::test]
     async fn supervision_handlers_align_and_bound_reused_command_ids() {
         struct CmdRecordStore {
@@ -3804,5 +3923,50 @@ mod tests {
             assert_bounded_clean_cmd_id(wake_id, "wake turn.create_pair");
             assert_ne!(proj_id, wake_id);
         }
+    }
+
+    #[tokio::test]
+    async fn conversation_tail_legacy_messages_use_bounded_window_and_keep_tail() {
+        use http_body_util::BodyExt;
+        let store = Arc::new(LegacyTailStore {
+            conv_gets: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = AuthContext {
+            key_id: "k-tail".into(),
+            name: "tail-test".into(),
+            scopes: ["conversations".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let resp = handle_conversation_tail(
+            &routes,
+            "conv-legacy",
+            &Method::GET,
+            "/api/v4/conversations/conv-legacy/tail",
+            None,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-legacy-tail",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["total_turns"], json!(3));
+        assert_eq!(body["data"]["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"]["turns"][0]["turn_id"], json!("m-2"));
+        let windows: Vec<u64> = store
+            .conv_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("message_window").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(windows, vec![6, 3, 1]);
     }
 }

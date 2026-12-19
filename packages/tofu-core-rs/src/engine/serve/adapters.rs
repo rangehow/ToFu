@@ -1099,6 +1099,30 @@ fn is_fast_text_or_noop_event(event: &Value) -> bool {
     }
 }
 
+fn background_command_block_id(guard: &ProjectionAccumulator) -> Option<&str> {
+    guard
+        .bg_command_injects
+        .first()
+        .and_then(|block| block.get("blockId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn tag_background_command_block_id(
+    event_payload: &mut Map<String, Value>,
+    event_type: Option<&str>,
+    block_id: Option<&str>,
+) {
+    if matches!(event_type, Some("background_command_inject" | "round_end")) {
+        if let Some(block_id) = block_id {
+            event_payload.insert(
+                "backgroundCommandBlockId".to_owned(),
+                Value::String(block_id.to_owned()),
+            );
+        }
+    }
+}
+
 fn take_seq_rev(next_sequence: &mut u64, next_revision: &mut u64) -> (u64, u64) {
     let seq = *next_sequence;
     *next_sequence = seq.wrapping_add(1);
@@ -1189,6 +1213,11 @@ impl LiveProjection {
                 let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
                 let mut event_payload = Map::new();
                 event_payload.insert("updateKind".into(), event["type"].clone());
+                tag_background_command_block_id(
+                    &mut event_payload,
+                    event_type_str,
+                    background_command_block_id(guard),
+                );
                 if let Some(phase_value) = derive_live_phase_for_event(
                     event_type_str,
                     false,
@@ -2293,19 +2322,11 @@ impl LiveProjection {
             let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
             let mut event_payload = Map::new();
             event_payload.insert("updateKind".into(), event["type"].clone());
-            if event_type_str == Some("background_command_inject") {
-                if let Some(block_id) = guard
-                    .bg_command_injects
-                    .first()
-                    .and_then(|block| block.get("blockId"))
-                    .and_then(Value::as_str)
-                {
-                    event_payload.insert(
-                        "backgroundCommandBlockId".to_owned(),
-                        Value::String(block_id.to_owned()),
-                    );
-                }
-            }
+            tag_background_command_block_id(
+                &mut event_payload,
+                event_type_str,
+                background_command_block_id(guard),
+            );
             if let Some(phase_value) = derive_live_phase_for_event(
                 event_type_str,
                 false,
@@ -2600,19 +2621,11 @@ impl LiveProjection {
         };
         let mut event_payload = Map::new();
         event_payload.insert("updateKind".into(), event["type"].clone());
-        if event_type_str == Some("background_command_inject") {
-            if let Some(block_id) = guard
-                .bg_command_injects
-                .first()
-                .and_then(|block| block.get("blockId"))
-                .and_then(Value::as_str)
-            {
-                event_payload.insert(
-                    "backgroundCommandBlockId".to_owned(),
-                    Value::String(block_id.to_owned()),
-                );
-            }
-        }
+        tag_background_command_block_id(
+            &mut event_payload,
+            event_type_str,
+            background_command_block_id(guard),
+        );
         if let Some(phase_value) = derive_live_phase_for_event(
             event_type_str,
             terminal.is_some(),
@@ -2761,6 +2774,11 @@ impl StorageProjection for LiveProjection {
                 } else {
                     let mut event_payload = Map::new();
                     event_payload.insert("updateKind".into(), event["type"].clone());
+                    tag_background_command_block_id(
+                        &mut event_payload,
+                        event_type_str,
+                        background_command_block_id(&guard),
+                    );
                     if let Some(phase_value) = derive_live_phase_for_event(
                         event_type_str,
                         false,
@@ -4124,6 +4142,14 @@ impl DurableStore for ResidentDurableStore {
         self.inner.confirm_steers(steers)
     }
 
+    fn confirm_background_receipts(
+        &self,
+        round: u32,
+        deliveries: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        self.inner.confirm_background_receipts(round, deliveries)
+    }
+
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
         // Requeue EVERY unconsumed steer that has a committed storage record,
         // even when it was also mirrored into `live_steers` via `notify_steer`
@@ -4508,6 +4534,62 @@ mod checkpoint_projection_tests {
         assert_eq!(
             inject.event_payload.get("backgroundCommandBlockId"),
             Some(&json!("injection:background-command:test"))
+        );
+
+        // The deferred-confirm ACK rides on the round_end record. Every
+        // projection path for round_end must carry the block id that the
+        // binding validates and stamps into `background_command_ack`.
+        let round_end = projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_end", "roundNum": 1, "reason": "tool_calls"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            round_end.event_payload.get("backgroundCommandBlockId"),
+            Some(&json!("injection:background-command:test")),
+            "projection-noop round_end fast path must carry the ACK block id"
+        );
+
+        let full_projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
+            .with_background_command_injects(vec![block.clone()]);
+        let full_round_end = full_projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_end", "roundNum": 1, "reason": "complete"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            full_round_end.event_payload.get("backgroundCommandBlockId"),
+            Some(&json!("injection:background-command:test")),
+            "full projection round_end path must carry the ACK block id"
+        );
+
+        let staged_projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
+            .with_background_command_injects(vec![block.clone()]);
+        staged_projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Hello"}),
+                None,
+            )
+            .unwrap();
+        let staged_input = [
+            json!({"type": "delta", "content": " world"}),
+            json!({"type": "round_end", "roundNum": 1, "reason": "complete"}),
+        ];
+        let staged_refs: Vec<&Value> = staged_input.iter().collect();
+        let (staged_events, _) = staged_projection
+            .prepare_staged(&identity, &staged_refs, None)
+            .unwrap();
+        assert_eq!(
+            staged_events[1]
+                .event_payload
+                .get("backgroundCommandBlockId"),
+            Some(&json!("injection:background-command:test")),
+            "prepare_staged fast path must carry the ACK block id on round_end"
         );
 
         // The terminal full projection keeps carrying the block, so the ACK

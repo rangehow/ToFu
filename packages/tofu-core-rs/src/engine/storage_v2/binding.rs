@@ -1487,18 +1487,23 @@ impl StorageV2DurableStore {
         // projection. Split such a batch at the barrier, preserving order
         // and sequences.
         if events.len() > 1 && terminal.is_none() {
-            let has_pending_ack = {
+            let ack_rounds: std::collections::BTreeSet<u32> = {
                 let pending = self
                     .background_deliveries
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                !pending.is_empty()
+                pending.keys().copied().collect()
             };
-            if has_pending_ack
-                && events
-                    .iter()
-                    .any(|event| event["type"] == "background_command_inject")
-            {
+            let an_ack_must_travel_alone = !ack_rounds.is_empty()
+                && events.iter().any(|event| {
+                    event["type"] == "background_command_inject"
+                        || (event["type"] == "round_end"
+                            && event["roundNum"]
+                                .as_u64()
+                                .and_then(|round| u32::try_from(round).ok())
+                                .is_some_and(|round| ack_rounds.contains(&round)))
+                });
+            if an_ack_must_travel_alone {
                 let mut sequences = Vec::with_capacity(events.len());
                 for event in events {
                     let single = self.record_with_sequences(

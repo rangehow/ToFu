@@ -1880,6 +1880,7 @@ pub(super) async fn submit(
             &config,
             request_started_at_ms,
             false,
+            expected_revision,
         )
         .await;
     }
@@ -1908,19 +1909,31 @@ pub(super) async fn submit(
             )
             .await
             {
-                routes.notify_conv_changed(owner, conversation_id, None, false);
+                let revision = committed_conversation_revision(
+                    routes,
+                    owner,
+                    conversation_id,
+                    Some(&result),
+                    expected_revision,
+                )
+                .await;
+                routes.notify_conv_changed(
+                    owner,
+                    conversation_id,
+                    i64::try_from(revision).ok(),
+                    false,
+                );
                 return v4_json_response(
                     method,
                     StatusCode::OK,
-                    &json!({
-                        "steered": true,
-                        "injectMode": "steer",
-                        "attemptId": attempt_id,
-                        "taskId": task_id,
-                        "conversationId": conversation_id,
-                        "commandId": command,
-                        "result": result,
-                    }),
+                    &steer_submit_ack(
+                        conversation_id,
+                        revision,
+                        &command,
+                        &attempt_id,
+                        &task_id,
+                        &result,
+                    ),
                     request_id,
                 );
             }
@@ -2010,19 +2023,31 @@ pub(super) async fn submit(
                 )
                 .await
                 {
-                    routes.notify_conv_changed(owner, conversation_id, None, false);
+                    let revision = committed_conversation_revision(
+                        routes,
+                        owner,
+                        conversation_id,
+                        Some(&result),
+                        expected_revision,
+                    )
+                    .await;
+                    routes.notify_conv_changed(
+                        owner,
+                        conversation_id,
+                        i64::try_from(revision).ok(),
+                        false,
+                    );
                     return v4_json_response(
                         method,
                         StatusCode::OK,
-                        &json!({
-                            "steered": true,
-                            "injectMode": "steer",
-                            "attemptId": attempt_id,
-                            "taskId": task_id,
-                            "conversationId": conversation_id,
-                            "commandId": command,
-                            "result": result,
-                        }),
+                        &steer_submit_ack(
+                            conversation_id,
+                            revision,
+                            &command,
+                            &attempt_id,
+                            &task_id,
+                            &result,
+                        ),
                         request_id,
                     );
                 }
@@ -2039,6 +2064,7 @@ pub(super) async fn submit(
                 &config,
                 request_started_at_ms,
                 true,
+                expected_revision,
             )
             .await
         }
@@ -2065,6 +2091,113 @@ pub(super) async fn submit(
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
+}
+
+async fn committed_conversation_revision(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation_id: &str,
+    committed: Option<&Value>,
+    expected_revision: Option<u64>,
+) -> u64 {
+    if let Some(revision) = committed
+        .and_then(|value| value.get("conversationRevision"))
+        .and_then(Value::as_u64)
+    {
+        return revision;
+    }
+    if let Ok(Some(document)) = load_conversation_meta(routes, owner, conversation_id, false).await
+    {
+        if let Some(revision) = document
+            .get("metadata")
+            .and_then(|metadata| metadata.get("rev"))
+            .and_then(Value::as_u64)
+        {
+            return revision;
+        }
+    }
+    expected_revision.unwrap_or(0)
+}
+
+fn steer_submit_ack(
+    conversation_id: &str,
+    conversation_revision: u64,
+    command_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+    committed: &Value,
+) -> Value {
+    let mut ack = Map::new();
+    ack.insert("ok".to_owned(), Value::Bool(true));
+    ack.insert(
+        "conversationId".to_owned(),
+        Value::String(conversation_id.to_owned()),
+    );
+    ack.insert(
+        "conversationRevision".to_owned(),
+        json!(conversation_revision),
+    );
+    ack.insert("steered".to_owned(), Value::Bool(true));
+    ack.insert("injectMode".to_owned(), json!("steer"));
+    ack.insert("attemptId".to_owned(), json!(attempt_id));
+    ack.insert("taskId".to_owned(), json!(task_id));
+    ack.insert("commandId".to_owned(), json!(command_id));
+    for key in ["injectionId", "blockId", "turnId"] {
+        if let Some(value) = committed.get(key).filter(|value| !value.is_null()) {
+            ack.insert(key.to_owned(), value.clone());
+        }
+    }
+    ack.insert("result".to_owned(), committed.clone());
+    Value::Object(ack)
+}
+
+/// A queue item embedded in `TurnCommandResponse` is the contract's closed
+/// `ConversationQueueItem`: strip storage-only identity and document fields
+/// before the item crosses the wire.
+fn contract_queue_item(item: &Value) -> Option<Value> {
+    const FIELDS: [&str; 20] = [
+        "queueId",
+        "position",
+        "kind",
+        "priority",
+        "timestamp",
+        "text",
+        "sourceMessageId",
+        "hasImages",
+        "hasPdfs",
+        "hasAttachments",
+        "hasRefs",
+        "hasQuotes",
+        "isPeerMessage",
+        "fromConv",
+        "isPeerHuman",
+        "inputTurnId",
+        "outputTurnId",
+        "attemptId",
+        "steerFallback",
+        "backgroundCommand",
+    ];
+    let source = item.as_object()?;
+    let position_valid = source
+        .get("position")
+        .and_then(Value::as_u64)
+        .is_some_and(|position| position >= 1);
+    let valid = source.get("queueId").is_some_and(Value::is_string)
+        && position_valid
+        && source.get("kind").is_some_and(Value::is_string)
+        && source.get("priority").and_then(Value::as_u64).is_some()
+        && source.get("timestamp").and_then(Value::as_u64).is_some()
+        && source.get("text").is_some_and(Value::is_string);
+    if !valid {
+        return None;
+    }
+    let mut projected = Map::new();
+    for key in FIELDS {
+        if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+            projected.insert(key.to_owned(), value.clone());
+        }
+    }
+    Some(Value::Object(projected))
 }
 
 async fn find_active_steerable_attempt(
@@ -2193,6 +2326,7 @@ async fn enqueue_turn_input(
     config: &Map<String, Value>,
     created_at_ms: i64,
     fell_back_from_steer: bool,
+    expected_revision: Option<u64>,
 ) -> Response<BoxBody> {
     let digest = sha256_hex(format!("{conversation_id}\n{command_id}").as_bytes());
     let queue_id = format!("q-{}", &digest[..24]);
@@ -2230,20 +2364,42 @@ async fn enqueue_turn_input(
             if let Some(port) = routes.dispatch_effects() {
                 let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
-            v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({
-                    "queued": true,
-                    "injectMode": "queue",
-                    "fellBackFromSteer": fell_back_from_steer,
-                    "queueId": queue_id,
-                    "conversationId": conversation_id,
-                    "commandId": command_id,
-                    "item": item,
-                }),
-                request_id,
+            let revision = committed_conversation_revision(
+                routes,
+                owner,
+                conversation_id,
+                None,
+                expected_revision,
             )
+            .await;
+            let queue_item = contract_queue_item(&item);
+            let position = queue_item
+                .as_ref()
+                .and_then(|item| item.get("position"))
+                .cloned()
+                .or_else(|| item.get("position").filter(|value| value.is_u64()).cloned());
+            let mut ack = Map::new();
+            ack.insert("ok".to_owned(), Value::Bool(true));
+            ack.insert("queued".to_owned(), Value::Bool(true));
+            ack.insert("injectMode".to_owned(), json!("queue"));
+            ack.insert(
+                "conversationId".to_owned(),
+                Value::String(conversation_id.to_owned()),
+            );
+            ack.insert("conversationRevision".to_owned(), json!(revision));
+            ack.insert("commandId".to_owned(), json!(command_id));
+            ack.insert("queueId".to_owned(), json!(queue_id));
+            if let Some(position) = position {
+                ack.insert("position".to_owned(), position);
+            }
+            if fell_back_from_steer {
+                ack.insert("steerFallback".to_owned(), Value::Bool(true));
+            }
+            if let Some(queue_item) = queue_item {
+                ack.insert("queueItem".to_owned(), queue_item);
+            }
+            ack.insert("item".to_owned(), item);
+            v4_json_response(method, StatusCode::OK, &Value::Object(ack), request_id)
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
@@ -2844,8 +3000,42 @@ mod tests {
                     None,
                     None,
                 )),
-                "turn.steer.commit" => Ok(json!({"committed": true})),
-                "queue.enqueue" => Ok(json!({"queued": true, "queueId": payload["queue_id"]})),
+                "turn.steer.commit" => Ok(json!({
+                    "steered": true,
+                    "injectionId": payload["command_id"],
+                    "blockId": format!(
+                        "injection:user-steer:{}",
+                        payload["command_id"].as_str().unwrap_or("")
+                    ),
+                    "conversationId": payload["conversation_id"],
+                    "turnId": "turn-live",
+                    "conversationRevision": 5
+                })),
+                "queue.enqueue" => {
+                    let mut item = json!({
+                        "queueId": payload["queue_id"],
+                        "userId": 7,
+                        "position": 2,
+                        "kind": "real",
+                        "priority": 100,
+                        "timestamp": 123,
+                        "text": "Hello",
+                        "hasImages": false,
+                        "hasPdfs": false,
+                        "hasAttachments": false,
+                        "hasRefs": false,
+                        "hasQuotes": false,
+                        "deduped": false
+                    });
+                    if payload
+                        .get("message")
+                        .and_then(|message| message.get("_steerFallback"))
+                        == Some(&Value::Bool(true))
+                    {
+                        item["steerFallback"] = json!(true);
+                    }
+                    Ok(item)
+                }
                 "turn.create_pair" if self.busy_turn_in_progress => Err(RouteStorageError::new(
                     "turn_in_progress",
                     "Conversation lane is busy",
@@ -2943,7 +3133,23 @@ mod tests {
         });
         let (status, resp) = request(&routes, "conv-busy", "chat", Some("37"), body).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["ok"], true);
         assert_eq!(resp["data"]["queued"], true);
+        assert_eq!(resp["data"]["injectMode"], "queue");
+        assert_eq!(resp["data"]["conversationId"], "conv-busy");
+        assert_eq!(resp["data"]["conversationRevision"], 4);
+        assert_eq!(resp["data"]["position"], 2);
+        assert!(resp["data"].get("steerFallback").is_none());
+        let queue_id = resp["data"]["queueId"]
+            .as_str()
+            .expect("queueId")
+            .to_owned();
+        assert_eq!(resp["data"]["queueItem"]["queueId"], queue_id.as_str());
+        assert_eq!(resp["data"]["queueItem"]["position"], 2);
+        assert!(resp["data"]["queueItem"].get("userId").is_none());
+        assert!(resp["data"]["queueItem"].get("deduped").is_none());
+        assert!(resp["data"]["queueItem"].get("payload").is_none());
+        assert!(resp["data"]["queueItem"].get("config").is_none());
         let writes = store.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, "queue.enqueue");
@@ -3001,8 +3207,14 @@ mod tests {
         });
         let (status, resp) = request(&routes, "conv-live", "chat", Some("37"), body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["ok"], true);
         assert_eq!(resp["data"]["steered"], true);
+        assert_eq!(resp["data"]["injectMode"], "steer");
         assert_eq!(resp["data"]["attemptId"], "att-live");
+        assert_eq!(resp["data"]["conversationId"], "conv-live");
+        assert_eq!(resp["data"]["conversationRevision"], 5);
+        assert_eq!(resp["data"]["injectionId"], "send-7");
+        assert_eq!(resp["data"]["blockId"], "injection:user-steer:send-7");
         {
             let writes = store.writes.lock().unwrap();
             assert_eq!(writes.len(), 1);
@@ -3060,8 +3272,14 @@ mod tests {
             .with_dispatch_effects(steer_port.clone());
         let (status, resp) = request(&closed_routes, "conv-live", "chat", Some("37"), body).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["ok"], true);
         assert_eq!(resp["data"]["queued"], true);
-        assert_eq!(resp["data"]["fellBackFromSteer"], true);
+        assert_eq!(resp["data"]["steerFallback"], true);
+        assert_eq!(resp["data"]["conversationId"], "conv-live");
+        assert_eq!(resp["data"]["conversationRevision"], 4);
+        assert_eq!(resp["data"]["position"], 2);
+        assert_eq!(resp["data"]["queueItem"]["steerFallback"], true);
+        assert!(resp["data"]["queueItem"].get("userId").is_none());
         let writes = closed_store.writes.lock().unwrap();
         let enqueue_write = writes
             .iter()

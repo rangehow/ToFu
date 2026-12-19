@@ -5991,16 +5991,36 @@ pub fn maybe_revive_coordinator_board(
         &live_ids,
         &active_question_ids,
     );
-    if !tofu_turn_lifecycle::progress::board_needs_revival(board, &live_ids, &evidence_rows) {
+    let now_ms = now_unix_ms() as i64;
+    if !tofu_turn_lifecycle::progress::board_needs_revival(board, &live_ids, &evidence_rows, now_ms)
+    {
         return CoordinatorBoardRevivalOutcome::NoAction;
     }
-    let assessment =
-        tofu_turn_lifecycle::progress::board_revival_assessment(board, &live_ids, &evidence_rows);
+    let assessment = tofu_turn_lifecycle::progress::board_revival_assessment(
+        board,
+        &live_ids,
+        &evidence_rows,
+        now_ms,
+    );
     let board_updated_at = board.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
     let record_key = format!("{owner}:{conv_id}:{board_revision}");
+    let facts_key = format!("{owner}:{conv_id}:revival_facts");
     let existing = record_get(client, owner, BOARD_REVIVAL_NAMESPACE, &record_key)
         .ok()
         .filter(|row| row["value"].is_object());
+    // Fact-level idempotency across board revisions: a read-only probe loop
+    // that rewrites summary/progress prose (bumping `board_revision`) but
+    // leaves the actionable row facts unchanged never receives a second wake.
+    // Only a changed fact signature (new/changed actionable row, or an arrived
+    // time point) or a new `(conversation_id, board_revision)` may enqueue.
+    let facts_unchanged = record_get(client, owner, BOARD_REVIVAL_NAMESPACE, &facts_key)
+        .ok()
+        .filter(|row| row["value"].is_object())
+        .is_some_and(|row| {
+            row["value"]["outcome"].as_str() == Some("revival_enqueued")
+                && row["value"]["factSignature"].as_str()
+                    == Some(assessment.fact_signature.as_str())
+        });
     let mut base_record = json!({
         "kind": BOARD_REVIVAL_KIND,
         "owner": owner,
@@ -6010,11 +6030,13 @@ pub fn maybe_revive_coordinator_board(
         "boardRevision": board_revision,
         "boardUpdatedAt": board_updated_at,
         "actionable": assessment.actionable_count(),
+        "factSignature": assessment.fact_signature.clone(),
         "assessment": assessment.to_json(),
     });
-    if existing.is_some() {
-        // Same `(conversation_id, board_revision)` already received its one
-        // typed continuation. Emit a typed stalled-board signal, never re-wake.
+    if existing.is_some() || facts_unchanged {
+        // Same `(conversation_id, board_revision)` (or a new revision with
+        // identical actionable facts) already received its one typed
+        // continuation. Emit a typed stalled-board signal, never re-wake.
         base_record["outcome"] = json!("stalled_board");
         base_record["signalKind"] = json!(BOARD_STALLED_SIGNAL_KIND);
         base_record["status"] = json!("stalled");
@@ -6096,14 +6118,36 @@ pub fn maybe_revive_coordinator_board(
     base_record["outcome"] = json!("revival_enqueued");
     base_record["commandId"] = json!(command_id);
     base_record["status"] = json!("enqueued");
+    let facts_record = json!({
+        "kind": BOARD_REVIVAL_KIND,
+        "owner": owner,
+        "coordinatorId": conv_id,
+        "boardRevision": board_revision,
+        "boardUpdatedAt": board_updated_at,
+        "factSignature": assessment.fact_signature.clone(),
+        "actionable": assessment.actionable_count(),
+        "assessment": assessment.to_json(),
+        "outcome": "revival_enqueued",
+        "commandId": command_id,
+        "status": "enqueued",
+    });
     let _ = record_put(
         client,
         owner,
         BOARD_REVIVAL_NAMESPACE,
         &record_key,
-        base_record,
+        base_record.clone(),
         None,
         &format!("board-revival-enqueued:{conv_id}:{board_revision}"),
+    );
+    let _ = record_put(
+        client,
+        owner,
+        BOARD_REVIVAL_NAMESPACE,
+        &facts_key,
+        facts_record,
+        None,
+        &format!("board-revival-facts:{conv_id}:{board_revision}"),
     );
     CoordinatorBoardRevivalOutcome::Enqueued {
         board_revision,
@@ -16895,6 +16939,248 @@ mod supply_and_liveness_tests {
             Some(&data_root.0),
         );
         assert_eq!(clean, CoordinatorBoardRevivalOutcome::NoAction);
+    }
+
+    #[test]
+    fn coordinator_board_revival_dedupes_unchanged_facts_across_revision_bumps() {
+        use crate::engine::tools::coordination_runtime::{
+            maybe_revive_coordinator_board, CoordinatorBoardRevivalOutcome, BOARD_REVIVAL_NAMESPACE,
+        };
+        let db = IsolatedDb::start("board-revival-facts");
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("storage client");
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let data_root = ScratchDir::new("board-revival-facts-data");
+        let proj = data_root.0.join("repo");
+        std::fs::create_dir_all(&proj).expect("mkdir project");
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(&client, "coord-facts", &proj_str, "project_coordinator_l1");
+        let binding = record_put(
+            &client,
+            OWNER_ID,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(OWNER_ID, &proj_str),
+            json!({
+                "owner": OWNER_ID,
+                "user_id": OWNER_ID,
+                "projectPath": proj_str,
+                "conversationId": "coord-facts",
+                "lifecycleState": "active",
+                "availability": "available",
+            }),
+            None,
+            "bind-facts-revival",
+        )
+        .expect("bind coordinator");
+        let binding_rev = binding["version"].as_u64().expect("binding version");
+        let head_key = tofu_turn_lifecycle::progress::head_key(OWNER_ID as i64, &proj_str);
+        let put_board = |revision: u64, updated_at: u64, summary: &str, action: &str, tag: &str| {
+            record_put(
+                &client,
+                OWNER_ID,
+                tofu_contracts::coordinator_board::namespace(),
+                &head_key,
+                json!({
+                    "scope": {
+                        "owner": OWNER_ID,
+                        "projectPath": proj_str,
+                        "coordinatorId": "coord-facts",
+                        "bindingRevision": binding_rev,
+                    },
+                    "board": {
+                        "revision": revision,
+                        "updatedAt": updated_at,
+                        "summary": summary,
+                        "tasks": [{
+                            "title": "Run the verification suite",
+                            "status": "pending",
+                            "progress": summary,
+                            "blocker": {"kind": "next_action", "action": action},
+                        }],
+                    },
+                    "taskKeys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                    "historyDelta": [],
+                }),
+                None,
+                tag,
+            )
+            .expect("put board");
+        };
+        put_board(10, 1000, "Probe 10", "run tests", "seed-facts-board-10");
+        let turn_count = || {
+            client
+                .query(
+                    "turn.list",
+                    json!({"conversation_id": "coord-facts", "user_id": OWNER_ID, "include_projection": false})
+                        .as_object(),
+                    None,
+                    None,
+                )
+                .expect("turn.list")
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0)
+        };
+        let latest_reply = || {
+            let turns = client
+                .query(
+                    "turn.list",
+                    json!({"conversation_id": "coord-facts", "user_id": OWNER_ID, "include_projection": false})
+                        .as_object(),
+                    None,
+                    None,
+                )
+                .expect("turn.list");
+            turns
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .rev()
+                        .find(|t| t["kind"] == json!("reply"))
+                        .cloned()
+                })
+                .expect("revival reply turn")
+        };
+
+        // 1. First actionable sighting wakes once.
+        let first = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-facts",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        assert_eq!(
+            first,
+            CoordinatorBoardRevivalOutcome::Enqueued {
+                board_revision: 10,
+                actionable: 1,
+                command_id: match &first {
+                    CoordinatorBoardRevivalOutcome::Enqueued { command_id, .. } =>
+                        command_id.clone(),
+                    _ => unreachable!(),
+                },
+            }
+        );
+        let reply = latest_reply();
+        complete_enqueued_worker_turn(
+            &client,
+            "coord-facts",
+            reply["turnId"].as_str().expect("turn id"),
+            reply["currentAttemptId"].as_str().expect("attempt id"),
+            "read-only probe: no change",
+            "facts-wake-10",
+        );
+        let turns_after_first = turn_count();
+
+        // 2. A probe that only rewrites prose bumps the board revision but not
+        // the actionable facts: no second wake, even when called repeatedly.
+        put_board(
+            11,
+            2000,
+            "Probe 11: still unmet",
+            "run tests",
+            "probe-facts-11",
+        );
+        let second = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-facts",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        assert!(
+            matches!(
+                second,
+                CoordinatorBoardRevivalOutcome::StalledSignal {
+                    board_revision: 11,
+                    ..
+                }
+            ),
+            "unchanged facts must emit a stalled signal, got {second:?}"
+        );
+        let stalled = record_get(
+            &client,
+            OWNER_ID,
+            BOARD_REVIVAL_NAMESPACE,
+            &format!("{OWNER_ID}:coord-facts:11"),
+        )
+        .expect("stalled revision record");
+        assert_eq!(stalled["value"]["outcome"], json!("stalled_board"));
+        for _ in 0..2 {
+            let repeat = maybe_revive_coordinator_board(
+                &client,
+                OWNER_ID,
+                "coord-facts",
+                Some(&proj_str),
+                Some(&data_root.0),
+            );
+            assert!(
+                !matches!(repeat, CoordinatorBoardRevivalOutcome::Enqueued { .. }),
+                "unchanged facts must never re-enqueue, got {repeat:?}"
+            );
+        }
+        assert_eq!(
+            turn_count(),
+            turns_after_first,
+            "unchanged facts must not enqueue another turn"
+        );
+
+        // 3. A genuinely changed actionable fact (new concrete next action)
+        // wakes exactly once again.
+        put_board(
+            12,
+            3000,
+            "Probe 12: concrete action",
+            "run the full workspace verification suite",
+            "probe-facts-12",
+        );
+        let changed = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-facts",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        assert!(
+            matches!(
+                changed,
+                CoordinatorBoardRevivalOutcome::Enqueued {
+                    board_revision: 12,
+                    actionable: 1,
+                    ..
+                }
+            ),
+            "changed facts must wake once, got {changed:?}"
+        );
+        let reply = latest_reply();
+        complete_enqueued_worker_turn(
+            &client,
+            "coord-facts",
+            reply["turnId"].as_str().expect("turn id"),
+            reply["currentAttemptId"].as_str().expect("attempt id"),
+            "acted on the new action",
+            "facts-wake-12",
+        );
+        let after_changed = turn_count();
+        let repeat = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-facts",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        assert!(
+            !matches!(repeat, CoordinatorBoardRevivalOutcome::Enqueued { .. }),
+            "settling again with identical facts must not re-enqueue, got {repeat:?}"
+        );
+        assert_eq!(turn_count(), after_changed);
     }
 }
 

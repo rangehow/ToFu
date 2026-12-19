@@ -396,6 +396,25 @@ pub enum ColabAllocation {
         approver: String,
         spec: RuntimeSpec,
         provider_code: i64,
+        /// Local terminal reason when Google never judged the request
+        /// (for example `grant_changed`): `provider_code` is then 0 and
+        /// this machine-readable key explains the outcome instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Capacity wait: the owner approved this hardware, Google has no slot
+    /// for it right now, and the background grabber keeps retrying creation
+    /// with the same stable `request_id` until a slot opens or the owner
+    /// cancels. Persisted so a restart never loses the queue position or
+    /// re-asks for approval. There is deliberately no expiry: the owner
+    /// cancels the wait explicitly.
+    Waiting {
+        grant_id: String,
+        spec: RuntimeSpec,
+        approver: String,
+        request_id: String,
+        runtime_id: String,
+        operation: Option<String>,
     },
 }
 
@@ -1816,6 +1835,7 @@ impl ChangeRecord {
                 match allocation {
                     ColabAllocation::Offered { .. } => "colab_offered",
                     ColabAllocation::Creating { .. } => "applying",
+                    ColabAllocation::Waiting { .. } => "colab_waiting",
                     ColabAllocation::Ready { .. } => "applied",
                     ColabAllocation::Failed { .. } => "colab_failed",
                 },
@@ -1838,7 +1858,9 @@ impl ChangeRecord {
         }
         if let Settlement::Colab { allocation } = &self.settlement {
             response["colab"] = match allocation {
-                ColabAllocation::Offered { spec, .. } | ColabAllocation::Creating { spec, .. } => {
+                ColabAllocation::Offered { spec, .. }
+                | ColabAllocation::Creating { spec, .. }
+                | ColabAllocation::Waiting { spec, .. } => {
                     json!({"spec": spec})
                 }
                 ColabAllocation::Ready {
@@ -1849,8 +1871,9 @@ impl ChangeRecord {
                 ColabAllocation::Failed {
                     spec,
                     provider_code,
+                    reason,
                     ..
-                } => json!({"spec": spec, "provider_code": provider_code}),
+                } => json!({"spec": spec, "provider_code": provider_code, "reason": reason}),
             };
         }
         if let Settlement::WorkspaceMigration { migration } = &self.settlement {

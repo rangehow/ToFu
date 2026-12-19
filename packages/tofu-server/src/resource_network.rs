@@ -88,6 +88,7 @@ impl ColabTransport for ResourceNetwork {
                 .send(url, |client| {
                     let request = match &request.body {
                         ColabBody::Empty => client.get(url),
+                        ColabBody::Delete => client.delete(url),
                         ColabBody::Json(body) => client.post(url).json(body),
                         ColabBody::Form(form) => client
                             .post(url)

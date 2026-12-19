@@ -31,7 +31,15 @@ pub use tofu_resource_fabric::colab::{Body as ColabBody, Request as ColabRequest
 const COLLECTION: &str = "/api/v4/resources/colab";
 const CONFIG_PATH: &str = "/api/v4/resources/colab/config";
 const ALLOCATE_PATH: &str = "/api/v4/resources/colab/allocate";
+const RELEASE_PATH: &str = "/api/v4/resources/colab/release";
+/// POST {runtime_name} releases a runtime at Google; POST {allocation_id}
+/// cancels a background capacity wait. One fixed path, chosen by body.
+const ALLOCATIONS_PATH: &str = "/api/v4/resources/colab/allocations";
 const AUTHORIZE: &str = "/api/v4/resources/colab/oauth/authorize";
+/// Background grab cadence. One creation attempt per owner per tick keeps
+/// the sweep far below Google's per-minute create quota while still
+/// catching freed A100 slots within a couple of minutes.
+const GRAB_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// OAuth state may be returned only while this interaction is current.
 const OAUTH_FLOW_TTL_SECONDS: i64 = 600;
 
@@ -56,6 +64,109 @@ pub struct ColabNetworkError;
 
 fn storage_error(message: &'static str) -> RouteStorageError {
     RouteStorageError::new("database_integrity", message, false, None, None)
+}
+
+/// Read back one allocation row (record + storage revision), if it exists.
+async fn read_allocation(
+    routes: &NativeRoutes,
+    owner: i64,
+    allocation_id: &str,
+) -> Result<Option<(ChangeRecord, i64)>, RouteStorageError> {
+    if !tofu_resource_fabric::changes::valid_change_id(allocation_id) {
+        return Ok(None);
+    }
+    let mut request = Map::new();
+    request.insert(
+        "namespace".to_owned(),
+        Value::String(CHANGES_NAMESPACE.to_owned()),
+    );
+    request.insert(
+        "key".to_owned(),
+        Value::String(change_key(owner as u64, allocation_id)),
+    );
+    request.insert("user_id".to_owned(), Value::from(owner));
+    let row = routes.query("record.get", request).await?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let version = row["version"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| storage_error("Invalid Colab allocation revision."))?;
+    let record: ChangeRecord = serde_json::from_value(row["value"].clone())
+        .map_err(|_| storage_error("Invalid Colab allocation record."))?;
+    if record.owner != owner as u64 || record.id != allocation_id {
+        return Err(storage_error(
+            "Colab allocation record does not match its owner or identity.",
+        ));
+    }
+    Ok(Some((record, version)))
+}
+
+/// Persist an allocation transition under its current revision.
+async fn write_allocation(
+    routes: &NativeRoutes,
+    record: &ChangeRecord,
+    expected_version: i64,
+) -> Result<i64, RouteStorageError> {
+    let suffix =
+        random_hex(16).map_err(|_| storage_error("Could not generate allocation command id."))?;
+    let mut request = Map::new();
+    request.insert(
+        "namespace".to_owned(),
+        Value::String(CHANGES_NAMESPACE.to_owned()),
+    );
+    request.insert(
+        "key".to_owned(),
+        Value::String(change_key(record.owner, &record.id)),
+    );
+    request.insert("user_id".to_owned(), Value::from(record.owner));
+    request.insert(
+        "value".to_owned(),
+        serde_json::to_value(record)
+            .map_err(|_| storage_error("Invalid Colab allocation record."))?,
+    );
+    request.insert("expected_version".to_owned(), Value::from(expected_version));
+    let receipt = routes
+        .command(
+            "record.put",
+            request,
+            Some(format!("colab-allocation-transition:{suffix}")),
+        )
+        .await?;
+    receipt["version"]
+        .as_i64()
+        .ok_or_else(|| storage_error("Colab allocation transition has no receipt."))
+}
+
+/// Delete an allocation record that Google has already forgotten.
+async fn delete_allocation(
+    routes: &NativeRoutes,
+    owner: i64,
+    allocation_id: &str,
+    expected_version: i64,
+) -> Result<(), RouteStorageError> {
+    let suffix =
+        random_hex(16).map_err(|_| storage_error("Could not generate allocation command id."))?;
+    let mut request = Map::new();
+    request.insert(
+        "namespace".to_owned(),
+        Value::String(CHANGES_NAMESPACE.to_owned()),
+    );
+    request.insert(
+        "key".to_owned(),
+        Value::String(change_key(owner as u64, allocation_id)),
+    );
+    request.insert("user_id".to_owned(), Value::from(owner));
+    request.insert("expected_version".to_owned(), Value::from(expected_version));
+    routes
+        .command(
+            "record.delete",
+            request,
+            Some(format!("colab-allocation-release:{suffix}")),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn load(
@@ -187,7 +298,11 @@ fn redirect(method: &Method, request_id: &str, target: &str) -> Response<BoxBody
 }
 
 pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
-    (method == Method::POST && matches!(path, AUTHORIZE | ALLOCATE_PATH))
+    (method == Method::POST
+        && matches!(
+            path,
+            AUTHORIZE | ALLOCATE_PATH | RELEASE_PATH | ALLOCATIONS_PATH
+        ))
         || (method == Method::PUT && path == CONFIG_PATH)
         || (method == Method::DELETE && path == COLLECTION)
 }
@@ -287,22 +402,25 @@ async fn write_oauth_config_to_dir(
     .map_err(|_| "Could not save Colab OAuth configuration file.")
 }
 
-async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &str) -> Vec<Value> {
-    let prefix = format!("{owner}:");
+/// Every Colab allocation row for one owner (record + storage revision).
+/// Allocation rows live under `change_key(owner, id)` in the changes
+/// namespace, so a prefix listing enumerates them without a second index.
+async fn list_allocations(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<Vec<(ChangeRecord, i64)>, RouteStorageError> {
     let mut request = Map::new();
     request.insert(
         "namespace".to_owned(),
         Value::String(CHANGES_NAMESPACE.to_owned()),
     );
     request.insert("user_id".to_owned(), Value::from(owner));
-    request.insert("prefix".to_owned(), Value::String(prefix));
+    request.insert("prefix".to_owned(), Value::String(format!("{owner}:")));
     request.insert("after_key".to_owned(), Value::String(String::new()));
     request.insert("limit".to_owned(), Value::from(200));
-    let Ok(rows) = routes.query("record.list", request).await else {
-        return Vec::new();
-    };
+    let rows = routes.query("record.list", request).await?;
     let Some(arr) = rows.as_array() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for row in arr {
@@ -312,6 +430,20 @@ async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &st
         if record.owner != owner as u64 {
             continue;
         }
+        let Some(version) = row["version"].as_i64().filter(|v| *v > 0) else {
+            continue;
+        };
+        out.push((record, version));
+    }
+    Ok(out)
+}
+
+async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &str) -> Vec<Value> {
+    let Ok(rows) = list_allocations(routes, owner).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (record, _) in rows {
         if let Settlement::Colab {
             allocation:
                 ColabAllocation::Ready {
@@ -328,6 +460,30 @@ async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &st
                     "runtime": runtime,
                     "outcome": outcome,
                 }));
+            }
+        }
+    }
+    out
+}
+
+/// Waiting allocations for the inventory card and the hub summary.
+async fn list_waiting_allocations(routes: &NativeRoutes, owner: i64, grant_id: &str) -> Vec<Value> {
+    let Ok(rows) = list_allocations(routes, owner).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (record, _) in rows {
+        if let Settlement::Colab {
+            allocation:
+                ColabAllocation::Waiting {
+                    grant_id: ref gid,
+                    ref spec,
+                    ..
+                },
+        } = record.settlement
+        {
+            if gid == grant_id {
+                out.push(json!({"id": record.id, "spec": spec}));
             }
         }
     }
@@ -512,6 +668,62 @@ async fn serve(
             "Colab network access is unavailable.",
         );
     };
+    if method == Method::POST && path == RELEASE_PATH {
+        let parsed: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    "Invalid JSON body for Colab runtime release.",
+                    path,
+                    request_id,
+                )
+            }
+        };
+        let runtime_name = parsed["runtime_name"].as_str().unwrap_or_default();
+        if colab::runtime_id(runtime_name).is_none() {
+            return v4_bad_request(
+                method,
+                "Specify a Colab runtime name to release.",
+                path,
+                request_id,
+            );
+        }
+        let conn = match access(routes, owner, None).await {
+            Ok(conn) => conn,
+            Err(error) => return error.response(method, path, request_id),
+        };
+        return match release_runtime(routes, owner, &conn, runtime_name).await {
+            Ok(released) => ok(json!({"released": released})),
+            Err(error) => error.response(method, path, request_id),
+        };
+    }
+    if method == Method::POST && path == ALLOCATIONS_PATH {
+        let parsed: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    "Invalid JSON body for Colab allocation cancel.",
+                    path,
+                    request_id,
+                )
+            }
+        };
+        let allocation_id = parsed["allocation_id"].as_str().unwrap_or_default();
+        if !tofu_resource_fabric::changes::valid_change_id(allocation_id) {
+            return v4_bad_request(
+                method,
+                "Specify a Colab allocation to cancel.",
+                path,
+                request_id,
+            );
+        }
+        return match cancel_waiting(routes, owner, allocation_id).await {
+            Ok(cancelled) => ok(json!({"cancelled": cancelled})),
+            Err(error) => error.response(method, path, request_id),
+        };
+    }
     if method == Method::POST && path == ALLOCATE_PATH {
         let requirements = if body.iter().all(|b| b.is_ascii_whitespace()) {
             RuntimeRequirement::default()
@@ -651,7 +863,7 @@ async fn serve(
                         "Google could not start the Colab runtime.",
                     );
                 }
-                match colab::parse_operation(created.body) {
+                match colab::parse_operation(created.body.clone()) {
                     Ok(Operation::Succeeded(runtime)) => ColabAllocation::Ready {
                         grant_id: conn.grant_id.clone(),
                         runtime,
@@ -666,10 +878,26 @@ async fn serve(
                         runtime_id,
                         operation: Some(op_name),
                     },
+                    Ok(Operation::Failed(provider_code))
+                        if colab::capacity_wait(provider_code, None) =>
+                    {
+                        // No A100 right now: queue in the background instead
+                        // of failing the click. The grabber retries with a
+                        // fresh request id against the same runtime name.
+                        ColabAllocation::Waiting {
+                            grant_id: conn.grant_id.clone(),
+                            spec: spec.clone(),
+                            approver: approver.clone(),
+                            request_id: colab::next_request_id(&provider_req_id),
+                            runtime_id,
+                            operation: None,
+                        }
+                    }
                     Ok(Operation::Failed(provider_code)) => ColabAllocation::Failed {
                         approver: approver.clone(),
                         spec: spec.clone(),
                         provider_code,
+                        reason: None,
                     },
                     Err(_) => {
                         return fail(
@@ -753,12 +981,19 @@ async fn serve(
             ColabAllocation::Failed {
                 spec,
                 provider_code,
+                reason,
                 ..
             } => ok(json!({
                 "allocation_id": allocation_id,
                 "state": "failed",
                 "spec": spec,
                 "provider_code": provider_code,
+                "reason": reason,
+            })),
+            ColabAllocation::Waiting { spec, .. } => ok(json!({
+                "allocation_id": allocation_id,
+                "state": "waiting",
+                "spec": spec,
             })),
             ColabAllocation::Offered { spec, .. } => ok(json!({
                 "allocation_id": allocation_id,
@@ -825,15 +1060,17 @@ async fn serve(
         }
         Err(error) => return error.response(method, path, request_id),
     };
-    let (inventory, allocations) = tokio::join!(
+    let (inventory, allocations, waiting) = tokio::join!(
         access.inventory(),
-        list_ready_allocations(routes, owner, &access.grant_id)
+        list_ready_allocations(routes, owner, &access.grant_id),
+        list_waiting_allocations(routes, owner, &access.grant_id)
     );
     match inventory {
         Ok((runtimes, specs)) => {
             status["runtimes"] = json!(runtimes);
             status["runtime_specs"] = json!(specs);
             status["active_allocations"] = json!(allocations);
+            status["waiting_allocations"] = json!(waiting);
             ok(status)
         }
         Err(AccessError::Reconnect) => {
@@ -845,6 +1082,7 @@ async fn serve(
     }
 }
 
+#[derive(Debug)]
 pub(super) enum AccessError {
     Storage(RouteStorageError),
     NotConnected,
@@ -1078,6 +1316,7 @@ pub(super) struct ColabHubSummary {
     pub pending: bool,
     pub transport_available: bool,
     pub ready_allocations: usize,
+    pub waiting_allocations: usize,
 }
 
 pub(super) async fn hub_summary(
@@ -1088,9 +1327,15 @@ pub(super) async fn hub_summary(
     let (auth, _) = load(routes, owner).await?;
     let configured = clients.current(&auth).is_some();
     let connected = clients.active(&auth).is_some();
-    let ready_allocations = match auth.grant.as_ref().filter(|_| connected) {
-        Some(grant) => list_ready_allocations(routes, owner, &grant.id).await.len(),
-        None => 0,
+    let (ready_allocations, waiting_allocations) = match auth.grant.as_ref().filter(|_| connected) {
+        Some(grant) => {
+            let (ready, waiting) = tokio::join!(
+                list_ready_allocations(routes, owner, &grant.id),
+                list_waiting_allocations(routes, owner, &grant.id)
+            );
+            (ready.len(), waiting.len())
+        }
+        None => (0, 0),
     };
     let now_s = now_millis().div_euclid(1000);
     let pending = auth
@@ -1103,12 +1348,521 @@ pub(super) async fn hub_summary(
         pending,
         transport_available: routes.colab_transport.is_some(),
         ready_allocations,
+        waiting_allocations,
     })
+}
+
+/// One creation attempt for an approved allocation that is still in flight
+/// (`Creating` from the direct/approve flow, or `Waiting` from the
+/// background grabber). Returns the next allocation state, or `None` when
+/// Google has not judged this attempt yet and the caller should stop here.
+///
+/// Capacity refusals (`FAILED_PRECONDITION` and friends) always settle as
+/// `Waiting`, never `Failed`: the owner approved the hardware and a slot
+/// may free at any moment. Terminal provider errors settle as `Failed`.
+/// The deterministic runtime name is the idempotency guard (an
+/// `ALREADY_EXISTS` operation is resolved by re-reading that runtime), so a
+/// retry after a completed-but-failed operation carries a fresh request id
+/// via `next_request_id` — reusing the dead one would just replay the
+/// refusal inside Google.
+async fn advance_creating(
+    connection: &Access<'_>,
+    current: &ColabAllocation,
+) -> Result<Option<ColabAllocation>, AccessError> {
+    let unexpected = || {
+        AccessError::Provider(
+            StatusCode::BAD_GATEWAY,
+            "colab_creation_unconfirmed",
+            "Google has not confirmed the Colab runtime. Check the approved request again to reconcile its result.",
+        )
+    };
+    let (grant_id, spec, approver, request_id, runtime_id, operation) = match current {
+        ColabAllocation::Creating {
+            grant_id,
+            spec,
+            approver,
+            request_id,
+            runtime_id,
+            operation,
+        } => (grant_id, spec, approver, request_id, runtime_id, operation),
+        ColabAllocation::Waiting {
+            grant_id,
+            spec,
+            approver,
+            request_id,
+            runtime_id,
+            operation,
+        } => (grant_id, spec, approver, request_id, runtime_id, operation),
+        _ => return Ok(None),
+    };
+    let name = format!("runtimes/{runtime_id}");
+    let waiting = |request_id: String, operation: Option<String>| ColabAllocation::Waiting {
+        grant_id: grant_id.clone(),
+        spec: spec.clone(),
+        approver: approver.clone(),
+        request_id,
+        runtime_id: runtime_id.clone(),
+        operation,
+    };
+
+    // The runtime itself is the receipt: a previous attempt may have been
+    // assigned by Google while its response never reached Tofu.
+    let existing = connection
+        .send(colab::get_runtime(&name).ok_or_else(unexpected)?)
+        .await?;
+    if existing.status.is_success() {
+        let runtime = colab::parse_runtime(existing.body).map_err(|_| unexpected())?;
+        if runtime.name != name || &runtime.runtime_spec != spec {
+            return Err(unexpected());
+        }
+        return Ok(Some(ColabAllocation::Ready {
+            grant_id: grant_id.clone(),
+            runtime,
+            outcome: ColabOutcome::Created,
+            approver: Some(approver.clone()),
+        }));
+    }
+    if existing.status != StatusCode::NOT_FOUND {
+        return Err(unexpected());
+    }
+
+    let provider_request = match operation {
+        Some(op) => colab::get_operation(op).ok_or_else(unexpected)?,
+        None => colab::create_runtime(runtime_id, request_id, spec),
+    };
+    let reply = connection.send(provider_request).await?;
+    if !reply.status.is_success() {
+        if colab::capacity_wait(0, Some(reply.status.as_u16())) {
+            return Ok(Some(waiting(colab::next_request_id(request_id), None)));
+        }
+        return Err(unexpected());
+    }
+    match colab::parse_operation(reply.body.clone()).map_err(|_| unexpected())? {
+        Operation::Succeeded(runtime) => {
+            if runtime.name != name || &runtime.runtime_spec != spec {
+                return Err(unexpected());
+            }
+            Ok(Some(ColabAllocation::Ready {
+                grant_id: grant_id.clone(),
+                runtime,
+                outcome: ColabOutcome::Created,
+                approver: Some(approver.clone()),
+            }))
+        }
+        Operation::Failed(6) => Ok(None), // ALREADY_EXISTS: next attempt re-reads the runtime.
+        Operation::Failed(code) if colab::capacity_wait(code, None) => {
+            Ok(Some(waiting(colab::next_request_id(request_id), None)))
+        }
+        Operation::Failed(code) => Ok(Some(ColabAllocation::Failed {
+            approver: approver.clone(),
+            spec: spec.clone(),
+            provider_code: code,
+            reason: None,
+        })),
+        Operation::Pending(op) if operation.as_ref() == Some(&op) => Ok(None),
+        Operation::Pending(_) if operation.is_some() => Err(unexpected()),
+        Operation::Pending(op) => Ok(Some(ColabAllocation::Creating {
+            grant_id: grant_id.clone(),
+            spec: spec.clone(),
+            approver: approver.clone(),
+            request_id: request_id.clone(),
+            runtime_id: runtime_id.clone(),
+            operation: Some(op),
+        })),
+    }
+}
+
+/// Advance every `Waiting` allocation of one owner by exactly one creation
+/// attempt, then `Creating` allocations left behind by a restart, and
+/// expire coverage for waits whose Google grant no longer matches the
+/// connected account. Returns how many allocations this tick touched.
+pub(crate) async fn grab_waiting_once(routes: &NativeRoutes, owner: i64) -> usize {
+    let rows = match list_allocations(routes, owner).await {
+        Ok(rows) => rows,
+        Err(_) => return 0,
+    };
+    let mut touched = 0usize;
+    for (record, version) in rows {
+        let allocation = match &record.settlement {
+            Settlement::Colab {
+                allocation: a @ (ColabAllocation::Waiting { .. } | ColabAllocation::Creating { .. }),
+            } => a.clone(),
+            _ => continue,
+        };
+        let (grant_id, want) = match &allocation {
+            ColabAllocation::Waiting { grant_id, spec, .. }
+            | ColabAllocation::Creating { grant_id, spec, .. } => (
+                grant_id.clone(),
+                RuntimeRequirement {
+                    variant: Some(spec.variant.clone()),
+                    accelerator: Some(spec.accelerator.clone()),
+                    shape: Some(spec.shape.clone()),
+                },
+            ),
+            _ => continue,
+        };
+        let connection = match access(routes, owner, Some(&grant_id)).await {
+            Ok(connection) => connection,
+            Err(AccessError::StaleReview) => {
+                // The connected Google account changed after approval:
+                // Google would refuse this grant, so waiting is pointless.
+                let mut record = record.clone();
+                record.settlement = Settlement::Colab {
+                    allocation: match &allocation {
+                        ColabAllocation::Waiting { approver, spec, .. }
+                        | ColabAllocation::Creating { approver, spec, .. } => {
+                            ColabAllocation::Failed {
+                                approver: approver.clone(),
+                                spec: spec.clone(),
+                                provider_code: 0,
+                                reason: Some("grant_changed".to_owned()),
+                            }
+                        }
+                        _ => continue,
+                    },
+                };
+                if write_allocation(routes, &record, version).await.is_ok() {
+                    touched += 1;
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        // A matching runtime the owner already holds wins immediately,
+        // without spending a creation attempt.
+        let next = match connection.runtimes().await {
+            Ok(runtimes) => match want.reusable(&runtimes) {
+                Some(runtime) => Some(ColabAllocation::Ready {
+                    grant_id: grant_id.clone(),
+                    runtime: runtime.clone(),
+                    outcome: ColabOutcome::Reused,
+                    approver: match &allocation {
+                        ColabAllocation::Waiting { approver, .. }
+                        | ColabAllocation::Creating { approver, .. } => Some(approver.clone()),
+                        _ => None,
+                    },
+                }),
+                None => match advance_creating(&connection, &allocation).await {
+                    Ok(next) => next,
+                    Err(_) => continue,
+                },
+            },
+            Err(_) => continue,
+        };
+        let Some(next) = next else { continue };
+        if next == allocation {
+            continue;
+        }
+        let mut record = record.clone();
+        record.settlement = Settlement::Colab { allocation: next };
+        if write_allocation(routes, &record, version).await.is_ok() {
+            touched += 1;
+            routes.notify_devices_changed(owner);
+        }
+    }
+    touched
+}
+
+/// Spawn the background grabber: every `GRAB_INTERVAL`, advance each
+/// waiting allocation by one attempt. Ticks run sequentially, so one
+/// process never overlaps its own attempts; overlapping ticks would only
+/// burn Google's per-minute create quota. Returns a handle the caller
+/// drops at shutdown (dropping the handle detaches it; the loop itself
+/// ends with the process).
+pub fn spawn_colab_grabber<F, Fut>(
+    routes: std::sync::Arc<NativeRoutes>,
+    enumerate_owners: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<i64>> + Send,
+{
+    crate::spawn_task(async move {
+        let mut ticker = tokio::time::interval(GRAB_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            for owner in enumerate_owners().await {
+                let _ = grab_waiting_once(&routes, owner).await;
+            }
+        }
+    })
+}
+
+/// Release one runtime at Google, then drop the local allocation records
+/// that pointed at it. Google is the authority: if the delete is refused
+/// the records stay, so the card never claims a runtime was freed when it
+/// was not. Deleting an already-missing runtime (`allowMissing`) still
+/// cleans the local record.
+async fn release_runtime(
+    routes: &NativeRoutes,
+    owner: i64,
+    connection: &Access<'_>,
+    runtime_name: &str,
+) -> Result<String, AccessError> {
+    let request = colab::delete_runtime(runtime_name).ok_or(AccessError::Provider(
+        StatusCode::BAD_REQUEST,
+        "colab_runtime_release_invalid",
+        "That is not a Colab runtime name.",
+    ))?;
+    let reply = connection.send(request).await?;
+    if !reply.status.is_success() && reply.status != StatusCode::NOT_FOUND {
+        return Err(AccessError::Provider(
+            StatusCode::BAD_GATEWAY,
+            "colab_release_unconfirmed",
+            "Google could not release this Colab runtime. It may still be assigned to your account.",
+        ));
+    }
+    // Google forgot it (or it was already gone): local records pointing at
+    // it are stale receipts, not live capacity. Drop only those.
+    if let Ok(rows) = list_allocations(routes, owner).await {
+        for (record, version) in rows {
+            let drop_it = matches!(
+                &record.settlement,
+                Settlement::Colab {
+                    allocation: ColabAllocation::Ready { runtime, .. },
+                } if runtime.name == runtime_name
+            );
+            if drop_it {
+                let _ = delete_allocation(routes, owner, &record.id, version).await;
+            }
+        }
+    }
+    routes.notify_devices_changed(owner);
+    Ok(runtime_name.to_owned())
+}
+
+/// Cancel one background capacity wait. The allocation settles as a local
+/// `Failed` with reason `cancelled` so the card shows an honest terminal
+/// state instead of vanishing.
+async fn cancel_waiting(
+    routes: &NativeRoutes,
+    owner: i64,
+    allocation_id: &str,
+) -> Result<String, AccessError> {
+    let Some((record, version)) = read_allocation(routes, owner, allocation_id)
+        .await
+        .map_err(AccessError::Storage)?
+    else {
+        return Err(AccessError::Provider(
+            StatusCode::NOT_FOUND,
+            "colab_wait_not_found",
+            "No such Colab allocation wait.",
+        ));
+    };
+    let Settlement::Colab {
+        allocation: ColabAllocation::Waiting { approver, spec, .. },
+    } = &record.settlement
+    else {
+        return Err(AccessError::Provider(
+            StatusCode::CONFLICT,
+            "colab_wait_not_active",
+            "This Colab allocation is not waiting for capacity.",
+        ));
+    };
+    let mut record = record.clone();
+    record.settlement = Settlement::Colab {
+        allocation: ColabAllocation::Failed {
+            approver: approver.clone(),
+            spec: spec.clone(),
+            provider_code: 0,
+            reason: Some("cancelled".to_owned()),
+        },
+    };
+    write_allocation(routes, &record, version)
+        .await
+        .map_err(AccessError::Storage)?;
+    routes.notify_devices_changed(owner);
+    Ok(allocation_id.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    fn test_spec() -> colab::RuntimeSpec {
+        colab::RuntimeSpec {
+            variant: "VARIANT_GPU".to_owned(),
+            accelerator: "A100".to_owned(),
+            shape: "SHAPE_STANDARD".to_owned(),
+        }
+    }
+
+    /// Scriptable fake Google: records every path+method, answers from the
+    /// `script` closure keyed by (method, path).
+    #[derive(Default)]
+    struct FakeGoogle {
+        calls: StdMutex<Vec<String>>,
+        script: StdMutex<Vec<(String, String, StatusCode, Value)>>,
+    }
+
+    impl FakeGoogle {
+        fn on(&self, method: &str, path: &str, status: StatusCode, body: Value) {
+            self.script
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), path.to_owned(), status, body));
+        }
+        fn count(&self, needle: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.contains(needle))
+                .count()
+        }
+    }
+
+    impl ColabTransport for FakeGoogle {
+        fn send<'a>(
+            &'a self,
+            _owner: u64,
+            request: ColabRequest,
+            _bearer: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<ColabReply, ColabNetworkError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let method = match &request.body {
+                    ColabBody::Delete => "DELETE",
+                    ColabBody::Json(_) | ColabBody::Form(_) => "POST",
+                    ColabBody::Empty => "GET",
+                };
+                let path = request.url.path().to_owned();
+                self.calls.lock().unwrap().push(format!("{method} {path}"));
+                let hit = self
+                    .script
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(m, p, _, _)| m == method && p == &path)
+                    .cloned();
+                let (status, body) = match hit {
+                    Some((_, _, status, body)) => (status, body),
+                    None => (StatusCode::NOT_FOUND, json!({"error": {"code": 404}})),
+                };
+                Ok(ColabReply { status, body })
+            })
+        }
+    }
+
+    fn access_for<'a>(google: &'a FakeGoogle) -> Access<'a> {
+        Access {
+            transport: google,
+            owner: 7,
+            token: "owner-token".to_owned(),
+            source: CredentialSource::BuiltIn,
+            project_id: None,
+            grant_id: "grant-1".to_owned(),
+        }
+    }
+
+    fn waiting_allocation() -> ColabAllocation {
+        ColabAllocation::Waiting {
+            grant_id: "grant-1".to_owned(),
+            spec: test_spec(),
+            approver: "owner:7".to_owned(),
+            request_id: "11111111-2222-4333-8444-555555555555".to_owned(),
+            runtime_id: "tofu-a100".to_owned(),
+            operation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn capacity_refusal_queues_waiting_never_failed() {
+        let google = FakeGoogle::default();
+        // GET runtime: 404 (default). POST create: operation FAILED_PRECONDITION.
+        google.on(
+            "POST",
+            "/v1beta/runtimes",
+            StatusCode::OK,
+            json!({"name":"operations/op-1","done":true,"error":{"code":9,"message":"no capacity","status":"FAILED_PRECONDITION"}}),
+        );
+        let next = advance_creating(&access_for(&google), &waiting_allocation())
+            .await
+            .unwrap()
+            .expect("capacity refusal must produce a next state");
+        match next {
+            ColabAllocation::Waiting { request_id, .. } => {
+                assert_ne!(request_id, "11111111-2222-4333-8444-555555555555");
+            }
+            other => panic!("expected Waiting, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_provider_error_fails_the_allocation() {
+        let google = FakeGoogle::default();
+        google.on(
+            "POST",
+            "/v1beta/runtimes",
+            StatusCode::OK,
+            json!({"done":true,"error":{"code":3,"status":"INVALID_ARGUMENT"}}),
+        );
+        let next = advance_creating(&access_for(&google), &waiting_allocation())
+            .await
+            .unwrap()
+            .expect("terminal error must settle");
+        assert!(matches!(
+            next,
+            ColabAllocation::Failed {
+                provider_code: 3,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn already_exists_operation_resolves_by_rereading_the_runtime() {
+        let google = FakeGoogle::default();
+        google.on(
+            "GET",
+            "/v1beta/runtimes/tofu-a100",
+            StatusCode::OK,
+            json!({"name":"runtimes/tofu-a100","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"A100","shape":"SHAPE_STANDARD"},"version":"v9"}),
+        );
+        let next = advance_creating(&access_for(&google), &waiting_allocation())
+            .await
+            .unwrap()
+            .expect("existing runtime must settle ready");
+        assert!(matches!(next, ColabAllocation::Ready { .. }));
+        assert_eq!(google.count("POST /v1beta/runtimes"), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_operation_polls_without_new_creation() {
+        let google = FakeGoogle::default();
+        google.on(
+            "POST",
+            "/v1beta/runtimes",
+            StatusCode::OK,
+            json!({"name":"operations/op-77"}),
+        );
+        let next = advance_creating(&access_for(&google), &waiting_allocation())
+            .await
+            .unwrap()
+            .expect("pending must settle creating");
+        assert!(matches!(next, ColabAllocation::Creating { .. }));
+    }
+
+    #[tokio::test]
+    async fn delete_runtime_wire_is_delete_with_allow_missing() {
+        let req = colab::delete_runtime("runtimes/tofu-a100").expect("valid name");
+        assert!(matches!(req.body, ColabBody::Delete));
+        assert_eq!(req.url.path(), "/v1beta/runtimes/tofu-a100");
+        assert_eq!(req.url.query(), Some("allowMissing=true"));
+        assert!(colab::delete_runtime("bogus").is_none());
+        assert!(colab::delete_runtime("runtimes/").is_none());
+    }
+
+    #[test]
+    fn request_id_rotation_keeps_uuid_shape() {
+        let first = "11111111-2222-4333-8444-555555555555";
+        let second = colab::next_request_id(first);
+        assert_ne!(second, first);
+        assert_eq!(second.len(), first.len());
+        assert!(second.starts_with("11111111-2222-4333-8444-"));
+    }
 
     #[tokio::test]
     async fn malformed_oauth_problems_return_an_internal_error() {

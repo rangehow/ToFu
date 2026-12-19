@@ -775,22 +775,57 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
   flex-direction: column;
   gap: var(--space-2);
 }
-.rh-colab__runtime-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius);
-  background: var(--bg-secondary);
-}
-.rh-colab__runtime-info {
+.rh-colab__runtime-card {
   display: flex;
   flex-direction: column;
-  gap: var(--space-0);
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+.rh-colab__runtime-card--waiting {
+  border-style: dashed;
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+.rh-colab__runtime-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   min-width: 0;
-  font-size: var(--font-size-sm);
+}
+.rh-colab__status-dot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--success-text);
+  flex-shrink: 0;
+}
+.rh-colab__runtime-card--waiting .rh-colab__status-dot {
+  background: var(--warning-text);
+}
+.rh-colab__runtime-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rh-colab__runtime-meta {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rh-colab__runtime-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 .rh-colab__spec-pills {
   display: flex;

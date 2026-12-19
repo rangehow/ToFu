@@ -374,6 +374,14 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("resources_colab_allocate")
         .describe(&["capabilities"], "Directly allocate or reuse a Google Colab runtime in one step")
         .handler(COLAB, "serve"),
+    v4("POST", "/api/v4/resources/colab/release", Require(&["admin"]))
+        .operation("resources_colab_release")
+        .describe(&["capabilities"], "Release a Google Colab runtime assignment")
+        .handler(COLAB, "serve"),
+    v4("POST", "/api/v4/resources/colab/allocations", Require(&["admin"]))
+        .operation("resources_colab_cancel_wait")
+        .describe(&["capabilities"], "Cancel a background Colab capacity wait")
+        .handler(COLAB, "serve"),
     v4("GET", "/api/v4/resources/colab/config", Require(&["admin"]))
         .operation("resources_colab_config")
         .describe(&["capabilities"], "Read Colab OAuth configuration and authorization status")

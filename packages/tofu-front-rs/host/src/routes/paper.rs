@@ -65,6 +65,7 @@ mod media_caches;
 mod notes_review;
 mod poll_lookup;
 mod project_overview;
+mod submission_ledger;
 mod synctex;
 
 use builds::{
@@ -121,6 +122,7 @@ use project_overview::{
     handle_paper_project_asset, handle_paper_projects_list, handle_paper_submission_override,
     handle_project_paper_overview,
 };
+use submission_ledger::handle_paper_submission_ledger;
 use synctex::{
     parse_geometry_text_bottom_bp, parse_pdf_mediabox_height, parse_synctex_raw,
     scan_build_layout_sections, strip_tex_comments_lines, synctex_inverse_json,
@@ -234,6 +236,7 @@ enum PaperRoute {
     },
     ProjectPaperOverview(String),
     PaperSubmissionOverride(String),
+    PaperSubmissionLedger(String),
     PaperProjectsList,
     PaperProjectAsset,
 }
@@ -472,6 +475,13 @@ fn match_route(path: &str) -> Option<PaperRoute> {
                 )?));
             }
         }
+        if let Some(raw_proj) = rest.strip_suffix("/paper-submission-ledger") {
+            if !raw_proj.is_empty() && !raw_proj.contains('/') {
+                return Some(PaperRoute::PaperSubmissionLedger(percent_decode_segment(
+                    raw_proj,
+                )?));
+            }
+        }
         return None;
     }
     None
@@ -505,7 +515,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | PaperRoute::BuildLocation { .. }
             | PaperRoute::BuildLocationInverse { .. }
             | PaperRoute::BuildLayout { .. }
-            | PaperRoute::PaperSubmissionOverride(_),
+            | PaperRoute::PaperSubmissionOverride(_)
+            | PaperRoute::PaperSubmissionLedger(_),
         ) => method == Method::POST,
         Some(PaperRoute::FolderById(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::LibraryEntry(_)) => matches!(method, &Method::PUT | &Method::DELETE),
@@ -1054,6 +1065,24 @@ pub(crate) async fn handle(
             }
             Some(
                 handle_paper_submission_override(
+                    routes,
+                    &project_id,
+                    method,
+                    path,
+                    headers,
+                    body,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperSubmissionLedger(project_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD | &Method::POST) {
+                return None;
+            }
+            Some(
+                handle_paper_submission_ledger(
                     routes,
                     &project_id,
                     method,

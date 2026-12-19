@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/paper_submission_ledger_v1.schema.json",
+  "title": "PaperSubmissionLedgerV1",
+  "description": "Owner-scoped paper submission ledger. Stored per (tenant, owner_user_id, project_id). Venue policy rules live in tofu_research::research::submission_policy (venue_submission_policies.json); this ledger records only submission facts. Missing or unrecognized values are recorded as null, never fabricated or defaulted.",
+  "$defs": {
+    "LedgerAuthorFact": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "author_ref": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "orcid:<id>, openreview_email:<email>, or plain author_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "first",
+                "joint_first",
+                "coauthor"
+              ],
+              "description": "Same vocabulary as submission_policy::AuthorRole; unknown/missing role is null."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "author_ref",
+        "role"
+      ]
+    },
+    "SubmissionLedgerEntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "venue": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cycle": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "authors": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/LedgerAuthorFact"
+              }
+            },
+            {
+              "type": "null",
+              "description": "Missing or unrecognized authors field stays null."
+            }
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "submitted",
+                "withdrawn",
+                "rejected",
+                "accepted",
+                "desk_rejected"
+              ],
+              "description": "Same vocabulary as submission_policy::SubmissionState; unknown/missing state is null."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_submission": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "concurrent_submission": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recorded_at_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server-assigned recording time; client-supplied values are ignored."
+        }
+      },
+      "required": [
+        "entry_id",
+        "venue",
+        "cycle",
+        "authors",
+        "state",
+        "prior_submission",
+        "concurrent_submission",
+        "source",
+        "recorded_at_ms"
+      ]
+    },
+    "PaperSubmissionLedgerV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "paper.submission_ledger.v1"
+        },
+        "owner_user_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tenant_id": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "updated_at_ms": {
+          "type": "integer"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubmissionLedgerEntryV1"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "owner_user_id",
+        "tenant_id",
+        "project_id",
+        "updated_at_ms",
+        "entries"
+      ]
+    }
+  },
+  "$ref": "#/$defs/PaperSubmissionLedgerV1"
+}

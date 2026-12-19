@@ -15275,6 +15275,52 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/projects/<project_id>/paper-submission-ledger",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the owner-scoped paper submission ledger for a project with honest null for unknown fields",
+      "tags": [
+        "paper",
+        "project"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/submission_ledger.rs",
+      "handler": "handle_paper_submission_ledger",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/submission_ledger.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/projects/<project_id>/paper-submission-ledger",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Record an owner-scoped paper submission ledger fact (venue, authors, prior/concurrent submission, source, time) with honest null for unknown fields",
+      "tags": [
+        "paper",
+        "project"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/submission_ledger.rs",
+      "handler": "handle_paper_submission_ledger",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/submission_ledger.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/projects/<project_id>/paper-submission-override",
       "transport": "http",

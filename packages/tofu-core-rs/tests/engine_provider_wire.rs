@@ -2580,6 +2580,100 @@ fn https_h2_alpn_multiplexes_concurrent_streams_over_single_tls_connection_with_
 }
 
 #[test]
+fn https_h2_early_response_during_request_upload_returns_provider_response() {
+    use bytes::Bytes;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (base_server_cfg, roots) = test_tls_server_and_roots();
+    let mut h2_server_cfg = (*base_server_cfg).clone();
+    h2_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_server_cfg));
+
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+            let mut h2_conn = h2::server::handshake(tls).await.unwrap();
+            let mut shutdown_rx = std::pin::pin!(shutdown_rx);
+            loop {
+                let accepted = std::future::poll_fn(|cx| {
+                    if std::future::Future::poll(shutdown_rx.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match h2_conn.poll_accept(cx) {
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+                let Some(Ok((req, mut respond))) = accepted else {
+                    break;
+                };
+                // Early provider response: reject before consuming the request
+                // body. HTTP/2 requires the server to reset the stream with
+                // NO_ERROR once the response ends.
+                drop(req);
+                let resp = http::Response::builder()
+                    .status(429)
+                    .header("content-type", "application/json")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(Bytes::from_static(br#"{"error":"rate_limit"}"#), true)
+                    .unwrap();
+            }
+        });
+    });
+
+    let addr = addr_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let request = SealedRequest {
+        url: format!("https://localhost:{}/v1/chat/completions", addr.port()),
+        headers: vec![],
+        // Larger than the HTTP/2 initial stream window so the client blocks on
+        // send capacity when the early response and stream reset arrive.
+        payload: vec![b' '; 1 << 20],
+        tool_names: vec![],
+    };
+    let opened = transport
+        .open_stream(&request, "h2-early-response", &CancelToken::new())
+        .expect("early HTTP/2 response must surface instead of a delivery error");
+    assert_eq!(opened.status, 429);
+    let mut body = Vec::new();
+    let mut reader = opened.reader;
+    reader.read_to_end(&mut body).unwrap();
+    assert_eq!(body, br#"{"error":"rate_limit"}"#);
+    drop(reader);
+    drop(transport);
+    let _ = shutdown_tx.send(());
+
+    server_thread.join().unwrap();
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "early response must use the admitted connection without replay"
+    );
+}
+
+#[test]
 fn https_alpn_falls_back_transparently_to_http1_when_server_declines_h2() {
     use std::io::Write;
     use std::net::TcpListener;

@@ -80,23 +80,48 @@ export function coordinatorTitleOf(item: CoordinationProjectSummary | null | und
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+/** Project display name: the registered folder name, then the directory basename. */
+export function coordinatorProjectName(folderName: string | undefined, projectPath: string): string {
+  const folder = (folderName ?? '').trim();
+  if (folder) return folder;
+  return normPath(projectPath).split(/[/\\]/).filter(Boolean).pop() ?? '';
+}
+
 /** Role/folder fallback when the summary carries no coordinator name. */
 export function coordinatorOwnerFallback(kind: CoordinatorOwnerKind, folderName: string | undefined, projectPath: string): string {
   if (kind === 'router') return t('globalRouter.entry');
   if (kind === 'watchdog') return t('routerWatchdog.entry');
-  const folder = (folderName ?? '').trim();
-  if (folder) return folder;
-  const base = normPath(projectPath).split(/[/\\]/).filter(Boolean).pop() ?? '';
-  return base || t('projectCoordination.coordinator');
+  return coordinatorProjectName(folderName, projectPath) || t('projectCoordination.coordinator');
 }
 
-/** Owner label: coordinatorTitle from the summary first, then role/folder fallback. */
+/** Single owner-label resolver shared by the card heading, sidebar row and overview.
+ *
+ * Router and Watchdog keep their server coordinatorTitle (role fallback when
+ * absent). A project is always named by its project (registered folder name or
+ * directory basename) so projects sharing a generic coordinatorTitle stay
+ * distinguishable; a differing coordinatorTitle is kept as a suffix, and the
+ * title alone (or the role fallback) answers only when no project name exists. */
+export function coordinatorOwnerLabelOf(
+  kind: CoordinatorOwnerKind,
+  projectPath: string,
+  folderName: string | undefined,
+  summaryItem: CoordinationProjectSummary | null | undefined,
+): string {
+  const title = coordinatorTitleOf(summaryItem);
+  if (kind === 'router') return title || t('globalRouter.entry');
+  if (kind === 'watchdog') return title || t('routerWatchdog.entry');
+  const name = coordinatorProjectName(folderName, projectPath);
+  if (!name) return title || t('projectCoordination.coordinator');
+  if (!title || title.toLowerCase() === name.toLowerCase()) return name;
+  return `${name} · ${title}`;
+}
+
+/** Owner label resolved through the one project/router/watchdog precedence. */
 export function coordinatorOwnerLabel(
   owner: CoordinatorOwnerIdentity,
   summary: CoordinationSummary | null | undefined,
 ): string {
-  return coordinatorTitleOf(coordinatorSummaryItem(summary, owner))
-    || coordinatorOwnerFallback(owner.kind, owner.folderName, owner.projectPath);
+  return coordinatorOwnerLabelOf(owner.kind, owner.projectPath, owner.folderName, coordinatorSummaryItem(summary, owner));
 }
 
 function ownerKeyOf(item: CoordinationProjectSummary, kind: CoordinatorOwnerKind): string {
@@ -108,8 +133,7 @@ function ownerLabelOf(
   kind: CoordinatorOwnerKind,
   folderNameFor: ((path: string) => string | undefined) | undefined,
 ): string {
-  return coordinatorTitleOf(item)
-    || coordinatorOwnerFallback(kind, folderNameFor?.(item.projectPath), item.projectPath);
+  return coordinatorOwnerLabelOf(kind, item.projectPath, folderNameFor?.(item.projectPath), item);
 }
 
 function openItemsOf(

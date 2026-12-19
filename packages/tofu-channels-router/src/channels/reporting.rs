@@ -490,8 +490,16 @@ impl ReportEnvelope {
                 window_label: sanitize_owner_copy(window_label),
                 health: *health,
                 health_summary: sanitize_owner_copy(health_summary),
-                progress: progress.iter().map(item).filter(|i| !i.title.is_empty()).collect(),
-                blockers: blockers.iter().map(item).filter(|i| !i.title.is_empty()).collect(),
+                progress: progress
+                    .iter()
+                    .map(item)
+                    .filter(|i| !i.title.is_empty())
+                    .collect(),
+                blockers: blockers
+                    .iter()
+                    .map(item)
+                    .filter(|i| !i.title.is_empty())
+                    .collect(),
                 memory_graduations: memory_graduations
                     .iter()
                     .map(item)
@@ -848,12 +856,51 @@ pub fn owner_copy_lint(text: &str) -> Vec<OwnerCopyIssue> {
 pub fn has_owner_status_cue(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const CUES: &[&str] = &[
-        "无需操作", "不需要操作", "不需要你", "请", "回复", "决定", "确认", "批准",
-        "选择", "下一步", "需要你", "待你", "你可以", "可以让", "可随时", "已自动", "已处理",
-        "已修复", "已完成", "已改为", "已合入", "已发送", "已恢复", "已解决", "已交付",
-        "将继续", "no action", "nothing needed", "nothing to do", "please", "reply",
-        "decide", "confirm", "approve", "choose", "next step", "you can", "needs you",
-        "awaiting", "fixed", "completed", "delivered", "resolved", "updated", "will continue",
+        "无需操作",
+        "不需要操作",
+        "不需要你",
+        "请",
+        "回复",
+        "决定",
+        "确认",
+        "批准",
+        "选择",
+        "下一步",
+        "需要你",
+        "待你",
+        "你可以",
+        "可以让",
+        "可随时",
+        "已自动",
+        "已处理",
+        "已修复",
+        "已完成",
+        "已改为",
+        "已合入",
+        "已发送",
+        "已恢复",
+        "已解决",
+        "已交付",
+        "将继续",
+        "no action",
+        "nothing needed",
+        "nothing to do",
+        "please",
+        "reply",
+        "decide",
+        "confirm",
+        "approve",
+        "choose",
+        "next step",
+        "you can",
+        "needs you",
+        "awaiting",
+        "fixed",
+        "completed",
+        "delivered",
+        "resolved",
+        "updated",
+        "will continue",
     ];
     CUES.iter().any(|cue| {
         if cue.is_ascii() {
@@ -1051,10 +1098,16 @@ mod tests {
             OwnerCopyIssue::InternalToolName,
             OwnerCopyIssue::InternalJargon,
         ] {
-            assert!(issues.contains(&expected), "raw lint must report {expected:?}: {issues:?}");
+            assert!(
+                issues.contains(&expected),
+                "raw lint must report {expected:?}: {issues:?}"
+            );
         }
         issues.retain(|i| *i == OwnerCopyIssue::MissingOwnerStatus);
-        assert!(issues.is_empty(), "raw copy still carries a readable owner status: {issues:?}");
+        assert!(
+            issues.is_empty(),
+            "raw copy still carries a readable owner status: {issues:?}"
+        );
 
         let clean = sanitize_owner_copy(raw);
         for forbidden in [
@@ -1070,9 +1123,15 @@ mod tests {
             "assignment",
             "worktree",
         ] {
-            assert!(!clean.contains(forbidden), "leaked {forbidden:?} in {clean:?}");
+            assert!(
+                !clean.contains(forbidden),
+                "leaked {forbidden:?} in {clean:?}"
+            );
         }
-        assert!(clean.contains("论文《Attention Is All You Need》"), "{clean}");
+        assert!(
+            clean.contains("论文《Attention Is All You Need》"),
+            "{clean}"
+        );
         assert!(clean.contains("Figure 1 箭头歪斜"), "{clean}");
         assert!(clean.contains("已改为水平"), "{clean}");
         assert!(clean.contains("请确认是否继续投稿"), "{clean}");

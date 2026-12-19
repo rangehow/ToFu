@@ -31,8 +31,7 @@ use tofu_channels_router::channels::render::{
 };
 use tofu_channels_router::channels::reporting::{
     gate_owner_copy, is_idle_heartbeat_or_noise, owner_copy_lint, sanitize_owner_copy,
-    CostOverview, OwnerCopyIssue, ReportDeduplicator, ReportEnvelope, ReportEvidence,
-    ReportMetric,
+    CostOverview, OwnerCopyIssue, ReportDeduplicator, ReportEnvelope, ReportEvidence, ReportMetric,
 };
 use tofu_channels_router::router::decision_gate::{
     DecisionLifecycleState, DecisionOption, MemoStatus, OptimisticDecisionMemo, PresenterSurface,
@@ -1232,7 +1231,6 @@ rl.on('line', (line) => {{
     );
 }
 
-
 #[test]
 fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
     fn assert_owner_copy_clean(text: &str, label: &str) {
@@ -1324,7 +1322,9 @@ fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
         // Deserialization bypasses the constructors; the render boundary gate
         // must still scrub every field before building any platform payload.
         let env: ReportEnvelope = serde_json::from_value(raw.clone()).expect("valid envelope");
-        for ch in ["wechat", "qq", "wecom", "feishu", "telegram", "github", "webhook"] {
+        for ch in [
+            "wechat", "qq", "wecom", "feishu", "telegram", "github", "webhook",
+        ] {
             let rendered = render_report_for_channel(&env, ch);
             for text in [rendered.text.as_str(), rendered.fallback_text.as_str()] {
                 for token in forbidden_tokens {
@@ -1350,7 +1350,13 @@ fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
 
     // Every scenario carries explicit owner action/next-step wording.
     let milestone = ReportEnvelope::milestone_delivery(
-        "zh", "ToFu", "论文修复完成", "Figure 1 箭头已改为水平。", vec![], vec![], vec![],
+        "zh",
+        "ToFu",
+        "论文修复完成",
+        "Figure 1 箭头已改为水平。",
+        vec![],
+        vec![],
+        vec![],
     );
     let rendered = render_report_for_channel(&milestone, "wechat");
     assert!(rendered.text.contains("无需操作"), "{}", rendered.text);
@@ -1402,14 +1408,27 @@ fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
     let legacy_text = legacy["text"].as_str().expect("digest text");
     assert!(legacy_text.contains("需要你做什么"), "{legacy_text}");
     for token in ["conv-a1b2c3d4e5", "Worker", "worktree"] {
-        assert!(!legacy_text.contains(token), "legacy digest leaked {token:?}: {legacy_text}");
+        assert!(
+            !legacy_text.contains(token),
+            "legacy digest leaked {token:?}: {legacy_text}"
+        );
     }
     assert_owner_copy_clean(legacy_text, "legacy digest");
 
     // Real leaks are scrubbed by the single gate; a clean technical note is untouched.
-    let clean = gate_owner_copy("ASGN9BAB0F3AE worker/asgn-1a2b3c4d conv-9f8e7d6c5b 0123456789abcdef0123456789abcdef");
-    for token in ["ASGN9BAB0F3AE", "worker/asgn-1a2b3c4d", "conv-9f8e7d6c5b", "0123456789abcdef0123456789abcdef"] {
+    let clean = gate_owner_copy(
+        "ASGN9BAB0F3AE worker/asgn-1a2b3c4d conv-9f8e7d6c5b 0123456789abcdef0123456789abcdef",
+    );
+    for token in [
+        "ASGN9BAB0F3AE",
+        "worker/asgn-1a2b3c4d",
+        "conv-9f8e7d6c5b",
+        "0123456789abcdef0123456789abcdef",
+    ] {
         assert!(!clean.contains(token), "{clean}");
     }
-    assert_eq!(sanitize_owner_copy("Figure 1 的箭头歪了，已改为水平"), "Figure 1 的箭头歪了，已改为水平");
+    assert_eq!(
+        sanitize_owner_copy("Figure 1 的箭头歪了，已改为水平"),
+        "Figure 1 的箭头歪了，已改为水平"
+    );
 }

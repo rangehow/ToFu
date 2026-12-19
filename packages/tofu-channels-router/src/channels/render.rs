@@ -514,7 +514,11 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 }
                 sections.push(format!("{PLAIN_DIVIDER}\n▍{lbl}：{}", parts.join(" · ")));
             }
-            let act_lbl = if zh { "需要你做什么" } else { "What You Need to Do" };
+            let act_lbl = if zh {
+                "需要你做什么"
+            } else {
+                "What You Need to Do"
+            };
             let act = if blockers.is_empty() {
                 if zh {
                     "无需操作，进展正常。".to_owned()
@@ -793,7 +797,11 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                 }
                 parts.push(format!("---\n**{lbl}**：{}", segs.join(" · ")));
             }
-            let act_lbl = if zh { "需要你做什么" } else { "What You Need to Do" };
+            let act_lbl = if zh {
+                "需要你做什么"
+            } else {
+                "What You Need to Do"
+            };
             let act = if blockers.is_empty() {
                 if zh {
                     "无需操作，进展正常。".to_owned()

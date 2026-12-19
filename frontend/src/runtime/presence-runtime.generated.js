@@ -350,6 +350,12 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
       // A frame is newer than every read it precedes; do not let a read from
       // before the frame satisfy one started after it.
       resetProjectReadEpoch(false);
+      // A Coordinator dispatch/board mutation can start a Worker that is not
+      // in the loaded inventory yet; refresh the groups so the new child
+      // appears under its originator immediately.
+      if (frame && frame.kind === 'coordinator_progress') {
+        runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
+      }
       for (var listener of Array.from(projectReadListeners)) listener('frame');
     };
     var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
@@ -613,6 +619,16 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
   };
   // Remove with the retained catalog bridge; grouping policy, rendering and
   // provenance live in the typed group and existing conversation owners.
+  /* The server stamps busy on catalog rows while a Worker job is live; a
+   * row waiting for its Turn hydration still counts as running so the group's
+   * tally and status match every actually-running child. */
+  function coordinatorWorkerFlags(c) {
+    var flags = _convStatusFlags(c);
+    if (c._serverBusy === true && !runtimeScope.ConversationTurnRead?.state?.(c)) {
+      flags = Object.assign({}, flags, { streaming: true });
+    }
+    return flags;
+  }
   var coordinatorConversationGroups = createCoordinatorConversationGroups({
     listHost: list,
     pinned: function () {
@@ -669,11 +685,11 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
       if (_swapActiveConvItem(activeRouterConversationId())) renderConversationList();
     },
     isRunning: function (c) {
-      var flags = _convStatusFlags(c);
+      var flags = coordinatorWorkerFlags(c);
       return flags.streaming || flags.waiting || Boolean(flags.background && !flags.background.queuedOnly);
     },
     status: function (c) {
-      return coordinatorWorkerStatus(_convStatusFlags(c),
+      return coordinatorWorkerStatus(coordinatorWorkerFlags(c),
         !!(runtimeScope.ConversationTurnRead?.ordered?.(c) || []).length);
     },
   });

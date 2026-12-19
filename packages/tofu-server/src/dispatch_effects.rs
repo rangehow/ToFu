@@ -341,18 +341,48 @@ impl WorkerConversationPort for StorageWorkerConversations {
             }
             _ => None,
         };
-        create.insert(
-            "settings".to_owned(),
-            json!({
-                "projectPath": project_path,
-                "dagNodeId": command.node_id,
-                "dagRevision": command.dag_revision,
-                "writeScopes": command.write_scopes,
-                "readScopes": command.read_scopes,
-                "dagIsolation": isolation_label,
-                "dagLaneBranch": lane_branch,
-            }),
-        );
+        // A DAG Worker belongs to the project's bound Coordinator. The sidebar
+        // groups Coordinator-started conversations by the server-issued
+        // `_coordinatorSource`, so resolve the binding when the row is
+        // materialized instead of leaving a dispatched Worker ungrouped.
+        let mut settings = json!({
+            "projectPath": project_path,
+            "dagNodeId": command.node_id,
+            "dagRevision": command.dag_revision,
+            "writeScopes": command.write_scopes,
+            "readScopes": command.read_scopes,
+            "dagIsolation": isolation_label,
+            "dagLaneBranch": lane_branch,
+        });
+        let normalized_project = tofu_bytes_util::normalize_project_path(project_path);
+        if !normalized_project.is_empty() {
+            let mut binding_query = Map::new();
+            binding_query.insert("user_id".to_owned(), Value::from(owner_user_id));
+            binding_query.insert(
+                "namespace".to_owned(),
+                Value::String(
+                    tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE.to_owned(),
+                ),
+            );
+            binding_query.insert(
+                "key".to_owned(),
+                Value::String(format!(
+                    "{owner_user_id}:{}",
+                    sha256_hex(normalized_project.as_bytes())
+                )),
+            );
+            if let Ok(record) = storage.query("record.get", Some(&binding_query), None, None) {
+                if let Some(coordinator) = record
+                    .pointer("/value/conversationId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty() && id.chars().count() <= 256)
+                {
+                    settings["_coordinatorSource"] = Value::String(coordinator.to_owned());
+                }
+            }
+        }
+        create.insert("settings".to_owned(), settings);
         storage
             .command(
                 "conversation.create",
@@ -2648,6 +2678,69 @@ mod tests {
 
     fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
         s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn dag_worker_conversation_records_its_bound_coordinator_source() {
+        let auth = crate::test_support::TestAuthority::start(7);
+        let client = auth.client();
+        let project = "/workspace/p1/";
+        let binding_key = format!("7:{}", sha256_hex("/workspace/p1".as_bytes()));
+        client
+            .command(
+                "record.put",
+                json!({
+                    "namespace": tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE,
+                    "user_id": 7,
+                    "key": binding_key,
+                    "value": {"conversationId": "coord-1", "projectPath": "/workspace/p1"},
+                })
+                .as_object(),
+                Some("seed-coordination-binding"),
+                None,
+            )
+            .unwrap();
+        let convs = StorageWorkerConversations::new(client);
+        let cmd = command("aabbccddeeff00112233445566778899", Some("gpt-5.4"));
+        convs
+            .ensure_worker_conversation(7, project, "worker-1", &cmd)
+            .unwrap();
+        let created: Vec<Value> = auth
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(op, _)| op == "conversation.create")
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(
+            created.len(),
+            1,
+            "expected one conversation.create: {created:?}"
+        );
+        assert_eq!(
+            created[0]["settings"]["_coordinatorSource"],
+            json!("coord-1")
+        );
+        assert_eq!(created[0]["settings"]["projectPath"], json!(project));
+        assert_eq!(created[0]["settings"]["dagNodeId"], json!("w1/api"));
+
+        // A project without a binding still creates the Worker; it just carries no source.
+        let auth = crate::test_support::TestAuthority::start(7);
+        let convs = StorageWorkerConversations::new(auth.client());
+        convs
+            .ensure_worker_conversation(7, "/workspace/unbound", "worker-2", &cmd)
+            .unwrap();
+        let created: Vec<Value> = auth
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(op, _)| op == "conversation.create")
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(created.len(), 1);
+        assert!(created[0]["settings"].get("_coordinatorSource").is_none());
     }
 
     #[test]

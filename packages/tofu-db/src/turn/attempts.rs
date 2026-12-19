@@ -1286,6 +1286,44 @@ pub(crate) fn attempt_get_with_config(
     encode_response(&result).map(Some)
 }
 
+/// Current projection revision of the live Turn owned by `attempt_id`.
+///
+/// Reads in a rolled-back transaction solely so a stale `turn.event.record`
+/// patch can be safely rebased at the semantic executor boundary when the
+/// attempt is still the Turn's live attempt.
+pub(crate) fn live_turn_projection_revision(
+    database: &AuthorityDatabase,
+    tenant_id: u64,
+    owner_user_id: u64,
+    attempt_id: &str,
+) -> io::Result<Option<u64>> {
+    let mut transaction = database.begin_with_identity_claim_scopes(tenant_id, owner_user_id)?;
+    let Some(attempt) = read_attempt_document(database, &mut transaction, attempt_id)? else {
+        return Ok(None);
+    };
+    if !matches!(
+        attempt.get("status").and_then(Value::as_str),
+        Some("pending" | "queued" | "running")
+    ) {
+        return Ok(None);
+    }
+    let Some(conversation_id) = attempt.get("conversationId").and_then(Value::as_str) else {
+        return Err(invalid_data("attempt conversation identity is malformed"));
+    };
+    let Some(turn_id) = attempt.get("turnId").and_then(Value::as_str) else {
+        return Err(invalid_data("attempt Turn identity is malformed"));
+    };
+    let key = turn_key(&transaction, conversation_id, turn_id)?;
+    let Some(bytes) = database.entity_get(&mut transaction, &key)? else {
+        return Ok(None);
+    };
+    let turn = materialize_turn(database, &mut transaction, &bytes)?;
+    if turn.get("currentAttemptId").and_then(Value::as_str) != Some(attempt_id) {
+        return Ok(None);
+    }
+    Ok(turn.get("projectionRevision").and_then(Value::as_u64))
+}
+
 pub(super) fn read_attempt_document(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

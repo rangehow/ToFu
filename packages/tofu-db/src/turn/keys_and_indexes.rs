@@ -1151,6 +1151,17 @@ pub(super) fn attempt_command_key(
     entity_key(transaction, ATTEMPT_COMMAND_NAMESPACE, &encoded)
 }
 
+#[cfg(test)]
+pub(crate) fn remove_attempt_command_for_test(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    command_id: &str,
+) -> io::Result<()> {
+    let key = attempt_command_key(transaction, conversation_id, command_id)?;
+    database.entity_delete(transaction, key)
+}
+
 pub(super) fn attempt_turn_count_key(
     transaction: &AuthorityTransaction,
     conversation_id: &str,

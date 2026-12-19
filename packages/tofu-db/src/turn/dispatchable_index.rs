@@ -9,7 +9,18 @@ pub(crate) fn single_live_main_attempt(
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
 ) -> io::Result<Option<(String, String)>> {
-    let prefix = lane_live_attempt_prefix(conversation_id, "main")?;
+    single_live_attempt(database, transaction, conversation_id, "main")
+}
+
+/// The single live Attempt on `lane_id`, or `None` when the lane is empty or
+/// ambiguous.
+pub(crate) fn single_live_attempt(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_id: &str,
+) -> io::Result<Option<(String, String)>> {
+    let prefix = lane_live_attempt_prefix(conversation_id, lane_id)?;
     let (start, end) = EntityKey::prefix_range(
         transaction.tenant_id(),
         transaction.owner_user_id(),

@@ -917,6 +917,21 @@ fn logical_event_kind_from_json(payload: &[u8]) -> io::Result<String> {
         .collect())
 }
 
+pub(crate) fn sequence_exists(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    application_sequence: u64,
+) -> io::Result<bool> {
+    let key = index_key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        task_id,
+        application_sequence,
+    )?;
+    Ok(database.entity_get(transaction, &key)?.is_some())
+}
+
 pub(crate) fn append(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

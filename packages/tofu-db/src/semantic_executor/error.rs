@@ -179,6 +179,12 @@ struct ConflictReason(&'static str);
 /// (`lib.agent_core.storage_errors.is_command_id_reuse`).
 pub(crate) const COMMAND_ID_REUSED: &str = "command_id was reused for a different request";
 
+/// A versioned document `expected_version`/`expected_value` CAS refusal.
+/// Unlike the bare `Conflict` code, this literal reaches the wire so a
+/// `database_conflict` distinguishes a version CAS race from command-id reuse
+/// (`COMMAND_ID_REUSED`) or a domain guard refusal.
+pub(crate) const VERSION_CONFLICT: &str = "versioned document version conflict";
+
 impl fmt::Display for ConflictReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.0)
@@ -187,10 +193,27 @@ impl fmt::Display for ConflictReason {
 
 impl std::error::Error for ConflictReason {}
 
+/// Marker for a versioned-document optimistic version/CAS refusal before an
+/// operation boundary decides whether to expose a stable wire detail.
+#[derive(Debug)]
+pub(crate) struct VersionConflict;
+
+impl fmt::Display for VersionConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("versioned document version conflict")
+    }
+}
+
+impl std::error::Error for VersionConflict {}
+
 /// `AlreadyExists` storage error whose literal reason reaches the client.
 /// Other conflicts keep the bare code; only this typed literal is forwarded.
 pub(crate) fn conflict_fence(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, ConflictReason(reason))
+}
+
+pub(crate) fn version_conflict() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, VersionConflict)
 }
 
 /// Build the integrity variant with a bounded diagnostic message.

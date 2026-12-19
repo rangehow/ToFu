@@ -302,7 +302,57 @@ fn a_worker_that_never_settles_is_released_at_the_deadline_and_the_restart_proce
     assert!(line.contains("outcome=deadline"), "{line}");
     assert!(line.contains("cause=release-server"), "{line}");
     assert!(line.contains("inFlightAtRelease=3"), "{line}");
-    assert!(line.contains("settlement=planned_restart"), "{line}");
+    // A deadline with live attempts is an explicit force-settlement, never the
+    // generic planned-restart word: the record names how many attempts the
+    // drain is overriding and why it was allowed to proceed.
+    assert!(
+        line.contains("settlement=live_attempts_force_settled"),
+        "{line}"
+    );
+    assert!(
+        line.contains("proceedReason=deadline-live-attempts-force-settled"),
+        "{line}"
+    );
+    let record = decision.to_json();
+    assert_eq!(record["settlement"], "live_attempts_force_settled");
+    assert_eq!(
+        record["proceedReason"],
+        "deadline-live-attempts-force-settled"
+    );
+}
+
+/// (2a) The deadline-with-attempts decision carries an explicit settlement and
+/// reason, not `planned_restart`: every live attempt that is cancelled is named
+/// together with the count observed at release.
+#[test]
+fn a_deadline_with_live_attempts_records_its_explicit_settlement_reason() {
+    let decision = await_restart_quiescence(
+        "release-server",
+        "release-server",
+        0.15,
+        Duration::from_millis(20),
+        || RestartProbe::Observed(sources(2, Some(4))),
+    );
+    assert_eq!(decision.outcome, "deadline", "{decision:?}");
+    assert_eq!(decision.in_flight_at_release, Some(4), "{decision:?}");
+    assert_eq!(decision.settlement(), "live_attempts_force_settled");
+    assert_eq!(
+        decision.proceed_reason(),
+        "deadline-live-attempts-force-settled"
+    );
+    let record = decision.to_json();
+    assert_eq!(record["settlement"], "live_attempts_force_settled");
+    assert_eq!(
+        record["proceedReason"],
+        "deadline-live-attempts-force-settled"
+    );
+    assert_eq!(record["inFlightAtRelease"], 4);
+    let line = decision.log_line();
+    assert!(
+        line.contains("settlement=live_attempts_force_settled"),
+        "{line}"
+    );
+    assert!(!line.contains("settlement=planned_restart,"), "{line}");
 }
 
 /// (3) Fail closed when the engine cannot be observed. The front door answers its

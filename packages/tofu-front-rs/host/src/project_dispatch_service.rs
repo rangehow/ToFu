@@ -3670,7 +3670,7 @@ async fn list_active_conversation_ids(routes: &NativeRoutes, user_id: i64) -> Ha
     active
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ProjectBoardAttentionItem {
     project_path: String,
     conversation_id: String,
@@ -3680,9 +3680,16 @@ struct ProjectBoardAttentionItem {
     recheckable_external_wait: usize,
     task_count: usize,
     task_key_count: usize,
+    board_revision: u64,
 }
 
-#[derive(Debug, Default)]
+impl ProjectBoardAttentionItem {
+    fn actionable_count(&self) -> usize {
+        self.dangling_decision + self.orphaned_dispatch + self.ready_to_dispatch
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct BoardRevivalAttention {
     projects: Vec<ProjectBoardAttentionItem>,
 }
@@ -3690,6 +3697,20 @@ struct BoardRevivalAttention {
 impl BoardRevivalAttention {
     fn has_attention(&self) -> bool {
         !self.projects.is_empty()
+    }
+
+    fn actionable_count(&self) -> usize {
+        self.projects
+            .iter()
+            .map(ProjectBoardAttentionItem::actionable_count)
+            .sum()
+    }
+
+    fn recheckable_count(&self) -> usize {
+        self.projects
+            .iter()
+            .map(|project| project.recheckable_external_wait)
+            .sum()
     }
 
     fn summary_lines(&self) -> String {
@@ -3862,6 +3883,10 @@ async fn inspect_board_revival_attention(
             .pointer("/value/taskKeys")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
+        let board_revision = head_rec
+            .pointer("/value/board/revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         if !tasks.iter().any(|t| {
             matches!(
                 t.get("status").and_then(Value::as_str),
@@ -3914,6 +3939,7 @@ async fn inspect_board_revival_attention(
                 recheckable_external_wait: diag.external_resource,
                 task_count: tasks.len(),
                 task_key_count,
+                board_revision,
             });
         }
     }
@@ -3925,6 +3951,7 @@ async fn inspect_board_revival_attention(
 struct OpenWatchdogSignals {
     total: usize,
     newest_seen_ms: u64,
+    entries: Vec<(String, u64)>,
 }
 
 fn parse_signal_timestamp_ms(value: Option<&Value>) -> Option<u64> {
@@ -3970,6 +3997,7 @@ async fn inspect_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> O
     );
     let mut seen = std::collections::HashSet::new();
     let mut newest_seen_ms = 0u64;
+    let mut entries: Vec<(String, u64)> = Vec::new();
     for row in live_rows {
         if let Some(val) = row.get("value").and_then(Value::as_object) {
             if val.get("status").and_then(Value::as_str) == Some("open") {
@@ -3989,7 +4017,9 @@ async fn inspect_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> O
                     .filter(|s| !s.is_empty())
                 {
                     if seen.insert(id.to_owned()) {
-                        newest_seen_ms = newest_seen_ms.max(watchdog_signal_seen_ms(val));
+                        let seen_ms = watchdog_signal_seen_ms(val);
+                        newest_seen_ms = newest_seen_ms.max(seen_ms);
+                        entries.push((id.to_owned(), seen_ms));
                     }
                 }
             }
@@ -4018,15 +4048,19 @@ async fn inspect_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> O
                     .filter(|s| !s.is_empty())
                 {
                     if seen.insert(id.to_owned()) {
-                        newest_seen_ms = newest_seen_ms.max(watchdog_signal_seen_ms(val));
+                        let seen_ms = watchdog_signal_seen_ms(val);
+                        newest_seen_ms = newest_seen_ms.max(seen_ms);
+                        entries.push((id.to_owned(), seen_ms));
                     }
                 }
             }
         }
     }
+    entries.sort();
     OpenWatchdogSignals {
-        total: seen.len(),
+        total: entries.len(),
         newest_seen_ms,
+        entries,
     }
 }
 
@@ -4051,6 +4085,124 @@ async fn read_watchdog_last_review_ms(routes: &NativeRoutes, user_id: i64) -> u6
                 .or_else(|| parse_signal_timestamp_ms(val.get("reviewed_at")))
         })
         .unwrap_or(0)
+}
+
+/// Deterministic fingerprint of the periodic Watchdog review input state:
+/// board attention counts + board revision per idle project, plus the open
+/// fault signal set and its seen timestamps. No wall-clock or watermark inputs:
+/// unchanged state hashes identically until a real board/signal change lands.
+fn watchdog_review_state_digest(
+    attention: &BoardRevivalAttention,
+    signals: &OpenWatchdogSignals,
+) -> String {
+    let mut projects: Vec<&ProjectBoardAttentionItem> = attention.projects.iter().collect();
+    projects.sort_by(|a, b| {
+        a.project_path
+            .cmp(&b.project_path)
+            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+    });
+    let project_state: Vec<Value> = projects
+        .into_iter()
+        .map(|p| {
+            json!({
+                "projectPath": p.project_path,
+                "conversationId": p.conversation_id,
+                "actionable": p.actionable_count(),
+                "recheckable": p.recheckable_external_wait,
+                "danglingDecision": p.dangling_decision,
+                "orphanedDispatch": p.orphaned_dispatch,
+                "readyToDispatch": p.ready_to_dispatch,
+                "recheckableExternalWait": p.recheckable_external_wait,
+                "taskCount": p.task_count,
+                "taskKeyCount": p.task_key_count,
+                "boardRevision": p.board_revision,
+            })
+        })
+        .collect();
+    let mut signal_entries = signals.entries.clone();
+    signal_entries.sort();
+    let signal_state: Vec<Value> = signal_entries
+        .iter()
+        .map(|(id, seen_ms)| json!([id, seen_ms]))
+        .collect();
+    sorted_json_sha256_hex(&json!({
+        "projects": project_state,
+        "signalCount": signals.total,
+        "signalNewestSeenMs": signals.newest_seen_ms,
+        "signals": signal_state,
+    }))
+}
+
+async fn read_watchdog_review_state_digest(routes: &NativeRoutes, user_id: i64) -> Option<String> {
+    let mut q = Map::new();
+    q.insert(
+        "namespace".to_owned(),
+        Value::String("watchdog.meta.v1".to_owned()),
+    );
+    q.insert("user_id".to_owned(), Value::from(user_id));
+    q.insert(
+        "key".to_owned(),
+        Value::String(format!("{user_id}:review_state")),
+    );
+    routes.query("record.get", q).await.ok().and_then(|rec| {
+        rec.get("value")
+            .and_then(|v| v.get("fingerprint"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_watchdog_review_state(
+    routes: &NativeRoutes,
+    user_id: i64,
+    digest: &str,
+    actionable: usize,
+    recheckable: usize,
+    now_iso: &str,
+    now_unix_ms: i64,
+) {
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String("watchdog.meta.v1".to_owned()),
+    );
+    put_payload.insert(
+        "key".to_owned(),
+        Value::String(format!("{user_id}:review_state")),
+    );
+    put_payload.insert("user_id".to_owned(), Value::from(user_id));
+    put_payload.insert(
+        "value".to_owned(),
+        json!({
+            "owner": user_id,
+            "fingerprint": digest,
+            "actionable": actionable,
+            "recheckable": recheckable,
+            "observedAt": now_iso,
+            "observedAtMs": now_unix_ms,
+        }),
+    );
+    let user_scope = user_id.to_string();
+    let (put_payload, cmd_id) = scheduled_task_command_id(
+        "record.put",
+        user_id,
+        "watchdog.review_state",
+        &user_scope,
+        now_iso,
+        put_payload,
+    );
+    if let Err(err) = routes
+        .command("record.put", put_payload, Some(cmd_id))
+        .await
+    {
+        eprintln!(
+            "tofu-front-host: watchdog review state persistence failed: {}",
+            err.message
+        );
+    }
 }
 
 async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i64) -> usize {
@@ -4089,6 +4241,7 @@ fn emit_scheduler_task_record(
     target_conv: Option<&str>,
     wake_key: Option<&str>,
     record_error: Option<&str>,
+    state_digest: Option<&str>,
 ) {
     let mut fields = Map::new();
     fields.insert("owner".into(), json!(owner));
@@ -4109,6 +4262,9 @@ fn emit_scheduler_task_record(
     );
     if let Some(error) = record_error {
         fields.insert("recordError".into(), json!(error));
+    }
+    if let Some(digest) = state_digest {
+        fields.insert("stateDigest".into(), json!(digest));
     }
     dispatch_events::record(
         &routes.logs_dir(),
@@ -4469,6 +4625,7 @@ async fn sweep_due_router_scheduler_tasks_inner(
                 None,
                 None,
                 None,
+                None,
             );
             continue;
         };
@@ -4483,6 +4640,7 @@ async fn sweep_due_router_scheduler_tasks_inner(
                 "claim_payload_invalid",
                 false,
                 "Scheduler claim payload was not an object",
+                None,
                 None,
                 None,
                 None,
@@ -4512,6 +4670,7 @@ async fn sweep_due_router_scheduler_tasks_inner(
                     None,
                     None,
                     None,
+                    None,
                 );
                 continue;
             }
@@ -4527,6 +4686,7 @@ async fn sweep_due_router_scheduler_tasks_inner(
                 "claim_not_granted",
                 false,
                 "",
+                None,
                 None,
                 None,
                 None,
@@ -4639,6 +4799,8 @@ async fn execute_claimed_router_scheduler_task(
     let mut wake_reason = "scheduled_wake";
     let mut logged_target_conv: Option<String> = None;
     let mut logged_wake_key: Option<String> = None;
+    let mut watchdog_state_digest: Option<String> = None;
+    let mut persist_watchdog_state: Option<(String, usize, usize)> = None;
     let mut counted_executed = false;
     let max_runtime = task
         .get("max_runtime")
@@ -4724,6 +4886,7 @@ async fn execute_claimed_router_scheduler_task(
                     exec_count,
                     max_exec,
                     is_once,
+                    state_digest: None,
                 },
             )
             .await;
@@ -4922,10 +5085,11 @@ async fn execute_claimed_router_scheduler_task(
                 // if Watchdog is not provisioned, skip cleanly.
                 match wd_conv {
                     Some(id) => {
-                        let (open_signals, last_reviewed_ms, active_convs) = tokio::join!(
+                        let (open_signals, last_reviewed_ms, active_convs, stored_review_digest) = tokio::join!(
                             inspect_open_watchdog_signals(routes, user_id),
                             read_watchdog_last_review_ms(routes, user_id),
                             list_active_conversation_ids(routes, user_id),
+                            read_watchdog_review_state_digest(routes, user_id),
                         );
                         let already_queued = has_pending_queued_source_prefix(
                             routes,
@@ -4956,51 +5120,44 @@ async fn execute_claimed_router_scheduler_task(
                                 &active_convs,
                             )
                             .await;
-                            for project in &board_attention.projects {
-                                let actionable = project.dangling_decision
-                                    + project.orphaned_dispatch
-                                    + project.ready_to_dispatch;
-                                let recheckable = project.recheckable_external_wait;
-                                let mut fields = Map::new();
-                                fields.insert("owner".into(), json!(user_id));
-                                fields.insert("projectPath".into(), json!(project.project_path));
-                                fields.insert(
-                                    "conversationId".into(),
-                                    json!(project.conversation_id),
-                                );
-                                fields.insert("actionable".into(), json!(actionable));
-                                fields.insert("recheckable".into(), json!(recheckable));
-                                fields.insert("revivable".into(), json!(actionable + recheckable));
-                                fields.insert(
-                                    "danglingDecision".into(),
-                                    json!(project.dangling_decision),
-                                );
-                                fields.insert(
-                                    "orphanedDispatch".into(),
-                                    json!(project.orphaned_dispatch),
-                                );
-                                fields.insert(
-                                    "readyToDispatch".into(),
-                                    json!(project.ready_to_dispatch),
-                                );
-                                fields.insert(
-                                    "recheckableExternalWait".into(),
-                                    json!(project.recheckable_external_wait),
-                                );
-                                fields.insert("taskCount".into(), json!(project.task_count));
-                                fields.insert("taskKeyCount".into(), json!(project.task_key_count));
-                                fields.insert("openSignals".into(), json!(open_signals.total));
-                                dispatch_events::record(
-                                    &routes.logs_dir(),
-                                    dispatch_events::WATCHDOG_REVIEW_KIND,
-                                    &fields,
-                                );
-                            }
+                            let actionable_total = board_attention.actionable_count();
+                            let recheckable_total = board_attention.recheckable_count();
+                            let review_digest =
+                                watchdog_review_state_digest(&board_attention, &open_signals);
+                            watchdog_state_digest = Some(review_digest.clone());
+                            let state_changed =
+                                stored_review_digest.as_deref() != Some(review_digest.as_str());
                             let has_new_signals = open_signals.total > 0
                                 && !(last_reviewed_ms > 0
                                     && open_signals.newest_seen_ms > 0
                                     && open_signals.newest_seen_ms <= last_reviewed_ms);
-                            if !has_new_signals && !board_attention.has_attention() {
+                            if !state_changed
+                                && !has_new_signals
+                                && actionable_total == 0
+                                && board_attention.has_attention()
+                            {
+                                // Unchanged non-actionable state (e.g. an idle
+                                // external-resource wait): lightweight no-op, no
+                                // per-board review spam and no Watchdog wake.
+                                skip_reason_code = Some("watchdog_state_unchanged");
+                                skip_reason = Some(
+                                    "Watchdog review state fingerprint unchanged with no actionable board or new signal; skipped redundant LLM review wake"
+                                        .to_owned(),
+                                );
+                                (None, watchdog_home.clone())
+                            } else if !has_new_signals && !board_attention.has_attention() {
+                                if state_changed {
+                                    record_watchdog_review_state(
+                                        routes,
+                                        user_id,
+                                        &review_digest,
+                                        actionable_total,
+                                        recheckable_total,
+                                        now_iso,
+                                        now_unix_ms,
+                                    )
+                                    .await;
+                                }
                                 skip_reason_code = Some(if open_signals.total == 0 {
                                     "watchdog_no_attention"
                                 } else {
@@ -5015,6 +5172,56 @@ async fn execute_claimed_router_scheduler_task(
                                 });
                                 (None, watchdog_home.clone())
                             } else if board_attention.has_attention() {
+                                for project in &board_attention.projects {
+                                    let actionable = project.actionable_count();
+                                    let recheckable = project.recheckable_external_wait;
+                                    let mut fields = Map::new();
+                                    fields.insert("owner".into(), json!(user_id));
+                                    fields
+                                        .insert("projectPath".into(), json!(project.project_path));
+                                    fields.insert(
+                                        "conversationId".into(),
+                                        json!(project.conversation_id),
+                                    );
+                                    fields.insert("actionable".into(), json!(actionable));
+                                    fields.insert("recheckable".into(), json!(recheckable));
+                                    fields.insert(
+                                        "revivable".into(),
+                                        json!(actionable + recheckable),
+                                    );
+                                    fields.insert(
+                                        "danglingDecision".into(),
+                                        json!(project.dangling_decision),
+                                    );
+                                    fields.insert(
+                                        "orphanedDispatch".into(),
+                                        json!(project.orphaned_dispatch),
+                                    );
+                                    fields.insert(
+                                        "readyToDispatch".into(),
+                                        json!(project.ready_to_dispatch),
+                                    );
+                                    fields.insert(
+                                        "recheckableExternalWait".into(),
+                                        json!(project.recheckable_external_wait),
+                                    );
+                                    fields.insert("taskCount".into(), json!(project.task_count));
+                                    fields.insert(
+                                        "taskKeyCount".into(),
+                                        json!(project.task_key_count),
+                                    );
+                                    fields.insert(
+                                        "boardRevision".into(),
+                                        json!(project.board_revision),
+                                    );
+                                    fields.insert("openSignals".into(), json!(open_signals.total));
+                                    fields.insert("stateDigest".into(), json!(review_digest));
+                                    dispatch_events::record(
+                                        &routes.logs_dir(),
+                                        dispatch_events::WATCHDOG_REVIEW_KIND,
+                                        &fields,
+                                    );
+                                }
                                 let signal_clause = if open_signals.total > 0 {
                                     format!("{} open fault signal(s) and ", open_signals.total)
                                 } else {
@@ -5025,12 +5232,16 @@ async fn execute_claimed_router_scheduler_task(
                                     board_attention.projects.len(),
                                     board_attention.summary_lines(),
                                 ));
+                                persist_watchdog_state =
+                                    Some((review_digest, actionable_total, recheckable_total));
                                 (Some(id), watchdog_home.clone())
                             } else {
                                 structured_brief = Some(format!(
                                     "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot and conversations_snapshot(active_only=true), drill into stalled/failed threads with conversation_tail, resolve stale/recovered signals, register conversation_watch subscriptions for ongoing recovery, and take or schedule recovery.",
                                     open_signals.total
                                 ));
+                                persist_watchdog_state =
+                                    Some((review_digest, actionable_total, recheckable_total));
                                 (Some(id), watchdog_home.clone())
                             }
                         }
@@ -5189,6 +5400,20 @@ async fn execute_claimed_router_scheduler_task(
                 .await;
                 match wake_res {
                     Ok(Ok(wake_outcome)) => {
+                        if let Some((digest, actionable, recheckable)) =
+                            persist_watchdog_state.take()
+                        {
+                            record_watchdog_review_state(
+                                routes,
+                                user_id,
+                                &digest,
+                                actionable,
+                                recheckable,
+                                now_iso,
+                                now_unix_ms,
+                            )
+                            .await;
+                        }
                         reason_code = match wake_outcome {
                             CoordinatorWakeOutcome::Dispatched => "wake_dispatched",
                             CoordinatorWakeOutcome::Steered => "wake_steered",
@@ -5288,6 +5513,7 @@ async fn execute_claimed_router_scheduler_task(
             exec_count,
             max_exec,
             is_once,
+            state_digest: watchdog_state_digest,
         },
     )
     .await;
@@ -5313,6 +5539,7 @@ struct ScheduledTaskOutcome {
     exec_count: i64,
     max_exec: i64,
     is_once: bool,
+    state_digest: Option<String>,
 }
 
 async fn record_scheduled_task_outcome(
@@ -5337,6 +5564,7 @@ async fn record_scheduled_task_outcome(
         exec_count,
         max_exec,
         is_once,
+        state_digest,
     } = outcome;
     let mut record_payload = Map::new();
     record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
@@ -5428,6 +5656,7 @@ async fn record_scheduled_task_outcome(
         target_conv.as_deref(),
         wake_key.as_deref(),
         record_error.as_deref(),
+        state_digest.as_deref(),
     );
 }
 
@@ -8737,6 +8966,430 @@ mod tests {
             }
         }
         rows
+    }
+
+    fn attention_item(
+        project_path: &str,
+        conversation_id: &str,
+        dangling_decision: usize,
+        orphaned_dispatch: usize,
+        ready_to_dispatch: usize,
+        recheckable_external_wait: usize,
+        board_revision: u64,
+    ) -> ProjectBoardAttentionItem {
+        ProjectBoardAttentionItem {
+            project_path: project_path.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            dangling_decision,
+            orphaned_dispatch,
+            ready_to_dispatch,
+            recheckable_external_wait,
+            task_count: 1,
+            task_key_count: 1,
+            board_revision,
+        }
+    }
+
+    #[test]
+    fn watchdog_review_state_digest_is_deterministic_and_tracks_change() {
+        let a = attention_item("/a", "coord-a", 0, 0, 0, 1, 1);
+        let b = attention_item("/b", "coord-b", 0, 1, 0, 0, 3);
+        let attention = BoardRevivalAttention {
+            projects: vec![a, b],
+        };
+        let reordered_attention = BoardRevivalAttention {
+            projects: attention.projects.iter().rev().cloned().collect(),
+        };
+        let signals = OpenWatchdogSignals {
+            total: 2,
+            newest_seen_ms: 2_000,
+            entries: vec![("sig:z".into(), 2_000), ("sig:a".into(), 1_000)],
+        };
+        let reordered_signals = OpenWatchdogSignals {
+            total: 2,
+            newest_seen_ms: 2_000,
+            entries: vec![("sig:a".into(), 1_000), ("sig:z".into(), 2_000)],
+        };
+        let digest = watchdog_review_state_digest(&attention, &signals);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest,
+            watchdog_review_state_digest(&reordered_attention, &reordered_signals),
+            "digest must be order-independent over projects and signals"
+        );
+        let mut revised = attention.clone();
+        revised.projects[0].board_revision = 2;
+        assert_ne!(
+            digest,
+            watchdog_review_state_digest(&revised, &signals),
+            "board revision change must move the fingerprint"
+        );
+        let mut recheckable_changed = attention.clone();
+        recheckable_changed.projects[0].recheckable_external_wait = 2;
+        assert_ne!(
+            digest,
+            watchdog_review_state_digest(&recheckable_changed, &signals),
+            "recheckable wait count change must move the fingerprint"
+        );
+        let mut actionable_changed = attention.clone();
+        actionable_changed.projects[1].ready_to_dispatch = 1;
+        assert_ne!(
+            digest,
+            watchdog_review_state_digest(&actionable_changed, &signals),
+            "actionable count change must move the fingerprint"
+        );
+        let seen_changed = OpenWatchdogSignals {
+            total: 2,
+            newest_seen_ms: 3_000,
+            entries: vec![("sig:z".into(), 3_000), ("sig:a".into(), 1_000)],
+        };
+        assert_ne!(
+            digest,
+            watchdog_review_state_digest(&attention, &seen_changed),
+            "signal occurrence timestamp change must move the fingerprint"
+        );
+        let extra_signal = OpenWatchdogSignals {
+            total: 3,
+            newest_seen_ms: 2_000,
+            entries: vec![
+                ("sig:a".into(), 1_000),
+                ("sig:new".into(), 500),
+                ("sig:z".into(), 2_000),
+            ],
+        };
+        assert_ne!(
+            digest,
+            watchdog_review_state_digest(&attention, &extra_signal),
+            "added pending signal must move the fingerprint"
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_periodic_review_gates_unchanged_non_actionable_and_wakes_on_change() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &data_dir.join("router").join(owner.to_string()),
+        );
+        let watchdog_home =
+            crate::routes::resolve_realpath_lexical(&router_home.join(".tofu-watchdog"));
+        let router_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&router_home.to_string_lossy()).as_bytes(),
+        );
+        let wd_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&watchdog_home.to_string_lossy()).as_bytes(),
+        );
+        let project = "/tmp/wd_fingerprint_recheckable";
+        let project_binding_key =
+            format!("{owner}:{}", crate::routes::sha256_hex(project.as_bytes()));
+        let progress_key =
+            tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, project);
+        let recheckable_board = |revision: u64| {
+            json!({
+                "taskKeys": ["k1"],
+                "board": {
+                    "revision": revision,
+                    "updatedAt": 1_796_897_350_000i64,
+                    "summary": "Idle external wait",
+                    "tasks": [{
+                        "title": "Wait for GPU slot",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "GPU 0",
+                            "check": "nvidia-smi free > 40GB"
+                        }
+                    }]
+                }
+            })
+        };
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.insert(
+                (
+                    "project.coordination.binding.v1".into(),
+                    format!("{owner}:{router_digest}"),
+                ),
+                (
+                    1,
+                    json!({
+                        "conversationId": "coordinator-global",
+                        "projectPath": router_home.to_string_lossy()
+                    }),
+                ),
+            );
+            recs.insert(
+                (
+                    "project.coordination.binding.v1".into(),
+                    format!("{owner}:{wd_digest}"),
+                ),
+                (
+                    1,
+                    json!({
+                        "conversationId": "coordinator-watchdog",
+                        "projectPath": watchdog_home.to_string_lossy()
+                    }),
+                ),
+            );
+            recs.insert(
+                (
+                    "project.coordination.binding.v1".into(),
+                    project_binding_key,
+                ),
+                (
+                    1,
+                    json!({
+                        "user_id": owner,
+                        "projectPath": project,
+                        "conversationId": "coord-recheckable",
+                        "availability": "available"
+                    }),
+                ),
+            );
+            recs.insert(
+                (
+                    "project.coordinator.progress.v1".into(),
+                    progress_key.clone(),
+                ),
+                (1, recheckable_board(1)),
+            );
+        }
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-router-watchdog-review",
+            "user_id": owner,
+            "system_key": "router-watchdog-review",
+            "name": "Watchdog review",
+            "schedule": "* * * * *",
+            "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review",
+            "enabled": true
+        })];
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let wd_wakes = || {
+            port.wakes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+                .count()
+        };
+        let stored_fingerprint = || {
+            store
+                .records
+                .lock()
+                .unwrap()
+                .get(&("watchdog.meta.v1".into(), format!("{owner}:review_state")))
+                .and_then(|(_, value)| value["fingerprint"].as_str().map(str::to_owned))
+        };
+
+        // First sight of an idle recheckable board wakes Watchdog and stores its fingerprint.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:11:00",
+            1_796_897_460_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 1);
+        let digest_v1 = stored_fingerprint().expect("stored fingerprint after wake");
+        assert_eq!(digest_v1.len(), 64);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .collect();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["stateDigest"], json!(digest_v1));
+        assert_eq!(reviews[0]["boardRevision"], json!(1));
+        let sched = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(sched["outcome"], json!("executed"));
+        assert_eq!(sched["stateDigest"], json!(digest_v1));
+
+        // Unchanged non-actionable (recheckable only) state: lightweight no-op, no wake, no board spam.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:12:00",
+            1_796_897_520_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 1);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["kind"] == "watchdog.review")
+                .count(),
+            1,
+            "unchanged state must not repeat per-board watchdog.review records"
+        );
+        let sched = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(sched["outcome"], json!("skipped"));
+        assert_eq!(sched["reasonCode"], json!("watchdog_state_unchanged"));
+        assert_eq!(sched["stateDigest"], json!(digest_v1));
+        assert_eq!(stored_fingerprint().as_deref(), Some(digest_v1.as_str()));
+
+        // A real board change (revision bump) wakes immediately with a new digest.
+        store.records.lock().unwrap().insert(
+            (
+                "project.coordinator.progress.v1".into(),
+                progress_key.clone(),
+            ),
+            (2, recheckable_board(2)),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:13:00",
+            1_796_897_580_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 2);
+        let digest_v2 = stored_fingerprint().expect("stored fingerprint after revision change");
+        assert_ne!(digest_v2, digest_v1);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .collect();
+        assert_eq!(reviews.len(), 2);
+        assert_eq!(reviews[1]["stateDigest"], json!(digest_v2));
+        assert_eq!(reviews[1]["boardRevision"], json!(2));
+
+        // Same state again: lightweight unchanged skip.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:14:00",
+            1_796_897_640_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 2);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let sched = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(sched["reasonCode"], json!("watchdog_state_unchanged"));
+        assert_eq!(sched["stateDigest"], json!(digest_v2));
+
+        // A pending fault signal change alone wakes immediately.
+        store.records.lock().unwrap().insert(
+            ("watchdog.signals.v1".into(), "sig:gpu".into()),
+            (
+                1,
+                json!({
+                    "id": "sig:gpu",
+                    "status": "open",
+                    "last_seen_ms": 1_796_897_600_000u64
+                }),
+            ),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:00",
+            1_796_897_700_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 3);
+        let digest_v3 = stored_fingerprint().expect("stored fingerprint after signal change");
+        assert_ne!(digest_v3, digest_v2);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .collect();
+        assert_eq!(reviews.len(), 3);
+        assert_eq!(reviews[2]["openSignals"], json!(1));
+        assert_eq!(reviews[2]["stateDigest"], json!(digest_v3));
+
+        // Any actionable board state (dangling decision) wakes immediately even when unchanged.
+        store
+            .records
+            .lock()
+            .unwrap()
+            .remove(&("watchdog.signals.v1".into(), "sig:gpu".into()));
+        let actionable_board = json!({
+            "taskKeys": ["k1"],
+            "board": {
+                "revision": 3,
+                "updatedAt": 1_796_897_720_000i64,
+                "summary": "Dangling decision",
+                "tasks": [{
+                    "title": "Dangling decision row",
+                    "status": "pending",
+                    "blocker": {
+                        "kind": "needs_owner_decision",
+                        "questionId": "fabricated-qid",
+                        "question": "Pick option"
+                    }
+                }]
+            }
+        });
+        store.records.lock().unwrap().insert(
+            (
+                "project.coordinator.progress.v1".into(),
+                progress_key.clone(),
+            ),
+            (3, actionable_board),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:16:00",
+            1_796_897_760_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 4);
+        let digest_v4 = stored_fingerprint().expect("stored fingerprint after actionable change");
+        assert_ne!(digest_v4, digest_v3);
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:17:00",
+            1_796_897_820_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wd_wakes(),
+            5,
+            "unchanged actionable board state must still wake Watchdog immediately"
+        );
     }
 
     #[tokio::test]

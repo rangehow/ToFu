@@ -10,6 +10,7 @@ interface ConversationShell {
   _serverRev?: number;
   _serverTurnCount?: number;
   _turnSnapshotRequired?: boolean;
+  _serverBusy?: boolean;
   _coordinatorSource?: string | null;
   projectPath?: string;
   createdAt?: number;
@@ -149,5 +150,31 @@ describe('_purgeEmptyConvs', () => {
     expect(harness.getConversations().map((c) => c.id)).toEqual(['worker-promoted']);
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe('server busy projection', () => {
+  it('carries the authoritative boolean busy flag and clears it on a newer idle response', () => {
+    const harness = createHarness([], null);
+    const shell = harness._newCatalogShell({
+      id: 'worker-busy', title: 'Worker', msgCount: 1, createdAt: 1, updatedAt: 2,
+      busy: true, settings: { _coordinatorSource: 'coord-1' },
+    });
+    expect(shell._serverBusy).toBe(true);
+    // A local-only merge omits busy and must not clear the server's live-job projection.
+    harness._mergeCatalogRow(shell, { id: 'worker-busy', title: 'Renamed' });
+    expect(shell._serverBusy).toBe(true);
+    harness._mergeCatalogRow(shell, {
+      id: 'worker-busy', title: 'Worker', msgCount: 1, createdAt: 1, updatedAt: 3, rev: 5, busy: true,
+    });
+    // An older revision cannot clear newer busy state.
+    harness._mergeCatalogRow(shell, {
+      id: 'worker-busy', title: 'Worker', msgCount: 1, createdAt: 1, updatedAt: 2, rev: 4, busy: false,
+    });
+    expect(shell._serverBusy).toBe(true);
+    harness._mergeCatalogRow(shell, {
+      id: 'worker-busy', title: 'Worker', msgCount: 1, createdAt: 1, updatedAt: 4, rev: 6, busy: false,
+    });
+    expect(shell._serverBusy).toBe(false);
   });
 });

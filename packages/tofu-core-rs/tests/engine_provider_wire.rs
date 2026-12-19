@@ -2580,6 +2580,332 @@ fn https_h2_alpn_multiplexes_concurrent_streams_over_single_tls_connection_with_
 }
 
 #[test]
+fn https_h2_early_response_during_request_upload_returns_provider_response() {
+    use bytes::Bytes;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (base_server_cfg, roots) = test_tls_server_and_roots();
+    let mut h2_server_cfg = (*base_server_cfg).clone();
+    h2_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_server_cfg));
+
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+            let mut h2_conn = h2::server::handshake(tls).await.unwrap();
+            let mut shutdown_rx = std::pin::pin!(shutdown_rx);
+            loop {
+                let accepted = std::future::poll_fn(|cx| {
+                    if std::future::Future::poll(shutdown_rx.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match h2_conn.poll_accept(cx) {
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+                let Some(Ok((req, mut respond))) = accepted else {
+                    break;
+                };
+                // Early provider response: reject before consuming the request
+                // body. HTTP/2 requires the server to reset the stream with
+                // NO_ERROR once the response ends.
+                drop(req);
+                let resp = http::Response::builder()
+                    .status(429)
+                    .header("content-type", "application/json")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(Bytes::from_static(br#"{"error":"rate_limit"}"#), true)
+                    .unwrap();
+            }
+        });
+    });
+
+    let addr = addr_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let request = SealedRequest {
+        url: format!("https://localhost:{}/v1/chat/completions", addr.port()),
+        headers: vec![],
+        // Larger than the HTTP/2 initial stream window so the client blocks on
+        // send capacity when the early response and stream reset arrive.
+        payload: vec![b' '; 1 << 20],
+        tool_names: vec![],
+    };
+    let opened = transport
+        .open_stream(&request, "h2-early-response", &CancelToken::new())
+        .expect("early HTTP/2 response must surface instead of a delivery error");
+    assert_eq!(opened.status, 429);
+    let mut body = Vec::new();
+    let mut reader = opened.reader;
+    reader.read_to_end(&mut body).unwrap();
+    assert_eq!(body, br#"{"error":"rate_limit"}"#);
+    drop(reader);
+    drop(transport);
+    let _ = shutdown_tx.send(());
+
+    server_thread.join().unwrap();
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "early response must use the admitted connection without replay"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum H2BodyCloseFailure {
+    BeforeFirstData,
+    AfterPartialData,
+    AfterCompleteBody,
+}
+
+/// Loopback TLS/HTTP2 server whose first accepted connection aborts the
+/// upload according to `failure`, and whose later connections read the whole
+/// request body and return `200 {"ok":true}`.
+fn spawn_h2_body_close_server(
+    failure: H2BodyCloseFailure,
+) -> (
+    std::net::SocketAddr,
+    rustls::RootCertStore,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+) {
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (base_server_cfg, roots) = test_tls_server_and_roots();
+    let mut h2_server_cfg = (*base_server_cfg).clone();
+    h2_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_server_cfg));
+
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let received_bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let received_srv = Arc::clone(&received_bodies);
+    let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let mut shutdown_rx = std::pin::pin!(shutdown_rx);
+            loop {
+                let accepted = std::future::poll_fn(|cx| {
+                    if std::future::Future::poll(shutdown_rx.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match listener.poll_accept(cx) {
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+                let Some(Ok((tcp, _))) = accepted else {
+                    break;
+                };
+                let conn_index = accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let received = Arc::clone(&received_srv);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                    let mut h2_conn = match h2::server::handshake(tls).await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
+                        let received = Arc::clone(&received);
+                        let fail = conn_index == 0;
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            if fail {
+                                match failure {
+                                    H2BodyCloseFailure::BeforeFirstData => {
+                                        respond.send_reset(h2::Reason::CANCEL);
+                                    }
+                                    H2BodyCloseFailure::AfterPartialData => {
+                                        let _first = body.data().await;
+                                        respond.send_reset(h2::Reason::CANCEL);
+                                    }
+                                    H2BodyCloseFailure::AfterCompleteBody => {
+                                        let mut raw = Vec::new();
+                                        while let Some(Ok(chunk)) = body.data().await {
+                                            let _ =
+                                                body.flow_control().release_capacity(chunk.len());
+                                            raw.extend_from_slice(&chunk);
+                                        }
+                                        received.lock().unwrap().push(raw);
+                                        respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                                    }
+                                }
+                                return;
+                            }
+                            let mut raw = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                raw.extend_from_slice(&chunk);
+                            }
+                            received.lock().unwrap().push(raw);
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(Bytes::from_static(br#"{"ok":true}"#), true);
+                        });
+                    }
+                });
+            }
+        });
+    });
+    let addr = addr_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    (
+        addr,
+        roots,
+        accept_count,
+        shutdown_tx,
+        server_thread,
+        received_bodies,
+    )
+}
+
+#[test]
+fn https_h2_close_before_first_data_retries_on_fresh_connection() {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    let (addr, roots, accept_count, shutdown_tx, server_thread, received) =
+        spawn_h2_body_close_server(H2BodyCloseFailure::BeforeFirstData);
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let payload = vec![b' '; 1 << 20];
+    let request = SealedRequest {
+        url: format!("https://localhost:{}/v1/chat/completions", addr.port()),
+        headers: vec![],
+        payload: payload.clone(),
+        tool_names: vec![],
+    };
+    let opened = transport
+        .open_stream(&request, "h2-close-before-data", &CancelToken::new())
+        .expect("stream closed before any DATA must retry on a fresh connection");
+    assert_eq!(opened.status, 200);
+    let mut body = Vec::new();
+    let mut reader = opened.reader;
+    reader.read_to_end(&mut body).unwrap();
+    assert_eq!(body, br#"{"ok":true}"#);
+    drop(reader);
+    drop(transport);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(*received.lock().unwrap(), vec![payload]);
+}
+
+#[test]
+fn https_h2_close_after_partial_data_retries_on_fresh_connection() {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    let (addr, roots, accept_count, shutdown_tx, server_thread, received) =
+        spawn_h2_body_close_server(H2BodyCloseFailure::AfterPartialData);
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let payload = vec![b' '; 1 << 20];
+    let request = SealedRequest {
+        url: format!("https://localhost:{}/v1/chat/completions", addr.port()),
+        headers: vec![],
+        payload: payload.clone(),
+        tool_names: vec![],
+    };
+    let opened = transport
+        .open_stream(&request, "h2-close-after-partial", &CancelToken::new())
+        .expect("stream closed after partial DATA must retry on a fresh connection");
+    assert_eq!(opened.status, 200);
+    let mut body = Vec::new();
+    let mut reader = opened.reader;
+    reader.read_to_end(&mut body).unwrap();
+    assert_eq!(body, br#"{"ok":true}"#);
+    drop(reader);
+    drop(transport);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(*received.lock().unwrap(), vec![payload]);
+}
+
+#[test]
+fn https_h2_close_after_complete_body_is_not_replayed() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, roots, accept_count, shutdown_tx, server_thread, received) =
+        spawn_h2_body_close_server(H2BodyCloseFailure::AfterCompleteBody);
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let payload = vec![b' '; 1 << 20];
+    let request = SealedRequest {
+        url: format!("https://localhost:{}/v1/chat/completions", addr.port()),
+        headers: vec![],
+        payload: payload.clone(),
+        tool_names: vec![],
+    };
+    let failure = match transport.open_stream(&request, "h2-close-after-body", &CancelToken::new())
+    {
+        Ok(_) => panic!("close after the complete request body must not be replayed"),
+        Err(err) => err,
+    };
+    match failure {
+        TransportFailure::Internal(detail) => assert!(
+            detail.contains("Provider request delivery is unknown"),
+            "expected delivery-unknown internal failure, got {detail:?}"
+        ),
+        other => panic!("expected delivery-unknown internal failure, got {other:?}"),
+    }
+    drop(transport);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "a fully sent POST body must not be replayed on a new connection"
+    );
+    assert_eq!(*received.lock().unwrap(), vec![payload]);
+}
+
+#[test]
 fn https_alpn_falls_back_transparently_to_http1_when_server_declines_h2() {
     use std::io::Write;
     use std::net::TcpListener;

@@ -2235,7 +2235,8 @@ async function loadFolderMembers(id) {
   try {
     const env = typeof Api !== 'undefined' && Api.conversations && Api.conversations.listByFolder
       ? await Api.conversations.listByFolder(id) : null;
-    const rows = env && Array.isArray(env.items) ? env.items : [];
+    const rows = env && Array.isArray(env.items)
+      ? env.items.map(row => ({ ...row, busy: row?.busy === true })) : [];
     if (typeof mergeConversationCatalogRows === 'function') {
       mergeConversationCatalogRows(rows);
     }
@@ -2990,6 +2991,7 @@ function _newCatalogShell(row) {
     createdAt,
     updatedAt: row.updatedAt || row.updated_at || row.cachedAt || createdAt,
   };
+  if (row.busy === true) shell._serverBusy = true;
   const revision = _catalogRevision(row);
   if (revision !== null) shell._serverRev = revision;
   if (typeof _applySettingsToConv === 'function') {
@@ -3025,6 +3027,9 @@ function _mergeCatalogRow(local, row) {
       _applySettingsToConv(local, row.settings || {});
     }
   }
+  // Catalog responses carry an authoritative boolean busy flag; local-only
+  // merges omit it and must not clear the server's live-job projection.
+  if (!revisionOlder && typeof row.busy === 'boolean') local._serverBusy = row.busy;
   /* A catalog response can arrive after a fresher Turn snapshot. Never let an
    * older revision rewind the count or re-arm hydration from stale metadata. */
   if (!revisionOlder) local._serverTurnCount = count;
@@ -3153,7 +3158,9 @@ async function hydrateConversationCatalogFromCache() {
 }
 
 function _applyAuthoritativeConversationCatalogRows(rows, totalCount) {
-  const serverRows = rows.filter((row) => typeof row?.id === 'string' && row.id.length > 0);
+  const serverRows = rows
+    .filter((row) => typeof row?.id === 'string' && row.id.length > 0)
+    .map((row) => ({ ...row, busy: row.busy === true }));
   const serverIds = new Set(serverRows.map((row) => row.id));
   mergeConversationCatalogRows(serverRows);
 
@@ -5310,7 +5317,8 @@ async function loadMoreGlobalConvs() {
     const boundary = _globalConvPageBoundary || _oldestGlobalConvBoundary(conversations);
     if (!boundary) return;
     const data = await Api.conversations.listPage(boundary.ts, boundary.id, 200);
-    const rows = (data && (data.conversations || data.items)) || [];
+    const rows = ((data && (data.conversations || data.items)) || [])
+      .map(row => ({ ...row, busy: row?.busy === true }));
     if (rows.length && typeof mergeConversationCatalogRows === 'function') {
       const added = mergeConversationCatalogRows(rows);
 

@@ -792,6 +792,74 @@ fn conversation_settings(doc: &Value) -> Option<&Map<String, Value>> {
         .and_then(Value::as_object)
 }
 
+fn conversation_doc_id(doc: &Value) -> Option<&str> {
+    doc.pointer("/metadata/id")
+        .or_else(|| doc.get("id"))
+        .or_else(|| doc.get("convId"))
+        .or_else(|| doc.get("conversationId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// Resolve the Global Router relay destination for a Coordinator wake from the
+/// live `project.coordination.binding.v1` record of the owner's router home.
+/// Mirrors the front door's `coordinator_report_destination`: the router home
+/// and Watchdog never relay to themselves, and an unavailable/rebound binding
+/// yields no destination (the storage authority still resolves authoritatively).
+fn wake_router_report_destination(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    target_doc: Option<&Value>,
+    data_root: Option<&Path>,
+) -> Option<tofu_contracts::coordinator_report::ReportScope> {
+    let root = data_root?;
+    let home = router_home_path(root, owner);
+    let watchdog = watchdog_home_path(root, owner);
+    let source_norm = normalize_project_path(project_path);
+    if owner == 0 || source_norm.is_empty() || source_norm == home || source_norm == watchdog {
+        return None;
+    }
+    let row = record_get(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &home),
+    )
+    .ok()?;
+    let version = row
+        .get("version")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)?;
+    let binding = row.get("value")?;
+    let router_conv = binding
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    if target_doc
+        .and_then(conversation_doc_id)
+        .is_some_and(|target| target == router_conv)
+    {
+        return None;
+    }
+    let destination = tofu_contracts::coordinator_report::ReportScope {
+        owner,
+        project_path: home,
+        coordinator_id: router_conv.to_owned(),
+        binding_revision: version,
+    };
+    if !destination.matches_binding(binding, version) {
+        return None;
+    }
+    let router_doc = read_conversation_doc(client, owner, router_conv, false).ok()?;
+    let settings = router_doc
+        .get("settings")
+        .or_else(|| router_doc.pointer("/metadata/settings"))?;
+    destination
+        .matches_conversation_settings(settings)
+        .then_some(destination)
+}
+
 fn is_non_empty_setting(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -890,6 +958,14 @@ fn build_wake_execution_config(
             if let Some(rev) = binding_row.get("version").and_then(Value::as_u64) {
                 wake_cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
+        }
+        if let Some(destination) =
+            wake_router_report_destination(client, owner, project_path, target_doc, data_root)
+        {
+            wake_cfg.insert(
+                tofu_contracts::router_report_notice::ATTEMPT_DESTINATION.into(),
+                json!(destination),
+            );
         }
     }
     wake_cfg
@@ -4388,27 +4464,47 @@ pub fn record_delegated_worker_restart_handoff(
     if successor_attempt_id.is_empty() || successor_attempt_id == previous_attempt_id {
         return Ok(());
     }
-    if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
-    {
+    let expected_task_id = format!("conversation-attempt:{successor_attempt_id}");
+    let handoff_already_resolved = |doc: &Value| -> bool {
         let current_status = doc.get("status").and_then(Value::as_str);
         if is_terminal_assignment_status(current_status) {
-            return Ok(());
+            return true;
         }
-        let expected_task_id = format!("conversation-attempt:{successor_attempt_id}");
         if let Some(current_attempt) = doc
             .get("attempt_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
             if current_attempt != previous_attempt_id && current_attempt != successor_attempt_id {
-                return Ok(());
+                return true;
             }
             if current_attempt == successor_attempt_id
                 && current_status == Some("running")
                 && doc.get("task_id").and_then(Value::as_str) == Some(expected_task_id.as_str())
             {
-                return Ok(());
+                return true;
             }
+        }
+        false
+    };
+    let mut last_conflict: Option<String> = None;
+    // CAS retry on `expected_version` conflicts (`mark_parent_notified_cas`
+    // uses the same bounded loop). Re-read and re-validate the fetched record
+    // on every attempt: a concurrent terminal settlement or newer attempt makes
+    // the handoff a no-op, while an unrelated concurrent field write is
+    // preserved and the successor handoff still lands.
+    for _ in 0..4u32 {
+        let (stored_key, mut doc, version) = match find_assignment(client, owner, assignment_id) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                return Err(format!(
+                    "delegated worker restart handoff persistence failed assignment={assignment_id} successor={successor_attempt_id}: {err}"
+                ));
+            }
+        };
+        if handoff_already_resolved(&doc) {
+            return Ok(());
         }
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("owner".to_owned())
@@ -4421,7 +4517,7 @@ pub fn record_delegated_worker_restart_handoff(
             obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
         }
         let cmd = worker_restart_handoff_command_id(owner, assignment_id, successor_attempt_id);
-        record_put(
+        match record_put(
             client,
             owner,
             WORKER_ASSIGNMENT_NAMESPACE,
@@ -4429,14 +4525,30 @@ pub fn record_delegated_worker_restart_handoff(
             doc,
             version,
             &cmd,
-        )
-        .map_err(|err| {
-            format!(
-                "delegated worker restart handoff persistence failed assignment={assignment_id} successor={successor_attempt_id}: {err}"
-            )
-        })?;
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.contains("database_conflict") => {
+                last_conflict = Some(err);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "delegated worker restart handoff persistence failed assignment={assignment_id} successor={successor_attempt_id}: {err}"
+                ));
+            }
+        }
     }
-    Ok(())
+    // Exhausted CAS conflicts: reconcile against the latest record before
+    // surfacing an error, so a concurrently applied successor/terminal or
+    // newer-attempt row is recognized as satisfied rather than cancelled.
+    if let Ok(Some((_, doc, _))) = find_assignment(client, owner, assignment_id) {
+        if handoff_already_resolved(&doc) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "delegated worker restart handoff persistence failed assignment={assignment_id} successor={successor_attempt_id}: {}",
+        last_conflict.unwrap_or_else(|| "database_conflict".to_owned())
+    ))
 }
 
 fn worker_wake_command_id(assignment_id: &str, attempt_token: &str, mapped_status: &str) -> String {
@@ -4512,6 +4624,12 @@ fn needs_parent_wake(doc: &Value) -> bool {
 /// emission (`serve/execute_job.rs`) and the later settlement/orphan
 /// classification share this exact field set and the same correlation ids so a
 /// deferred attempt can be followed from `worker.deferred` to `worker.settled`.
+///
+/// `reason`, `error_detail` and `cancellation` are structured codes only: a
+/// compact identifier token or a closed-set cancellation cause. Free-form
+/// error/cancellation prose is classified to its code or omitted (`none` in
+/// the log line, `null` in the record), so a trace line never leaks or breaks
+/// on provider/caller prose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerSettlementTrace {
     pub event: &'static str,
@@ -4523,6 +4641,9 @@ pub struct WorkerSettlementTrace {
     pub task_id: String,
     pub target_state: String,
     pub wake_queued: bool,
+    pub reason: Option<String>,
+    pub error_detail: Option<String>,
+    pub cancellation: Option<String>,
 }
 
 impl WorkerSettlementTrace {
@@ -4537,13 +4658,16 @@ impl WorkerSettlementTrace {
             "task_id": self.task_id,
             "target_state": self.target_state,
             "wake_queued": self.wake_queued,
+            "reason": self.reason,
+            "error_detail": self.error_detail,
+            "cancellation": self.cancellation,
         })
     }
 
     /// Stable `key=value` engine log line; no new log subsystem, just fields.
     pub fn log_line(&self) -> String {
         format!(
-            "event={} owner={} assignment_id={} attempt_id={} conversation_id={} turn_id={} task_id={} target_state={} wake_queued={}",
+            "event={} owner={} assignment_id={} attempt_id={} conversation_id={} turn_id={} task_id={} target_state={} wake_queued={} reason={} error_detail={} cancellation={}",
             self.event,
             self.owner,
             self.assignment_id,
@@ -4553,8 +4677,77 @@ impl WorkerSettlementTrace {
             self.task_id,
             self.target_state,
             if self.wake_queued { "yes" } else { "no" },
+            self.reason.as_deref().unwrap_or("none"),
+            self.error_detail.as_deref().unwrap_or("none"),
+            self.cancellation.as_deref().unwrap_or("none"),
         )
     }
+}
+
+/// A trace code is a compact ASCII identifier (`snake_case`, dotted, dashed,
+/// path- or colon-qualified), never free prose: whitespace or punctuation
+/// outside the identifier alphabet means the caller supplied prose, which is
+/// not emitted into the structured log record.
+fn structured_trace_token(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':' | '/'))
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+/// The closed cancellation-cause token carried by a `ParentWakeContext`
+/// cancellation line, never its prose note or legacy caller sentence.
+fn cancellation_trace_token(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(record) = cancel_cause::parse(raw) {
+        return Some(record.cause);
+    }
+    let candidate = raw
+        .strip_prefix("cancelled (")
+        .and_then(|rest| rest.split_once(')'))
+        .map(|(cause, _)| cause)
+        .unwrap_or(raw);
+    if crate::engine::stop_attribution::is_stop_cause(candidate)
+        || tofu_contracts::cancel_cause::CANCEL_CAUSES.contains(&candidate)
+    {
+        return Some(candidate.to_owned());
+    }
+    None
+}
+
+/// Classify the settlement's structured reason from the same fields the
+/// parent wake context carries. Completion is always `completed`; a
+/// cancellation prefers its closed-set cause, then a structured error code;
+/// a failure prefers its structured error code. Free prose falls back to the
+/// mapped target state, never to prose.
+fn settlement_trace_reason(
+    mapped_status: &str,
+    error_detail: Option<&str>,
+    cancellation: Option<&str>,
+) -> String {
+    if mapped_status == "completed" {
+        return mapped_status.to_owned();
+    }
+    let error_code = structured_trace_token(error_detail);
+    let cancel_code = cancellation_trace_token(cancellation);
+    if mapped_status == "cancelled" {
+        return cancel_code
+            .or(error_code)
+            .unwrap_or_else(|| mapped_status.to_owned());
+    }
+    error_code
+        .or(cancel_code)
+        .unwrap_or_else(|| mapped_status.to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4568,6 +4761,9 @@ pub fn worker_settlement_trace(
     task_id: &str,
     target_state: &str,
     wake_queued: bool,
+    reason: Option<&str>,
+    error_detail: Option<&str>,
+    cancellation: Option<&str>,
 ) -> WorkerSettlementTrace {
     WorkerSettlementTrace {
         event,
@@ -4579,6 +4775,9 @@ pub fn worker_settlement_trace(
         task_id: task_id.to_owned(),
         target_state: target_state.to_owned(),
         wake_queued,
+        reason: reason.map(str::to_owned),
+        error_detail: error_detail.map(str::to_owned),
+        cancellation: cancellation.map(str::to_owned),
     }
 }
 
@@ -4625,6 +4824,9 @@ mod settlement_trace_tests {
             "conversation-attempt:att-1",
             "suspended",
             false,
+            None,
+            None,
+            None,
         );
         let settled = worker_settlement_trace(
             "worker.settled",
@@ -4636,6 +4838,9 @@ mod settlement_trace_tests {
             "conversation-attempt:att-1",
             "failed",
             true,
+            Some("quota_exhausted"),
+            Some("quota_exhausted"),
+            None,
         );
         for trace in [&deferred, &settled] {
             let rec = trace.record();
@@ -4650,6 +4855,9 @@ mod settlement_trace_tests {
         assert_eq!(deferred.record()["wake_queued"], json!(false));
         assert_eq!(settled.record()["target_state"], json!("failed"));
         assert_eq!(settled.record()["wake_queued"], json!(true));
+        assert_eq!(settled.record()["reason"], json!("quota_exhausted"));
+        assert_eq!(settled.record()["error_detail"], json!("quota_exhausted"));
+        assert_eq!(settled.record()["cancellation"], Value::Null);
         let line = settled.log_line();
         assert!(line.contains("event=worker.settled"), "{line}");
         assert!(line.contains("assignment_id=asgn-1"), "{line}");
@@ -4658,7 +4866,89 @@ mod settlement_trace_tests {
         assert!(line.contains("turn_id=turn-1"), "{line}");
         assert!(line.contains("target_state=failed"), "{line}");
         assert!(line.contains("wake_queued=yes"), "{line}");
+        assert!(line.contains("reason=quota_exhausted"), "{line}");
+        assert!(line.contains("error_detail=quota_exhausted"), "{line}");
+        assert!(line.contains("cancellation=none"), "{line}");
         assert!(deferred.log_line().contains("wake_queued=no"));
+        assert!(deferred.log_line().contains("reason=none"), "{line}");
+    }
+
+    #[test]
+    fn settlement_trace_classifies_structured_reason_and_drops_free_prose() {
+        // Structured failure reason comes from ParentWakeContext's structured
+        // error detail, while free provider prose never reaches the log line.
+        let failure_prose =
+            "Provider request delivery is unknown. Automatic replay stopped. secret@example.com";
+        assert_eq!(structured_trace_token(Some(failure_prose)), None);
+        assert_eq!(
+            settlement_trace_reason("failed", Some(failure_prose), None),
+            "failed"
+        );
+        assert_eq!(
+            settlement_trace_reason("failed", Some("storage_unavailable"), None),
+            "storage_unavailable"
+        );
+
+        // Cancellation uses the closed-set cause only; caller notes/legacy
+        // prose are parsed away rather than copied into the trace.
+        let coordinator = "cancelled (coordinator_cancel) by conversation=coord turn=turn-1 tool=cancel_project_work note=please stop, sensitive prose";
+        assert_eq!(
+            cancellation_trace_token(Some(coordinator)),
+            Some("coordinator_cancel".into())
+        );
+        let planned = "cancelled (planned_restart) by restart=r-1 actor=supervisor cause=ship passed-by=supervisor_record forced=false";
+        assert_eq!(
+            cancellation_trace_token(Some(planned)),
+            Some("planned_restart".into())
+        );
+        assert_eq!(
+            cancellation_trace_token(Some("legacy caller note: do not leak this sentence")),
+            None
+        );
+        assert_eq!(
+            cancellation_trace_token(Some("unstructured prose words")),
+            None
+        );
+        assert_eq!(
+            settlement_trace_reason("cancelled", None, Some(coordinator)),
+            "coordinator_cancel"
+        );
+        assert_eq!(
+            settlement_trace_reason("cancelled", Some("restarted"), None),
+            "restarted"
+        );
+        assert_eq!(
+            settlement_trace_reason("cancelled", None, None),
+            "cancelled"
+        );
+        assert_eq!(
+            settlement_trace_reason("completed", None, None),
+            "completed"
+        );
+
+        let trace = worker_settlement_trace(
+            "worker.settled",
+            7,
+            "asgn-1",
+            "att-1",
+            "conv-worker",
+            "turn-1",
+            "conversation-attempt:att-1",
+            "cancelled",
+            true,
+            Some("coordinator_cancel"),
+            None,
+            Some("coordinator_cancel"),
+        );
+        let rec = trace.record();
+        assert_eq!(rec["reason"], json!("coordinator_cancel"));
+        assert_eq!(rec["cancellation"], json!("coordinator_cancel"));
+        let line = trace.log_line();
+        assert!(line.contains("reason=coordinator_cancel"), "{line}");
+        assert!(line.contains("error_detail=none"), "{line}");
+        assert!(line.contains("cancellation=coordinator_cancel"), "{line}");
+        assert!(!line.contains("secret@example.com"), "{line}");
+        assert!(!line.contains("sensitive prose"), "{line}");
     }
 }
 
@@ -5158,6 +5448,13 @@ pub fn settle_delegated_worker_attempt(
         blocked_deps: &blocked_deps,
         settled_empty,
     };
+    let trace_reason = settlement_trace_reason(
+        wake_ctx.mapped_status,
+        wake_ctx.error_detail,
+        wake_ctx.cancellation,
+    );
+    let trace_error_detail = structured_trace_token(wake_ctx.error_detail);
+    let trace_cancellation = cancellation_trace_token(wake_ctx.cancellation);
     let wake_queued =
         send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record).is_some();
     emit_worker_settlement_trace(&worker_settlement_trace(
@@ -5170,6 +5467,9 @@ pub fn settle_delegated_worker_attempt(
         &trace_task_id,
         mapped_status,
         wake_queued,
+        Some(&trace_reason),
+        trace_error_detail.as_deref(),
+        trace_cancellation.as_deref(),
     ));
 }
 
@@ -12934,11 +13234,22 @@ mod supply_and_liveness_tests {
             &data_root.0,
             None,
         );
+        let parent_wake_cfg = latest_attempt_config(&client, "lead-a");
         assert_pins(
             "parent_wake",
-            &latest_attempt_config(&client, "lead-a"),
+            &parent_wake_cfg,
             "project_coordinator_l1",
             rev_a,
+        );
+        assert_eq!(
+            parent_wake_cfg[tofu_contracts::router_report_notice::ATTEMPT_DESTINATION],
+            json!({
+                "owner": OWNER_ID,
+                "projectPath": router_home,
+                "coordinatorId": "global-router",
+                "bindingRevision": rev_router,
+            }),
+            "Worker-Settlement wake must carry the resolved Router relay destination"
         );
 
         // 2. Cross-lead wake via `tool_send_project_message`.
@@ -12979,11 +13290,22 @@ mod supply_and_liveness_tests {
             ),
             "send_project_message failed: {run:?}"
         );
+        let cross_lead_cfg = latest_attempt_config(&client, "lead-b");
         assert_pins(
             "cross_lead_wake",
-            &latest_attempt_config(&client, "lead-b"),
+            &cross_lead_cfg,
             "project_coordinator_l1",
             rev_b,
+        );
+        assert_eq!(
+            cross_lead_cfg[tofu_contracts::router_report_notice::ATTEMPT_DESTINATION],
+            json!({
+                "owner": OWNER_ID,
+                "projectPath": router_home,
+                "coordinatorId": "global-router",
+                "bindingRevision": rev_router,
+            }),
+            "cross-lead wake must carry the resolved Router relay destination"
         );
 
         // 3. Relay-question Global Router wake via `tool_request_user_decision`.
@@ -13013,11 +13335,18 @@ mod supply_and_liveness_tests {
             ),
             "request_user_decision failed: {run_q:?}"
         );
+        let relay_question_cfg = latest_attempt_config(&client, "global-router");
         assert_pins(
             "relay_question_wake",
-            &latest_attempt_config(&client, "global-router"),
+            &relay_question_cfg,
             "global_router_l0",
             rev_router,
+        );
+        assert!(
+            relay_question_cfg
+                .get(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION)
+                .is_none(),
+            "the Global Router never relays to itself: {relay_question_cfg}"
         );
 
         // 4. Empty/null routing pins are omitted cleanly.
@@ -13068,6 +13397,193 @@ mod supply_and_liveness_tests {
                 "expected empty/null `{omitted}` to be omitted: {empty_cfg}"
             );
         }
+    }
+
+    #[test]
+    fn worker_settlement_wake_report_creates_router_notice_job() {
+        let db = IsolatedDb::start("wake-report-router-notice");
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                db.port,
+                SECRET,
+                OWNER_ID,
+                Some(TENANT_ID),
+            ))
+            .expect("storage client"),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let data_root = ScratchDir::new("wake-report-data");
+        let proj = data_root.0.join("repo-wake-report");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        let router_home = router_home_path(&data_root.0, OWNER_ID);
+        std::fs::create_dir_all(&router_home).expect("mkdir router home");
+        create_conv_with_settings(
+            &client,
+            "lead-wake-report",
+            json!({"model": "test-model", "projectPath": proj_str, "sessionRole": "project_coordinator_l1"}),
+        );
+        create_conv_with_settings(
+            &client,
+            "global-router-wake",
+            json!({
+                "model": "test-model", "projectPath": router_home,
+                "sessionRole": "global_router_l0", "_globalRouter": true,
+            }),
+        );
+        let rev_lead = bind_lead(&client, &proj_str, "lead-wake-report");
+        let rev_router = bind_lead(&client, &router_home, "global-router-wake");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-wake-report"),
+            json!({
+                "owner": OWNER_ID, "assignment_id": "asgn-wake-report",
+                "parent_conversation_id": "lead-wake-report",
+                "worker_conversation_id": "worker-wake-report",
+                "project_path": proj_str, "workspace": proj_str,
+                "title": "Wake report", "status": "running", "attempt_id": "att-wake-report",
+            }),
+        );
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-wake-report",
+            Some("att-wake-report"),
+            &json!({
+                "assignmentId": "asgn-wake-report",
+                "parentConversationId": "lead-wake-report",
+                "projectPath": proj_str, "workspace": proj_str, "title": "Wake report",
+            }),
+            "completed",
+            "ok",
+            None,
+            &data_root.0,
+            None,
+        );
+        let turns = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "lead-wake-report", "user_id": OWNER_ID, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.list");
+        let reply = turns
+            .as_array()
+            .expect("turns array")
+            .iter()
+            .rev()
+            .find(|t| t["kind"] == json!("reply"))
+            .expect("wake reply turn");
+        let wake_turn_id = reply["turnId"].as_str().expect("wake turnId").to_owned();
+        let wake_attempt = reply["currentAttemptId"]
+            .as_str()
+            .expect("wake attempt")
+            .to_owned();
+        let attempt = client
+            .query(
+                "turn.attempt.get",
+                json!({"user_id": OWNER_ID, "attempt_id": wake_attempt, "include_execution_config": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.attempt.get");
+        assert_eq!(
+            attempt["config"][tofu_contracts::router_report_notice::ATTEMPT_DESTINATION],
+            json!({
+                "owner": OWNER_ID, "projectPath": router_home,
+                "coordinatorId": "global-router-wake", "bindingRevision": rev_router,
+            }),
+            "Worker-Settlement wake config must stamp the Router destination"
+        );
+        let claim = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": OWNER_ID, "task_kinds": ["conversation-attempt"],
+                    "worker_id": "wake-report-worker", "lease_ms": 300_000,
+                    "now_ms": now_unix_ms(),
+                })
+                .as_object(),
+                Some("claim-wake-report"),
+                None,
+            )
+            .expect("claim wake attempt");
+        assert_eq!(claim["payload"]["conversationId"], "lead-wake-report");
+        let task_id = claim["taskId"].as_str().expect("taskId").to_owned();
+        let fence = claim["fencingToken"].as_u64().expect("fencing token");
+        client
+            .command(
+                "turn.attempt.start",
+                json!({
+                    "user_id": OWNER_ID, "attempt_id": wake_attempt, "task_id": task_id,
+                    "worker_claim": {"worker_id": "wake-report-worker", "fencing_token": fence},
+                })
+                .as_object(),
+                Some("start-wake-report"),
+                None,
+            )
+            .expect("start wake attempt");
+        let scope = tofu_contracts::coordinator_report::ReportScope {
+            owner: OWNER_ID,
+            project_path: proj_str.clone(),
+            coordinator_id: "lead-wake-report".to_owned(),
+            binding_revision: rev_lead,
+        };
+        let publication = json!({
+            "scope": scope,
+            "request": {
+                "kind": "progress", "title": "Worker settled",
+                "message": "Wake-turn report relayed", "idempotency_key": "wake-report-relay",
+            },
+            "turn_id": wake_turn_id, "attempt_id": wake_attempt, "task_id": task_id,
+            "worker_claim": {"worker_id": "wake-report-worker", "fencing_token": fence},
+        });
+        let receipt = client
+            .command(
+                tofu_contracts::coordinator_report::PUBLISH_OPERATION,
+                publication.as_object(),
+                Some("publish-wake-report"),
+                None,
+            )
+            .expect("publish report from Worker-Settlement wake turn");
+        let report_turn_id = receipt["turnId"].as_str().expect("report turnId");
+        let router_scope = tofu_contracts::coordinator_report::ReportScope {
+            owner: OWNER_ID,
+            project_path: router_home,
+            coordinator_id: "global-router-wake".to_owned(),
+            binding_revision: rev_router,
+        };
+        let expected = tofu_contracts::router_report_notice::Reservation::from_destination(
+            &scope,
+            report_turn_id,
+            router_scope,
+        )
+        .expect("valid reservation")
+        .task_id(|input| super::sha256_hex(input.as_bytes()));
+        let notice = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": OWNER_ID,
+                    "task_kinds": [tofu_contracts::router_report_notice::JOB_KIND],
+                    "worker_id": "wake-report-router-worker", "lease_ms": 300_000,
+                    "now_ms": now_unix_ms(),
+                })
+                .as_object(),
+                Some("claim-wake-report-notice"),
+                None,
+            )
+            .expect("claim router notice job");
+        assert_eq!(notice["taskId"], expected, "{notice}");
+        assert_eq!(
+            notice["taskKind"],
+            tofu_contracts::router_report_notice::JOB_KIND,
+            "{notice}"
+        );
     }
 
     fn complete_worker_turn(
@@ -14153,6 +14669,237 @@ mod supply_and_liveness_tests {
             let (_, stored, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
             assert_eq!(stored["attempt_id"], json!(succ));
         }
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_retries_cas_conflict_and_reconciles_races() {
+        let db = IsolatedDb::start("handoff-cas-retry");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let bump_client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("direct storage client");
+        bump_client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let bump_client = Arc::new(bump_client);
+
+        // 1. A concurrent unrelated write bumps the assignment version between
+        //    the handoff read and its `record.put`. The first put conflicts; the
+        //    CAS retry re-reads, preserves the concurrent field, and lands the
+        //    successor handoff with a recomputed content-addressed receipt id.
+        let aid = "asgn-handoff-race";
+        let key = worker_assignment_key(OWNER_ID, aid);
+        seed_assignment(
+            &client,
+            &key,
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+                "concurrent_bump": "before",
+            }),
+        );
+        let raced_key = key.clone();
+        let raced_aid = aid.to_owned();
+        let bumped = Arc::new(AtomicBool::new(false));
+        let bumped_pred = Arc::clone(&bumped);
+        let bump = Arc::clone(&bump_client);
+        proxy.set_fail_pred(Some(Arc::new(move |op, payload| {
+            if op != "record.put"
+                || payload.get("namespace") != Some(&json!(WORKER_ASSIGNMENT_NAMESPACE))
+                || payload.get("key") != Some(&json!(raced_key))
+                || bumped_pred.swap(true, Ordering::SeqCst)
+            {
+                return false;
+            }
+            let (stored_key, mut doc, ver) = find_assignment(bump.as_ref(), OWNER_ID, &raced_aid)
+                .unwrap()
+                .unwrap();
+            doc["concurrent_bump"] = json!("preserved");
+            record_put(
+                bump.as_ref(),
+                OWNER_ID,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &stored_key,
+                doc,
+                ver,
+                "test-concurrent-bump",
+            )
+            .expect("concurrent writer must commit before the raced put");
+            // Forward the original request: its stale expected_version now
+            // receives a real `database_conflict` from storage.
+            false
+        })));
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("handoff must retry after conflict and persist the successor");
+        let puts: Vec<String> = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .map(|(_, c)| c.expect("record.put command_id"))
+            .collect();
+        assert_eq!(puts.len(), 2, "expected conflict then retry: {puts:?}");
+        assert_ne!(
+            puts[0], puts[1],
+            "recomputed expected_version/payload must use a fresh receipt id"
+        );
+        for cmd in &puts {
+            assert!(
+                cmd.starts_with(&format!("worker-restart-handoff:{aid}:att-succ:")),
+                "unexpected handoff command_id: {cmd}"
+            );
+        }
+        let (_, handed, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(handed["status"], json!("running"));
+        assert_eq!(handed["attempt_id"], json!("att-succ"));
+        assert_eq!(handed["task_id"], json!("conversation-attempt:att-succ"));
+        assert_eq!(handed["restart_resumed_from"], json!("att-old"));
+        assert_eq!(handed["concurrent_bump"], json!("preserved"));
+
+        // 2. A concurrent terminal settlement wins the race: the retry must
+        //    reconcile to the terminal row and never revert it to `running`.
+        let aid_term = "asgn-handoff-terminal-race";
+        let key_term = worker_assignment_key(OWNER_ID, aid_term);
+        seed_assignment(
+            &client,
+            &key_term,
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid_term,
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+            }),
+        );
+        let raced_term_key = key_term.clone();
+        let terminal_bumped = Arc::new(AtomicBool::new(false));
+        let terminal_pred = Arc::clone(&terminal_bumped);
+        let bump_term = Arc::clone(&bump_client);
+        proxy.set_fail_pred(Some(Arc::new(move |op, payload| {
+            if op != "record.put"
+                || payload.get("namespace") != Some(&json!(WORKER_ASSIGNMENT_NAMESPACE))
+                || payload.get("key") != Some(&json!(raced_term_key))
+                || terminal_pred.swap(true, Ordering::SeqCst)
+            {
+                return false;
+            }
+            let (stored_key, mut doc, ver) =
+                find_assignment(bump_term.as_ref(), OWNER_ID, "asgn-handoff-terminal-race")
+                    .unwrap()
+                    .unwrap();
+            doc["status"] = json!("completed");
+            doc["settled_attempt_id"] = json!("att-old");
+            record_put(
+                bump_term.as_ref(),
+                OWNER_ID,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &stored_key,
+                doc,
+                ver,
+                "test-concurrent-terminal",
+            )
+            .expect("concurrent terminal settlement must commit");
+            false
+        })));
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid_term}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("conflict against a concurrent terminal settlement must reconcile as no-op");
+        let (_, terminal, _) = find_assignment(&client, OWNER_ID, aid_term)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal["status"], json!("completed"));
+        assert_eq!(terminal["attempt_id"], json!("att-old"));
+        assert_eq!(terminal["settled_attempt_id"], json!("att-old"));
+
+        // 3. A concurrent writer already applied this exact successor: retry
+        //    recognizes the landed handoff as idempotent (no second write).
+        let aid_done = "asgn-handoff-already-applied";
+        let key_done = worker_assignment_key(OWNER_ID, aid_done);
+        seed_assignment(
+            &client,
+            &key_done,
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid_done,
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+            }),
+        );
+        let raced_done_key = key_done.clone();
+        let applied_bumped = Arc::new(AtomicBool::new(false));
+        let applied_pred = Arc::clone(&applied_bumped);
+        let bump_done = Arc::clone(&bump_client);
+        proxy.set_fail_pred(Some(Arc::new(move |op, payload| {
+            if op != "record.put"
+                || payload.get("namespace") != Some(&json!(WORKER_ASSIGNMENT_NAMESPACE))
+                || payload.get("key") != Some(&json!(raced_done_key))
+                || applied_pred.swap(true, Ordering::SeqCst)
+            {
+                return false;
+            }
+            let (stored_key, mut doc, ver) =
+                find_assignment(bump_done.as_ref(), OWNER_ID, "asgn-handoff-already-applied")
+                    .unwrap()
+                    .unwrap();
+            doc["status"] = json!("running");
+            doc["attempt_id"] = json!("att-succ");
+            doc["task_id"] = json!("conversation-attempt:att-succ");
+            doc["restart_resumed_from"] = json!("att-old");
+            record_put(
+                bump_done.as_ref(),
+                OWNER_ID,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &stored_key,
+                doc,
+                ver,
+                "test-concurrent-handoff",
+            )
+            .expect("concurrent successor handoff must commit");
+            false
+        })));
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid_done}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("already-applied concurrent handoff must be idempotent");
+        let done_puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(
+            done_puts, 1,
+            "only the raced initial request may reach record.put; retry must no-op"
+        );
+        let (_, applied, _) = find_assignment(&client, OWNER_ID, aid_done)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied["status"], json!("running"));
+        assert_eq!(applied["attempt_id"], json!("att-succ"));
     }
 
     #[test]

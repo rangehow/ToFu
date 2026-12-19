@@ -3381,9 +3381,18 @@ enum AlpnDialOutcome {
 
 enum H2SendError {
     StaleBeforeSend(String),
+    /// The HTTP/2 stream closed while the request body was still incomplete
+    /// (END_STREAM was never sent). The peer could not have dispatched an
+    /// incomplete request, so the POST may be retried on a fresh connection.
+    ClosedBeforeBodyComplete(String),
     Cancelled,
     Dropped(String),
     Internal(String),
+}
+
+enum H2SendStep {
+    Response(Result<http::Response<h2::RecvStream>, h2::Error>),
+    Capacity(Option<Result<usize, h2::Error>>),
 }
 
 /// Pull-on-read synchronous `Read` adapter over one HTTP/2 `RecvStream`.
@@ -3583,35 +3592,65 @@ fn send_on_h2(
                     return;
                 }
             };
+        let mut response_fut = Box::pin(response_fut);
+        let mut early_response = None;
+        let mut body_complete = payload.is_empty();
         if !payload.is_empty() {
             let mut remaining = payload;
             while !remaining.is_empty() {
                 send_stream.reserve_capacity(remaining.len());
-                let Some(cap) = race_cancel(
+                let step = race_cancel(
                     &cancel_task,
                     &cancel_token_task,
-                    poll_fn(|cx| send_stream.poll_capacity(cx)),
+                    poll_fn(|cx| {
+                        // A peer may answer before the request body finishes —
+                        // e.g. a gateway rejecting an oversized or rate-limited
+                        // upload. Per RFC 9113 §8.1 it then resets the request
+                        // stream (usually NO_ERROR), which closes the send half.
+                        // Poll the response head before send capacity so that
+                        // finalized reply wins over that reset instead of being
+                        // misreported as an uncertain delivery failure.
+                        if let std::task::Poll::Ready(resp) = response_fut.as_mut().poll(cx) {
+                            return std::task::Poll::Ready(H2SendStep::Response(resp));
+                        }
+                        match send_stream.poll_capacity(cx) {
+                            std::task::Poll::Ready(cap) => {
+                                std::task::Poll::Ready(H2SendStep::Capacity(cap))
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    }),
                 )
-                .await
-                else {
+                .await;
+                let Some(step) = step else {
                     send_stream.send_reset(h2::Reason::CANCEL);
                     let _ = head_tx.send(Err(H2SendError::Cancelled));
                     return;
                 };
-                let cap = match cap {
-                    Some(Ok(n)) => n,
-                    Some(Err(err)) => {
-                        let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                            "h2 send capacity failed: {err}"
-                        ))));
-                        return;
+                let cap = match step {
+                    H2SendStep::Response(resp) => {
+                        early_response = Some(resp);
+                        break;
                     }
-                    None => {
-                        let _ = head_tx.send(Err(H2SendError::Dropped(
-                            "h2 send stream closed before request body completed".into(),
-                        )));
-                        return;
-                    }
+                    H2SendStep::Capacity(cap) => match cap {
+                        Some(Ok(n)) => n,
+                        Some(Err(err)) => {
+                            // Still inside the upload loop: END_STREAM has not
+                            // been sent, so the peer cannot have dispatched this
+                            // request. Safe to retry on a fresh connection.
+                            let _ =
+                                head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(format!(
+                                    "h2 send capacity failed before request body completed: {err}"
+                                ))));
+                            return;
+                        }
+                        None => {
+                            let _ = head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(
+                                "h2 send stream closed before request body completed".into(),
+                            )));
+                            return;
+                        }
+                    },
                 };
                 if cap == 0 {
                     continue;
@@ -3619,25 +3658,41 @@ fn send_on_h2(
                 let chunk = remaining.split_to(cap.min(remaining.len()));
                 let end = remaining.is_empty();
                 if let Err(err) = send_stream.send_data(chunk, end) {
-                    let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                        "h2 request body write failed: {err}"
+                    let _ = head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(format!(
+                        "h2 request body write failed before END_STREAM was sent: {err}"
                     ))));
                     return;
                 }
+                if end {
+                    body_complete = true;
+                }
             }
         }
-        let Some(resp_res) = race_cancel(&cancel_task, &cancel_token_task, response_fut).await
-        else {
-            send_stream.send_reset(h2::Reason::CANCEL);
-            let _ = head_tx.send(Err(H2SendError::Cancelled));
-            return;
+        let resp_res = match early_response {
+            Some(resp_res) => resp_res,
+            None => {
+                let Some(resp_res) =
+                    race_cancel(&cancel_task, &cancel_token_task, response_fut.as_mut()).await
+                else {
+                    send_stream.send_reset(h2::Reason::CANCEL);
+                    let _ = head_tx.send(Err(H2SendError::Cancelled));
+                    return;
+                };
+                resp_res
+            }
         };
         let response = match resp_res {
             Ok(resp) => resp,
             Err(err) => {
-                let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                    "h2 response head failed: {err}"
-                ))));
+                let _ = head_tx.send(Err(if body_complete {
+                    // The full request body (END_STREAM) reached the peer, so
+                    // the server may have dispatched the POST: never replay.
+                    H2SendError::Dropped(format!("h2 response head failed: {err}"))
+                } else {
+                    H2SendError::ClosedBeforeBodyComplete(format!(
+                        "h2 response head failed before request body completed: {err}"
+                    ))
+                }));
                 return;
             }
         };
@@ -4174,7 +4229,7 @@ impl HttpStreamingTransport {
         let mut fallback_tls_stream: Option<PooledTransportStream> = None;
         if target.scheme == HttpScheme::Https && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
         {
-            for _attempt in 0..2 {
+            for attempt in 0..2 {
                 match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                     H2Acquire::Http1Only => break,
                     H2Acquire::Ready { conn_id, send } => {
@@ -4183,6 +4238,13 @@ impl HttpStreamingTransport {
                             Err(H2SendError::StaleBeforeSend(_)) => {
                                 self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                 continue;
+                            }
+                            Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                return Err(TransportFailure::Dropped(detail));
                             }
                             Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
                             Err(H2SendError::Dropped(detail)) => {
@@ -4205,6 +4267,13 @@ impl HttpStreamingTransport {
                                     Ok(body) => return Ok(body),
                                     Err(H2SendError::StaleBeforeSend(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                        return Err(TransportFailure::Dropped(detail));
+                                    }
+                                    Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                        self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                        if attempt == 0 {
+                                            continue;
+                                        }
                                         return Err(TransportFailure::Dropped(detail));
                                     }
                                     Err(H2SendError::Cancelled) => {
@@ -4528,7 +4597,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
             if target.scheme == HttpScheme::Https
                 && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
             {
-                for _attempt in 0..2 {
+                for attempt in 0..2 {
                     match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                         H2Acquire::Http1Only => break,
                         H2Acquire::Ready { conn_id, send } => {
@@ -4540,6 +4609,16 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 Err(H2SendError::StaleBeforeSend(_)) => {
                                     self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                     continue;
+                                }
+                                Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                    if attempt == 0 {
+                                        continue;
+                                    }
+                                    report(Some("network"));
+                                    last_err = Some(TransportFailure::Dropped(detail));
+                                    route_failed_advance = true;
+                                    break;
                                 }
                                 Err(H2SendError::Cancelled) => {
                                     return Err(TransportFailure::Cancelled);
@@ -4571,6 +4650,16 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                         }
                                         Err(H2SendError::StaleBeforeSend(detail)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                            report(Some("network"));
+                                            last_err = Some(TransportFailure::Dropped(detail));
+                                            route_failed_advance = true;
+                                            break;
+                                        }
+                                        Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                            if attempt == 0 {
+                                                continue;
+                                            }
                                             report(Some("network"));
                                             last_err = Some(TransportFailure::Dropped(detail));
                                             route_failed_advance = true;

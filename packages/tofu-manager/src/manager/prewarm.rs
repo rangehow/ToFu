@@ -54,6 +54,7 @@ pub(super) struct PrewarmGate {
 /// can overlap preparation.
 pub(super) struct RestartPreparationGuard<'a> {
     _lock: MutexGuard<'a, ()>,
+    _operation: MutexGuard<'a, ()>,
     manager: &'a LifecycleManager,
 }
 
@@ -154,7 +155,34 @@ impl LifecycleManager {
     /// Cancel any active background prewarm, wait for its thread (and any
     /// cancelled subprocess holding `.gate.lock` or cargo locks) to exit
     /// completely, inhibit new prewarms, and acquire `restart_preparation`.
+    #[cfg(test)]
     pub(super) fn acquire_restart_preparation(&self) -> RestartPreparationGuard<'_> {
+        self.acquire_restart_preparation_inner(false)
+            .expect("blocking restart preparation acquisition")
+    }
+
+    /// Serialize the restart state machine without waiting: `None` means another
+    /// restart (or a re-exec-driven preparation) already holds the lock, so the
+    /// caller answers with the active restart instead of starting a second one.
+    pub(super) fn try_acquire_restart_preparation(&self) -> Option<RestartPreparationGuard<'_>> {
+        self.acquire_restart_preparation_inner(true)
+    }
+
+    fn acquire_restart_preparation_inner(
+        &self,
+        nonblocking: bool,
+    ) -> Option<RestartPreparationGuard<'_>> {
+        let operation = if nonblocking {
+            match self.restart_operation.try_lock() {
+                Ok(lock) => lock,
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            }
+        } else {
+            self.restart_operation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
         let (cancel, handle, revision) = {
             let mut gate = self
                 .prewarm_gate
@@ -181,14 +209,17 @@ impl LifecycleManager {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        // The prewarm thread holds `restart_preparation` while it runs, so the
+        // lock is taken only after the prewarm is cancelled or joined.
         let lock = self
             .restart_preparation
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        RestartPreparationGuard {
+        Some(RestartPreparationGuard {
             _lock: lock,
+            _operation: operation,
             manager: self,
-        }
+        })
     }
 
     /// Cancel and join any active background prewarm during manager shutdown or

@@ -934,3 +934,155 @@ fn reload_adopts_published_candidate_even_with_identical_bytes_when_running_unpu
     assert_eq!(resp["reloading"], json!(true), "{resp}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// The restart door refuses pinned-bytes mismatch before the quiescence hold,
+// serializes concurrent restarts, and answers a concurrent 409 with the active
+// restart identity.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn restart_fixture(label: &str, state: Option<Value>) -> (PathBuf, Arc<Server>, String) {
+    use std::os::unix::fs::symlink;
+    let root = scratch_server(label);
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join("data/.keep"), "").unwrap();
+    std::fs::create_dir_all(root.join("packages/tofu-manager")).unwrap();
+    std::fs::write(root.join("packages/tofu-manager/Cargo.toml"), "").unwrap();
+    std::fs::write(root.join(".env"), "TOFU_DATA_LAYOUT=intree\n").unwrap();
+    let slot = root.join("data/releases/slot-old");
+    write_executable(&slot.join("tofu-server"), "#!/bin/sh\nexit 0\n");
+    write_executable(&slot.join("tofu-engine"), "#!/bin/sh\nexit 0\n");
+    write_executable(&slot.join("tofu-sql-authority"), "#!/bin/sh\nexit 0\n");
+    let server_sha = crate::certification::sha256_file(&slot.join("tofu-server")).unwrap();
+    std::fs::write(
+        slot.join("manifest.json"),
+        json!({"sourceRevision": "1".repeat(40), "sha256": server_sha}).to_string(),
+    )
+    .unwrap();
+    symlink("slot-old", root.join("data/releases/current")).unwrap();
+    if let Some(state) = state {
+        let mut document = json!({"version": 1});
+        if let (Some(target), Some(source)) = (document.as_object_mut(), state.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        std::fs::write(
+            root.join("data/server-manager-state.json"),
+            document.to_string(),
+        )
+        .unwrap();
+    }
+    let canonical = realpath(&root.to_string_lossy());
+    let mut allowlist: BTreeSet<String> = BTreeSet::new();
+    allowlist.insert(canonical);
+    let server = Server::new(Config {
+        source_root: root.clone(),
+        allowlist,
+        host: "127.0.0.1".into(),
+        port: 0,
+        owner_pid: None,
+    })
+    .unwrap();
+    (root, server, server_sha)
+}
+
+#[cfg(unix)]
+fn post_restart(server: &Arc<Server>, project: &Path, body: Value) -> (u16, Value) {
+    let mut body = body;
+    body["projectPath"] = json!(realpath(&project.to_string_lossy()));
+    let request = Request {
+        method: "POST".into(),
+        path: "/restart".into(),
+        query: BTreeMap::new(),
+        body: body.to_string().into_bytes(),
+        version: "HTTP/1.1".into(),
+        raw_target: "/restart".into(),
+    };
+    server.route(&request)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pinned_mismatch_refuses_before_the_quiescence_hold_and_the_drain() {
+    let (root, server, _server_sha) = restart_fixture("restart-pinned-mismatch", None);
+    let expected = "b".repeat(64);
+    let started = std::time::Instant::now();
+    let (status, payload) = post_restart(
+        &server,
+        &root,
+        json!({"source": "release-server", "expectedBinarySha256": expected}),
+    );
+    assert_eq!(status, 409, "{payload}");
+    assert_eq!(payload["ok"], json!(false), "{payload}");
+    assert!(
+        payload["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Pinned release server"),
+        "{payload}"
+    );
+    // The refusal happened before the hold: no triggerQuiesce record exists
+    // because the quiescence gate was never entered.
+    assert!(payload.get("triggerQuiesce").is_none(), "{payload}");
+    assert_eq!(payload["lastRestart"]["outcome"], json!("refused"));
+    assert_eq!(
+        payload["lastRestart"]["stage"],
+        json!("server preparation"),
+        "{payload}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "pinned mismatch must refuse before any quiescence wait: {:?}",
+        started.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_concurrent_restart_answers_409_with_the_active_restart_identity() {
+    let (root, server, _server_sha) = restart_fixture(
+        "restart-busy",
+        Some(json!({
+            "lastRestart": {
+                "source": "release-server",
+                "outcome": "started",
+                "restartId": "restart:1700000000.000000:4242",
+                "startedAt": 1700000000.0,
+            }
+        })),
+    );
+    let (status, payload) = post_restart(&server, &root, json!({"source": "http"}));
+    assert_eq!(status, 409, "{payload}");
+    assert_eq!(payload["ok"], json!(false), "{payload}");
+    assert_eq!(payload["busy"], json!(true), "{payload}");
+    assert_eq!(
+        payload["activeRestartId"],
+        json!("restart:1700000000.000000:4242"),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["lastRestart"]["restartId"],
+        json!("restart:1700000000.000000:4242"),
+        "{payload}"
+    );
+    assert!(payload.get("triggerQuiesce").is_none(), "{payload}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_malformed_pinned_digest_is_refused_before_the_hold_as_validation() {
+    let (root, server, _server_sha) = restart_fixture("restart-pinned-malformed", None);
+    let (status, payload) = post_restart(
+        &server,
+        &root,
+        json!({"source": "release-server", "expectedBinarySha256": "NOT-A-DIGEST"}),
+    );
+    assert_eq!(status, 409, "{payload}");
+    assert_eq!(payload["lastRestart"]["stage"], json!("validation"));
+    assert!(payload.get("triggerQuiesce").is_none(), "{payload}");
+    let _ = std::fs::remove_dir_all(root);
+}

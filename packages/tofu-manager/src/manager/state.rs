@@ -657,6 +657,47 @@ mod restart_preparation_state_tests {
     }
 
     #[test]
+    fn restart_quiescence_decision_is_persisted_beside_the_restart_record() {
+        let (dir, mgr) = test_manager();
+        {
+            let mut s = mgr.lock();
+            s.state.insert(
+                "lastRestart".into(),
+                json!({
+                    "source": "release-server",
+                    "outcome": "started",
+                    "restartId": "restart:test:1",
+                    "startedAt": now() - 1.0,
+                }),
+            );
+            mgr.save_logged(&mut s);
+        }
+        mgr.record_restart_quiescence(json!({
+            "outcome": "deadline",
+            "observed": true,
+            "inFlightAtRelease": 2,
+            "settlement": "live_attempts_force_settled",
+            "proceedReason": "deadline-live-attempts-force-settled",
+        }));
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&mgr.state_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["lastRestart"]["triggerQuiesce"]["settlement"],
+            json!("live_attempts_force_settled"),
+            "{persisted}"
+        );
+        assert_eq!(
+            persisted["lastRestart"]["triggerQuiesce"]["proceedReason"],
+            json!("deadline-live-attempts-force-settled")
+        );
+        assert_eq!(
+            persisted["lastRestart"]["triggerQuiesce"]["inFlightAtRelease"],
+            json!(2)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn set_restart_preparation_tracks_phases_and_settle_transitions() {
         let (dir, mgr) = test_manager();
         let mut s = mgr.lock();

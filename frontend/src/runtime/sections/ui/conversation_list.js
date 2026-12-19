@@ -751,7 +751,8 @@ async function loadMoreGlobalConvs() {
     const boundary = _globalConvPageBoundary || _oldestGlobalConvBoundary(conversations);
     if (!boundary) return;
     const data = await Api.conversations.listPage(boundary.ts, boundary.id, 200);
-    const rows = (data && (data.conversations || data.items)) || [];
+    const rows = ((data && (data.conversations || data.items)) || [])
+      .map(row => ({ ...row, busy: row?.busy === true }));
     if (rows.length && typeof mergeConversationCatalogRows === 'function') {
       const added = mergeConversationCatalogRows(rows);
 

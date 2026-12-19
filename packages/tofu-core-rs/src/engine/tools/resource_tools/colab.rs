@@ -116,6 +116,13 @@ fn now_seconds() -> i64 {
         .as_secs() as i64
 }
 
+fn refresh_form(body: Body) -> Result<String, &'static str> {
+    match body {
+        Body::Form(form) => Ok(form),
+        Body::Empty | Body::Json(_) => Err("The Colab refresh request is malformed."),
+    }
+}
+
 fn active_token(
     ctx: &StorageToolContext<'_>,
     host: &McpHostClient,
@@ -164,9 +171,7 @@ fn active_token(
     if tokens.expires_at > now_seconds() {
         return Ok(tokens.access);
     }
-    let Body::Form(form) = client.refresh(&tokens.refresh).body else {
-        unreachable!()
-    };
+    let form = refresh_form(client.refresh(&tokens.refresh).body)?;
     let json = host
         .request(
             "native_colab_refresh",
@@ -723,6 +728,22 @@ pub(in crate::engine::tools) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_form_refresh_body_returns_typed_error_instead_of_panicking() {
+        assert_eq!(
+            refresh_form(Body::Empty),
+            Err("The Colab refresh request is malformed.")
+        );
+        assert_eq!(
+            refresh_form(Body::Json(json!({"grant_type":"refresh_token"}))),
+            Err("The Colab refresh request is malformed.")
+        );
+        assert_eq!(
+            refresh_form(Body::Form("grant_type=refresh_token".into())),
+            Ok("grant_type=refresh_token".into())
+        );
+    }
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 

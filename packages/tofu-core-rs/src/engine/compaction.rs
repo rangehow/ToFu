@@ -358,7 +358,8 @@ pub fn summary_verdict(outcome: &ProviderOutcome) -> Result<String, SummaryFailu
         } => Err(SummaryFailure::PermissionDenied),
         ProviderOutcome::ContextOverflow { .. }
         | ProviderOutcome::HttpError { .. }
-        | ProviderOutcome::Internal { .. } => Err(SummaryFailure::DispatchFailed),
+        | ProviderOutcome::Internal { .. }
+        | ProviderOutcome::RouteUnavailable { .. } => Err(SummaryFailure::DispatchFailed),
     }
 }
 

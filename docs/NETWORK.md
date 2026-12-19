@@ -67,10 +67,17 @@ bypasses go direct, and the origin's allowed proxy pool and environment routes
 feed the shared health ranker. A missing or unreadable settings file fails the
 policy read. `tofu_core_lib::network_auth::route_health` owns the native
 probe claims, healthy route ranking, backoff, and per-origin observations.
-A cold managed plan yields probe work and an empty attempt list until a route
-responds. A superseded probe cannot replace a newer request result or survive
-a topology change. `tofu_core_lib::network_auth::route_service` composes
-these owners for authenticated host callbacks `network.route_candidates` and
+A cold managed plan yields probe work and no attemptable candidate until a
+route responds. A superseded probe cannot replace a newer request result or
+survive a topology change. When admission has no candidate, the callback
+returns a typed `RouteUnavailableReason`: `NotConfigured` when no route is
+configured or the settings policy is unavailable, and `AllUnhealthy` when
+configured candidates are all unhealthy or quota-exhausted. Policy failures
+remain distinct typed `Policy` errors. The engine maps these pre-dispatch
+failures to a typed retryable `RouteUnavailable` transport/provider outcome,
+never an ambiguous delivery (`Dropped`/`delivery_unknown`), so retrying cannot
+replay an already-written request body. `tofu_core_lib::network_auth::route_service`
+composes these owners for authenticated host callbacks `network.route_candidates` and
 `network.report`. It races probes through an injected transport and binds a
 report to the admitted origin, route and one-use ticket.
 `tofu_mcp::network::native::NativeNetworkBinding` supplies the Rust reqwest

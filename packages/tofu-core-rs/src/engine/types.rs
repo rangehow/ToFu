@@ -442,6 +442,14 @@ pub enum ProviderOutcome {
     /// An exception outside the provider failure taxonomy (a defect or an
     /// exhausted script): the loop settles it as an `internal` error.
     Internal { detail: String },
+    /// The shared outbound route authority had no usable route before any
+    /// request byte was written. This is a typed retryable availability
+    /// failure, distinct from an ambiguous delivery (`Dropped`): retrying may
+    /// succeed after configuration or route health changes and cannot
+    /// duplicate a delivered POST.
+    RouteUnavailable {
+        reason: crate::engine::provider_wire::RouteAvailabilityFailure,
+    },
 }
 
 /// The result of running one tool call, as the tool port reports it.

@@ -22,6 +22,36 @@ use super::route_specs::{
     read_settings, NetworkRoutePolicy, ProxyEnvironment, RequestRoute, RoutePolicyError, RouteScope,
 };
 
+/// Why route admission produced no attemptable candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteUnavailableReason {
+    /// No applicable route exists for the destination/scope (unconfigured).
+    NotConfigured,
+    /// Policy resolved candidates, but every one is currently unhealthy or
+    /// quota-exhausted.
+    AllUnhealthy,
+}
+
+impl RouteUnavailableReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::AllUnhealthy => "all_unhealthy",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "No outbound network route is configured",
+            Self::AllUnhealthy => "All configured outbound network routes are unhealthy",
+        }
+    }
+
+    pub fn retryable(self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteServiceError {
     Forbidden,
@@ -29,6 +59,7 @@ pub enum RouteServiceError {
     InvalidReport,
     Unavailable,
     Policy(RoutePolicyError),
+    RouteUnavailable(RouteUnavailableReason),
 }
 
 impl RouteServiceError {
@@ -41,6 +72,7 @@ impl RouteServiceError {
             Self::InvalidReport => ("invalid", "Invalid network route observation"),
             Self::Unavailable => ("error", "Network route authority is stopped"),
             Self::Policy(_) => ("error", "Network route policy could not be evaluated"),
+            Self::RouteUnavailable(reason) => ("error", reason.message()),
         };
         json!({"kind": kind, "message": message})
     }
@@ -283,6 +315,11 @@ impl OutboundRouteService {
                     self.vault.resolve(name)
                 })
                 .map_err(RouteServiceError::Policy)?;
+            if routes.is_empty() {
+                return Err(RouteServiceError::RouteUnavailable(
+                    RouteUnavailableReason::NotConfigured,
+                ));
+            }
             let admission = state
                 .health
                 .admit(&destination, &routes, generation, Instant::now(), false)
@@ -314,14 +351,18 @@ impl OutboundRouteService {
             }
             if !admission.probes_pending || Instant::now() >= deadline {
                 self.maybe_trigger_exhaustion_heal(&mut state, &destination);
-                return Ok(json!([]));
+                return Err(RouteServiceError::RouteUnavailable(
+                    RouteUnavailableReason::AllUnhealthy,
+                ));
             }
             if probe_submission_failed {
                 continue;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(json!([]));
+                return Err(RouteServiceError::RouteUnavailable(
+                    RouteUnavailableReason::AllUnhealthy,
+                ));
             }
             let (next, _) = self
                 .changed

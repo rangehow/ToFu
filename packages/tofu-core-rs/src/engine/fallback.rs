@@ -703,6 +703,32 @@ impl FallbackState {
                     },
                 }
             }
+            ProviderOutcome::RouteUnavailable { reason } => {
+                self.empty_stop_retries = 0;
+                let detail = reason.detail();
+                let dispatched = self.model_at_dispatch();
+                let next_selected =
+                    self.select_next_fallback_idx(&dispatched, "network", &mut pick_next);
+                if let Some(next_model) = next_selected.and_then(|idx| self.take_fallback_at(idx)) {
+                    self.active_model = next_model.clone();
+                    self.active_kind = Some("network".to_string());
+                    return FallbackDecision::RetryOnFallback {
+                        event: Box::new(switch_event(
+                            &dispatched,
+                            &next_model,
+                            "network",
+                            &fallback_reason("network", &detail),
+                        )),
+                        billing_label: format!("R{}", round + 1),
+                        discard_partial: true,
+                    };
+                }
+                FallbackDecision::Fail {
+                    kind: FailureKind::ProviderError {
+                        kind: "network".to_string(),
+                    },
+                }
+            }
             ProviderOutcome::Internal { .. } => FallbackDecision::Fail {
                 kind: FailureKind::ProviderError {
                     kind: "internal".into(),

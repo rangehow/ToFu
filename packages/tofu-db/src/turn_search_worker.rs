@@ -516,9 +516,12 @@ fn wait_for_authority_durability(
     witness: Option<(crate::wal::WalBarrier, crate::wal::WalWitness)>,
 ) -> io::Result<()> {
     if let Some((barrier, witness)) = witness {
+        // Share the single WAL barrier liveness contract with foreground
+        // commits instead of a shorter private deadline: a slow but live
+        // fsync must let this batch finish rather than fail and rebuild it.
         barrier.wait_witness(
             &witness,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
         )?;
     }
     Ok(())
@@ -2520,5 +2523,36 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(search(&projection, "batchneedle").len(), 8);
+    }
+    /// The search worker shares the foreground WAL barrier's liveness contract.
+    /// A live fsync slower than five seconds is still covered: the batch waits
+    /// for the barrier instead of failing at a private 5 s deadline and
+    /// rebuilding its page-sized work.
+    #[test]
+    fn search_durability_wait_survives_a_wal_sync_slower_than_five_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(crate::test_wal_gate_vfs::WalGateVfs::new(Arc::new(
+            crate::vfs::RealVfs,
+        )));
+        let path = dir.path().join("active.wal");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (barrier, _driver) = crate::wal::WalBarrierDriver::start_buffered(
+            vfs.clone(),
+            path,
+            crate::wal::WalDurability::Strict,
+            std::time::Duration::from_millis(1),
+            0,
+        )
+        .unwrap();
+        let witness = barrier.witness(64).unwrap();
+        let (_entered, release) = vfs.block_next_wal_sync();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5300));
+            let _ = release.send(());
+        });
+        barrier.note_appended(64);
+        wait_for_authority_durability(Some((barrier, witness)))
+            .expect("a live WAL fsync slower than five seconds must be waited out");
+        releaser.join().unwrap();
     }
 }

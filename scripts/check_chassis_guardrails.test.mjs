@@ -269,3 +269,197 @@ test("evaluateGuardrails excludes tests_*.rs and cfg(test)-only modules while bl
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("scanRustSource catches production panic!/unreachable!/todo!/unimplemented! and ignores comments, strings, and cfg(test)", () => {
+  const source = `
+pub fn boom() -> ! {
+    // panic!("in comment")
+    let _s = "panic!(in string)";
+    let _raw = r#"unreachable!("raw")"#;
+    panic!("real {}", 1)
+}
+pub fn never() -> ! {
+    unreachable!("never")
+}
+pub fn later() {
+    todo!("later")
+}
+pub fn missing() {
+    unimplemented!()
+}
+fn my_panic_macro_caller() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        panic!("test only");
+        todo!("test only");
+    }
+}
+
+#[test]
+fn top_level_test() {
+    unreachable!("attr test only");
+}
+`;
+  const { panicMacros } = scanRustSource(source, "packages/sample/src/lib.rs");
+  assert.deepEqual(
+    panicMacros.map((m) => [m.file, m.line, m.macro]),
+    [
+      ["packages/sample/src/lib.rs", 6, "panic"],
+      ["packages/sample/src/lib.rs", 9, "unreachable"],
+      ["packages/sample/src/lib.rs", 12, "todo"],
+      ["packages/sample/src/lib.rs", 15, "unimplemented"],
+    ],
+    JSON.stringify(panicMacros),
+  );
+});
+
+test("evaluateGuardrails excludes panic macros in tests/ test_*/ *_{tests,test}.rs and cfg(test)-only modules", () => {
+  const root = makeTempWorkspace();
+  try {
+    const srcDir = path.join(root, "packages/sample/src");
+    const subDir = path.join(srcDir, "engine");
+    fs.mkdirSync(subDir, { recursive: true });
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+
+    fs.writeFileSync(
+      path.join(srcDir, "lib.rs"),
+      [
+        "mod route_specs;",
+        "#[cfg(test)]",
+        '#[path = "engine/reuse_panic.rs"]',
+        "mod reuse_panic;",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    fn helper() { panic!(\"inline test\"); }",
+        "}",
+        "pub fn ok() -> u32 { 1 }",
+      ].join("\n"),
+    );
+    fs.writeFileSync(path.join(srcDir, "route_specs.rs"), "pub fn ok() -> u32 { 1 }\n");
+    const testBody =
+      "pub fn helper() { panic!(\"test\"); todo!(\"test\"); unreachable!(\"test\"); }\n";
+    fs.writeFileSync(path.join(srcDir, "tests_panic.rs"), testBody);
+    fs.writeFileSync(path.join(srcDir, "test_panic.rs"), testBody);
+    fs.writeFileSync(path.join(srcDir, "engine_panic_tests.rs"), testBody);
+    fs.writeFileSync(path.join(srcDir, "engine_panic_test.rs"), testBody);
+    fs.writeFileSync(path.join(subDir, "reuse_panic.rs"), testBody);
+
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.panicMacros.sample, 0);
+    assert.deepEqual(written.panicMacroFiles, {});
+
+    const clean = evaluateGuardrails(root, baselinePath);
+    assert.equal(clean.ok, true, JSON.stringify(clean.errors));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluateGuardrails gates panic-macro increases with exact file:line, allows decreases, and baseline update passes", () => {
+  const root = makeTempWorkspace();
+  try {
+    // Add a plugin crate to prove plugins/**/src is scanned like packages/**/src.
+    fs.writeFileSync(
+      path.join(root, "Cargo.toml"),
+      `[workspace]\nmembers = ["packages/sample", "plugins/sample-plugin"]\n`,
+    );
+    fs.mkdirSync(path.join(root, "plugins/sample-plugin/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, "plugins/sample-plugin/Cargo.toml"),
+      `[package]\nname = "sample-plugin"\nversion = "0.1.0"\n`,
+    );
+    fs.writeFileSync(
+      path.join(root, "plugins/sample-plugin/src/lib.rs"),
+      `pub fn plugin_boom() -> ! {\n    panic!("plugin")\n}\n`,
+    );
+
+    const srcFile = path.join(root, "packages/sample/src/lib.rs");
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+    fs.writeFileSync(
+      srcFile,
+      `pub fn a() -> ! {\n    panic!("a")\n}\npub fn b() -> ! {\n    unreachable!("b")\n}\n`,
+    );
+
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.panicMacros.sample, 2);
+    assert.equal(written.panicMacros["sample-plugin"], 1);
+    assert.equal(written.panicMacroFiles["packages/sample/src/lib.rs"], 2);
+    assert.equal(written.panicMacroFiles["plugins/sample-plugin/src/lib.rs"], 1);
+
+    // 1. Clean baseline passes.
+    const clean = evaluateGuardrails(root, baselinePath);
+    assert.equal(clean.ok, true, JSON.stringify(clean.errors));
+    assert.equal(clean.totalProductionPanicMacros, 3);
+
+    // 2. Decrease passes and emits a tighten hint.
+    fs.writeFileSync(srcFile, `pub fn a() -> ! {\n    panic!("a")\n}\n`);
+    const decreased = evaluateGuardrails(root, baselinePath);
+    assert.equal(decreased.ok, true, JSON.stringify(decreased.errors));
+    assert.ok(
+      decreased.tightenHints.includes("panicMacros.sample: 2 -> 1"),
+      JSON.stringify(decreased.tightenHints),
+    );
+
+    // 3. Updating the baseline passes and lowers the ceiling to 1.
+    const updated = writeBaseline(root, baselinePath);
+    assert.equal(updated.panicMacros.sample, 1);
+    assert.equal(updated.panicMacroFiles["packages/sample/src/lib.rs"], 1);
+    assert.equal(evaluateGuardrails(root, baselinePath).ok, true);
+
+    // 4. Re-adding an existing-file panic fails naming the exact file:line.
+    fs.writeFileSync(
+      srcFile,
+      `pub fn a() -> ! {\n    panic!("a")\n}\npub fn b() -> ! {\n    unreachable!("b")\n}\n`,
+    );
+    const restored = evaluateGuardrails(root, baselinePath);
+    assert.equal(restored.ok, false);
+    assert.ok(
+      restored.errors.some(
+        (e) =>
+          e.includes("[panic-macro regression]") &&
+          e.includes("packages/sample/src/lib.rs:2") &&
+          e.includes("packages/sample/src/lib.rs:5"),
+      ),
+      JSON.stringify(restored.errors),
+    );
+
+    // 5. A new production file with todo! fails naming that exact new file:line.
+    fs.writeFileSync(
+      path.join(root, "packages/sample/src/extra.rs"),
+      `pub fn extra() {\n    todo!("later")\n}\n`,
+    );
+    const newFile = evaluateGuardrails(root, baselinePath);
+    assert.equal(newFile.ok, false);
+    assert.ok(
+      newFile.errors.some(
+        (e) =>
+          e.includes("[panic-macro regression]") &&
+          e.includes("packages/sample/src/extra.rs:2 (todo!())") &&
+          e.includes("in regressed file(s): packages/sample/src/extra.rs"),
+      ),
+      JSON.stringify(newFile.errors),
+    );
+
+    // 6. Plugin production source is fenced too.
+    fs.writeFileSync(
+      path.join(root, "plugins/sample-plugin/src/lib.rs"),
+      `pub fn plugin_boom() -> ! {\n    panic!("plugin")\n}\npub fn plugin_more() {\n    unimplemented!()\n}\n`,
+    );
+    const pluginFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(pluginFail.ok, false);
+    assert.ok(
+      pluginFail.errors.some(
+        (e) =>
+          e.includes("[panic-macro regression]") &&
+          e.includes("crate `sample-plugin`") &&
+          e.includes("plugins/sample-plugin/src/lib.rs:5 (unimplemented!())"),
+      ),
+      JSON.stringify(pluginFail.errors),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

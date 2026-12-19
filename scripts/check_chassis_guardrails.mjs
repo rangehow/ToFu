@@ -6,7 +6,10 @@
  *   1. Production Mutex/RwLock/Condvar poison-panic guard (strict monotonic ratchet;
  *      zero new `.lock()/.read()/.write()/.wait_timeout().unwrap()/.expect()` allowed).
  *   2. Per-crate production `.unwrap()` baseline ratchet (strictly non-increasing).
- *   3. `contracts/resource_policy_v1.json` class coverage (Principle 3: only
+ *   3. Production panic-family macro baseline ratchet (`panic!(` / `unreachable!(` /
+ *      `todo!(` / `unimplemented!(`; strictly non-increasing, failures name the exact
+ *      regressed `file:line`).
+ *   4. `contracts/resource_policy_v1.json` class coverage (Principle 3: only
  *      `unlimited` | `fixed` | `retention`) + zero tracked Python files regression gate.
  *
  * Usage:
@@ -426,11 +429,13 @@ function indexToLine(text, index) {
  * Scan one Rust source file's production code for:
  *  - `lockPoison`: `.lock()/.read()/.write()/.wait()/.wait_timeout(...).unwrap()/.expect(`
  *  - `unwraps`: `.unwrap()`
+ *  - `panicMacros`: `panic!(` / `unreachable!(` / `todo!(` / `unimplemented!(`
  */
 export function scanRustSource(source, relPath) {
   const prod = stripNonProductionRust(source);
   const lockPoison = [];
   const unwraps = [];
+  const panicMacros = [];
 
   const lockRe =
     /\.(?:(lock|read|write)\s*\(\s*\)|(wait|wait_timeout)\s*\([^;{}()]*\))\s*\.\s*(unwrap|expect)\s*\(/g;
@@ -453,7 +458,17 @@ export function scanRustSource(source, relPath) {
     });
   }
 
-  return { lockPoison, unwraps };
+  const panicMacroRe = /\b(panic|unreachable|todo|unimplemented)\s*!\s*\(/g;
+  for (const match of prod.matchAll(panicMacroRe)) {
+    const line = indexToLine(prod, match.index ?? 0);
+    panicMacros.push({
+      file: relPath,
+      line,
+      macro: match[1],
+    });
+  }
+
+  return { lockPoison, unwraps, panicMacros };
 }
 
 function listWorkspaceCrates(root) {
@@ -631,8 +646,11 @@ export function measureWorkspace(root) {
   const crates = listWorkspaceCrates(root);
   const unwrapCounts = {};
   const lockPoisonCounts = {};
+  const panicMacroCounts = {};
   const unwrapLocations = {};
   const lockPoisonLocations = {};
+  const panicMacroLocations = {};
+  const panicMacroFileCounts = {};
 
   for (const crate of crates) {
     const srcDir = path.join(root, crate.relPath, "src");
@@ -643,28 +661,45 @@ export function measureWorkspace(root) {
     );
     let unwrapTotal = 0;
     let lockTotal = 0;
+    let panicMacroTotal = 0;
     const crateUnwraps = [];
     const crateLocks = [];
+    const cratePanicMacros = [];
     for (const relPath of files) {
       const source = fs.readFileSync(path.join(root, relPath), "utf8");
-      const { lockPoison, unwraps } = scanRustSource(source, relPath);
+      const { lockPoison, unwraps, panicMacros } = scanRustSource(source, relPath);
       unwrapTotal += unwraps.length;
       lockTotal += lockPoison.length;
+      panicMacroTotal += panicMacros.length;
       crateUnwraps.push(...unwraps);
       crateLocks.push(...lockPoison);
+      cratePanicMacros.push(...panicMacros);
+      if (panicMacros.length > 0) {
+        panicMacroFileCounts[relPath] = panicMacros.length;
+      }
     }
     unwrapCounts[crate.name] = unwrapTotal;
     lockPoisonCounts[crate.name] = lockTotal;
+    panicMacroCounts[crate.name] = panicMacroTotal;
     unwrapLocations[crate.name] = crateUnwraps;
     lockPoisonLocations[crate.name] = crateLocks;
+    panicMacroLocations[crate.name] = cratePanicMacros;
+  }
+
+  const sortedPanicMacroFileCounts = {};
+  for (const file of Object.keys(panicMacroFileCounts).sort()) {
+    sortedPanicMacroFileCounts[file] = panicMacroFileCounts[file];
   }
 
   return {
     crates: crates.map((c) => c.name),
     unwrapCounts,
     lockPoisonCounts,
+    panicMacroCounts,
     unwrapLocations,
     lockPoisonLocations,
+    panicMacroLocations,
+    panicMacroFileCounts: sortedPanicMacroFileCounts,
   };
 }
 
@@ -691,6 +726,8 @@ export function evaluateGuardrails(root, baselinePath) {
       }
       const baseLocks = baseline.lockPoison ?? {};
       const baseUnwraps = baseline.unwrapCounts ?? {};
+      const basePanicMacros = baseline.panicMacros ?? {};
+      const basePanicMacroFiles = baseline.panicMacroFiles ?? {};
 
       for (const crateName of measured.crates) {
         const curLock = measured.lockPoisonCounts[crateName] ?? 0;
@@ -724,6 +761,39 @@ export function evaluateGuardrails(root, baselinePath) {
             `unwrapCounts.${crateName}: ${maxUnwrap} -> ${curUnwrap}`,
           );
         }
+
+        const curPanicMacro = measured.panicMacroCounts[crateName] ?? 0;
+        const maxPanicMacro = basePanicMacros[crateName] ?? 0;
+        if (curPanicMacro > maxPanicMacro) {
+          const locations = measured.panicMacroLocations[crateName] ?? [];
+          const currentByFile = new Map();
+          for (const loc of locations) {
+            currentByFile.set(loc.file, (currentByFile.get(loc.file) ?? 0) + 1);
+          }
+          const regressedFiles = [...currentByFile.entries()]
+            .filter(([file, count]) => count > (basePanicMacroFiles[file] ?? 0))
+            .map(([file]) => file)
+            .sort();
+          const regressedSet = new Set(regressedFiles);
+          const selected = regressedFiles.length > 0
+            ? locations.filter((loc) => regressedSet.has(loc.file))
+            : locations;
+          const sample = selected
+            .slice(0, 20)
+            .map((loc) => `  - ${loc.file}:${loc.line} (${loc.macro}!())`)
+            .join("\n");
+          const fileScope =
+            regressedFiles.length > 0
+              ? `in regressed file(s): ${regressedFiles.join(", ")}`
+              : "across production source";
+          errors.push(
+            `[panic-macro regression] crate \`${crateName}\` has ${curPanicMacro} production panic-family macro invocation(s) (panic!/unreachable!/todo!/unimplemented!, baseline ceiling: ${maxPanicMacro}), ${fileScope}. Replace with a typed error or explicit handling:\n${sample}`,
+          );
+        } else if (curPanicMacro < maxPanicMacro) {
+          tightenHints.push(
+            `panicMacros.${crateName}: ${maxPanicMacro} -> ${curPanicMacro}`,
+          );
+        }
       }
     }
   }
@@ -743,6 +813,7 @@ export function evaluateGuardrails(root, baselinePath) {
     cratesScanned: measured.crates.length,
     totalProductionUnwraps: Object.values(measured.unwrapCounts).reduce((a, b) => a + b, 0),
     totalProductionLockPoison: Object.values(measured.lockPoisonCounts).reduce((a, b) => a + b, 0),
+    totalProductionPanicMacros: Object.values(measured.panicMacroCounts).reduce((a, b) => a + b, 0),
     pythonFiles: pyFiles.length,
     errors,
     tightenHints,
@@ -757,6 +828,8 @@ export function writeBaseline(root, baselinePath) {
     note: "Monotonic non-increasing production panic ratchet generated by `make guardrails-baseline`. Counts may only decrease; never raise ceilings without owner review.",
     lockPoison: measured.lockPoisonCounts,
     unwrapCounts: measured.unwrapCounts,
+    panicMacros: measured.panicMacroCounts,
+    panicMacroFiles: measured.panicMacroFileCounts,
   };
   fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
   fs.writeFileSync(baselinePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
@@ -799,8 +872,9 @@ function main() {
     const payload = writeBaseline(root, baselinePath);
     const totalUnwraps = Object.values(payload.unwrapCounts).reduce((a, b) => a + b, 0);
     const totalLocks = Object.values(payload.lockPoison).reduce((a, b) => a + b, 0);
+    const totalPanicMacros = Object.values(payload.panicMacros).reduce((a, b) => a + b, 0);
     console.log(
-      `wrote ${path.relative(root, baselinePath)} (${Object.keys(payload.unwrapCounts).length} crates, lockPoison=${totalLocks}, unwraps=${totalUnwraps})`,
+      `wrote ${path.relative(root, baselinePath)} (${Object.keys(payload.unwrapCounts).length} crates, lockPoison=${totalLocks}, unwraps=${totalUnwraps}, panicMacros=${totalPanicMacros})`,
     );
     process.exit(0);
   }
@@ -811,7 +885,7 @@ function main() {
     console.log(JSON.stringify(summary, null, 2));
   } else if (result.ok) {
     console.log(
-      `chassis guardrails clean: ${result.cratesScanned} crates, lockPoison=${result.totalProductionLockPoison}, unwraps=${result.totalProductionUnwraps}, pythonFiles=0, resourcePolicy=ok`,
+      `chassis guardrails clean: ${result.cratesScanned} crates, lockPoison=${result.totalProductionLockPoison}, unwraps=${result.totalProductionUnwraps}, panicMacros=${result.totalProductionPanicMacros}, pythonFiles=0, resourcePolicy=ok`,
     );
     for (const hint of result.tightenHints) {
       console.log(`tighten ${DEFAULT_BASELINE_REL}: ${hint}`);

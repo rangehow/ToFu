@@ -3678,10 +3678,12 @@ scanner is pinned by its own negative controls). Message text is never
 evidence: a raw `OutOfMemory` with a bound's exact wording classifies as
 `other`. Every refusal's literal is a `&'static str`, so the wire message cannot
 echo request bytes. The server maps `TransientRefusal::message` (or
-`BoundRefusal::message`) to `errorMessage`, while retained `reason` labels and
-counters stay observable through `system.health` and `system.metrics`
-`resourceExhaustionReasons`; quota, reservation and raw-archive capacity are
-therefore distinguishable without payload logs. Compaction archive creation at
+`BoundRefusal::message`) to `errorMessage`; its `request_error` diagnostic
+adds `resource_exhaustion_reason=<reason>` for counted retryable refusals,
+and `system.health` / `system.metrics` export the same fixed reason labels
+and counters under `resourceExhaustionReasons`. Quota, reservation and
+raw-archive capacity are therefore distinguishable without payload logs.
+Compaction archive creation at
 the per-conversation cap rotates the oldest archive in the same scope inside
 the creating transaction before inserting the new one (retention, not durable
 user state), so normal progress does not settle on a permanently full

@@ -272,6 +272,11 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/projects/{project_id}/paper-overview")
         .describe(&["paper", "project"], "Auto-detect paper-centric project and read its manuscript overview, visual assets, and 5-step fast-read guide")
         .handler(PAPER_PROJECT_OVERVIEW, "project_paper_overview"),
+    v4("POST", "/api/v4/projects/<project_id>/paper-submission-override", Require(&["agents:paper"]))
+        .operation("api_v4_project_paper_submission_override_post")
+        .openapi_path("/api/v4/projects/{project_id}/paper-submission-override")
+        .describe(&["paper", "project"], "Record or clear a manuscript user submission override (force submit) while preserving the honest gate verdict")
+        .handler(PAPER_PROJECT_OVERVIEW, "paper_submission_override"),
     v4("POST", "/api/v4/paper/proposals/accept", Require(&["tasks"]))
         .operation("api_v1_paper_builds_v4_accept_paper_edit_proposal_10_post")
         .describe(&["paper"], "Accept selected hunks of an owned paper edit proposal (journaled writes)")

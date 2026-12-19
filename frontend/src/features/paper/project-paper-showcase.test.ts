@@ -46,6 +46,7 @@ import {
   isInspectableSourceFile,
   normalizeCheckIssues,
   presentGuideStep,
+  submissionVerdictState,
 } from './project-paper-presenter';
 import { createProjectPaperShowcase } from './project-paper-showcase';
 import { disposeProjectFastReadGuide, renderProjectFastReadGuide } from './fast-read-guide';
@@ -1388,4 +1389,221 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     await Promise.resolve();
     expect(syncWrites).toBe(1);
   });
+  it('renders backend submission readiness (red/green/unknown), simulated review and next actions without computing verdicts in the browser', async () => {
+    const baseReadiness = {
+      venue: 'ICML 2026',
+      year: 2026,
+      verdict: 'red',
+      reasons: [
+        '2 blocking error(s), 0 warning(s) from source/LaTeX/review checks',
+        'venue policy failed for ICML 2026: 1 error(s), 0 warning(s)',
+      ],
+      blocking_gaps: ['venue.layout: ICML requires two-column layout'],
+      next_actions: ['Resolve 2 blocking check error(s)', 'Fix venue conformance for ICML 2026'],
+      gate_summary: {
+        blockers: 2,
+        warnings: 0,
+        passed_checks: false,
+        compile_status: 'compiled',
+        has_source_checks: true,
+      },
+      venue_policy: {
+        venue: 'ICML 2026',
+        stage: 'submission',
+        paper_type: 'long',
+        passed: false,
+        page_limit: 8,
+        errors: ['venue.layout: ICML requires two-column layout'],
+        warnings: [],
+      },
+      simulated_review: {
+        simulated: true,
+        source: 'paper_review_receipt',
+        venue: 'NeurIPS',
+        overall_score: '3/10',
+        decision: 'reject',
+        summary: 'The core claim is unsupported by the ablation.',
+        axes: {},
+        revision_plan: '',
+        weaknesses: ['Main ablation table is missing.'],
+      },
+      user_override: null,
+    };
+    const redMs = makeManuscript({ id: 'ms-red', venue_hint: 'ICML 2026', pdf_url: null, pdf_rel_path: null, compile_status: 'source_only' });
+    redMs.submission_readiness = baseReadiness;
+    const greenMs = makeManuscript({ id: 'ms-green', pdf_url: null, pdf_rel_path: null, compile_status: 'source_only' });
+    greenMs.submission_readiness = {
+      ...baseReadiness,
+      verdict: 'green',
+      reasons: ['0 blocking error(s), 0 warning(s)', 'venue policy passed'],
+      blocking_gaps: [],
+      next_actions: ['Ready for ICML 2026'],
+      gate_summary: { ...baseReadiness.gate_summary, blockers: 0, passed_checks: true },
+      simulated_review: null,
+    };
+    const unknownMs = makeManuscript({ id: 'ms-unknown', pdf_url: null, pdf_rel_path: null, compile_status: 'source_only' });
+    // Missing readiness must render unknown, never green.
+    expect(submissionVerdictState(unknownMs).verdict).toBe('unknown');
+    expect(submissionVerdictState(greenMs).verdict).toBe('green');
+    expect(submissionVerdictState(redMs).verdict).toBe('red');
+
+    const overview = makePaperOverview([redMs, greenMs, unknownMs]);
+    mockFetchJson(() => ({ body: overview }));
+    const host = document.createElement('div');
+    document.body.append(host);
+    const showcase = createProjectPaperShowcase({ projectPath: overview.project_path, variant: 'world', attachTo: host });
+    await flushMicrotasks();
+
+    // Red verdict + simulated review + honest gaps render from backend fields.
+    expect(showcase.el.querySelector('.pps-readiness-pill[data-verdict="red"]')?.textContent)
+      .toContain(t('paper.submission.verdictRed'));
+    showcase.el.querySelector<HTMLButtonElement>('[data-showcase-tab="checks"]')!.click();
+    const panel = showcase.el.querySelector('.pps-readiness')!;
+    expect(panel.getAttribute('data-verdict')).toBe('red');
+    expect(panel.textContent).toContain(t('paper.submission.simulatedBadge'));
+    expect(panel.textContent).toContain('3/10');
+    expect(panel.textContent).toContain('reject');
+    expect(panel.textContent).toContain('The core claim is unsupported by the ablation.');
+    expect(panel.textContent).toContain('Main ablation table is missing.');
+    expect(panel.textContent).toContain('venue.layout: ICML requires two-column layout');
+    expect(panel.textContent).toContain('Resolve 2 blocking check error(s)');
+    showcase.destroy();
+
+    // Unknown manuscript (no backend readiness) never renders green.
+    clearPaperProjectOverviewCaches();
+    const unknownOverview = makePaperOverview([unknownMs]);
+    mockFetchJson(() => ({ body: unknownOverview }));
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const showcase2 = createProjectPaperShowcase({ projectPath: unknownOverview.project_path, variant: 'world', attachTo: host2 });
+    await flushMicrotasks();
+    const pill = showcase2.el.querySelector('.pps-readiness-pill')!;
+    expect(pill.getAttribute('data-verdict')).toBe('unknown');
+    expect(pill.textContent).toContain(t('paper.submission.verdictUnknown'));
+    expect(showcase2.el.querySelector('.pps-readiness-pill[data-verdict="green"]')).toBeNull();
+    showcase2.destroy();
+  });
+
+  it('confirms force submit with a reason, posts the backend override, and keeps the honest red verdict', async () => {
+    const redMs = makeManuscript({ id: 'ms-red', venue_hint: 'ICML 2026', pdf_url: null, pdf_rel_path: null, compile_status: 'source_only' });
+    redMs.submission_readiness = {
+      venue: 'ICML 2026',
+      year: 2026,
+      verdict: 'red',
+      reasons: ['venue policy failed for ICML 2026: 1 error(s), 0 warning(s)'],
+      blocking_gaps: ['venue.layout: ICML requires two-column layout'],
+      next_actions: ['Fix venue conformance for ICML 2026'],
+      gate_summary: { blockers: 1, warnings: 0, passed_checks: false, compile_status: 'compiled', has_source_checks: true },
+      venue_policy: null,
+      simulated_review: null,
+      user_override: null,
+    };
+    const overview = makePaperOverview([redMs]);
+    const posts: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    mockProjectFetch(async (url, init) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/paper-submission-override')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        posts.push({ url, method, body });
+        if (body.force_submit === true) {
+          redMs.submission_readiness = {
+            ...redMs.submission_readiness!,
+            user_override: { force_submit: true, reason: String(body.reason ?? ''), updated_at_ms: 1 },
+          };
+        } else {
+          redMs.submission_readiness = { ...redMs.submission_readiness!, user_override: null };
+        }
+        return new Response(JSON.stringify({
+          manuscript_id: body.manuscript_id,
+          user_override: redMs.submission_readiness.user_override,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(overview), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    const confirm = vi.fn(() => true);
+    const prompt = vi.fn(() => '紧急截止，先投出去（投炸弹）');
+    vi.stubGlobal('confirm', confirm);
+    vi.stubGlobal('prompt', prompt);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const showcase = createProjectPaperShowcase({ projectPath: overview.project_path, variant: 'world', attachTo: host });
+    await flushMicrotasks();
+    showcase.el.querySelector<HTMLButtonElement>('[data-showcase-tab="checks"]')!.click();
+    const forceBtn = showcase.el.querySelector<HTMLButtonElement>('[data-action="paper-submission-override"]')!;
+    expect(forceBtn.textContent).toContain(t('paper.submission.forceSubmit'));
+    forceBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(confirm).toHaveBeenCalledWith(t('paper.submission.forceSubmitConfirm'));
+    expect(prompt).toHaveBeenCalledWith(t('paper.submission.forceSubmitReasonPrompt'));
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.method).toBe('POST');
+    expect(posts[0]!.url).toContain('/api/v4/projects/deadbeef00001111/paper-submission-override');
+    expect(posts[0]!.body).toMatchObject({
+      manuscript_id: 'ms-red',
+      force_submit: true,
+      reason: '紧急截止，先投出去（投炸弹）',
+    });
+
+    // After the refresh the override is shown while the honest red verdict stays.
+    const refreshed = showcase.el.querySelector('.pps-readiness')!;
+    expect(refreshed.getAttribute('data-verdict')).toBe('red');
+    expect(refreshed.textContent).toContain(t('paper.submission.overrideRecorded'));
+    expect(refreshed.textContent).toContain('紧急截止，先投出去（投炸弹）');
+    expect(refreshed.textContent).toContain(t('paper.submission.verdictKept', { verdict: t('paper.submission.verdictRed') }));
+    expect(showcase.el.querySelector('.pps-readiness-pill[data-verdict="red"]')?.textContent)
+      .toContain(t('paper.submission.overrideBadge'));
+    showcase.destroy();
+  });
+
+  it('cancelling the force-submit confirmation or leaving the reason empty posts nothing', async () => {
+    const redMs = makeManuscript({ id: 'ms-red', pdf_url: null, pdf_rel_path: null, compile_status: 'source_only' });
+    redMs.submission_readiness = {
+      venue: 'ICML 2026',
+      year: 2026,
+      verdict: 'red',
+      reasons: ['venue policy failed'],
+      blocking_gaps: ['venue.layout: requires two-column layout'],
+      next_actions: ['Fix venue conformance'],
+      gate_summary: { blockers: 1, warnings: 0, passed_checks: false, compile_status: 'compiled', has_source_checks: true },
+      venue_policy: null,
+      simulated_review: null,
+      user_override: null,
+    };
+    const overview = makePaperOverview([redMs]);
+    let postCount = 0;
+    mockProjectFetch(async (url, init) => {
+      if (url.includes('/paper-submission-override') && (init?.method || '').toUpperCase() === 'POST') {
+        postCount += 1;
+        return new Response(JSON.stringify({ manuscript_id: 'ms-red', user_override: null }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(overview), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('confirm', vi.fn(() => false));
+    vi.stubGlobal('prompt', vi.fn(() => 'should not be used'));
+    const host = document.createElement('div');
+    document.body.append(host);
+    const showcase = createProjectPaperShowcase({ projectPath: overview.project_path, variant: 'world', attachTo: host });
+    await flushMicrotasks();
+    showcase.el.querySelector<HTMLButtonElement>('[data-showcase-tab="checks"]')!.click();
+    const forceBtn = showcase.el.querySelector<HTMLButtonElement>('[data-action="paper-submission-override"]')!;
+    forceBtn.click();
+    await flushMicrotasks();
+    expect(postCount).toBe(0);
+
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    vi.stubGlobal('prompt', vi.fn(() => '   '));
+    forceBtn.click();
+    await flushMicrotasks();
+    expect(postCount).toBe(0);
+    expect(showcase.el.querySelector('.pps-readiness-error')?.textContent)
+      .toBe(t('paper.submission.forceSubmitReasonRequired'));
+    showcase.destroy();
+  });
+
 });

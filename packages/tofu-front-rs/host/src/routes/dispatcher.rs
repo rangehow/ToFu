@@ -180,7 +180,9 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
                 project_workspace::claims_mutation(method, path)
                     || projects::claims_mutation(method, path)
             }
-            "projects" => projects::claims_mutation(method, path),
+            "projects" => {
+                projects::claims_mutation(method, path) || paper::claims_mutation(method, path)
+            }
             "proof" => proof::claims_mutation(method, path),
             "research" => research_ext::claims_mutation(method, path),
             "resources" => {

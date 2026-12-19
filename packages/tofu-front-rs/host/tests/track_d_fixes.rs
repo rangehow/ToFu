@@ -1592,6 +1592,136 @@ async fn project_coordination_progress_classifies_pending_waits_and_dangling_dec
 }
 
 #[tokio::test]
+async fn project_coordination_progress_survives_binding_revision_advance_for_same_coordinator() {
+    let store = TrackDStore::new();
+    let host = start_host(store.clone()).await;
+
+    let project = "/tmp/track_d_progress_revision_advance_proj";
+    let coord = "conv_coord_rev_advance";
+    let other_coord = "conv_coord_other_owner";
+    let binding_key = format!("1:{}", sha256_hex(project.as_bytes()));
+    // The binding record is at revision 2 while the stored head still carries
+    // the bindingRevision (1) it was written under, for the same coordinator.
+    store.seed_record(
+        "project.coordination.binding.v1",
+        &binding_key,
+        json!({
+            "user_id": 1,
+            "projectPath": project,
+            "conversationId": coord,
+            "revision": 2,
+            "availability": "available",
+        }),
+        2,
+    );
+    store.seed_conversation(
+        1,
+        coord,
+        json!({"id": coord, "rev": 2, "settings": {"projectPath": project}}),
+    );
+
+    let k_ready = "20000000000000000000000000000001";
+    let progress_key = tofu_turn_lifecycle::task_history::progress_head_key(1, project);
+    store.seed_record(
+        "project.coordinator.progress.v1",
+        &progress_key,
+        json!({
+            "scope": {
+                "owner": 1,
+                "projectPath": project,
+                "coordinatorId": coord,
+                "bindingRevision": 1,
+            },
+            "taskKeys": [k_ready],
+            "board": {
+                "summary": "Revision-advanced board",
+                "revision": 2,
+                "updatedAt": 1_700_000_010_000i64,
+                "tasks": [{"title": "Still visible", "status": "pending"}],
+            },
+        }),
+        1,
+    );
+
+    let enc_proj = project.replace('/', "%2F");
+    let resp = send(
+        host.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/progress?path={enc_proj}"),
+        &[AUTH_OWNER],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 200, "GET progress: {}", resp.text());
+    let data = &resp.json()["data"];
+    assert_eq!(data["projectPath"], json!(project));
+    assert_eq!(data["conversationId"], json!(coord));
+    // Response stays pinned to the live binding revision while the stored
+    // head's older scope revision no longer hides the board.
+    assert_eq!(data["bindingRevision"], json!(2));
+    assert_eq!(data["board"]["summary"], json!("Revision-advanced board"));
+    assert_eq!(data["board"]["tasks"][0]["title"], json!("Still visible"));
+    assert_eq!(data["taskKeys"], json!([k_ready]));
+
+    // Rebind to a different coordinator conversation: the old head must not
+    // leak into the new coordinator's progress read.
+    store.seed_record(
+        "project.coordination.binding.v1",
+        &binding_key,
+        json!({
+            "user_id": 1,
+            "projectPath": project,
+            "conversationId": other_coord,
+            "revision": 3,
+            "availability": "available",
+        }),
+        3,
+    );
+    store.seed_conversation(
+        1,
+        other_coord,
+        json!({"id": other_coord, "rev": 3, "settings": {"projectPath": project}}),
+    );
+    let other_resp = send(
+        host.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/progress?path={enc_proj}"),
+        &[AUTH_OWNER],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        other_resp.status,
+        200,
+        "GET progress: {}",
+        other_resp.text()
+    );
+    let other_data = &other_resp.json()["data"];
+    assert_eq!(other_data["conversationId"], json!(other_coord));
+    assert_eq!(other_data["bindingRevision"], json!(3));
+    assert_eq!(other_data["board"], Value::Null);
+
+    // An unbound project still reports no board.
+    let unbound_project = "/tmp/track_d_progress_unbound_proj";
+    let unbound_enc = unbound_project.replace('/', "%2F");
+    let unbound_resp = send(
+        host.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/progress?path={unbound_enc}"),
+        &[AUTH_OWNER],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        unbound_resp.status,
+        200,
+        "GET unbound progress: {}",
+        unbound_resp.text()
+    );
+    assert_eq!(unbound_resp.json()["data"]["board"], Value::Null);
+}
+
+#[tokio::test]
 async fn project_coordination_assignments_admits_project_coordinator_and_extended_fields() {
     let store = TrackDStore::new();
     let host = start_host(store.clone()).await;

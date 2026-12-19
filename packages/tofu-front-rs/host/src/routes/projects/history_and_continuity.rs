@@ -501,14 +501,7 @@ async fn read_progress_current(
             head: None,
         });
     }
-    let head = read_progress_head(
-        routes,
-        owner,
-        project,
-        &binding.conversation_id,
-        binding.revision,
-    )
-    .await?;
+    let head = read_progress_head(routes, owner, project, &binding.conversation_id).await?;
     Ok(ProgressCurrentState { binding, head })
 }
 
@@ -524,7 +517,6 @@ pub(in crate::routes) async fn coordinator_progress_summary(
         owner,
         &binding.project_path,
         &binding.conversation_id,
-        binding.revision,
     )
     .await?
     else {
@@ -543,12 +535,16 @@ pub(in crate::routes) async fn coordinator_progress_summary(
     Ok(Some(summary))
 }
 
+/// A head belongs to the same owner + project + coordinator conversation across
+/// binding revisions. Advance a binding's revision without rebinding (same
+/// coordinator conversation) and its stored board stays readable; a head for a
+/// different coordinator id is never surfaced, so a rebound project cannot leak
+/// the prior coordinator's board.
 fn extract_scoped_progress_head(
     raw: &Value,
     owner: i64,
     project: &str,
     conversation: &str,
-    revision: i64,
 ) -> Option<Map<String, Value>> {
     raw.as_object()
         .and_then(|r| r.get("value"))
@@ -560,7 +556,6 @@ fn extract_scoped_progress_head(
                     s.get("owner").and_then(is_strict_int) == Some(owner)
                         && s.get("projectPath").and_then(Value::as_str) == Some(project)
                         && s.get("coordinatorId").and_then(Value::as_str) == Some(conversation)
-                        && s.get("bindingRevision").and_then(is_strict_int) == Some(revision)
                 })
         })
         .cloned()
@@ -571,7 +566,6 @@ pub(in crate::routes) async fn read_progress_head(
     owner: i64,
     project: &str,
     conversation: &str,
-    revision: i64,
 ) -> Result<Option<Map<String, Value>>, ProjectRouteError> {
     let key = progress_head_key(owner, project);
     let mut gp = Map::new();
@@ -587,7 +581,6 @@ pub(in crate::routes) async fn read_progress_head(
         owner,
         project,
         conversation,
-        revision,
     ))
 }
 
@@ -628,7 +621,6 @@ pub(in crate::routes) async fn read_progress_heads_batch(
                     owner,
                     &binding.project_path,
                     &binding.conversation_id,
-                    binding.revision,
                 )
             })
             .map_err(ProjectRouteError::from)

@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "Onglet du navigateur",
   "toolCard.assignment.explain": "Le coordinateur a relu les consignes, les critères et l’état actuel de cette tâche.",
   "toolCard.assignment.partial": "Le contenu complet est long ; seul le début est affiché.",
+  "toolCard.assignment.result": "Réponse finale",
   "toolCard.assignment.title": "Consulter les détails d’une tâche",
   "toolCard.await.title": "Attendre les résultats des exécutants",
   "toolCard.board.active": "En cours : {n}",

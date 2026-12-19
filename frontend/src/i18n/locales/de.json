@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "Browsertab",
   "toolCard.assignment.explain": "Der Koordinator hat Beschreibung, Abnahmekriterien und aktuellen Status dieser Aufgabe erneut gelesen.",
   "toolCard.assignment.partial": "Der vollständige Eintrag ist lang; nur der Anfang wird angezeigt.",
+  "toolCard.assignment.result": "Endgültige Antwort",
   "toolCard.assignment.title": "Aufgabendetails lesen",
   "toolCard.await.title": "Auf Worker-Ergebnisse warten",
   "toolCard.board.active": "In Bearbeitung: {n}",

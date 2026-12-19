@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "Вкладка браузера",
   "toolCard.assignment.explain": "Координатор заново прочитал описание задачи, критерии приемки и текущее состояние.",
   "toolCard.assignment.partial": "Полная запись слишком длинная, поэтому показано только ее начало.",
+  "toolCard.assignment.result": "Итоговый ответ",
   "toolCard.assignment.title": "Просмотр сведений о задаче",
   "toolCard.await.title": "Ожидание результатов исполнителей",
   "toolCard.board.active": "В работе: {n}",

@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "브라우저 탭",
   "toolCard.assignment.explain": "리드가 이 작업의 설명, 검수 기준, 현재 상태를 다시 확인했습니다.",
   "toolCard.assignment.partial": "전체 기록이 길어 앞부분만 표시합니다.",
+  "toolCard.assignment.result": "최종 답변",
   "toolCard.assignment.title": "작업 세부 정보 보기",
   "toolCard.await.title": "워커 결과 대기",
   "toolCard.board.active": "{n}개 진행 중",

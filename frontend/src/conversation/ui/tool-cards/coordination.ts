@@ -129,6 +129,29 @@ function strings(value: unknown): readonly string[] {
   return list(value).map(text).filter(Boolean);
 }
 
+/** Model-authored acceptance criteria arrive as a list or as one numbered string (`1) … 2) …`). */
+function acceptanceChecks(value: UnknownRecord): readonly string[] {
+  for (const key of ['acceptance', 'acceptance_criteria'] as const) {
+    const listed = strings(value[key]);
+    if (listed.length) return listed;
+    const flat = text(value[key]).trim();
+    if (!flat) continue;
+    const items = flat.split(/\s+(?=\d+[.)]\s)/)
+      .map((item) => item.replace(/^\d+[.)]\s*/, '').trim())
+      .filter(Boolean);
+    return items.length ? items : [flat];
+  }
+  return [];
+}
+
+/** Flat assignment records carry the review decision as `review_status`. */
+function reviewStatusVerdict(status: string): string {
+  if (status === 'accepted' || status === 'landed') return 'accept';
+  if (status === 'rejected') return 'reject';
+  if (status === 'rework' || status === 'rework_requested') return 'rework';
+  return status;
+}
+
 function markdownSection(context: ToolPresenterContext, label: string, source: string, open = false): string {
   return source ? disclosureHtml(label, proseHtml(context, source), open) : '';
 }
@@ -177,7 +200,7 @@ function rememberDelegation(view: ToolView, context: ToolPresenterContext): void
   if (!assignmentId) return;
   context.work.remember(assignmentId, {
     title: text(view.args.title),
-    acceptance: strings(view.args.acceptance),
+    acceptance: acceptanceChecks(view.args),
     conversationId: workerConversationId(result),
   });
 }
@@ -194,11 +217,13 @@ const delegate: ToolPresenter = {
     const { t } = context;
     const result = view.result ?? {};
     const status = labelled(EXECUTION_STATUS, text(result.status) || text(result.dispatch), t);
-    const acceptance = strings(view.args.acceptance)
+    const acceptance = acceptanceChecks(view.args)
       .map((check) => checkRowHtml('unknown', t('toolCard.check.notReviewed'), escape(check)));
     const reworkOf = record(view.args.rework_of);
     const reworkTitle = text(reworkOf.assignmentId) ? context.work.taskTitle(text(reworkOf.assignmentId)) : '';
-    const dependencies = list(view.args.dependencies).map((item) => context.work.taskTitle(text(record(item).assignmentId)));
+    const dependencies = list(view.args.dependencies)
+      .map((item) => context.work.taskTitle(typeof item === 'string' ? item : text(record(item).assignmentId)))
+      .filter(Boolean);
     return [
       fieldHtml(t('toolCard.field.task'), `<strong>${escape(text(view.args.title))}</strong>`),
       fieldHtml(t('toolCard.field.startStatus'), status ? chipHtml(status) : ''),
@@ -206,7 +231,7 @@ const delegate: ToolPresenter = {
       fieldHtml(t('toolCard.field.dependsOn'), dependencies.map(escape).join('<br>')),
       openConversationHtml(workerConversationId(result), t('toolCard.delegate.openWorker')),
       sectionHtml(t('toolCard.delegate.acceptance'), listHtml(acceptance)),
-      markdownSection(context, t('toolCard.delegate.brief'), text(view.args.brief)),
+      markdownSection(context, t('toolCard.delegate.brief'), text(view.args.brief) || text(view.args.objective)),
     ].join('');
   },
   debug: (view, { t }) => [
@@ -354,12 +379,19 @@ function rememberReview(view: ToolView, context: ToolPresenterContext): void {
   rememberAssignmentRow(context, reviewAssignment(view), view.result);
 }
 
+/** `review_project_work(action="inspect")` reads the assignment record instead of recording a decision. */
+function reviewInspectsAssignment(view: ToolView): boolean {
+  return text(view.args.action) === 'inspect';
+}
+
 const review: ToolPresenter = {
-  title(view, { t }) {
+  title(view, context) {
+    if (reviewInspectsAssignment(view)) return assignmentRead.title(view, context);
     const decision = reviewDecision(view);
-    return Object.prototype.hasOwnProperty.call(REVIEW_TITLES, decision) ? t(REVIEW_TITLES[decision]) : t('toolCard.review.title');
+    return Object.prototype.hasOwnProperty.call(REVIEW_TITLES, decision) ? context.t(REVIEW_TITLES[decision]) : context.t('toolCard.review.title');
   },
   summary(view, context) {
+    if (reviewInspectsAssignment(view)) return assignmentRead.summary(view, context);
     const { t } = context;
     rememberReview(view, context);
     const counts = checkCounts(view);
@@ -372,6 +404,7 @@ const review: ToolPresenter = {
     };
   },
   body(view, context) {
+    if (reviewInspectsAssignment(view)) return assignmentRead.body(view, context);
     const { t } = context;
     rememberReview(view, context);
     const assignmentId = reviewAssignment(view);
@@ -553,11 +586,13 @@ const pollWorkers: ToolPresenter = {
 
 function rememberAssignmentRead(view: ToolView, context: ToolPresenterContext): string {
   const value = view.result ?? {};
-  const assignmentId = text(view.args.assignment_id) || text(value.assignment_id);
+  const assignmentId = text(view.args.assignment_id) || text(value.assignment_id) || text(value.assignmentId);
   rememberAssignmentRow(context, assignmentId, value);
   const request = record(value.request);
   rememberConversation(context, assignmentId, text(request.recipientId) || workerConversationId(value));
-  const acceptance = strings(request.acceptance);
+  const acceptance = acceptanceChecks(request).length
+    ? acceptanceChecks(request)
+    : acceptanceChecks(value);
   if (acceptance.length) context.work.remember(assignmentId, { acceptance });
   return assignmentId;
 }
@@ -570,11 +605,14 @@ const assignmentRead: ToolPresenter = {
     const assignmentId = rememberAssignmentRead(view, context);
     const value = view.result ?? {};
     const request = record(value.request);
-    const acceptance = strings(request.acceptance);
+    const acceptance = acceptanceChecks(request).length
+      ? acceptanceChecks(request)
+      : acceptanceChecks(value);
     const execution = record(value.execution);
-    const status = labelled(EXECUTION_STATUS, text(execution.status), t);
+    const status = labelled(EXECUTION_STATUS, text(execution.status) || text(value.status), t);
     const review = record(value.review);
-    const verdict = labelled(VERDICTS, text(review.decision), t);
+    const verdict = labelled(VERDICTS,
+      text(review.decision) || reviewStatusVerdict(text(value.review_status)), t);
     const checks = (acceptance.length ? acceptance : context.work.acceptance(assignmentId))
       .map((check) => checkRowHtml('unknown', t('toolCard.check.notReviewed'), escape(check)));
     return [
@@ -584,10 +622,15 @@ const assignmentRead: ToolPresenter = {
       fieldHtml(t('toolCard.field.verdict'), verdict ? chipHtml(verdict) : ''),
       view.partial ? leadHtml(t('toolCard.assignment.partial')) : '',
       sectionHtml(t('toolCard.delegate.acceptance'), listHtml(checks)),
-      markdownSection(context, t('toolCard.delegate.brief'), text(request.brief)),
+      markdownSection(context, t('toolCard.delegate.brief'), text(request.brief) || text(value.objective)),
+      markdownSection(context, t('toolCard.review.note'),
+        text(review.note) || text(value.review_feedback)),
+      markdownSection(context, t('toolCard.assignment.result'),
+        text(record(execution.result).content) || text(value.final_answer)),
     ].join('');
   },
-  debug: (view, { t }) => [[t('toolCard.debug.assignment'), text(view.args.assignment_id) || text(view.result?.assignment_id)]],
+  debug: (view, { t }) => [[t('toolCard.debug.assignment'),
+    text(view.args.assignment_id) || text(view.result?.assignment_id) || text(view.result?.assignmentId)]],
 };
 
 /* ── report_to_user ───────────────────────────────────────────────── */

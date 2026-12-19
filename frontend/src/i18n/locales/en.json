@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "Browser tab",
   "toolCard.assignment.explain": "The lead re-read this task's brief, checks and current state.",
   "toolCard.assignment.partial": "The full record is long; only its beginning is shown.",
+  "toolCard.assignment.result": "Final answer",
   "toolCard.assignment.title": "Read a task's details",
   "toolCard.await.title": "Wait for Worker results",
   "toolCard.board.active": "{n} in progress",

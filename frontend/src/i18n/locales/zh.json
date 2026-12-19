@@ -7917,6 +7917,7 @@
   "toolBrowserExecution.tabUnknown": "浏览器标签页",
   "toolCard.assignment.explain": "负责人重新读取了这个任务的说明、验收标准和当前状态。",
   "toolCard.assignment.partial": "完整记录较长，这里只显示开头部分。",
+  "toolCard.assignment.result": "最终答复",
   "toolCard.assignment.title": "查看任务详情",
   "toolCard.await.title": "等待工作者结果",
   "toolCard.board.active": "{n} 项进行中",

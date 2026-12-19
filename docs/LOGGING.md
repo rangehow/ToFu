@@ -124,11 +124,23 @@ prefixed `... INFO [tofu-engine]`.
 
 | Event | Emitter | Fields |
 |---|---|---|
-| `worker.deferred` | `packages/tofu-core-rs/src/engine/serve/execute_job.rs` (Turn still `running`, worker job deferred) | `owner`, `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`, `target_state` (`suspended`), `wake_queued=no` |
-| `worker.settled` | `packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs` (settlement/orphan classification) | same field set: `owner`, `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`, `target_state` (mapped status), `wake_queued=yes\|no` |
+| `worker.deferred` | `packages/tofu-core-rs/src/engine/serve/execute_job.rs` (Turn still `running`, worker job deferred) | `owner`, `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`, `target_state` (`suspended`), `wake_queued=no`, `reason=none`, `error_detail=none`, `cancellation=none` |
+| `worker.settled` | `packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs` (settlement/orphan classification) | same correlation fields, `target_state` (mapped status), `wake_queued=yes\|no`, plus structured `reason`, `error_detail`, `cancellation` |
 
 Both are built from `WorkerSettlementTrace`/`worker_settlement_trace`, so a
 deferred attempt joins its settlement by the same ids.
+
+- `reason` is the settlement's structured code: `completed` for completion,
+  the closed-set cancellation cause (for example `coordinator_cancel`,
+  `planned_restart`, `superseded`, `user_stop`, `budget`) for cancellation,
+  else the structured `error_detail` code (for example `quota_exhausted`,
+  `restarted`, `orphaned_no_live_worker`, `storage_unavailable`) and finally
+  the mapped target state.
+- `error_detail` and `cancellation` are identifier tokens or closed-set causes
+  taken from `ParentWakeContext`; a free-form provider error or caller
+  cancellation note is never copied into the trace (`none` in the line and
+  `null` in `WorkerSettlementTrace::record()`), so the trace line cannot leak
+  prose or split into forged records.
 
 `engine.turn_control` is emitted by control frames
 (`packages/tofu-core-rs/src/engine/resident/control_server.rs`) and engine
@@ -202,8 +214,8 @@ day. Kinds emitted by the current Rust service:
 | `kind` | Emitter | Fields |
 |---|---|---|
 | `restart_outcome` | `tofu-manager` (`packages/tofu-manager/src/manager/state.rs`, `packages/tofu-manager/src/manager/reconcile.rs`): each settled restart and the first readiness | settled restart: `outcome` (`refused`/`retrying`/`deferred`/`spawned`/`paused`), `message`, `settledAt`, plus the `lastRestart` fields (`uncleanCloses`, worker pid/process start); first readiness: `outcome=ready`, `pid`, `source`, `bootSeconds`, `secondsSinceRequest` |
-| `scheduler.task` | `sweep_due_router_scheduler_tasks_at` (`packages/tofu-front-rs/host/src/project_dispatch_service.rs`), once per due scheduler task | `owner`, `task_id`, `taskType`, `occurrence` (`@once:...` or `YYYY-MM-DDTHH:MM`), `outcome` (`executed`/`skipped`/`claim-refused`/`record-write-failed`), `reasonCode` (e.g. `wake_dispatched`, `wake_steered`, `wake_queued`, `wake_noop`, `watchdog_no_attention`, `claim_not_granted`, `record_write_failed`), `success`, `reason`, `targetConv` (null when absent), `wakeKey` (null when absent), `recordError` when a record/update write failed |
-| `watchdog.review` | same sweep, once per idle project board included in the Watchdog review brief | `owner`, `projectPath`, `conversationId`, `actionable` (dangling + orphaned + ready), `recheckable`, `revivable`, `danglingDecision`, `orphanedDispatch`, `readyToDispatch`, `recheckableExternalWait`, `taskCount`, `taskKeyCount`, `openSignals` |
+| `scheduler.task` | `sweep_due_router_scheduler_tasks_at` (`packages/tofu-front-rs/host/src/project_dispatch_service.rs`), once per due scheduler task | `owner`, `task_id`, `taskType`, `occurrence` (`@once:...` or `YYYY-MM-DDTHH:MM`), `outcome` (`executed`/`skipped`/`claim-refused`/`record-write-failed`), `reasonCode` (e.g. `wake_dispatched`, `wake_steered`, `wake_queued`, `wake_noop`, `watchdog_state_unchanged`, `watchdog_no_attention`, `claim_not_granted`, `record_write_failed`), `success`, `reason`, `targetConv` (null when absent), `wakeKey` (null when absent), `recordError` when a record/update write failed, `stateDigest` on Watchdog periodic reviews (stored state fingerprint) |
+| `watchdog.review` | same sweep, once per idle project board included in a Watchdog review that actually wakes Watchdog (unchanged non-actionable states skip with only a `scheduler.task` record) | `owner`, `projectPath`, `conversationId`, `actionable` (dangling + orphaned + ready), `recheckable`, `revivable`, `danglingDecision`, `orphanedDispatch`, `readyToDispatch`, `recheckableExternalWait`, `taskCount`, `taskKeyCount`, `boardRevision`, `openSignals`, `stateDigest` |
 | `coordinator.wake` | `record_coordinator_wake_attempt` / `dispatch_events::record_coordinator_wake` at every `wake_coordinator` call site in `tofu-front-host` (DAG transition effects, scheduler sweep, owner revive), once per attempt | `owner`, `projectPath`, `targetConv`, `wakeKey`, `outcome` (`dispatched`/`steered`/`queued`/`noop`/`error`), `reason` (e.g. `dag_all_terminal`, `watchdog_review`, `portfolio_review`, `commitment_due`, `scheduled_target`, `owner_revive`), `error` when the attempt failed |
 
 Earlier kinds (`authority_refusal`, `turn_trace_summary`, `turn_trace_rounds`,

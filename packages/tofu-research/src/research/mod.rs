@@ -7,6 +7,7 @@ pub mod discovery_lit;
 pub mod document;
 pub mod evaluation_resume;
 pub mod execution_observation;
+pub mod figure_depth_audit;
 pub mod figures;
 pub mod manuscript_resume;
 pub mod observation_audit;

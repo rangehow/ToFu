@@ -1524,6 +1524,43 @@ impl StorageV2DurableStore {
                 return Ok(include_sequences.then_some(sequences));
             }
         }
+        // Native TofuDB deterministically refuses a multi-entry batch
+        // (nothing written) once it no longer fits one ordinary commit,
+        // defined by the authority's own ordinary-delta capacity. Bisect
+        // only that refused interval in FIFO order so the parts commit under
+        // the same capacity definition while keeping order and sequences.
+        match self.record_with_sequences_once(events, terminal, include_sequences) {
+            Err(error)
+                if events.len() > 1
+                    && terminal.is_none()
+                    && is_oversized_turn_event_batch(&error) =>
+            {
+                let middle = events.len() / 2;
+                let first =
+                    self.record_with_sequences(&events[..middle], None, include_sequences)?;
+                let second =
+                    self.record_with_sequences(&events[middle..], None, include_sequences)?;
+                Ok(match (first, second) {
+                    (Some(mut first), Some(second)) => {
+                        first.extend(second);
+                        Some(first)
+                    }
+                    _ => None,
+                })
+            }
+            other => other,
+        }
+    }
+
+    fn record_with_sequences_once(
+        &self,
+        events: &[Value],
+        terminal: Option<&Value>,
+        include_sequences: bool,
+    ) -> Result<Option<Vec<u64>>, StoreError> {
+        if events.is_empty() {
+            return Ok(None);
+        }
         let operation = if events.len() == 1 {
             "turn.event.record"
         } else {
@@ -1719,7 +1756,12 @@ impl StorageV2DurableStore {
                         .unwrap_or_else(|p| p.into_inner()) = None;
                     last_rebased_to = Some(live_rev);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if is_oversized_turn_event_batch(&error) {
+                        pending.remove(&id);
+                    }
+                    return Err(error);
+                }
             }
         };
         let exact_ack = |result: &Value, entry: &Value| {
@@ -1822,6 +1864,16 @@ enum CommittedEntriesState {
     Absent,
     ExactMatch,
     SequenceOccupied,
+}
+
+/// Deterministic native refusal of a multi-entry `turn.event.record_batch`
+/// that no longer fits one ordinary commit; the authority writes nothing and
+/// its size definition is the ordinary-delta capacity. The batch is bisected
+/// instead of returned to the caller.
+fn is_oversized_turn_event_batch(error: &StoreError) -> bool {
+    error.code == "database_resource_exhausted"
+        && error.message
+            == "Turn event batch exceeds one ordinary commit; record fewer entries per batch"
 }
 
 fn is_turn_projection_stale(error: &StoreError) -> bool {

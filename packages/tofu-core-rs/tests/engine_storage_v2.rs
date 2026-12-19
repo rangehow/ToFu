@@ -262,6 +262,68 @@ fn structural_batch_is_one_atomic_operation_and_barriers_stay_separate() {
     assert_eq!(seen[1].operation, "turn.event.record");
 }
 
+/// Deterministic high-entropy text no block codec shrinks much.
+fn noise_text(state: &mut u64, bytes: usize) -> String {
+    const SYMBOLS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    (0..bytes)
+        .map(|_| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            char::from(SYMBOLS[((*state >> 24) & 63) as usize])
+        })
+        .collect()
+}
+
+#[test]
+fn structural_batch_refused_for_size_is_bisected_in_order_with_sequences() {
+    const REFUSAL: &str =
+        "Turn event batch exceeds one ordinary commit; record fewer entries per batch";
+    let daemon = FakeDaemon::start(|seen, _| {
+        if seen.operation == "turn.event.record_batch" {
+            let count = seen.payload["entries"].as_array().unwrap().len();
+            if count > 2 {
+                return Action::Error("database_resource_exhausted", REFUSAL, false);
+            }
+            Action::Ok(Value::Array(
+                (0..count)
+                    .map(|_| json!({"applied": true, "task_event_count": 1}))
+                    .collect(),
+            ))
+        } else {
+            Action::Ok(json!({"applied": true, "task_event_count": 1}))
+        }
+    });
+    let store = store(&daemon, Arc::new(Requeue::default()));
+    let events: Vec<_> = (1..=5).map(event).collect();
+    let sequences = store.record_event_sequences(&events).unwrap();
+    assert_eq!(sequences, Some((1..=5).collect::<Vec<_>>()));
+    let recorded: Vec<Vec<u64>> = daemon
+        .seen()
+        .iter()
+        .filter_map(|seen| match seen.operation.as_str() {
+            "turn.event.record_batch" => {
+                let entries = seen.payload["entries"].as_array().unwrap();
+                (entries.len() <= 2).then(|| {
+                    entries
+                        .iter()
+                        .map(|entry| entry["task_event"]["sequence"].as_u64().unwrap())
+                        .collect()
+                })
+            }
+            "turn.event.record" => Some(vec![seen.payload["task_event"]["sequence"]
+                .as_u64()
+                .unwrap()]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![vec![1, 2], vec![3], vec![4, 5]],
+        "the refused batch must split in FIFO order into compliant commits"
+    );
+}
+
 #[test]
 fn checkpoint_pending_create_precedes_atomic_view_and_receipt_update() {
     let daemon = FakeDaemon::start(|seen, _| {
@@ -703,6 +765,102 @@ mod real_authority {
         assert!(store
             .record_events(&[json!({"type": "round_start", "roundNum": 2})])
             .is_err());
+    }
+
+    #[test]
+    fn real_storage_bisects_an_oversized_event_batch_preserving_order_and_sequences() {
+        let daemon = Daemon::start();
+        let client = daemon.client();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let pair = command(
+            &client,
+            "turn.create_pair",
+            json!({
+                "conversation_id": "oversize-conv",
+                "user_id": 7,
+                "command_id": "create-oversize-pair",
+                "input_projection": {"content": "start"},
+                "config": {"model": "fixture"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "oversize",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            }),
+            "create-oversize-pair",
+        );
+        let attempt = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+        command(
+            &client,
+            "turn.attempt.bind",
+            json!({"attempt_id": attempt, "task_id": "task-oversize", "user_id": 7}),
+            "bind-oversize",
+        );
+        let identity = StorageIdentity {
+            owner_user_id: 7,
+            conversation_id: "oversize-conv".into(),
+            task_id: "task-oversize".into(),
+            turn_id: turn_id.clone(),
+            attempt_id: attempt.clone(),
+        };
+        let head = client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": "oversize-conv",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let base_revision = head["projectionRevision"].as_u64().unwrap();
+        let store = StorageV2DurableStore::new(
+            client.clone(),
+            identity,
+            CheckpointArchive {
+                archive_id: "oversize-ckpt".into(),
+                created_at_ms: now,
+            },
+            Arc::new(Projection(AtomicU64::new(100), base_revision)),
+            Arc::new(Requeue::default()),
+        )
+        .unwrap();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let events: Vec<_> = (1..=4)
+            .map(|seq| {
+                json!({
+                    "type": "delta",
+                    "content": noise_text(&mut state, 700 * 1024),
+                    "taskId": "task-oversize",
+                    "attemptId": attempt,
+                    "seq": seq,
+                })
+            })
+            .collect();
+        store
+            .record_events(&events)
+            .expect("an oversized event batch splits into compliant commits");
+        let rows = store.read_task_events(0, 100).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["sequence"], index as u64 + 1);
+            assert_eq!(row["event"]["type"], "delta");
+            assert_eq!(row["event"]["content"], events[index]["content"]);
+        }
+        assert_eq!(
+            store.read_turn().unwrap()["projectionRevision"],
+            base_revision + 4
+        );
     }
 
     #[test]

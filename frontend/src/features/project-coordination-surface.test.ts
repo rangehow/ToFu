@@ -1301,7 +1301,7 @@ it('names the owning coordinator on the board heading and sidebar row from the s
   const project = fixture('sidebar', () => ({ kind: 'project', folderName: 'ToFu' }), async () => ownerSummary({ routerTitle: '总舵手', projectTitle: 'ToFu 负责人' }));
   try {
     await project.surface.refresh();
-    await vi.waitFor(() => expect(project.sidebar.querySelector('.coordination-leader-label')?.textContent).toBe('ToFu 负责人'));
+    await vi.waitFor(() => expect(project.sidebar.querySelector('.coordination-leader-label')?.textContent).toBe('ToFu · ToFu 负责人'));
   } finally { project.surface.destroy(); }
 });
 
@@ -1319,6 +1319,31 @@ it('falls back to role and folder labels when the coordinator summary is unavail
     await slow.surface.refresh();
     expect(slow.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu');
     finish(ownerSummary({ projectTitle: 'ToFu 队长' }));
-    await vi.waitFor(() => expect(slow.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu 队长'));
+    await vi.waitFor(() => expect(slow.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu · ToFu 队长'));
   } finally { slow.surface.destroy(); }
+});
+
+
+it('distinguishes two projects sharing one coordinatorTitle in the sidebar row and card heading', async () => {
+  const base = { bindingRevision: 1, availability: 'available' as const, busy: false, activeWorkers: 0, deskStatuses: [],
+    trophies: [], latestReport: null, progress: null, openQuestionsCount: 0, openQuestions: [] };
+  const sharedTitle = 'Project coordinator';
+  const twoProjects = async (): Promise<CoordinationSummary> => ({
+    router: null, watchdog: null,
+    projects: [
+      { ...base, kind: 'project' as const, projectPath: '/project', conversationId: 'leader', coordinatorTitle: sharedTitle },
+      { ...base, kind: 'project' as const, projectPath: '/other', conversationId: 'leader', coordinatorTitle: sharedTitle },
+    ],
+  });
+  const ownerFor = (path: string) => ({ kind: 'project' as const, folderName: path === '/other' ? 'Other' : 'ToFu' });
+  const f = fixture(undefined, ownerFor, twoProjects);
+  try {
+    await f.surface.refresh();
+    await vi.waitFor(() => expect(f.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu · Project coordinator'));
+    expect(f.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · ToFu · Project coordinator');
+    f.path('/other');
+    await f.surface.refresh(true);
+    await vi.waitFor(() => expect(f.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('Other · Project coordinator'));
+    expect(f.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · Other · Project coordinator');
+  } finally { f.surface.destroy(); }
 });

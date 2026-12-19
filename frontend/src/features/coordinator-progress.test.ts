@@ -4,6 +4,7 @@ import {
   analyzePrunableTasks, coordinatorTaskLimit, coordinatorTaskStatus, createCoordinatorProgress,
   type CoordinatorProgressActions, type CoordinatorProgressPorts,
 } from './coordinator-progress';
+import { coordinatorOwnerLabel } from './coordinator-progress-overview-model';
 import {
   classifyPendingTask, coordinatorProgressHeadline, coordinatorProgressTally, coordinatorProgressText,
 } from './coordinator-progress-summary';
@@ -1226,4 +1227,33 @@ it('defers prune preview body DOM until the preview disclosure is opened', () =>
   expect(preview.querySelector('.coordinator-progress-prune-preview-body')).not.toBeNull();
   expect([...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent))
     .toEqual(['Fix the folder dialog', 'Old spike']);
+});
+
+
+it('shows distinct project owner labels when projects share one coordinatorTitle', () => {
+  const shared = 'Project coordinator';
+  const summary = {
+    router: null,
+    watchdog: null,
+    projects: [
+      { kind: 'project' as const, projectPath: '/srv/alpha', conversationId: 'a', coordinatorTitle: shared },
+      { kind: 'project' as const, projectPath: '/srv/beta', conversationId: 'b', coordinatorTitle: shared },
+    ],
+  } as unknown as Parameters<typeof coordinatorOwnerLabel>[1];
+  const actionPorts: CoordinatorProgressActions = { history: vi.fn(), retry: vi.fn(), openOverview: vi.fn() };
+  const renderCard = (folderName: string, projectPath: string) => {
+    const card = createCoordinatorProgress({ open: false, finishedOpen: false, toggle: vi.fn(), toggleFinished: vi.fn() });
+    card.render({ kind: 'board', board, ownerLabel: coordinatorOwnerLabel({ kind: 'project', projectPath, folderName }, summary) }, actionPorts);
+    return card;
+  };
+  const alpha = renderCard('Alpha', '/srv/alpha');
+  const beta = renderCard('Beta', '/srv/beta');
+  expect(alpha.el.querySelector('.coordinator-progress-owner')?.textContent).toBe('Alpha · Project coordinator');
+  expect(beta.el.querySelector('.coordinator-progress-owner')?.textContent).toBe('Beta · Project coordinator');
+  expect(alpha.el.querySelector('.coordinator-progress-title')?.textContent)
+    .toBe('coordinatorProgress.title · Alpha · Project coordinator');
+  expect(beta.el.querySelector('.coordinator-progress-title')?.textContent)
+    .toBe('coordinatorProgress.title · Beta · Project coordinator');
+  // The same label resolver feeds the overview entry button on the header.
+  expect(alpha.el.querySelector('.coordinator-progress-overview-entry')?.textContent).toBe('coordinatorProgress.overviewEntry');
 });

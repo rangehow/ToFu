@@ -30,7 +30,7 @@ it('prefers the server coordinatorTitle and falls back to router, watchdog or fo
   });
   expect(coordinatorTitleOf(data.router)).toBe('总舵手');
   expect(coordinatorOwnerLabel({ kind: 'router', projectPath: '/router' }, data)).toBe('总舵手');
-  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '/project' }, data)).toBe('ToFu 负责人');
+  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '/project' }, data)).toBe('project · ToFu 负责人');
   expect(coordinatorSummaryItem(data, { kind: 'project', projectPath: '/project' })).toBe(data.projects[0]);
   expect(coordinatorOwnerLabel({ kind: 'router', projectPath: '/router' }, undefined)).toBe('globalRouter.entry');
   expect(coordinatorOwnerLabel({ kind: 'watchdog', projectPath: '/watchdog' }, undefined)).toBe('routerWatchdog.entry');
@@ -75,12 +75,12 @@ it('pins owner blockers first (decision, external resource) then groups remainin
       ['needs_external_resource', 'coordinatorProgress.overview.pin.needs_external_resource', ['Wait for GPU', 'Old archive']],
     ]);
   expect(model.pinned[0].items.map(entry => [entry.ownerLabel, entry.waitKind]))
-    .toEqual([['总负责人', 'dangling_decision'], ['ToFu', 'owner_decision']]);
+    .toEqual([['总负责人', 'dangling_decision'], ['project · ToFu', 'owner_decision']]);
   expect(model.pinned[1].items.map(entry => [entry.ownerLabel, entry.waitKind]))
-    .toEqual([['总负责人', 'external_resource'], ['ToFu', 'terminal_limit']]);
+    .toEqual([['总负责人', 'external_resource'], ['project · ToFu', 'terminal_limit']]);
   expect(model.pinned[0].items[1].detail).toBe('Pick which color?');
   expect(model.owners.map(group => [group.label, group.items.map(entry => entry.title)]))
-    .toEqual([['总负责人', ['Ship release']], ['ToFu', ['Write tests']]]);
+    .toEqual([['总负责人', ['Ship release']], ['project · ToFu', ['Write tests']]]);
   expect(model.owners.flatMap(group => group.items).map(entry => entry.title))
     .not.toContain('Pick color');
   expect(model.owners.map(group => group.label)).not.toContain('routerWatchdog.entry');
@@ -121,7 +121,7 @@ it('renders pinned groups first with owner attribution and navigates to an avail
   expect(sections.map(section => section.dataset.pinned === 'true')).toEqual([true, false, false]);
   expect(sections.map(section => section.querySelector('h3')?.textContent)).toEqual([
     'coordinatorProgress.overview.pin.needs_owner_decision · 1',
-    'ToFu · 1', '离线项目 · 1',
+    'project · ToFu · 1', 'offline · 离线项目 · 1',
   ]);
   const pinnedButton = sections[0].querySelector<HTMLButtonElement>('button.coordinator-overview-item')!;
   expect(pinnedButton.querySelector('.coordinator-overview-item-owner')?.textContent).toBe('总负责人');
@@ -133,7 +133,7 @@ it('renders pinned groups first with owner attribution and navigates to an avail
     .find(entry => entry.textContent?.includes('Parked task'))!;
   expect(parked.tagName).toBe('DIV');
   expect(parked.dataset.unavailable).toBe('true');
-  expect(parked.querySelector('.coordinator-overview-item-owner')?.textContent).toBe('离线项目');
+  expect(parked.querySelector('.coordinator-overview-item-owner')?.textContent).toBe('offline · 离线项目');
 });
 
 it('renders explicit empty and unavailable overview states', () => {
@@ -172,4 +172,59 @@ it('keeps the plain heading when no owner or overview entry is supplied and name
   const owned = createCoordinatorProgress({ open: true, finishedOpen: false, toggle: vi.fn(), toggleFinished: vi.fn() });
   owned.render({ kind: 'empty', ownerLabel: '故障巡检' }, { history, retry });
   expect(owned.el.querySelector('.coordinator-progress-owner')?.textContent).toBe('故障巡检');
+});
+
+
+it('keeps projects sharing a generic coordinatorTitle distinct by project and separate by owner identity', () => {
+  const title = 'Project coordinator';
+  const data = summary({
+    router: item({ kind: 'router', projectPath: '/router', coordinatorTitle: 'Global Router' }),
+    watchdog: item({ kind: 'watchdog', projectPath: '/watchdog', coordinatorTitle: 'Watchdog' }),
+    projects: [
+      item({ projectPath: '/srv/alpha', conversationId: 'a', coordinatorTitle: title,
+        progress: { board: board([{ title: 'Alpha task', status: 'in_progress' }]) } }),
+      item({ projectPath: '/srv/beta', conversationId: 'b', coordinatorTitle: title,
+        progress: { board: board([{ title: 'Beta task', status: 'in_progress' }]) } }),
+    ],
+  });
+  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '/srv/alpha', folderName: 'Alpha' }, data))
+    .toBe('Alpha · Project coordinator');
+  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '/srv/beta', folderName: 'Beta' }, data))
+    .toBe('Beta · Project coordinator');
+  // Router/watchdog keep coordinatorTitle unchanged.
+  expect(coordinatorOwnerLabel({ kind: 'router', projectPath: '/router' }, data)).toBe('Global Router');
+  expect(coordinatorOwnerLabel({ kind: 'watchdog', projectPath: '/watchdog' }, data)).toBe('Watchdog');
+  const model = buildCoordinatorOverview(data, path => (path === '/srv/alpha' ? 'Alpha' : path === '/srv/beta' ? 'Beta' : undefined));
+  expect(model.owners.map(group => [group.label, group.items.map(entry => entry.ownerLabel)])).toEqual([
+    ['Alpha · Project coordinator', ['Alpha · Project coordinator']],
+    ['Beta · Project coordinator', ['Beta · Project coordinator']],
+  ]);
+  expect(new Set(model.owners.map(group => group.key)).size).toBe(2);
+});
+
+it('groups by owner identity even when labels collide, and falls back when no project name exists', () => {
+  const title = 'Project coordinator';
+  // Two paths whose basename + title label are identical stay separate groups by owner key.
+  const sameBasename = summary({
+    projects: [
+      item({ projectPath: '/one/app', conversationId: 'a', coordinatorTitle: title,
+        progress: { board: board([{ title: 'One', status: 'pending' }]) } }),
+      item({ projectPath: '/two/app', conversationId: 'b', coordinatorTitle: title,
+        progress: { board: board([{ title: 'Two', status: 'pending' }]) } }),
+    ],
+  });
+  const groups = buildCoordinatorOverview(sameBasename).owners;
+  expect(groups.map(group => group.label)).toEqual(['app · Project coordinator', 'app · Project coordinator']);
+  expect(new Set(groups.map(group => group.key)).size).toBe(2);
+  expect(groups.map(group => group.items[0].ownerKey)).toEqual(groups.map(group => group.key));
+
+  // Missing project name (empty path, no folder): title answers, else the generic role fallback.
+  const nameless = item({ projectPath: '', conversationId: '', coordinatorTitle: title });
+  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '' }, summary({ projects: [nameless] })))
+    .toBe(title);
+  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '' }, summary({ projects: [] })))
+    .toBe('projectCoordination.coordinator');
+  // A title identical to the project name is not repeated as a suffix.
+  expect(coordinatorOwnerLabel({ kind: 'project', projectPath: '/srv/ToFu', folderName: 'ToFu' },
+    summary({ projects: [item({ projectPath: '/srv/ToFu', coordinatorTitle: 'tofu' })] }))).toBe('ToFu');
 });

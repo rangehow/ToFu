@@ -480,6 +480,14 @@ call uses the per-event path; that is a capability answer, not a flag. The
 task event delivery FIFO calls it for every queued run of structural frames
 ([task event delivery](TASK_EVENT_DELIVERY.md#queued-structural-runs-persist-in-one-call)).
 
+The native engine's `StorageV2DurableStore` (`packages/tofu-core-rs/src/engine/storage_v2/binding.rs`)
+applies the same bisection to pending structural batches (`record`, `record_event_sequences`):
+a `turn.event.record_batch` deterministically refused at the ordinary-delta
+capacity (nothing written) is split in FIFO order into compliant batches, and
+single-entry parts use `turn.event.record`, preserving order and sequences
+(`structural_batch_refused_for_size_is_bisected_in_order_with_sequences`,
+`real_storage_bisects_an_oversized_event_batch_preserving_order_and_sequences`).
+
 benchmarks/ (retired to git history) replays one prepared FIFO run per K through K
 `record_task_event` calls and through one `record_task_events` call on fresh
 attempts of disposable authorities; both modes committed one identical digest

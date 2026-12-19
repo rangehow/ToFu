@@ -10,7 +10,7 @@ pub enum PolicyStatus { Verified, Unverified, Unknown }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DocumentStatus { Verified, UnverifiedDraft, Unknown }
+pub enum DocumentStatus { Verified, PartiallyVerified, UnverifiedDraft, Unknown }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -416,9 +416,10 @@ mod tests {
         assert!(missing_venue.findings.iter().any(|f| f.kind == FindingKind::MissingVenuePolicy));
 
         let bundled = bundled_policy_file().expect("bundled policy json must parse");
-        assert_eq!(bundled.document_status, DocumentStatus::UnverifiedDraft);
+        assert_eq!(bundled.document_status, DocumentStatus::PartiallyVerified);
         assert!(bundled.venues.iter().any(|v| v.venue_id == "acl-arr"));
         assert!(bundled.venues.iter().any(|v| v.venue_id == "iclr-2027"));
+        assert!(bundled.venues.iter().any(|v| v.venue_id == "icml-2027"));
         let bundled_report = evaluate_submission(Some(&bundled), "acl-arr", &authors, &[]);
         assert!(bundled_report.has_unknown());
         assert!(bundled_report.findings.iter().all(|f| f.kind != FindingKind::LimitExceeded));
@@ -432,5 +433,114 @@ mod tests {
         assert!(report.has_unknown());
         assert!(report.findings.iter().any(|f| f.kind == FindingKind::MissingAuthorIdentifier));
         assert!(report.counts.iter().all(|c| c.author_id == "alice"));
+    }
+
+    fn v_entry(venue: &str, author_ref: &str, role: AuthorRole) -> HistoryEntry {
+        HistoryEntry { venue: venue.to_string(), cycle: Some("2026-10".to_string()), authors_roles: vec![LedgerAuthor { author_ref: author_ref.to_string(), role }], state: SubmissionState::Submitted }
+    }
+    fn b_venue(venue_id: &str) -> VenuePolicy {
+        bundled_policy_file().unwrap().venues.into_iter().find(|v| v.venue_id == venue_id).unwrap()
+    }
+    fn with_rule_data(venue: VenuePolicy, roles: Vec<AuthorRole>) -> PolicyFile {
+        let rules = venue.rules.into_iter().map(|mut r| { r.counted_roles = Some(roles.clone()); r.counted_states = Some(vec![SubmissionState::Submitted]); r }).collect();
+        PolicyFile { schema: "tofu.venue_submission_policies.v1".to_string(), document_status: DocumentStatus::Verified, venues: vec![VenuePolicy { rules, ..venue }] }
+    }
+    fn subs(venue: &str, n: usize, author_ref: &str, roles: &[AuthorRole]) -> Vec<HistoryEntry> {
+        (0..n).map(|i| v_entry(venue, author_ref, roles[i % roles.len()])).collect()
+    }
+    fn count_of<'a>(r: &'a PolicyEvaluationReport, rule_id: &str) -> &'a AuthorRuleCount {
+        r.counts.iter().find(|c| c.rule_id == rule_id).unwrap()
+    }
+    fn flagged(r: &PolicyEvaluationReport, rule_id: &str) -> bool {
+        r.findings.iter().any(|f| f.kind == FindingKind::LimitExceeded && f.rule_id.as_deref() == Some(rule_id))
+    }
+
+    #[test]
+    fn bundled_json_loads_partially_verified_numeric_limits() {
+        let bundled = bundled_policy_file().unwrap();
+        assert_eq!(bundled.document_status, DocumentStatus::PartiallyVerified);
+        let limits = |v: &VenuePolicy| -> Vec<(String, Option<u32>, PolicyStatus)> { v.rules.iter().map(|r| (r.rule_id.clone(), r.limit, r.status)).collect() };
+        let acl = b_venue("acl-arr");
+        assert_eq!(acl.status, PolicyStatus::Verified);
+        assert_eq!(limits(&acl), vec![("author_submission_limit".into(), Some(20), PolicyStatus::Verified), ("first_author_submission_limit".into(), Some(5), PolicyStatus::Verified)]);
+        assert!(acl.rules.iter().all(|r| r.counted_roles.is_none() && r.counted_states.is_none()));
+        let iclr = b_venue("iclr-2027");
+        assert_eq!(limits(&iclr), vec![("author_submission_limit".into(), Some(20), PolicyStatus::Verified), ("new_author_submission_limit".into(), Some(1), PolicyStatus::Verified)]);
+        let icml = b_venue("icml-2027");
+        assert_eq!(limits(&icml), vec![
+            ("author_submission_limit".into(), Some(20), PolicyStatus::Verified),
+            ("no_eligible_reciprocal_reviewer_limit".into(), Some(1), PolicyStatus::Verified),
+            ("program_committee_service_requirement".into(), None, PolicyStatus::Unknown),
+        ]);
+        let pc = icml.rules.iter().find(|r| r.rule_id == "program_committee_service_requirement").unwrap();
+        let q = pc.quote.as_deref().unwrap();
+        assert!(q.contains("3 or more submissions must serve on the program committee of ICML 2027"));
+        assert!(q.contains("at most 2 submissions"));
+    }
+
+    #[test]
+    fn acl_first_shared_first_limit_five_and_total_limit_twenty() {
+        let file = with_rule_data(b_venue("acl-arr"), vec![AuthorRole::First, AuthorRole::JointFirst]);
+        let authors = vec![author("alice", Some("0000-0001"), None)];
+        let roles = [AuthorRole::First, AuthorRole::First, AuthorRole::JointFirst, AuthorRole::First, AuthorRole::JointFirst];
+        let mut ledger = subs("acl-arr", 5, "orcid:0000-0001", &roles);
+        let r5 = evaluate_submission(Some(&file), "acl-arr", &authors, &ledger);
+        assert!(!r5.has_unknown());
+        let f5 = count_of(&r5, "first_author_submission_limit");
+        assert_eq!((f5.counted, f5.limit, f5.remaining), (Some(5), Some(5), Some(0)));
+        assert_eq!(count_of(&r5, "author_submission_limit").counted, Some(5));
+        assert!(flagged(&r5, "first_author_submission_limit"));
+        assert!(!flagged(&r5, "author_submission_limit"));
+        ledger.push(v_entry("acl-arr", "orcid:0000-0001", AuthorRole::JointFirst));
+        let r6 = evaluate_submission(Some(&file), "acl-arr", &authors, &ledger);
+        assert_eq!(count_of(&r6, "first_author_submission_limit").counted, Some(6));
+        assert!(r6.findings.iter().any(|f| f.kind == FindingKind::LimitExceeded && f.rule_id.as_deref() == Some("first_author_submission_limit") && f.detail.contains("counted=6 >= limit=5")));
+        let total_file = with_rule_data(b_venue("acl-arr"), vec![AuthorRole::Coauthor]);
+        let r19 = evaluate_submission(Some(&total_file), "acl-arr", &authors, &subs("acl-arr", 19, "orcid:0000-0001", &[AuthorRole::Coauthor]));
+        assert_eq!((count_of(&r19, "author_submission_limit").counted, count_of(&r19, "author_submission_limit").remaining), (Some(19), Some(1)));
+        assert!(!flagged(&r19, "author_submission_limit"));
+        let r20 = evaluate_submission(Some(&total_file), "acl-arr", &authors, &subs("acl-arr", 20, "orcid:0000-0001", &[AuthorRole::Coauthor]));
+        let t20 = count_of(&r20, "author_submission_limit");
+        assert_eq!((t20.counted, t20.limit, t20.remaining), (Some(20), Some(20), Some(0)));
+        assert!(flagged(&r20, "author_submission_limit"));
+    }
+
+    #[test]
+    fn iclr_new_author_limit_one_and_all_author_limit_twenty() {
+        let file = with_rule_data(b_venue("iclr-2027"), vec![AuthorRole::First, AuthorRole::JointFirst, AuthorRole::Coauthor]);
+        let authors = vec![author("newbie", Some("0000-0002"), None)];
+        let mut ledger = subs("iclr-2027", 1, "orcid:0000-0002", &[AuthorRole::First]);
+        let r1 = evaluate_submission(Some(&file), "iclr-2027", &authors, &ledger);
+        assert!(!r1.has_unknown());
+        let n1 = count_of(&r1, "new_author_submission_limit");
+        assert_eq!((n1.counted, n1.limit, n1.remaining), (Some(1), Some(1), Some(0)));
+        assert!(flagged(&r1, "new_author_submission_limit"));
+        assert_eq!(count_of(&r1, "author_submission_limit").remaining, Some(19));
+        ledger.push(v_entry("iclr-2027", "orcid:0000-0002", AuthorRole::Coauthor));
+        assert_eq!(count_of(&evaluate_submission(Some(&file), "iclr-2027", &authors, &ledger), "new_author_submission_limit").counted, Some(2));
+        let r20 = evaluate_submission(Some(&file), "iclr-2027", &authors, &subs("iclr-2027", 20, "orcid:0000-0002", &[AuthorRole::Coauthor]));
+        let t20 = count_of(&r20, "author_submission_limit");
+        assert_eq!((t20.counted, t20.limit, t20.remaining), (Some(20), Some(20), Some(0)));
+        assert!(flagged(&r20, "author_submission_limit"));
+    }
+
+    #[test]
+    fn icml_twenty_and_one_limits_apply_and_pc_service_rule_stays_unknown() {
+        let venue = b_venue("icml-2027");
+        let pc = venue.rules.iter().find(|r| r.rule_id == "program_committee_service_requirement").unwrap();
+        assert_eq!((pc.limit, pc.status), (None, PolicyStatus::Unknown));
+        let file = with_rule_data(venue, vec![AuthorRole::First, AuthorRole::JointFirst, AuthorRole::Coauthor]);
+        let authors = vec![author("alice", Some("0000-0003"), None)];
+        let r2 = evaluate_submission(Some(&file), "icml-2027", &authors, &subs("icml-2027", 2, "orcid:0000-0003", &[AuthorRole::Coauthor]));
+        let recip = count_of(&r2, "no_eligible_reciprocal_reviewer_limit");
+        assert_eq!((recip.counted, recip.limit, recip.remaining), (Some(2), Some(1), Some(0)));
+        assert!(flagged(&r2, "no_eligible_reciprocal_reviewer_limit"));
+        assert!(r2.has_unknown());
+        assert!(r2.findings.iter().any(|f| f.kind == FindingKind::MissingRuleData && f.rule_id.as_deref() == Some("program_committee_service_requirement")));
+        assert!(!flagged(&r2, "program_committee_service_requirement"));
+        let r20 = evaluate_submission(Some(&file), "icml-2027", &authors, &subs("icml-2027", 20, "orcid:0000-0003", &[AuthorRole::Coauthor]));
+        let t20 = count_of(&r20, "author_submission_limit");
+        assert_eq!((t20.counted, t20.limit, t20.remaining), (Some(20), Some(20), Some(0)));
+        assert!(flagged(&r20, "author_submission_limit"));
     }
 }

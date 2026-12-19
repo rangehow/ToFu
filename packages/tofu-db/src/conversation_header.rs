@@ -20,11 +20,13 @@ use crate::generated_tofudb_ir::{
     CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE,
     CONVERSATION_ACTIVITY_CANDIDATE_STATE_NAMESPACE, CONVERSATION_COUNT_NAMESPACE,
     CONVERSATION_DOCUMENT_NAMESPACE, CONVERSATION_EXECUTION_EPOCH_NAMESPACE,
+    CONVERSATION_FOLDER_INDEX_NAMESPACE, CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE,
     CONVERSATION_ID_CLAIM_NAMESPACE, CONVERSATION_SEARCH_DIRTY_NAMESPACE,
     CONVERSATION_TRASH_AGE_INDEX_NAMESPACE, CONVERSATION_TRASH_METADATA_NAMESPACE,
     CONVERSATION_TRASH_SETTINGS_OVERLAY_NAMESPACE, CONVERSATION_UPDATED_INDEX_NAMESPACE,
     MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION,
-    MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION, MAX_TASK_RESULT_CACHE_FACT,
+    MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION,
+    MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION, MAX_TASK_RESULT_CACHE_FACT,
 };
 
 pub(crate) const TENANT_GLOBAL_OWNER_ID: u64 = u64::MAX;
@@ -36,6 +38,17 @@ const ACTIVITY_CANDIDATE_STATE_MAGIC: &[u8; 8] = b"TDBACS01";
 const ACTIVITY_CANDIDATE_STATE_KEY: &[u8] = b"complete";
 const ACTIVITY_CANDIDATE_BUILDING_MAGIC: &[u8; 8] = b"TDBASB01";
 const ACTIVITY_CANDIDATE_BUILDING_KEY: &[u8] = b"building";
+const FOLDER_INDEX_MAGIC: &[u8; 8] = b"TDBFR001";
+const FOLDER_INDEX_STATE_MAGIC: &[u8; 8] = b"TDBFRS01";
+const FOLDER_INDEX_BUILDING_MAGIC: &[u8; 8] = b"TDBFRB01";
+const MAX_FOLDER_ID_CHARACTERS: usize = 512;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FolderIndexState {
+    Absent,
+    Building(Vec<u8>),
+    Complete,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ActivityCandidateIndexState {
@@ -417,6 +430,14 @@ fn recoverable_ranges(
         )?
         .exact_range()?,
     );
+    ranges.push(
+        folder_index_key(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            conversation_id,
+        )?
+        .exact_range()?,
+    );
     ranges.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(ranges)
 }
@@ -674,6 +695,236 @@ fn rekey_activity_candidate_if_maintained(
             )?,
             encode_activity_candidate(conversation_id, created_at_ms, updated_at_ms)?,
         )?;
+    }
+    Ok(())
+}
+
+fn header_folder_id(header: &Map<String, Value>) -> Option<&str> {
+    let folder = header
+        .get("settings")
+        .and_then(Value::as_object)
+        .and_then(|settings| settings.get("folderId"))
+        .and_then(Value::as_str)?;
+    (!folder.is_empty()
+        && folder.chars().count() <= MAX_FOLDER_ID_CHARACTERS
+        && folder.len() <= u16::MAX as usize)
+        .then_some(folder)
+}
+
+fn folder_index_key(
+    tenant_id: u64,
+    owner_user_id: u64,
+    conversation_id: &str,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_FOLDER_INDEX_NAMESPACE,
+        conversation_id.as_bytes(),
+    )
+}
+
+fn folder_index_state_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
+    key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE,
+        ACTIVITY_CANDIDATE_STATE_KEY,
+    )
+}
+
+fn folder_index_building_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
+    key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE,
+        ACTIVITY_CANDIDATE_BUILDING_KEY,
+    )
+}
+
+fn encode_folder_membership(folder_id: Option<&str>) -> io::Result<Vec<u8>> {
+    let bytes = folder_id.map(str::as_bytes).unwrap_or(&[]);
+    let len = u16::try_from(bytes.len())
+        .map_err(|_| invalid_input("conversation folder identity exceeds its bound"))?;
+    let mut encoded = Vec::with_capacity(FOLDER_INDEX_MAGIC.len() + 2 + bytes.len());
+    encoded.extend_from_slice(FOLDER_INDEX_MAGIC);
+    encoded.extend_from_slice(&len.to_be_bytes());
+    encoded.extend_from_slice(bytes);
+    Ok(encoded)
+}
+
+fn decode_folder_membership(encoded: &[u8]) -> io::Result<Option<String>> {
+    if encoded.len() < 10 || &encoded[..8] != FOLDER_INDEX_MAGIC {
+        return Err(invalid_data("conversation folder membership is malformed"));
+    }
+    let len = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation folder membership is malformed"))?,
+    ) as usize;
+    if encoded.len() != 10 + len {
+        return Err(invalid_data("conversation folder membership is malformed"));
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let folder = std::str::from_utf8(&encoded[10..])
+        .map_err(|_| invalid_data("conversation folder identity is not UTF-8"))?;
+    if folder.is_empty() || folder.chars().count() > MAX_FOLDER_ID_CHARACTERS {
+        return Err(invalid_data("conversation folder membership is malformed"));
+    }
+    Ok(Some(folder.to_owned()))
+}
+
+fn encode_folder_index_cursor(cursor: &[u8]) -> io::Result<Vec<u8>> {
+    let cursor_length = u16::try_from(cursor.len())
+        .map_err(|_| invalid_data("conversation folder backfill cursor exceeds its bound"))?;
+    let mut encoded = Vec::with_capacity(10 + cursor.len());
+    encoded.extend_from_slice(FOLDER_INDEX_BUILDING_MAGIC);
+    encoded.extend_from_slice(&cursor_length.to_be_bytes());
+    encoded.extend_from_slice(cursor);
+    Ok(encoded)
+}
+
+fn decode_folder_index_cursor(encoded: &[u8]) -> io::Result<Vec<u8>> {
+    if encoded.len() < 10 || &encoded[..8] != FOLDER_INDEX_BUILDING_MAGIC {
+        return Err(invalid_data(
+            "conversation folder backfill state is malformed",
+        ));
+    }
+    let cursor_length = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation folder backfill state is malformed"))?,
+    ) as usize;
+    if encoded.len() != 10 + cursor_length {
+        return Err(invalid_data(
+            "conversation folder backfill state is malformed",
+        ));
+    }
+    Ok(encoded[10..].to_vec())
+}
+
+fn folder_index_state(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<FolderIndexState> {
+    database.flush_deferred_indexes(transaction)?;
+    let complete = database.entity_get(transaction, &folder_index_state_key(transaction)?)?;
+    let building = database.entity_get(transaction, &folder_index_building_key(transaction)?)?;
+    match (complete, building) {
+        (None, None) => Ok(FolderIndexState::Absent),
+        (Some(value), None) if value == FOLDER_INDEX_STATE_MAGIC => Ok(FolderIndexState::Complete),
+        (None, Some(value)) => decode_folder_index_cursor(&value).map(FolderIndexState::Building),
+        (Some(_), None) => Err(invalid_data(
+            "conversation folder membership state is malformed",
+        )),
+        (Some(_), Some(_)) => Err(invalid_data(
+            "conversation folder membership states overlap",
+        )),
+    }
+}
+
+fn mark_folder_index_complete(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<()> {
+    if database
+        .entity_get(transaction, &folder_index_building_key(transaction)?)?
+        .is_some()
+    {
+        database.entity_delete(transaction, folder_index_building_key(transaction)?)?;
+    }
+    database.entity_put(
+        transaction,
+        folder_index_state_key(transaction)?,
+        FOLDER_INDEX_STATE_MAGIC.to_vec(),
+    )
+}
+
+fn put_folder_membership_value(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    folder_id: Option<&str>,
+) -> io::Result<()> {
+    database.entity_put(
+        transaction,
+        folder_index_key(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            conversation_id,
+        )?,
+        encode_folder_membership(folder_id)?,
+    )
+}
+
+fn put_folder_membership_for_header(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    header: &Map<String, Value>,
+) -> io::Result<()> {
+    put_folder_membership_value(
+        database,
+        transaction,
+        conversation_id,
+        header_folder_id(header),
+    )
+}
+
+/// Drive at most one bounded folder-membership backfill batch for an authority
+/// created before the derived index existed. The index is an additive sibling
+/// of the activity candidate index; complete owners never scan here.
+pub(super) fn advance_folder_index_backfill(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<()> {
+    let state = folder_index_state(database, transaction)?;
+    let cursor = match state {
+        FolderIndexState::Complete => return Ok(()),
+        FolderIndexState::Absent => Vec::new(),
+        FolderIndexState::Building(cursor) => cursor,
+    };
+    let tenant_id = transaction.tenant_id();
+    let owner_user_id = transaction.owner_user_id();
+    let (mut start, end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_DOCUMENT_NAMESPACE,
+        b"",
+    )?;
+    if !cursor.is_empty() {
+        let mut after = cursor;
+        after.push(0);
+        start = key(
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_DOCUMENT_NAMESPACE,
+            &after,
+        )?;
+    }
+    let rows = database.entity_scan(
+        transaction,
+        &start,
+        &end,
+        MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION,
+    )?;
+    for (source_key, stored) in &rows {
+        let (conversation_id, header) =
+            header_from_index_value(database, tenant_id, owner_user_id, stored)?;
+        if document_key(transaction, &conversation_id)? != *source_key {
+            return Err(invalid_data(
+                "conversation folder backfill document identity is inconsistent",
+            ));
+        }
+        put_folder_membership_for_header(database, transaction, &conversation_id, &header)?;
+    }
+    if rows.len() < MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION {
+        mark_folder_index_complete(database, transaction)?;
+    } else if let Some((last_key, _)) = rows.last() {
+        let cursor = encode_folder_index_cursor(&last_key.key_bytes())?;
+        database.entity_put(transaction, folder_index_building_key(transaction)?, cursor)?;
     }
     Ok(())
 }
@@ -1209,6 +1460,7 @@ pub(crate) fn ensure_for_turn(
     }
     let (mut header, physical_version) = load_header(database, transaction, conversation_id)?
         .ok_or_else(|| invalid_data("turn conversation header disappeared"))?;
+    let previous_folder_id = header_folder_id(&header).map(str::to_owned);
     let mut settings = header
         .get("settings")
         .and_then(Value::as_object)
@@ -1225,6 +1477,7 @@ pub(crate) fn ensure_for_turn(
         Some(&incoming),
     );
     header.insert("settings".to_owned(), Value::Object(settings));
+    let folder_id = header_folder_id(&header).map(str::to_owned);
     store_header(
         database,
         transaction,
@@ -1233,6 +1486,9 @@ pub(crate) fn ensure_for_turn(
         physical_version,
         committed_at_ms,
     )?;
+    if folder_id != previous_folder_id {
+        put_folder_membership_value(database, transaction, conversation_id, folder_id.as_deref())?;
+    }
     Ok(())
 }
 
@@ -1455,6 +1711,7 @@ pub(crate) fn advance_for_turn_append(
         .ok_or_else(|| invalid_data("turn conversation defaults are malformed"))?;
     if !incoming.is_empty() {
         // Preserve the legacy two-store version sequence for settings merges.
+        let previous_folder_id = header_folder_id(&header).map(str::to_owned);
         let mut settings = header
             .get("settings")
             .and_then(Value::as_object)
@@ -1471,6 +1728,7 @@ pub(crate) fn advance_for_turn_append(
             Some(&incoming),
         );
         header.insert("settings".to_owned(), Value::Object(settings));
+        let folder_id = header_folder_id(&header).map(str::to_owned);
         store_header(
             database,
             transaction,
@@ -1479,6 +1737,14 @@ pub(crate) fn advance_for_turn_append(
             physical_version,
             committed_at_ms,
         )?;
+        if folder_id != previous_folder_id {
+            put_folder_membership_value(
+                database,
+                transaction,
+                conversation_id,
+                folder_id.as_deref(),
+            )?;
+        }
         physical_version = physical_version
             .checked_add(1)
             .ok_or_else(|| invalid_data("conversation document version overflow"))?;
@@ -1688,6 +1954,7 @@ pub(crate) fn apply_created_metadata(
             activity_candidate_state_key(transaction)?,
             ACTIVITY_CANDIDATE_STATE_MAGIC.to_vec(),
         )?;
+        mark_folder_index_complete(database, transaction)?;
     }
     database.entity_put(transaction, count_key, next_count.to_le_bytes().to_vec())?;
     put_activity_candidate_if_maintained(
@@ -1721,6 +1988,15 @@ pub(crate) fn create(
     if !settings.is_object() {
         return Err(invalid_data("conversation settings are not an object"));
     }
+    let folder_id = settings
+        .get("folderId")
+        .and_then(Value::as_str)
+        .filter(|folder| {
+            !folder.is_empty()
+                && folder.chars().count() <= MAX_FOLDER_ID_CHARACTERS
+                && folder.len() <= u16::MAX as usize
+        })
+        .map(str::to_owned);
     let document_json = serde_json::to_vec(&json!({
         "id": request.conversation_id,
         "user_id": owner_user_id,
@@ -1774,6 +2050,12 @@ pub(crate) fn create(
         transaction,
         &request.conversation_id,
         request.updated_at_ms,
+    )?;
+    put_folder_membership_value(
+        database,
+        transaction,
+        &request.conversation_id,
+        folder_id.as_deref(),
     )?;
     database.entity_put(
         transaction,
@@ -2121,6 +2403,7 @@ pub(crate) fn restore(
         .checked_add(1)
         .ok_or_else(|| invalid_data("conversation count overflow"))?;
     database.entity_put(transaction, count_key, next_count.to_le_bytes().to_vec())?;
+    let folder_id = header_folder_id(&header).map(str::to_owned);
     let stored = store_header_with_cas_read(
         database,
         transaction,
@@ -2145,6 +2428,12 @@ pub(crate) fn restore(
         &request.conversation_id,
         created_at_ms,
         updated_at_ms,
+    )?;
+    put_folder_membership_value(
+        database,
+        transaction,
+        &request.conversation_id,
+        folder_id.as_deref(),
     )?;
     database.entity_put(
         transaction,
@@ -2976,6 +3265,7 @@ pub(crate) fn update_settings(
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| invalid_data("conversation settings are malformed"))?;
+    let previous_folder_id = header_folder_id(&header).map(str::to_owned);
     let updates = serde_json::from_slice::<Value>(&request.updates_json)
         .ok()
         .and_then(|value| value.as_object().cloned())
@@ -3011,6 +3301,7 @@ pub(crate) fn update_settings(
         Some(&updates),
     );
     header.insert("settings".to_owned(), Value::Object(merged));
+    let folder_id = header_folder_id(&header).map(str::to_owned);
     let index_value = store_header(
         database,
         transaction,
@@ -3031,6 +3322,14 @@ pub(crate) fn update_settings(
         )?,
         index_value,
     )?;
+    if folder_id != previous_folder_id {
+        put_folder_membership_value(
+            database,
+            transaction,
+            &request.conversation_id,
+            folder_id.as_deref(),
+        )?;
+    }
     serde_json::to_vec(&json!({
         "applied": true,
         "missing": false,
@@ -3546,6 +3845,166 @@ fn directory_catalog_page(
     encode_catalog_page(items, live_count, following > request.limit).map(Some)
 }
 
+/// Folder-scoped catalog pages use the additive folder-membership index
+/// joined in conversation-ID order with the compact activity candidate index.
+/// The owner count, key agreement, per-row candidate identity and the selected
+/// header's folder/timestamps all validate before returning; any disagreement
+/// sends the caller to the exact stable-catalog document plan.
+fn folder_catalog_page(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &CatalogPageRequest,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(folder_id) = request.folder_id.as_deref() else {
+        return Ok(None);
+    };
+    if !activity_candidate_index_is_complete(database, transaction)?
+        || !matches!(
+            folder_index_state(database, transaction)?,
+            FolderIndexState::Complete
+        )
+    {
+        return Ok(None);
+    }
+    let tenant_id = transaction.tenant_id();
+    let owner_user_id = transaction.owner_user_id();
+    let count_key = key(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_COUNT_NAMESPACE,
+        COUNT_KEY,
+    )?;
+    let owner_count = read_count(database, transaction, &count_key)?;
+    let (mut candidate_start, candidate_end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE,
+        b"",
+    )?;
+    let (mut folder_start, folder_end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_FOLDER_INDEX_NAMESPACE,
+        b"",
+    )?;
+    let mut newest = NewestRows::new(request.limit.saturating_add(1));
+    let mut total_count = 0_u64;
+    let mut scanned = 0_u64;
+    for page_number in 0..MAX_INDEX_SCAN_PAGES {
+        if deadline_elapsed() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "conversation folder catalog deadline elapsed",
+            ));
+        }
+        let candidates = database.entity_scan(
+            transaction,
+            &candidate_start,
+            &candidate_end,
+            INDEX_SCAN_PAGE_ROWS,
+        )?;
+        let memberships = database.entity_scan(
+            transaction,
+            &folder_start,
+            &folder_end,
+            INDEX_SCAN_PAGE_ROWS,
+        )?;
+        if candidates.len() != memberships.len() {
+            return Ok(None);
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        for ((candidate_key, candidate_value), (membership_key, membership_value)) in
+            candidates.iter().zip(memberships.iter())
+        {
+            if candidate_key.key_bytes() != membership_key.key_bytes() {
+                return Ok(None);
+            }
+            let (conversation_id, created_at_ms, updated_at_ms) =
+                decode_activity_candidate(candidate_value)?;
+            if activity_candidate_key(tenant_id, owner_user_id, updated_at_ms, &conversation_id)?
+                != *candidate_key
+                || folder_index_key(tenant_id, owner_user_id, &conversation_id)? != *membership_key
+            {
+                return Err(invalid_data(
+                    "conversation folder membership identity is inconsistent",
+                ));
+            }
+            let folder = decode_folder_membership(membership_value)?;
+            scanned = scanned
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("conversation folder scan count overflow"))?;
+            if folder.as_deref() != Some(folder_id) {
+                continue;
+            }
+            total_count = total_count
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("conversation folder count overflow"))?;
+            if follows_cursor(
+                updated_at_ms,
+                &conversation_id,
+                request.before_updated_at_ms,
+                &request.before_id,
+            ) {
+                newest.offer(updated_at_ms, conversation_id, created_at_ms);
+            }
+        }
+        if candidates.len() < INDEX_SCAN_PAGE_ROWS {
+            break;
+        }
+        if page_number + 1 == MAX_INDEX_SCAN_PAGES {
+            return Err(crate::resource_exhaustion::domain_bound(
+                "conversation folder catalog scan exceeds its bounded page budget",
+            ));
+        }
+        let last_candidate = candidates
+            .last()
+            .ok_or_else(|| invalid_data("conversation candidate scan page is empty"))?
+            .0
+            .clone();
+        let last_membership = memberships
+            .last()
+            .ok_or_else(|| invalid_data("conversation membership scan page is empty"))?
+            .0
+            .clone();
+        candidate_start = after_index_key(
+            &last_candidate,
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE,
+        )?;
+        folder_start = after_index_key(
+            &last_membership,
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_FOLDER_INDEX_NAMESPACE,
+        )?;
+    }
+    if scanned != owner_count {
+        return Ok(None);
+    }
+    let has_more = newest.len() > request.limit;
+    let mut items = Vec::with_capacity(newest.len().min(request.limit));
+    for ((updated_at_ms, conversation_id), created_at_ms) in
+        newest.newest_first().take(request.limit)
+    {
+        let Some((header, _)) = load_header(database, transaction, &conversation_id)? else {
+            return Ok(None);
+        };
+        if header.get("id").and_then(Value::as_str) != Some(conversation_id.as_str())
+            || header.get("updated_at").and_then(Value::as_u64) != Some(updated_at_ms)
+            || header.get("created_at").and_then(Value::as_u64) != Some(created_at_ms)
+            || header_folder_id(&header) != Some(folder_id)
+        {
+            return Ok(None);
+        }
+        items.push(project_header(header, request.settings_keys.as_deref())?);
+    }
+    encode_catalog_page(items, total_count, has_more).map(Some)
+}
+
 pub(crate) fn catalog_page(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -3555,7 +4014,13 @@ pub(crate) fn catalog_page(
     if let Some(page) = directory_catalog_page(database, transaction, request)? {
         return Ok(page);
     }
-    if let Some(page) = candidate_catalog_page(database, transaction, request, deadline_elapsed)? {
+    if request.folder_id.is_some() {
+        if let Some(page) = folder_catalog_page(database, transaction, request, deadline_elapsed)? {
+            return Ok(page);
+        }
+    } else if let Some(page) =
+        candidate_catalog_page(database, transaction, request, deadline_elapsed)?
+    {
         return Ok(page);
     }
     document_catalog_page(database, transaction, request, deadline_elapsed)

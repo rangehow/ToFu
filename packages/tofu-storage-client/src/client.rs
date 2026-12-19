@@ -302,6 +302,11 @@ fn classify_transport(error: TransportError, operation: &str) -> StorageError {
             "storage.v2 authority is unavailable",
             100,
         ),
+        TransportError::Timeout => StorageError::retryable(
+            "database_timeout",
+            "storage.v2 request timed out awaiting the authority",
+            25,
+        ),
         TransportError::Codec(detail) => StorageError::new(
             "database_protocol_error",
             format!("storage.v2 codec failure: {detail}"),

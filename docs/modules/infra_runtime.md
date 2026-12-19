@@ -374,9 +374,10 @@ storage banner depend only on observed API errors.
 **Decision.** `NativeRoutes` keeps the last exact storage outcome observed by
 any route call (`storage_health` plus a lock-free `storage_ready` fast path)
 and `/api/health` projects it without issuing an authority RPC. A successful
-call clears the warning; `database_unavailable`, `database_timeout`,
-`database_busy` and `database_protocol_error` stamp `unavailable_since` and
-`last_error` on first observation. `storage-availability-monitor.ts` already
+call clears the warning; `database_unavailable` and `database_protocol_error`
+stamp `unavailable_since` and `last_error` on first observation. Per-request
+`database_timeout` and `database_busy` refusals prove the authority answered
+and never flap the storage banner. `storage-availability-monitor.ts` already
 reads exactly these fields, so the storage banner and recovery poll now see the
 truthful state while liveness stays bounded. Readiness (`/api/ready`) is
 unchanged: a transient storage outage must not make the manager replace a

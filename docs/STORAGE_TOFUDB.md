@@ -1330,11 +1330,13 @@ directory select their rows newest first from stable-keyed catalogs and never
 read the rekeyed index, whatever the owner size. The compact activity
 candidates answer when that index is complete, its row count equals the owner
 count and the request has no filter a candidate cannot decide (project path,
-title, folder); only the selected headers are hydrated, and any identity or
-timestamp disagreement answers from the document catalog instead. The document
-plan reads every live header in stable key order and keeps the owner-count
-integrity check. Both keep a bounded newest-`limit` selection (+1 for
-`has_more`) and check the request deadline between pages, failing with
+title); folder-filtered catalog pages join the additive owner-scoped
+folder-membership index under the same completeness/count checks. Only the
+selected headers are hydrated, and any identity, timestamp or folder
+disagreement answers from the document catalog instead. The document plan
+reads every live header in stable key order and keeps the
+owner-count integrity check. All plans keep a bounded newest-`limit` selection
+(+1 for `has_more`) and check the request deadline between pages, failing with
 `deadline_elapsed`. Like directory entries, candidates are trusted to their
 same-transaction maintenance funnels for rows a page does not select. Writes
 still maintain the covering index; retiring it is a separate write-path change.

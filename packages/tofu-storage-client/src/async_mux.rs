@@ -474,18 +474,21 @@ impl PendingResponse {
         let outcome = if let Some(cancel) = cancellation {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(self.abandon()),
+                _ = cancel.cancelled() => return Err(self.abandon(TransportError::Io)),
                 result = wait => result,
             }
         } else {
             wait.await
         };
-        let reply = outcome.map_err(|_| self.abandon())?;
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(_) => return Err(self.abandon(TransportError::Timeout)),
+        };
         self.completed = true;
         reply.map_err(|_| TransportError::ConnectionClosed)?
     }
 
-    fn abandon(&mut self) -> TransportError {
+    fn abandon(&mut self, claimed: TransportError) -> TransportError {
         self.completed = true;
         let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = map.get_mut(&self.correlation_id) {
@@ -496,14 +499,14 @@ impl PendingResponse {
             entry.tx = None;
             entry.stream.discard();
         }
-        TransportError::Io
+        claimed
     }
 }
 
 impl Drop for PendingResponse {
     fn drop(&mut self) {
         if !self.completed {
-            self.abandon();
+            self.abandon(TransportError::Io);
         }
     }
 }

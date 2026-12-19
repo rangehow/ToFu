@@ -1175,17 +1175,31 @@ pub(crate) fn v4_storage_problem(
         );
         return attach_error_cause(response, None, "storage", cause);
     }
-    if db_safe && status == StatusCode::SERVICE_UNAVAILABLE {
-        let response = v4_problem(
-            method,
-            status,
-            "service_unavailable",
-            "Service unavailable",
-            &error.code,
-            instance,
-            request_id,
-        );
-        return attach_error_cause(response, None, "storage", cause);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        if db_safe {
+            let response = v4_problem(
+                method,
+                status,
+                "service_unavailable",
+                "Service unavailable",
+                &error.code,
+                instance,
+                request_id,
+            );
+            return attach_error_cause(response, None, "storage", cause);
+        }
+        if matches!(error.code.as_str(), "database_timeout" | "database_busy") {
+            let response = v4_problem(
+                method,
+                status,
+                "service_unavailable",
+                "Service unavailable",
+                "The storage authority did not complete this request in time.",
+                instance,
+                request_id,
+            );
+            return attach_error_cause(response, None, "storage", cause);
+        }
     }
     let response = v4_problem(
         method,
@@ -1715,6 +1729,33 @@ mod tests {
         let bytes = outage_resp.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "storage_unavailable");
+    }
+
+    #[tokio::test]
+    async fn v4_storage_problem_keeps_request_timeouts_out_of_the_outage_shape() {
+        use http_body_util::BodyExt as _;
+
+        for code in ["database_timeout", "database_busy"] {
+            let error =
+                RouteStorageError::new(code, "request deadline elapsed", true, Some(25), None);
+            for db_safe in [false, true] {
+                let resp = v4_storage_problem(
+                    &Method::GET,
+                    &error,
+                    "/api/v4/project/coordination/conversations",
+                    "req-timeout",
+                    db_safe,
+                );
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["code"], "service_unavailable");
+                assert_ne!(body["code"], "storage_unavailable");
+                if db_safe {
+                    assert_eq!(body["detail"], code);
+                }
+            }
+        }
     }
 
     #[tokio::test]

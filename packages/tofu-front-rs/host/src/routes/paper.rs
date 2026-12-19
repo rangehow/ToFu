@@ -118,7 +118,8 @@ use poll_lookup::{
 };
 pub(super) use project_overview::project_review_source;
 use project_overview::{
-    handle_paper_project_asset, handle_paper_projects_list, handle_project_paper_overview,
+    handle_paper_project_asset, handle_paper_projects_list, handle_paper_submission_override,
+    handle_project_paper_overview,
 };
 use synctex::{
     parse_geometry_text_bottom_bp, parse_pdf_mediabox_height, parse_synctex_raw,
@@ -232,6 +233,7 @@ enum PaperRoute {
         name: String,
     },
     ProjectPaperOverview(String),
+    PaperSubmissionOverride(String),
     PaperProjectsList,
     PaperProjectAsset,
 }
@@ -463,6 +465,13 @@ fn match_route(path: &str) -> Option<PaperRoute> {
                 )?));
             }
         }
+        if let Some(raw_proj) = rest.strip_suffix("/paper-submission-override") {
+            if !raw_proj.is_empty() && !raw_proj.contains('/') {
+                return Some(PaperRoute::PaperSubmissionOverride(percent_decode_segment(
+                    raw_proj,
+                )?));
+            }
+        }
         return None;
     }
     None
@@ -495,7 +504,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | PaperRoute::BuildViewers { .. }
             | PaperRoute::BuildLocation { .. }
             | PaperRoute::BuildLocationInverse { .. }
-            | PaperRoute::BuildLayout { .. },
+            | PaperRoute::BuildLayout { .. }
+            | PaperRoute::PaperSubmissionOverride(_),
         ) => method == Method::POST,
         Some(PaperRoute::FolderById(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::LibraryEntry(_)) => matches!(method, &Method::PUT | &Method::DELETE),
@@ -1032,6 +1042,24 @@ pub(crate) async fn handle(
                     path,
                     query,
                     headers,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperSubmissionOverride(project_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_paper_submission_override(
+                    routes,
+                    &project_id,
+                    method,
+                    path,
+                    headers,
+                    body,
                     principal,
                     request_id,
                 )

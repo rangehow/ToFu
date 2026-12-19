@@ -3675,6 +3675,7 @@ dependencies = [
  "tempfile",
  "tofu-bytes-util",
  "tofu-contracts",
+ "tofu-research",
  "unicode-general-category",
  "unicode-normalization",
  "url",

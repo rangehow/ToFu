@@ -27,6 +27,7 @@ import {
   getCachedPaperProjects,
   getCachedPdfThumbnail,
   getCachedProjectPaperOverview,
+  recordPaperSubmissionOverride,
   renderPdfCoverThumbnail,
   resolvePaperAssetUrl,
   type PaperManuscriptOverview,
@@ -56,6 +57,8 @@ import {
   emptyChecksLabel,
   paperCheckStatus,
   presentGuideStep,
+  submissionOverrideActive,
+  submissionVerdictState,
   type ClassifiedProjectManuscripts,
 } from './project-paper-presenter';
 
@@ -229,6 +232,23 @@ export function createProjectPaperShowcase(
     return pill;
   }
 
+  function makeReadinessPill(ms: PaperManuscriptOverview): HTMLElement {
+    const state = submissionVerdictState(ms);
+    const pill = document.createElement('span');
+    pill.className = 'pps-readiness-pill';
+    pill.dataset.verdict = state.verdict;
+    pill.dataset.tone = state.tone;
+    pill.textContent = state.label;
+    pill.title = state.label;
+    if (submissionOverrideActive(ms)) {
+      const badge = document.createElement('span');
+      badge.className = 'pps-readiness-override';
+      badge.textContent = t('paper.submission.overrideBadge');
+      pill.append(badge);
+    }
+    return pill;
+  }
+
   function renderErrorBanner(parent: HTMLElement): void {
     const catalogReady = isI18nDomainLoaded('paper');
     const bar = el('div', 'pps-error-bar', parent);
@@ -325,6 +345,7 @@ export function createProjectPaperShowcase(
     }
     const health = makeHealthPill(ms, false);
     if (health) meta.append(health);
+    meta.append(makeReadinessPill(ms));
 
     const actions = el('div', 'pps-strip-actions', strip);
     const guideBtn = createButton({
@@ -501,6 +522,7 @@ export function createProjectPaperShowcase(
     if (ms.pdf_is_stale) {
       el('span', 'pps-stale-pill', subBits).textContent = t('paper.showcase.staleBadge');
     }
+    subBits.append(makeReadinessPill(ms));
     if (display.pathHint) {
       el('span', 'pps-path-hint', subBits).textContent = display.pathHint;
     }
@@ -735,12 +757,119 @@ export function createProjectPaperShowcase(
     }
   }
 
+  function renderReadinessSection(
+    panel: HTMLElement,
+    overview: PaperProjectOverview,
+    ms: PaperManuscriptOverview,
+  ): void {
+    const readiness = ms.submission_readiness;
+    const verdictState = submissionVerdictState(ms);
+    const section = el('section', 'pps-readiness', panel);
+    section.dataset.verdict = verdictState.verdict;
+    const head = el('div', 'pps-readiness-head', section);
+    el('h5', 'pps-readiness-title', head).textContent = t('paper.submission.sectionTitle');
+    head.append(makeReadinessPill(ms));
+    if (!readiness) {
+      el('p', 'pps-readiness-note', section).textContent = t('paper.submission.notEvaluated');
+      return;
+    }
+    const venueBits = [
+      readiness.venue || ms.venue_hint || t('paper.submission.noVenue'),
+      readiness.year ? String(readiness.year) : '',
+    ].filter(Boolean);
+    el('span', 'pps-readiness-venue', head).textContent = venueBits.join(' · ');
+
+    const addList = (parent: HTMLElement, title: string, items: string[] | undefined, cls: string): void => {
+      const clean = (items || []).map(item => item.trim()).filter(Boolean);
+      if (!clean.length) return;
+      el('strong', 'pps-readiness-subhead', parent).textContent = title;
+      const list = el('ul', 'pps-readiness-list', parent);
+      list.classList.add(cls);
+      for (const item of clean.slice(0, 8)) {
+        guideProse(el('li', 'pps-readiness-item', list), item);
+      }
+    };
+    addList(section, t('paper.submission.reasons'), readiness.reasons, 'pps-readiness-reasons');
+    addList(section, t('paper.submission.blockingGaps'), readiness.blocking_gaps, 'pps-readiness-gaps');
+    addList(section, t('paper.submission.nextActions'), readiness.next_actions, 'pps-readiness-actions');
+
+    const review = readiness.simulated_review;
+    if (review) {
+      const box = el('div', 'pps-readiness-review', section);
+      const reviewHead = el('div', 'pps-readiness-review-head', box);
+      el('strong', '', reviewHead).textContent = t('paper.submission.simulatedBadge');
+      if (review.overall_score) {
+        el('span', 'pps-metric-pill', reviewHead).textContent =
+          t('paper.submission.simulatedScore', { score: review.overall_score });
+      }
+      if (review.decision) {
+        el('span', 'pps-metric-pill', reviewHead).textContent =
+          t('paper.submission.simulatedDecision', { decision: review.decision });
+      }
+      if (review.summary) guideProse(el('p', 'pps-review-summary', box), review.summary);
+      addList(box, t('paper.submission.weaknesses'), review.weaknesses, 'pps-readiness-weaknesses');
+    }
+
+    const override = readiness.user_override;
+    if (override?.force_submit) {
+      const box = el('div', 'pps-readiness-override-box', section);
+      el('strong', '', box).textContent = t('paper.submission.overrideRecorded');
+      el('p', '', box).textContent = t('paper.submission.overrideReason', { reason: override.reason });
+      el('p', 'pps-readiness-note', box).textContent =
+        t('paper.submission.verdictKept', { verdict: verdictState.label });
+    }
+
+    const ops = el('div', 'pps-readiness-ops', section);
+    const errorLine = el('p', 'pps-readiness-error', section);
+    errorLine.hidden = true;
+    const forceActive = Boolean(override?.force_submit);
+    const forceBtn = createButton({
+      label: forceActive ? t('paper.submission.overrideCleared') : t('paper.submission.forceSubmit'),
+      size: 'sm',
+      variant: forceActive ? 'secondary' : 'ghost',
+      onClick: () => {
+        void (async () => {
+          if (!forceActive) {
+            if (typeof window.confirm === 'function' && !window.confirm(t('paper.submission.forceSubmitConfirm'))) {
+              return;
+            }
+            const reason = typeof window.prompt === 'function'
+              ? window.prompt(t('paper.submission.forceSubmitReasonPrompt'))
+              : '';
+            if (!reason || !reason.trim()) {
+              errorLine.hidden = false;
+              errorLine.textContent = t('paper.submission.forceSubmitReasonRequired');
+              return;
+            }
+            const result = await recordPaperSubmissionOverride(overview, ms.id, true, reason.trim());
+            if (!result) {
+              errorLine.hidden = false;
+              errorLine.textContent = t('paper.submission.forceSubmitFailed');
+              return;
+            }
+          } else {
+            const result = await recordPaperSubmissionOverride(overview, ms.id, false, '');
+            if (!result) {
+              errorLine.hidden = false;
+              errorLine.textContent = t('paper.submission.forceSubmitFailed');
+              return;
+            }
+          }
+          load(true);
+        })();
+      },
+    });
+    forceBtn.dataset.action = 'paper-submission-override';
+    ops.append(forceBtn);
+  }
+
   function renderChecksPanel(
     panel: HTMLElement,
     overview: PaperProjectOverview,
     ms: PaperManuscriptOverview,
     issues: PaperManuscriptOverview['check_health']['issues'],
   ): void {
+    renderReadinessSection(panel, overview, ms);
     if (ms.check_health.review_summary) {
       guideProse(el('p', 'pps-review-summary', panel), ms.check_health.review_summary);
     }

@@ -95,7 +95,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "目标不存在",
             "portfolio_disposition_start_failed": "启动失败",
             "memory_graduations_title": "待晋升经验（≥3×）：{count}",
-            "memory_graduation_line": "  {name}（复用 {count}×）· 可在 Memory 面板一键晋升为 Skill / 规则"
+            "memory_graduation_line": "  {name}（复用 {count}×）· 可在 Memory 面板一键晋升为 Skill / 规则",
+            "liveness_title": "仍在进行",
+            "liveness_stage": "当前阶段：{stage}",
+            "liveness_next": "下一步：{next}"
         },
         "en": {
             "title": "Daily digest",
@@ -176,7 +179,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "target missing",
             "portfolio_disposition_start_failed": "start failed",
             "memory_graduations_title": "Memories ready to promote (≥3×): {count}",
-            "memory_graduation_line": "  {name} ({count}×) · promote to Skill or rule in Memory"
+            "memory_graduation_line": "  {name} ({count}×) · promote to Skill or rule in Memory",
+            "liveness_title": "Still in progress",
+            "liveness_stage": "Current stage: {stage}",
+            "liveness_next": "Next: {next}"
         },
         "ja": {
             "title": "デイリーダイジェスト",
@@ -257,7 +263,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "対象なし",
             "portfolio_disposition_start_failed": "開始失敗",
             "memory_graduations_title": "昇格候補の記憶（≥3×）：{count}",
-            "memory_graduation_line": "  {name}（{count}×）· Memory パネルから Skill / ルールへ昇格可能"
+            "memory_graduation_line": "  {name}（{count}×）· Memory パネルから Skill / ルールへ昇格可能",
+            "liveness_title": "進行中",
+            "liveness_stage": "現在の段階：{stage}",
+            "liveness_next": "次のステップ：{next}"
         },
         "ko": {
             "title": "데일리 다이제스트",
@@ -338,7 +347,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "대상 없음",
             "portfolio_disposition_start_failed": "시작 실패",
             "memory_graduations_title": "승격 대기 경험 (≥3×): {count}",
-            "memory_graduation_line": "  {name} ({count}×) · Memory 패널에서 Skill / 규칙으로 승격 가능"
+            "memory_graduation_line": "  {name} ({count}×) · Memory 패널에서 Skill / 규칙으로 승격 가능",
+            "liveness_title": "진행 중",
+            "liveness_stage": "현재 단계: {stage}",
+            "liveness_next": "다음 단계: {next}"
         },
         "fr": {
             "title": "Résumé quotidien",
@@ -419,7 +431,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "cible absente",
             "portfolio_disposition_start_failed": "échec du démarrage",
             "memory_graduations_title": "Souvenirs prêts à promouvoir (≥3×) : {count}",
-            "memory_graduation_line": "  {name} ({count}×) · à promouvoir en Skill ou règle dans Memory"
+            "memory_graduation_line": "  {name} ({count}×) · à promouvoir en Skill ou règle dans Memory",
+            "liveness_title": "Toujours en cours",
+            "liveness_stage": "Étape actuelle : {stage}",
+            "liveness_next": "Étape suivante : {next}"
         },
         "de": {
             "title": "Tagesübersicht",
@@ -500,7 +515,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "Ziel fehlt",
             "portfolio_disposition_start_failed": "Start fehlgeschlagen",
             "memory_graduations_title": "Erinnerungen bereit zur Hochstufung (≥3×): {count}",
-            "memory_graduation_line": "  {name} ({count}×) · in Memory zu Skill oder Regel hochstufen"
+            "memory_graduation_line": "  {name} ({count}×) · in Memory zu Skill oder Regel hochstufen",
+            "liveness_title": "Läuft weiter",
+            "liveness_stage": "Aktuelle Phase: {stage}",
+            "liveness_next": "Nächster Schritt: {next}"
         },
         "ru": {
             "title": "Ежедневная сводка",
@@ -581,7 +599,10 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_disposition_target_missing": "цель отсутствует",
             "portfolio_disposition_start_failed": "ошибка запуска",
             "memory_graduations_title": "Записи к повышению (≥3×): {count}",
-            "memory_graduation_line": "  {name} ({count}×) · можно повысить до Skill или правила в Memory"
+            "memory_graduation_line": "  {name} ({count}×) · можно повысить до Skill или правила в Memory",
+            "liveness_title": "Работа продолжается",
+            "liveness_stage": "Текущий этап: {stage}",
+            "liveness_next": "Следующий шаг: {next}"
         }
     }"#;
     let base: Value = serde_json::from_str(RAW_CATALOGS).expect("valid digest catalogs JSON");

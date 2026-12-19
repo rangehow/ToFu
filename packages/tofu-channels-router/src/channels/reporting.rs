@@ -21,6 +21,57 @@ use crate::util::{canonical_json_sorted, sha256_hex};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
+/// Owner-facing progress liveness contract (docs/CHANNELS.md C15).
+///
+/// While work is active, the owner must hear from Tofu at least once per
+/// contract window even when substantive state is unchanged, so continuous
+/// work can never be deduplicated into silence. This is a correctness/liveness
+/// contract (defined once, named after its owner-facing liveness guarantee),
+/// never a tuning knob (Standing Principle 5).
+pub const PROGRESS_LIVENESS_CONTRACT_MS: i64 = 30 * 60 * 1_000;
+
+/// Current active work stage reported by the caller for low-noise liveness
+/// updates. `active = false` (or no activity) means idle: nothing is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressActivity {
+    pub active: bool,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+impl ProgressActivity {
+    pub fn active(stage: impl Into<String>, next_step: Option<String>) -> Self {
+        Self {
+            active: true,
+            stage: sanitize_owner_copy(&stage.into()),
+            next_step: next_step
+                .map(|s| sanitize_owner_copy(&s))
+                .filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn idle() -> Self {
+        Self {
+            active: false,
+            stage: String::new(),
+            next_step: None,
+        }
+    }
+}
+
+/// Outcome of one progress-report evaluation (`ReportDeduplicator::evaluate_progress`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressEmission {
+    /// Nothing to send (duplicate inside the liveness contract window, or idle).
+    Suppressed,
+    /// Substantive state changed: stage advance / task completion / blocker
+    /// appeared or resolved / owner decision needed / delivery.
+    Substantive,
+    /// Work is active with unchanged state and the liveness contract elapsed.
+    Liveness,
+}
+
 /// Visual urgency / tone of a report (drives platform badges and card header colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -505,11 +556,23 @@ impl ReportEnvelope {
     }
 }
 
+/// Per-topic liveness emission watermark (milliseconds of the last progress
+/// message — substantive or liveness — sent to the owner).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TopicLiveness {
+    #[serde(default)]
+    last_emitted_ms: i64,
+}
+
 /// Pure exact state-change deduplicator keyed by logical topic (e.g. `"digest"`,
-/// `"incident:wecom:disconnected"`, `"decision:<id>"`). Zero timers or magic caps.
+/// `"incident:wecom:disconnected"`, `"decision:<id>"`). Zero magic caps; the only
+/// time-derived behaviour is the single named [`PROGRESS_LIVENESS_CONTRACT_MS`]
+/// liveness contract.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ReportDeduplicator {
     fingerprints: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    liveness: BTreeMap<String, TopicLiveness>,
 }
 
 impl ReportDeduplicator {
@@ -539,6 +602,76 @@ impl ReportDeduplicator {
 
     pub fn last_fingerprint(&self, topic_key: &str) -> Option<&str> {
         self.fingerprints.get(topic_key).map(String::as_str)
+    }
+
+    /// Progress-report gate that preserves exact state-change deduplication and
+    /// adds the single named liveness contract:
+    ///
+    /// - Substantive envelope with a new state fingerprint -> `Substantive`.
+    /// - Substantive envelope whose state disappeared (e.g. a blocker resolved,
+    ///   leaving an empty envelope) while work is active -> `Substantive`
+    ///   (an immediate owner-readable update; the vanished state clears).
+    /// - Same state again, or no substantive state, while work is active ->
+    ///   `Liveness` once per [`PROGRESS_LIVENESS_CONTRACT_MS`] (also fires on the
+    ///   first active observation, so an owner never faces total silence).
+    /// - Idle (`activity.active == false` or `None`) -> `Suppressed`.
+    pub fn evaluate_progress(
+        &mut self,
+        topic_key: &str,
+        envelope: Option<&ReportEnvelope>,
+        activity: Option<&ProgressActivity>,
+        now_ms: i64,
+    ) -> ProgressEmission {
+        let active = activity.is_some_and(|a| a.active);
+        let substantive = envelope.filter(|env| env.has_substantive_content());
+        if let Some(env) = substantive {
+            let fp = env.state_fingerprint();
+            if self.fingerprints.get(topic_key).map(String::as_str) != Some(fp.as_str()) {
+                self.fingerprints.insert(topic_key.to_owned(), fp);
+                self.record_progress_emitted(topic_key, now_ms);
+                return ProgressEmission::Substantive;
+            }
+        } else if active && self.fingerprints.contains_key(topic_key) {
+            // Substantive state cleared (e.g. blocker resolved): tell the owner.
+            self.fingerprints.remove(topic_key);
+            self.record_progress_emitted(topic_key, now_ms);
+            return ProgressEmission::Substantive;
+        }
+        if !active {
+            return ProgressEmission::Suppressed;
+        }
+        let elapsed = self
+            .liveness
+            .get(topic_key)
+            .map(|state| now_ms.saturating_sub(state.last_emitted_ms));
+        match elapsed {
+            None => {
+                self.record_progress_emitted(topic_key, now_ms);
+                ProgressEmission::Liveness
+            }
+            Some(ms) if ms >= PROGRESS_LIVENESS_CONTRACT_MS => {
+                self.record_progress_emitted(topic_key, now_ms);
+                ProgressEmission::Liveness
+            }
+            Some(_) => ProgressEmission::Suppressed,
+        }
+    }
+
+    fn record_progress_emitted(&mut self, topic_key: &str, now_ms: i64) {
+        self.liveness.insert(
+            topic_key.to_owned(),
+            TopicLiveness {
+                last_emitted_ms: now_ms,
+            },
+        );
+    }
+
+    /// Milliseconds since the last progress message (substantive or liveness)
+    /// for `topic_key`, when one was recorded.
+    pub fn ms_since_progress(&self, topic_key: &str, now_ms: i64) -> Option<i64> {
+        self.liveness
+            .get(topic_key)
+            .map(|state| now_ms.saturating_sub(state.last_emitted_ms))
     }
 }
 

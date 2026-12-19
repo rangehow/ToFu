@@ -145,7 +145,20 @@ fn increment(counters: &[AtomicU64; REASONS], reason: Reason) {
 /// keeps every other module from emitting a retryable
 /// `database_resource_exhausted` without a declared class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TransientRefusal(());
+pub struct TransientRefusal {
+    reason: &'static str,
+    message: &'static str,
+}
+
+impl TransientRefusal {
+    pub(crate) fn reason(self) -> &'static str {
+        self.reason
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        self.message
+    }
+}
 
 /// The fixed literal of a counted deterministic bound; it travels as the wire
 /// `error_message`. Built only by `semantic_refusal` and `semantic_bound`.
@@ -166,18 +179,17 @@ pub(crate) fn semantic_refusal(error: &io::Error) -> Option<SemanticExecutionErr
     }
     let reason = classify(error);
     increment(&COUNTERS, reason);
-    if NATIVE_RESOURCE_EXHAUSTION_REASON_RETRYABLE[reason as usize] {
-        return Some(SemanticExecutionError::ResourceExhausted(TransientRefusal(
-            (),
-        )));
-    }
+    let reason_label = NATIVE_RESOURCE_EXHAUSTION_REASON_NAMES[reason as usize];
     let message = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<Refusal>())
-        .map_or(
-            NATIVE_RESOURCE_EXHAUSTION_REASON_NAMES[reason as usize],
-            |refusal| refusal.message,
-        );
+        .map_or(reason_label, |refusal| refusal.message);
+    if NATIVE_RESOURCE_EXHAUSTION_REASON_RETRYABLE[reason as usize] {
+        return Some(SemanticExecutionError::ResourceExhausted(TransientRefusal {
+            reason: reason_label,
+            message,
+        }));
+    }
     Some(SemanticExecutionError::ResourceBound(BoundRefusal(message)))
 }
 

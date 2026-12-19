@@ -259,6 +259,7 @@ fn health_payload(observers: &ControlObservers) -> Value {
         "backend": "tofudb",
         "protocol": PROTOCOL_VERSION,
         "ready": ready,
+        "resourceExhaustionReasons": crate::resource_exhaustion::resource_exhaustion_snapshot(),
         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
         (tofu_contracts::coordinator_board::CAPABILITY): 1,
         (tofu_contracts::coordinator_deadline::CAPABILITY): 1,
@@ -451,6 +452,18 @@ mod tests {
         assert_eq!(
             payload["components"]["maintenance"],
             json!({"configured": false, "healthy": true})
+        );
+        assert_eq!(
+            payload["resourceExhaustionReasons"]["contract"],
+            json!(crate::generated_storage_v2::NATIVE_RESOURCE_EXHAUSTION_CONTRACT)
+        );
+        assert_eq!(payload["resourceExhaustionReasons"]["fixedCounterBytes"], 72);
+        assert_eq!(
+            payload["resourceExhaustionReasons"]["counters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
         );
     }
 

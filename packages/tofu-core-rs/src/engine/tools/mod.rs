@@ -91,7 +91,7 @@ mod working_fact_tool_sources;
 pub(super) mod working_facts;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -154,6 +154,41 @@ fn receipt_capacity() -> usize {
                     .expect("tool receipt retention default") as usize
             })
         })
+}
+
+/// Common existing directory ancestor for a batch of absolute read paths.
+/// The Global Router uses this as its confinement anchor when reading files
+/// from several projects in one `read_file(paths=[...])` call.
+fn owner_read_anchor_for_paths(paths: &[&str]) -> Option<PathBuf> {
+    let first = Path::new(*paths.first()?);
+    if !first.is_absolute() {
+        return None;
+    }
+    let mut common: PathBuf = first.components().collect();
+    for raw in &paths[1..] {
+        let other: Vec<_> = Path::new(raw).components().collect();
+        let current: Vec<_> = common.components().collect();
+        let mut prefix = PathBuf::new();
+        for (left, right) in current.iter().zip(other.iter()) {
+            if left != right {
+                break;
+            }
+            prefix.push(left.as_os_str());
+        }
+        common = prefix;
+    }
+    let mut anchor = if common.is_dir() {
+        common
+    } else {
+        common.parent().map(Path::to_path_buf).unwrap_or(common)
+    };
+    while !anchor.is_dir() {
+        match anchor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => anchor = parent.to_path_buf(),
+            _ => return None,
+        }
+    }
+    Some(anchor)
 }
 
 /// Production `ToolPort` wired into `tofu-engine serve`.
@@ -530,6 +565,26 @@ impl ProductionToolPort {
     ) -> Self {
         self.extra_workspace_roots = extra_roots;
         self.read_only_roots = read_only_roots;
+        // A linked git worktree shares its canonical repository with the main
+        // checkout. Grant that checkout read-only so a Worker can inspect
+        // canonical docs/contracts without gaining write access outside its
+        // worktree; writes remain confined to the worktree.
+        if let Some(main_root) = fs_ops::linked_worktree_main_root(&self.workspace) {
+            let main_canon = main_root.canonicalize().ok();
+            let present = self
+                .extra_workspace_roots
+                .iter()
+                .chain(self.read_only_roots.iter())
+                .any(|root| {
+                    root == &main_root
+                        || main_canon
+                            .as_ref()
+                            .is_some_and(|main| root.canonicalize().ok().as_ref() == Some(main))
+                });
+            if !present {
+                self.read_only_roots.push(main_root);
+            }
+        }
         self
     }
 
@@ -578,35 +633,9 @@ impl ProductionToolPort {
                 roots.push(root.clone());
             }
         }
-        // If `self.workspace` is a linked git worktree (`.git` is a file containing
-        // `gitdir: /path/to/main/.git/worktrees/<name>`), include `/path/to/main`.
-        let dot_git = self.workspace.join(".git");
-        if dot_git.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
-                if let Some(gitdir_str) = raw
-                    .lines()
-                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
-                    .map(str::trim)
-                {
-                    let gitdir = {
-                        let p = PathBuf::from(gitdir_str);
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            self.workspace.join(p)
-                        }
-                    };
-                    if let Some(parent_repo) = gitdir
-                        .parent()
-                        .and_then(|p| p.parent())
-                        .and_then(|p| p.parent())
-                    {
-                        let parent_buf = parent_repo.to_path_buf();
-                        if parent_buf.is_dir() && !roots.contains(&parent_buf) {
-                            roots.push(parent_buf);
-                        }
-                    }
-                }
+        if let Some(parent_buf) = fs_ops::linked_worktree_main_root(&self.workspace) {
+            if !roots.contains(&parent_buf) {
+                roots.push(parent_buf);
             }
         }
         roots
@@ -717,9 +746,8 @@ impl ProductionToolPort {
                 };
                 match call.name.as_str() {
                     "read_file" | "read_files" => {
-                        let root =
-                            self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                        for p in fs_ops::collect_read_paths(root, &args) {
+                        let root = self.read_root_for_args(&args);
+                        for p in fs_ops::collect_read_paths(&root, &args) {
                             seen.mark_path_seen(p);
                         }
                     }
@@ -753,7 +781,13 @@ impl ProductionToolPort {
 
     /// Resolve which approved root owns a read path (primary workspace, extra
     /// `projectPaths`, `readOnlyPaths`, or the session's own scratch dir).
-    fn read_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
+    ///
+    /// The Global Router is the owner's home Coordinator, not a project-bound
+    /// Coordinator: its router-home workspace is only its home/mailbox location.
+    /// When it reads an absolute path outside every registered root, anchor the
+    /// existing confinement walk at that path's own containing directory instead
+    /// of forcing it back into router-home.
+    fn read_root_for_path(&self, raw_path: Option<&str>) -> PathBuf {
         if let Some(raw) = raw_path {
             let p = std::path::Path::new(raw);
             if p.is_absolute() {
@@ -765,25 +799,101 @@ impl ProductionToolPort {
                 {
                     if let Ok(canon_root) = std::fs::canonicalize(root) {
                         if p.starts_with(&canon_root) || p.starts_with(root) {
-                            return root.as_path();
+                            return root.clone();
                         }
                     } else if p.starts_with(root) {
-                        return root.as_path();
+                        return root.clone();
                     }
                 }
                 if let Some(Ok(lease)) = self.scratch_lease.get() {
                     let sroot = lease.path();
                     if let Ok(canon_root) = std::fs::canonicalize(sroot) {
                         if p.starts_with(&canon_root) || p.starts_with(sroot) {
-                            return sroot;
+                            return sroot.to_path_buf();
                         }
                     } else if p.starts_with(sroot) {
-                        return sroot;
+                        return sroot.to_path_buf();
+                    }
+                }
+                if self.session_role == SessionRole::GlobalRouterL0 {
+                    let mut anchor = if p.is_dir() {
+                        p.to_path_buf()
+                    } else {
+                        match p.parent() {
+                            Some(parent) => parent.to_path_buf(),
+                            None => return self.workspace.clone(),
+                        }
+                    };
+                    loop {
+                        if anchor.is_dir() {
+                            return anchor;
+                        }
+                        match anchor.parent() {
+                            Some(parent) => anchor = parent.to_path_buf(),
+                            None => break,
+                        }
                     }
                 }
             }
         }
-        self.workspace.as_path()
+        self.workspace.clone()
+    }
+
+    /// Resolve the read root for a `read_file` / `read_files` call that may
+    /// name one path or a `paths` / `reads` batch. A batch of absolute paths
+    /// for the owner-scoped Global Router uses their common existing directory
+    /// as the confinement anchor so reads across several projects still work.
+    fn read_root_for_args(&self, args: &Value) -> PathBuf {
+        let mut paths: Vec<&str> = Vec::new();
+        if let Some(path) = args
+            .get("path")
+            .or_else(|| args.get("Path"))
+            .and_then(Value::as_str)
+        {
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            if let Some(items) = args.get("paths").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(path) = item.as_str() {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        if paths.is_empty() {
+            if let Some(items) = args.get("reads").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(path) = item.get("path").and_then(Value::as_str) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        if paths.is_empty() {
+            return self.workspace.clone();
+        }
+        if paths.len() == 1 {
+            return self.read_root_for_path(Some(paths[0]));
+        }
+        if self.session_role == SessionRole::GlobalRouterL0
+            && paths.iter().all(|path| Path::new(path).is_absolute())
+        {
+            if let Some(anchor) = owner_read_anchor_for_paths(&paths) {
+                return anchor;
+            }
+        }
+        let first = self.read_root_for_path(Some(paths[0]));
+        let all_under_first = paths.iter().all(|path| {
+            let p = Path::new(path);
+            p.is_absolute()
+                && (p.starts_with(&first)
+                    || std::fs::canonicalize(&first).is_ok_and(|root| p.starts_with(root)))
+        });
+        if all_under_first {
+            return first;
+        }
+        self.workspace.clone()
     }
 
     /// Resolve which approved writable root owns a write/edit/delete path
@@ -2471,7 +2581,7 @@ impl ProductionToolPort {
                             reason: "A working-file witness requires a committed read_files call".into(),
                         };
                     }
-                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let root = self.read_root_for_args(args);
                     let dedup = fs_ops::ReadDedupContext {
                         tracker: &self.read_files_seen,
                         call_id: &call.id,
@@ -2479,13 +2589,13 @@ impl ProductionToolPort {
                         mark_seen_only: mark_read_seen_only,
                     };
                     let (mut output, is_error) = fs_ops::tool_read_file_with_dedup(
-                        root,
+                        &root,
                         args,
                         Some(&dedup),
                         |uri, max_bytes| self.read_workspace_file(uri, max_bytes, cancel),
                     );
                     if !is_error {
-                        let paths = fs_ops::collect_read_paths(root, args);
+                        let paths = fs_ops::collect_read_paths(&root, args);
                         if let Some(nested_guides) = self.discover_nested_agents_md(&paths) {
                             output.push('\n');
                             output.push_str(&nested_guides);
@@ -2725,7 +2835,7 @@ impl ProductionToolPort {
                     };
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_list_dir_with(
-                        root,
+                        &root,
                         args,
                         |uri, options| {
                             let request = WorkspaceDirectoryRequest { uri: uri.into(), directory: options };
@@ -2737,17 +2847,17 @@ impl ProductionToolPort {
                 }
                 "glob" | "find_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_glob(root, args);
+                    let (output, is_error) = search::tool_glob(&root, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "grep_search" | "search_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_grep_search(root, args);
+                    let (output, is_error) = search::tool_grep_search(&root, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "repo_map" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = repo_map::tool_repo_map(root, args);
+                    let (output, is_error) = repo_map::tool_repo_map(&root, args);
                     ToolRun::Finished { output, is_error }
                 }
                 "code_symbols" => {
@@ -2770,7 +2880,7 @@ impl ProductionToolPort {
                     }
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (mut output, is_error, touched) =
-                        lsp::tool_code_symbols_with_edits(root, &self.file_mutex, args);
+                        lsp::tool_code_symbols_with_edits(&root, &self.file_mutex, args);
                     if !is_error && !touched.is_empty() {
                         self.after_file_mutation(&mut output, &touched);
                     }

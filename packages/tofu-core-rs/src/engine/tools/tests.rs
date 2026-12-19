@@ -3553,3 +3553,157 @@ fn installed_catalog_is_borrowed_and_inventory_guidance_tracks_the_execution_sur
     port.ptc_enabled = false;
     assert!(port.search_tools_value(&ns).get("workflow_guide").is_none());
 }
+
+fn run_tool_call(port: &ProductionToolPort, name: &str, args: Value) -> (String, bool) {
+    match port.run(
+        &ToolCall {
+            id: format!("call-{name}"),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        },
+        &CancelToken::new(),
+    ) {
+        ToolRun::Finished { output, is_error } => (output, is_error),
+        ToolRun::RefusedBeforeEntry { reason } => (reason, true),
+        other => panic!("unexpected tool result for {name}: {other:?}"),
+    }
+}
+
+#[test]
+fn global_router_reads_owner_repos_and_absolute_paths_outside_router_home() {
+    let router_home = temp_workspace("router-owner-home");
+    let repo = temp_workspace("router-owner-repo");
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    let doc = repo.join("docs/PROJECT_COORDINATION.md");
+    fs::write(&doc, "# Coordination\nROUTER_DOC_SENTINEL\n").unwrap();
+
+    let port = ProductionToolPort::new(router_home.clone(), 7, "router-read", None, None)
+        .with_session_role(SessionRole::GlobalRouterL0);
+    let doc_str = doc.to_string_lossy().into_owned();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    // 1. read_file accepts an absolute path outside router-home without extra roots.
+    let (out, is_err) = run_tool_call(&port, "read_file", json!({"path": doc_str}));
+    assert!(!is_err && out.contains("ROUTER_DOC_SENTINEL"), "{out}");
+
+    // 1b. A batch of absolute read_file paths spanning directories also works.
+    let other_repo = temp_workspace("router-owner-repo-other");
+    let other_doc = other_repo.join("OTHER.md");
+    fs::write(&other_doc, "OTHER_READ_SENTINEL\n").unwrap();
+    let (out, is_err) = run_tool_call(
+        &port,
+        "read_file",
+        json!({"reads": [
+            {"path": doc_str},
+            {"path": other_doc.to_string_lossy()}
+        ]}),
+    );
+    assert!(
+        !is_err && out.contains("ROUTER_DOC_SENTINEL") && out.contains("OTHER_READ_SENTINEL"),
+        "{out}"
+    );
+    let _ = fs::remove_dir_all(&other_repo);
+
+    // 2. list_files, glob, grep_search all work on the registered project root.
+    let (out, is_err) = run_tool_call(&port, "list_files", json!({"path": repo_str}));
+    assert!(!is_err && out.contains("docs/"), "{out}");
+
+    let (out, is_err) = run_tool_call(
+        &port,
+        "glob",
+        json!({"path": repo_str, "pattern": "**/*.md"}),
+    );
+    assert!(
+        !is_err && out.contains("docs/PROJECT_COORDINATION.md"),
+        "{out}"
+    );
+
+    let (out, is_err) = run_tool_call(
+        &port,
+        "grep_search",
+        json!({"path": repo_str, "query": "ROUTER_DOC_SENTINEL"}),
+    );
+    assert!(
+        !is_err && out.contains("docs/PROJECT_COORDINATION.md"),
+        "{out}"
+    );
+
+    // 3. Passing the project as an explicit extra root keeps the same behavior.
+    let scoped = ProductionToolPort::new(router_home.clone(), 7, "router-read-roots", None, None)
+        .with_session_role(SessionRole::GlobalRouterL0)
+        .with_workspace_roots(vec![repo.clone()], vec![]);
+    let (out, is_err) = run_tool_call(&scoped, "read_file", json!({"path": doc_str}));
+    assert!(!is_err && out.contains("ROUTER_DOC_SENTINEL"), "{out}");
+
+    // 4. A project-bound Coordinator keeps the single-root fence.
+    let project_lead = ProductionToolPort::new(router_home.clone(), 7, "lead-read", None, None)
+        .with_session_role(SessionRole::ProjectCoordinatorL1)
+        .with_workspace_roots(vec![repo.clone()], vec![]);
+    let (err_out, is_err) = run_tool_call(&project_lead, "read_file", json!({"path": doc_str}));
+    assert!(!is_err, "{err_out}");
+    // With main repo as its approved root the path is readable; outside roots fail.
+    let (err_out, is_err) =
+        run_tool_call(&project_lead, "read_file", json!({"path": "/etc/hostname"}));
+    assert!(
+        is_err && err_out.contains("escapes workspace root"),
+        "{err_out}"
+    );
+
+    let _ = fs::remove_dir_all(&router_home);
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn linked_worktree_worker_gets_canonical_repo_read_only_root() {
+    let main_repo = temp_workspace("worktree-main-repo");
+    let worktree = temp_workspace("worktree-checkout");
+    let worktree_gitdir = main_repo.join(".git/worktrees/asgn-test");
+    fs::create_dir_all(&worktree_gitdir).unwrap();
+    fs::create_dir_all(main_repo.join("docs")).unwrap();
+    fs::write(
+        main_repo.join("docs/PROJECT_COORDINATION.md"),
+        "CANONICAL_DOC_SENTINEL\n",
+    )
+    .unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", worktree_gitdir.display()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        fs_ops::linked_worktree_main_root(&worktree).and_then(|path| path.canonicalize().ok()),
+        main_repo.canonicalize().ok()
+    );
+
+    let port = ProductionToolPort::new(worktree.clone(), 7, "worker-worktree", None, None)
+        .with_session_role(SessionRole::TaskWorkerL2)
+        .with_workspace_roots(vec![], vec![]);
+    let canonical_doc = main_repo.join("docs/PROJECT_COORDINATION.md");
+    let (out, is_err) = run_tool_call(
+        &port,
+        "read_file",
+        json!({"path": canonical_doc.to_string_lossy()}),
+    );
+    assert!(!is_err && out.contains("CANONICAL_DOC_SENTINEL"), "{out}");
+
+    let (err_out, is_err) = run_tool_call(
+        &port,
+        "write_file",
+        json!({
+            "path": canonical_doc.to_string_lossy(),
+            "content": "OVERWRITTEN\n"
+        }),
+    );
+    assert!(
+        is_err && err_out.contains("read-only workspace root"),
+        "{err_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&canonical_doc).unwrap(),
+        "CANONICAL_DOC_SENTINEL\n"
+    );
+
+    let _ = fs::remove_dir_all(&main_repo);
+    let _ = fs::remove_dir_all(&worktree);
+}

@@ -281,10 +281,15 @@ use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
-pub(super) fn coordinator_workspace_matches(
+/// Project Coordinators stay confined to their single bound root. The Global
+/// Router's router-home binding is a home/mailbox identity, not a project
+/// scope; it may carry extra project/read-only roots without becoming an
+/// attended project coordinator.
+pub(super) fn coordinator_workspace_matches_for_role(
     settings: &Map<String, Value>,
     project: &str,
     stored: bool,
+    allow_extra_roots: bool,
 ) -> bool {
     let mut other = settings.clone();
     let selected = other.remove("projectPath");
@@ -298,13 +303,15 @@ pub(super) fn coordinator_workspace_matches(
             .as_ref()
             .filter(|value| meaningful(value))
             .is_none_or(|path| path == project)
-        && roots
-            .as_ref()
-            .filter(|value| meaningful(value))
-            .is_none_or(|roots| roots == &json!([project]))
-        && read_only
-            .as_ref()
-            .is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
+        && (allow_extra_roots
+            || roots
+                .as_ref()
+                .filter(|value| meaningful(value))
+                .is_none_or(|roots| roots == &json!([project])))
+        && (allow_extra_roots
+            || read_only
+                .as_ref()
+                .is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty)))
 }
 
 pub(super) fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
@@ -1667,15 +1674,33 @@ pub(super) async fn submit(
             let Some(canonical) = scope["projectPath"].as_str() else {
                 return unsupported("This conversation requires its declared execution owner");
             };
-            if !coordinator_workspace_matches(config, canonical, false)
+            let allow_extra_roots =
+                coordinator_session_role(routes, owner, &scope) == "global_router_l0";
+            if !coordinator_workspace_matches_for_role(config, canonical, false, allow_extra_roots)
                 || raw_settings.is_some_and(|settings| {
-                    !coordinator_workspace_matches(settings, canonical, false)
+                    !coordinator_workspace_matches_for_role(
+                        settings,
+                        canonical,
+                        false,
+                        allow_extra_roots,
+                    )
                 })
                 || stored_settings.is_some_and(|settings| {
-                    !coordinator_workspace_matches(settings, canonical, true)
+                    !coordinator_workspace_matches_for_role(
+                        settings,
+                        canonical,
+                        true,
+                        allow_extra_roots,
+                    )
                 })
-                || metadata
-                    .is_some_and(|meta| !coordinator_workspace_matches(meta, canonical, true))
+                || metadata.is_some_and(|meta| {
+                    !coordinator_workspace_matches_for_role(
+                        meta,
+                        canonical,
+                        true,
+                        allow_extra_roots,
+                    )
+                })
             {
                 return v4_forbidden(
                     method,
@@ -4293,5 +4318,45 @@ mod tests {
         );
         let oversized_stamp = defaults_file_stamp(&oversized);
         assert!(cached_model_defaults(&oversized_stamp).exact.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod coordinator_scope_tests {
+    use super::*;
+    use serde_json::{json, Map};
+
+    #[test]
+    fn extra_roots_are_allowed_only_for_global_router_scope() {
+        let mut settings = Map::new();
+        settings.insert("projectPath".into(), json!("/owner/router/1"));
+        settings.insert("projectPaths".into(), json!(["/owner/router/1", "/repo"]));
+        settings.insert("readOnlyPaths".into(), json!(["/repo/readonly"]));
+        assert!(!coordinator_workspace_matches_for_role(
+            &settings,
+            "/owner/router/1",
+            true,
+            false
+        ));
+        assert!(coordinator_workspace_matches_for_role(
+            &settings,
+            "/owner/router/1",
+            true,
+            true
+        ));
+        // Even with extra roots allowed, the primary workspace stays router home.
+        assert!(!coordinator_workspace_matches_for_role(
+            &settings, "/repo", true, true
+        ));
+        // A project Coordinator keeps the single-root/empty-readonly requirement.
+        let mut plain = Map::new();
+        plain.insert("projectPath".into(), json!("/proj"));
+        plain.insert("projectPaths".into(), json!(["/proj", "/other"]));
+        assert!(!coordinator_workspace_matches_for_role(
+            &plain, "/proj", true, false
+        ));
+        assert!(coordinator_workspace_matches_for_role(
+            &plain, "/proj", true, true
+        ));
     }
 }

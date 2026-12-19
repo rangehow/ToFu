@@ -36,6 +36,17 @@ The owner's Global Router is the Coordinator of the router home; forwarded
 human requests, report relay, standing instructions and the separate
 `workerModel` setting are in [`ROUTER.md`](ROUTER.md).
 
+### Workspace scope
+
+A Project Coordinator stays confined to its single bound project root: its
+settings may not add extra `projectPaths` or `readOnlyPaths` at Turn admission.
+The Global Router is the owner's home Coordinator, not a project Coordinator:
+its router-home `projectPath` is only a home/mailbox identity, so extra roots
+are allowed and its read/search tools see every owner-registered project root
+(folder presets plus Project Router bindings) and owner-scoped absolute paths.
+A Worker in a linked Git worktree receives its canonical repository as a
+read-only root; its writable root remains the worktree.
+
 ## Report delivery boundary
 
 `report_to_user` publishes a canonical assistant Turn and an unread sidebar

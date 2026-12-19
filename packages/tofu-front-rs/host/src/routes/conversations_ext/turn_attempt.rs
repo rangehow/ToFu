@@ -10,7 +10,7 @@ use tofu_contracts::video_attachments::submitted_video_ids;
 
 use super::turn_references::owned_references;
 use super::turn_submit::{
-    attended_tenant, coordinator_session_role, coordinator_workspace_matches, meaningful,
+    attended_tenant, coordinator_session_role, coordinator_workspace_matches_for_role, meaningful,
     ordinary_config, ordinary_project_chat, protected_except_plan, valid_reply_quotes,
     AdmissionError,
 };
@@ -318,12 +318,26 @@ pub(super) async fn submit(
                         let Some(canonical) = scope["projectPath"].as_str() else {
                             return unsupported();
                         };
-                        if !coordinator_workspace_matches(config, canonical, false)
-                            || settings.is_some_and(|settings| {
-                                !coordinator_workspace_matches(settings, canonical, true)
-                            })
-                            || !coordinator_workspace_matches(metadata, canonical, true)
-                        {
+                        let allow_extra_roots =
+                            coordinator_session_role(routes, owner, &scope) == "global_router_l0";
+                        if !coordinator_workspace_matches_for_role(
+                            config,
+                            canonical,
+                            false,
+                            allow_extra_roots,
+                        ) || settings.is_some_and(|settings| {
+                            !coordinator_workspace_matches_for_role(
+                                settings,
+                                canonical,
+                                true,
+                                allow_extra_roots,
+                            )
+                        }) || !coordinator_workspace_matches_for_role(
+                            metadata,
+                            canonical,
+                            true,
+                            allow_extra_roots,
+                        ) {
                             return v4_forbidden(
                                 method,
                                 "Coordinator request exceeds its bound project scope",

@@ -109,6 +109,107 @@ pub(super) fn watchdog_home_path(data_root: &Path, owner: u64) -> String {
     )
 }
 
+/// Collect every owner-registered project root for the Global Router's
+/// read/search scope. The Global Router is the owner's home Coordinator, not a
+/// project-bound Coordinator, so its router-home workspace must not fence it
+/// out of the owner's project repositories. Sources are the owner's folder
+/// presets (`data/config/folders.json`) and registered Project Router bindings;
+/// router/watchdog homes and non-directory entries are excluded.
+pub(crate) fn owner_project_workspace_roots(
+    client: &StorageV2Client,
+    data_root: &Path,
+    owner: u64,
+) -> Vec<PathBuf> {
+    let router_home = router_home_path(data_root, owner);
+    let watchdog_home = watchdog_home_path(data_root, owner);
+    let binding_paths: Vec<String> = record_list_all(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        Some(&format!("{owner}:")),
+    )
+    .unwrap_or_default()
+    .iter()
+    .filter_map(|row| {
+        row.pointer("/value/projectPath")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+    .collect();
+    owner_project_workspace_roots_from(
+        data_root,
+        owner,
+        &router_home,
+        &watchdog_home,
+        &binding_paths,
+    )
+}
+
+fn owner_project_workspace_roots_from(
+    data_root: &Path,
+    owner: u64,
+    router_home: &str,
+    watchdog_home: &str,
+    binding_paths: &[String],
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() || path == Path::new("/") {
+            return;
+        }
+        let normalized = normalize_project_path(trimmed);
+        if normalized == router_home || normalized == watchdog_home {
+            return;
+        }
+        let root = PathBuf::from(&normalized);
+        if !root.is_dir() || roots.contains(&root) {
+            return;
+        }
+        roots.push(root);
+    };
+
+    if let Ok(text) = std::fs::read_to_string(data_root.join("config").join("folders.json")) {
+        if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&text) {
+            for row in rows {
+                let row_owner = match row.get("ownerUserId") {
+                    None => Some(1),
+                    Some(value) => value.as_i64(),
+                };
+                if row_owner != Some(owner as i64) {
+                    continue;
+                }
+                let mut pushed = false;
+                for key in ["projectPaths", "readOnlyPaths"] {
+                    if let Some(items) = row.get(key).and_then(Value::as_array) {
+                        for item in items {
+                            if let Some(raw) = item.as_str() {
+                                push(raw);
+                                pushed = true;
+                            }
+                        }
+                    }
+                }
+                if !pushed {
+                    if let Some(raw) = row.get("projectPath").and_then(Value::as_str) {
+                        push(raw);
+                    }
+                }
+            }
+        }
+    }
+    for raw in binding_paths {
+        push(raw);
+    }
+    // Most specific root first so a nested project wins over its parent root.
+    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+    roots
+}
+
 pub(super) fn record_get(
     client: &StorageV2Client,
     owner: u64,
@@ -13943,5 +14044,58 @@ mod supply_and_liveness_tests {
             read_supervisor_restart_status_line(&mut truncated_utf8),
             "HTTP/1.1 200 OK"
         );
+    }
+}
+
+#[cfg(test)]
+mod owner_workspace_roots_tests {
+    use super::*;
+
+    #[test]
+    fn owner_project_workspace_roots_union_presets_and_bindings_and_exclude_homes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let project = root.join("project");
+        let nested = root.join("nested-project");
+        let other_owner = root.join("other-owner");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&other_owner).unwrap();
+        let data_root = root.join("data");
+        let config = data_root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let router_home = data_root.join("router").join("7");
+        let watchdog_home = router_home.join(".tofu-watchdog");
+        std::fs::create_dir_all(&router_home).unwrap();
+        std::fs::create_dir_all(&watchdog_home).unwrap();
+        let folders = json!([
+            {"ownerUserId": 7, "projectPaths": [
+                project.to_string_lossy(), router_home.to_string_lossy()
+            ]},
+            {"ownerUserId": 8, "projectPaths": [other_owner.to_string_lossy()]},
+            {"ownerUserId": 7, "projectPath": nested.to_string_lossy()}
+        ]);
+        std::fs::write(config.join("folders.json"), folders.to_string()).unwrap();
+        let router_norm = router_home_path(&data_root, 7);
+        let watchdog_norm = watchdog_home_path(&data_root, 7);
+        let bindings = vec![
+            watchdog_home.to_string_lossy().into_owned(),
+            "/".to_owned(),
+            project.to_string_lossy().into_owned(),
+        ];
+        let roots = owner_project_workspace_roots_from(
+            &data_root,
+            7,
+            &router_norm,
+            &watchdog_norm,
+            &bindings,
+        );
+        let canon = |path: &Path| path.canonicalize().unwrap();
+        assert!(roots.contains(&canon(&project)), "{roots:?}");
+        assert!(roots.contains(&canon(&nested)), "{roots:?}");
+        assert!(!roots.contains(&canon(&router_home)), "{roots:?}");
+        assert!(!roots.contains(&canon(&watchdog_home)), "{roots:?}");
+        assert!(!roots.contains(&canon(&other_owner)), "{roots:?}");
+        assert_eq!(roots.len(), 2, "{roots:?}");
     }
 }

@@ -1,8 +1,8 @@
 //! Periodic reconciliation loop, monitor lifecycle and external status queries.
 
 use super::{
-    cgroup_oom_kill_count, obj, reap_children_of_previous_image, value_text, LifecycleManager,
-    DEFAULT_BOOT_GRACE, DEFAULT_WEDGE_STREAK,
+    cgroup_oom_kill_count, obj, reap_children_of_previous_image, value_text, Inner,
+    LifecycleManager, DEFAULT_BOOT_GRACE, DEFAULT_WEDGE_STREAK,
 };
 use crate::json::{Object, ObjectExt};
 use crate::mlog;
@@ -19,6 +19,33 @@ use std::time::{Duration, Instant};
 struct DriftWarningState {
     warned_checkout_by_root: HashMap<PathBuf, Option<String>>,
     warned_identity: Option<&'static str>,
+}
+
+/// One atomic snapshot of source and binary drift: a reconcile pass either
+/// records both observations together or leaves the previous record intact.
+pub(super) fn drift_snapshot(
+    installed_fp: &str,
+    checkout: Option<&str>,
+    identity: &str,
+    binary_drifted: bool,
+    image: Value,
+    image_matches_path: bool,
+) -> Value {
+    let source_stale = checkout.is_some_and(|checkout| checkout != installed_fp);
+    Value::Object(obj(json!({
+        "source": {
+            "installed": installed_fp,
+            "checkout": checkout,
+            "drifted": source_stale,
+        },
+        "binary": {
+            "identity": identity,
+            "drifted": binary_drifted,
+            "image": image,
+            "imageMatchesPath": image_matches_path,
+        },
+        "drifted": source_stale || binary_drifted,
+    })))
 }
 
 fn drift_warning_state() -> &'static Mutex<DriftWarningState> {
@@ -70,21 +97,28 @@ fn evaluate_drift_warnings(
 }
 
 impl LifecycleManager {
-    fn check_manager_drift(&self) {
+    /// Record source and binary-identity drift together in ONE state record
+    /// (`managerDrift`) and warn once per condition.
+    ///
+    /// The two facts are reconciled as one observation under the manager lock:
+    /// a stale checkout and a path-replaced image can be true at the same time,
+    /// and writing them separately let a reader see one half updated without
+    /// the other (or the warning latch outlive the state it described).
+    fn check_manager_drift(&self, s: &mut Inner) {
         let installed_fp = crate::fingerprint::installed_source_fingerprint();
         let checkout_fp =
             crate::fingerprint::refresh_checkout_source_fingerprint(&self.source_root);
         let identity = crate::self_image::SelfIdentity::live();
         let condition = identity.condition();
+        let clause = if condition == crate::self_image::IDENTITY_RUNNING {
+            String::new()
+        } else {
+            identity.image.clause()
+        };
         let warnings = {
             let mut state = drift_warning_state()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let clause = if condition == crate::self_image::IDENTITY_RUNNING {
-                String::new()
-            } else {
-                identity.image.clause()
-            };
             evaluate_drift_warnings(
                 &mut state,
                 &self.source_root,
@@ -94,15 +128,43 @@ impl LifecycleManager {
                 &clause,
             )
         };
+        let checkout = checkout_fp.as_deref();
+        let binary_drifted = condition != crate::self_image::IDENTITY_RUNNING;
+        let snapshot = drift_snapshot(
+            installed_fp,
+            checkout,
+            condition,
+            binary_drifted,
+            identity.image.to_json(),
+            identity.image_matches_path(),
+        );
+        let previous = s.state.obj_of("managerDrift");
+        let had_previous = !previous.is_empty();
+        let drifted = snapshot.get("drifted") == Some(&json!(true));
+        // A healthy manager with no prior drift record writes nothing (a
+        // refused stop must not mutate persisted state); the record is created
+        // when drift is observed and updated once more when it clears.
+        if drifted || had_previous {
+            let mut previous_fields = previous.clone();
+            previous_fields.remove("updatedAt");
+            previous_fields.remove("warnings");
+            if Value::Object(previous_fields) != snapshot {
+                let mut record = snapshot.as_object().cloned().unwrap_or_default();
+                record.insert("warnings".into(), json!(warnings.clone()));
+                record.insert("updatedAt".into(), json!(now()));
+                s.state.insert("managerDrift".into(), Value::Object(record));
+                self.save_logged(s);
+            }
+        }
         for warning in warnings {
             mlog!(Warning, "{warning}");
         }
     }
 
     pub fn reconcile(&self) {
-        self.check_manager_drift();
         let mut guard = self.lock();
         let s = &mut *guard;
+        self.check_manager_drift(s);
         self.maintain_process_logs(s, false);
         reap_children_of_previous_image(Self::worker(s).i64_of("pid"));
         let mut status = self.lock_status(s);

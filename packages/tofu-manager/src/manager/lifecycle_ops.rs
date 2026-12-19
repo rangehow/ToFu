@@ -840,14 +840,93 @@ impl LifecycleManager {
         requested_at: Option<f64>,
         engine_override: Option<&Value>,
     ) -> Object {
-        self.restart_with_expected(
+        self.restart_with_expected_and_quiesce(
             server_args,
             server_env,
             source,
             requested_at,
             engine_override,
             None,
+            None,
         )
+    }
+
+    /// The active restart record when a restart is already in progress.
+    ///
+    /// Concurrent `/restart` callers answer `409` with this identity instead of
+    /// starting a second restart or refusing with only prose: one restart owns
+    /// the publish/re-exec/restart transition at a time, and every waiter can
+    /// name which one it collided with.
+    pub fn active_restart(&self) -> Option<Value> {
+        let s = self.lock();
+        let record = s.state.obj_of("lastRestart");
+        RESTART_IN_PROGRESS
+            .contains(&record.str_of("outcome"))
+            .then_some(Value::Object(record))
+    }
+
+    fn busy_restart_refusal(&self) -> Object {
+        let active = self.active_restart().unwrap_or(Value::Null);
+        let restart_id = active
+            .get("restartId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let message = if restart_id.is_empty() {
+            "A worker restart is already in progress; wait for it to finish before retrying."
+                .to_owned()
+        } else {
+            format!(
+                "A worker restart is already in progress (restartId={restart_id}); wait for it to finish before retrying."
+            )
+        };
+        mlog!(Warning, "{message}");
+        obj(json!({
+            "ok": false,
+            "busy": true,
+            "message": message,
+            "activeRestartId": restart_id,
+            "lastRestart": active,
+        }))
+    }
+
+    /// Verify a pinned release request WITHOUT waiting for quiescence or
+    /// stopping the serving worker: a digest/manifest/sibling mismatch refuses
+    /// before the restart hold and the drain, never after a 120 s wait.
+    pub fn precheck_pinned_restart(&self, expected_sha: &str) -> Result<(), String> {
+        if !certification::is_sha256(expected_sha) {
+            return Err("expectedBinarySha256 must be a lowercase SHA-256 digest".to_owned());
+        }
+        crate::runtime_binaries::prepare_pinned_release(&self.project, expected_sha).map(|_| ())
+    }
+
+    /// Refuse a restart before any drain/quiescence wait when its request cannot
+    /// be served (for example a pinned-release digest mismatch): the serving
+    /// worker is retained and the refusal names the stage and the reason.
+    pub fn refuse_restart_precheck(&self, source: &str, stage: &str, message: &str) -> Object {
+        let mut s = self.lock();
+        s.state.insert(
+            "lastRestart".into(),
+            json!({"source": source, "outcome": "started",
+                   "restartId": restart_identity(now()), "cause": "restart",
+                   "startedAt": now(), "requestedAt": now(), "uncleanCloses": [],
+                   "preparation": {"phase": stage, "elapsedSeconds": 0, "updatedAt": now()}}),
+        );
+        let mut refusal = self.refuse_restart(&mut s, stage, message, Object::new());
+        refusal.insert("lastRestart".into(), json!(s.state.obj_of("lastRestart")));
+        refusal
+    }
+
+    /// Persist the trigger-quiescence decision beside the restart record so a
+    /// restart that force-settled live attempts (or proceeded unobserved) is
+    /// readable after the fact from the durable state, not only from one HTTP
+    /// response body.
+    pub fn record_restart_quiescence(&self, quiesce: Value) {
+        let mut s = self.lock();
+        if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+            record.insert("triggerQuiesce".into(), quiesce);
+            self.save_logged(&mut s);
+        }
     }
 
     /// Restart onto a published release pinned by `expected_binary_sha256`.
@@ -865,7 +944,31 @@ impl LifecycleManager {
         engine_override: Option<&Value>,
         expected_binary_sha256: Option<&str>,
     ) -> Object {
-        let _preparation = self.acquire_restart_preparation();
+        self.restart_with_expected_and_quiesce(
+            server_args,
+            server_env,
+            source,
+            requested_at,
+            engine_override,
+            expected_binary_sha256,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restart_with_expected_and_quiesce(
+        &self,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        requested_at: Option<f64>,
+        engine_override: Option<&Value>,
+        expected_binary_sha256: Option<&str>,
+        trigger_quiesce: Option<Value>,
+    ) -> Object {
+        let Some(_preparation) = self.try_acquire_restart_preparation() else {
+            return self.busy_restart_refusal();
+        };
         let started = Instant::now();
         let (launch_env, preparation_args, configuration) = {
             let mut s = self.lock();
@@ -888,6 +991,11 @@ impl LifecycleManager {
                        "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": [],
                        "preparation": {"phase": "checking", "elapsedSeconds": 0, "updatedAt": now()}}),
             );
+            if let Some(quiesce) = trigger_quiesce.clone() {
+                if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+                    record.insert("triggerQuiesce".into(), quiesce);
+                }
+            }
             if server_args.is_some_and(|args| !args.is_array()) {
                 return self.refuse_restart(
                     &mut s,
@@ -2112,5 +2220,65 @@ mod pinned_release_restart_tests {
         let state = read_object(&fx.mgr.state_path);
         assert_eq!(state["lastRestart"]["outcome"], "refused");
         assert_eq!(state["lastRestart"]["stage"], "validation");
+    }
+
+    #[test]
+    fn pinned_precheck_refuses_a_mismatched_digest_without_recording_a_restart() {
+        let fx = fixture(
+            "precheck-mismatch",
+            |manifest_sha| json!({"frontend": {"manifestSha256": manifest_sha}}),
+        );
+        let wrong = "c".repeat(64);
+        let error = fx.mgr.precheck_pinned_restart(&wrong).unwrap_err();
+        assert!(error.contains("Pinned release server"), "{error}");
+        assert!(error.contains(&fx.server_sha), "{error}");
+        assert!(error.contains(&wrong), "{error}");
+        assert!(error.contains("refusing to restart"), "{error}");
+        // The precheck decides before any restart record is opened or any
+        // drain/hold begins: no lastRestart was written.
+        let state = read_object(&fx.mgr.state_path);
+        assert!(
+            state.get("lastRestart").is_none(),
+            "precheck must not start a restart record: {state:?}"
+        );
+        // The matching digest passes the same precheck.
+        assert!(fx.mgr.precheck_pinned_restart(&fx.server_sha).is_ok());
+    }
+
+    #[test]
+    fn concurrent_restart_returns_the_active_restart_identity_instead_of_starting_another() {
+        let fx = fixture(
+            "busy",
+            |manifest_sha| json!({"frontend": {"manifestSha256": manifest_sha}}),
+        );
+        {
+            let mut s = fx.mgr.lock();
+            s.state.insert(
+                "lastRestart".into(),
+                json!({
+                    "source": "release-server",
+                    "outcome": "started",
+                    "restartId": "restart:1700000000.000000:4242",
+                    "startedAt": 1700000000.0,
+                }),
+            );
+        }
+        let guard = fx.mgr.acquire_restart_preparation();
+        let result = fx
+            .mgr
+            .restart_with_expected(None, None, "http", None, None, None);
+        assert!(!result.truthy("ok"), "{result:?}");
+        assert!(result.truthy("busy"), "{result:?}");
+        assert_eq!(
+            result["activeRestartId"],
+            json!("restart:1700000000.000000:4242"),
+            "{result:?}"
+        );
+        assert_eq!(
+            result["lastRestart"]["restartId"],
+            json!("restart:1700000000.000000:4242"),
+            "{result:?}"
+        );
+        drop(guard);
     }
 }

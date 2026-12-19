@@ -238,7 +238,10 @@ pub struct LifecycleManager {
     #[cfg(windows)]
     worker_control: Mutex<Option<(i64, std::process::ChildStdin)>>,
     /// Lock order across lifecycle preparation:
-    /// `restart_preparation` -> `prewarm_gate` -> `inner`.
+    /// `restart_operation` -> `restart_preparation` -> `prewarm_gate` -> `inner`.
+    /// `restart_operation` is held for the whole restart so a second request is
+    /// refused immediately instead of waiting behind or cancelling a prewarm.
+    restart_operation: Mutex<()>,
     restart_preparation: Mutex<()>,
     prewarm_gate: Mutex<prewarm::PrewarmGate>,
     closed: AtomicBool,
@@ -313,6 +316,7 @@ impl LifecycleManager {
             #[cfg(windows)]
             worker_control: Mutex::new(None),
             closed: AtomicBool::new(false),
+            restart_operation: Mutex::new(()),
             restart_preparation: Mutex::new(()),
             prewarm_gate: Mutex::new(prewarm::PrewarmGate::default()),
             monitor_sync: (Mutex::new((false, false)), Condvar::new()),

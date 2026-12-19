@@ -2882,6 +2882,36 @@ pub struct ParadigmContrastSpec {
     pub suppress_sublabels: bool,
 }
 
+/// Owner requirement for Figure 1 concept hero: 3–6 semantic stages that walk
+/// one concrete example from input through processing to output.
+pub const WORKED_EXAMPLE_MIN_STAGES: usize = 3;
+pub const WORKED_EXAMPLE_MAX_STAGES: usize = 6;
+
+/// One semantic stage of a worked-example flow. `short_label` is a concrete
+/// noun phrase or verb naming the visible object/action in the example; it is
+/// never a metric, result, bullet list or sentence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkedExampleStage {
+    #[serde(alias = "label", alias = "title", alias = "name", alias = "text")]
+    pub short_label: String,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// Concept/hero Figure 1: a concrete everyday worked example (`concrete_example`,
+/// rendered as a header) walked through 3–6 semantic stages (`input` ->
+/// `process`* -> `output`). Metrics and experimental results belong in charts
+/// and captions, not in this schematic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkedExampleSpec {
+    #[serde(default, alias = "example", alias = "scenario")]
+    pub concrete_example: String,
+    #[serde(alias = "blocks", alias = "steps")]
+    pub stages: Vec<WorkedExampleStage>,
+    #[serde(default)]
+    pub palette: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineStage {
     #[serde(alias = "name", alias = "title", alias = "label")]
@@ -3399,6 +3429,155 @@ pub fn render_opening_contrast(spec: &ParadigmContrastSpec) -> Result<String, St
     }
     tex.push_str("\\end{tikzpicture}\n\\endgroup");
     Ok(tex)
+}
+
+/// Normalize one worked-example stage role. The first stage is the concrete
+/// `input`, the last is the `output`, and every middle stage is a `process`.
+pub fn worked_example_role(role: &str) -> Option<&'static str> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "input" => Some("input"),
+        "process" => Some("process"),
+        "output" => Some("output"),
+        _ => None,
+    }
+}
+
+fn literal_list_bullet(text: &str) -> bool {
+    text.lines().any(|line| {
+        let l = line.trim_start();
+        l.starts_with("- ") || l.starts_with("* ") || l.starts_with("+ ")
+    })
+}
+
+/// Contract check for a schematic label: a short noun phrase or verb naming a
+/// concrete object/action. It refuses numerical metric piles, bullet lists,
+/// multi-line blocks and sentence prose instead of inventing length thresholds.
+fn schematic_label_errors(field: &str, text: &str) -> Vec<String> {
+    let t = text.trim();
+    let mut errors = Vec::new();
+    if t.is_empty() {
+        errors.push(format!("{field} must be a nonempty short label"));
+        return errors;
+    }
+    if t.chars().any(char::is_numeric) {
+        errors.push(format!(
+            "{field} {t:?} contains a number; metrics and results belong in charts and captions, not schematic labels"
+        ));
+    }
+    if t.contains('\n') || t.contains('\r') {
+        errors.push(format!(
+            "{field} {t:?} is multi-line; put one short concrete noun phrase or verb per stage"
+        ));
+    }
+    if literal_list_bullet(t)
+        || t.contains("\\item")
+        || t.chars()
+            .any(|c| matches!(c, '•' | '●' | '▪' | '◦' | '‣' | '⁃'))
+    {
+        errors.push(format!(
+            "{field} {t:?} is a bullet/list entry; diagram nodes hold only one short noun phrase or verb"
+        ));
+    }
+    if t.contains(';') || t.contains(':') || t.ends_with(['.', '!', '?']) {
+        errors.push(format!(
+            "{field} {t:?} reads as a sentence or list; use a short concrete noun phrase or verb, with details in the caption"
+        ));
+    }
+    errors
+}
+
+/// Validate the Figure 1 concept/hero contract. A concrete everyday example is
+/// mandatory and every stage names a concrete `short_label` plus its semantic
+/// `role` (`input` -> `process`* -> `output`).
+pub fn worked_example_errors(spec: &WorkedExampleSpec) -> Vec<String> {
+    let mut errors = schematic_label_errors("concrete_example", &spec.concrete_example);
+    let n = spec.stages.len();
+    if !(WORKED_EXAMPLE_MIN_STAGES..=WORKED_EXAMPLE_MAX_STAGES).contains(&n) {
+        errors.push(format!(
+            "concept_hero needs {WORKED_EXAMPLE_MIN_STAGES}-{WORKED_EXAMPLE_MAX_STAGES} semantic stages (input -> process -> output), got {n}"
+        ));
+    }
+    for (idx, stage) in spec.stages.iter().enumerate() {
+        let field = format!("stages[{idx}].short_label");
+        errors.extend(schematic_label_errors(&field, &stage.short_label));
+        let expected = if idx == 0 {
+            Some("input")
+        } else if idx + 1 == n {
+            Some("output")
+        } else {
+            Some("process")
+        };
+        let actual = stage.role.as_deref().and_then(worked_example_role);
+        match (actual, expected) {
+            (Some(got), Some(want)) if got == want => {}
+            (Some(got), Some(want)) => errors.push(format!(
+                "stages[{idx}].role is {got:?} but a {n}-stage worked example requires {want:?} at this position (input -> process* -> output)"
+            )),
+            _ => errors.push(format!(
+                "stages[{idx}].role must be one of input|process|output (missing or unknown role)"
+            )),
+        }
+    }
+    errors
+}
+
+/// Render a concept/hero Figure 1 as a single-column vertical worked example:
+/// a concrete scenario header above 3–6 labeled stages with straight downward
+/// arrows. Node text renders only the validated short label and its role tag.
+pub fn render_worked_example_tex(spec: &WorkedExampleSpec) -> Result<String, String> {
+    let problems = worked_example_errors(spec);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let diagram_blocks: Vec<DiagramBlock> = spec
+        .stages
+        .iter()
+        .map(|stage| {
+            let role = stage
+                .role
+                .as_deref()
+                .and_then(worked_example_role)
+                .unwrap_or("process");
+            DiagramBlock {
+                title: stage.short_label.trim().to_string(),
+                subtitle: Some(role.to_string()),
+                role: Some(role.to_string()),
+            }
+        })
+        .collect();
+    let text_w = min_block_text_width_cm(&diagram_blocks, 4.2 - 0.35);
+    let box_h = uniform_row_height_cm(&diagram_blocks, text_w);
+    let row_gap = box_h + 0.62;
+
+    let mut out = String::new();
+    out.push_str("\\begin{tikzpicture}[\n");
+    out.push_str(diagram_tikz_styles());
+    out.push_str("\n]\n");
+    let header_y = box_h * 0.5 + 0.55;
+    out.push_str(&format!(
+        "  \\node[font=\\sffamily\\small\\bfseries, color=tofuPrimary, anchor=south] (hero_example) at (0, {header_y:.2}) {{{}}};\n",
+        tex_escape_math_aware(spec.concrete_example.trim())
+    ));
+    for (idx, block) in diagram_blocks.iter().enumerate() {
+        let y = -(idx as f64) * row_gap;
+        let style = match block.role.as_deref() {
+            Some("input") => "ioNode",
+            Some("output") => "invNode",
+            _ => "novelNode",
+        };
+        out.push_str(&format!(
+            "  \\node[{style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] (n{idx}) at (0, {y:.2}) {{{}}};\n",
+            format_block_label(block)
+        ));
+    }
+    for idx in 0..diagram_blocks.len().saturating_sub(1) {
+        out.push_str(&format!(
+            "  \\draw[flowArrow] (n{idx}.south) -- (n{}.north);\n",
+            idx + 1
+        ));
+    }
+    out.push_str("\\end{tikzpicture}");
+    Ok(out)
 }
 
 /// Render a guaranteed-collision-free multi-stage horizontal architecture diagram
@@ -4694,6 +4873,7 @@ pub const FIGURE_KINDS: &[&str] = &[
     "multipanel",
     "heatmap",
     "radar",
+    "concept_hero",
     "paradigm_contrast",
     "staged_pipeline",
     "architecture_flow",
@@ -4726,6 +4906,9 @@ pub fn figure_spec_template(kind: &str) -> &'static str {
         "radar" | "spider" => {
             r#"{"kind":"radar","axes":["QA","Code","NIAH","Speed"],"max_val":100,"series":[{"name":"Ours","is_ours":true,"values":[82,77,98,91]}]}"#
         }
+        "concept_hero" | "worked_example" | "hero_example" => {
+            r#"{"kind":"concept_hero","concrete_example":"A café remaking a spilled oat latte","stages":[{"short_label":"Order slip","role":"input"},{"short_label":"Steam milk","role":"process"},{"short_label":"Pour espresso","role":"process"},{"short_label":"Oat latte","role":"output"}]}"#
+        }
         "paradigm_contrast" | "contrast" => {
             r#"{"kind":"paradigm_contrast","prior_title":"(a) Prior","prior_steps":[{"title":"Step 1","subtitle":"Detail","role":"input"},{"title":"Drop","role":"failure"}],"failure_callout":"Breaks invariant","ours_title":"(b) Ours","ours_steps":[{"title":"Step 1","role":"input"},{"title":"Fold","role":"invariant"}],"invariant_callout":"Exact guarantee"}"#
         }
@@ -4742,7 +4925,7 @@ pub fn figure_spec_template(kind: &str) -> &'static str {
             r#"{"kind":"composite","panels":[{"subcaption":"Paradigm.","width_fraction":0.52,"spec":{"kind":"paradigm_contrast",...}},{"subcaption":"Scaling.","width_fraction":0.44,"spec":{"kind":"line",...}}]}"#
         }
         _ => {
-            r#"{"kind":"paradigm_contrast|staged_pipeline|architecture_flow|composite|line|bar|stacked_bar|pareto|multipanel|heatmap|radar|qualitative_case", ...}"#
+            r#"{"kind":"concept_hero|paradigm_contrast|staged_pipeline|architecture_flow|composite|line|bar|stacked_bar|pareto|multipanel|heatmap|radar|qualitative_case", ...}"#
         }
     }
 }
@@ -4790,6 +4973,11 @@ pub fn render_figure_spec_json(spec: &Value) -> Result<String, String> {
         "radar" | "spider" => {
             let parsed: RadarChartSpec = serde_json::from_value(spec.clone()).map_err(with_hint)?;
             Ok(render_radar_chart_tex(&parsed))
+        }
+        "concept_hero" | "worked_example" | "hero_example" => {
+            let parsed: WorkedExampleSpec =
+                serde_json::from_value(spec.clone()).map_err(with_hint)?;
+            render_worked_example_tex(&parsed)
         }
         "paradigm_contrast" | "contrast" => {
             let parsed: ParadigmContrastSpec =
@@ -5657,5 +5845,43 @@ mod tests {
             comp3.contains("xtick={8,16,32}"),
             "log_x must emit exact clean data ticks: {comp3}"
         );
+    }
+
+    #[test]
+    fn concept_hero_contract_rejects_metrics_and_renders_concrete_stages() {
+        let valid = json!({
+            "kind": "concept_hero",
+            "concrete_example": "A café remaking a spilled oat latte",
+            "stages": [
+                {"short_label": "Order slip", "role": "input"},
+                {"short_label": "Steam milk", "role": "process"},
+                {"short_label": "Pour espresso", "role": "process"},
+                {"short_label": "Oat latte", "role": "output"}
+            ]
+        });
+        let tex = render_figure_spec_json(&valid).unwrap();
+        assert!(tex.contains("A café remaking a spilled oat latte"), "{tex}");
+        assert!(tex.contains("\\textbf{Order slip}"), "{tex}");
+        assert!(tex.contains("\\textbf{Oat latte}"), "{tex}");
+        assert!(tex.contains("(n0.south) -- (n1.north)"), "{tex}");
+
+        let mut numeric = valid.clone();
+        numeric["stages"][1]["short_label"] = json!("84.2 91.7 73.0");
+        let err =
+            worked_example_errors(&serde_json::from_value::<WorkedExampleSpec>(numeric).unwrap());
+        assert!(
+            err.iter().any(|e| e.contains("contains a number")),
+            "{err:?}"
+        );
+
+        let mut no_example = valid.clone();
+        no_example["concrete_example"] = json!("");
+        let err = render_figure_spec_json(&no_example).unwrap_err();
+        assert!(err.contains("concrete_example"), "{err}");
+
+        let mut bad_role = valid;
+        bad_role["stages"][0]["role"] = json!("process");
+        let err = render_figure_spec_json(&bad_role).unwrap_err();
+        assert!(err.contains("role"), "{err}");
     }
 }

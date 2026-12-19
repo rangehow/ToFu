@@ -145,6 +145,43 @@ that is rigorous instead of a vibe check.
 
 **Alternatives considered:** Requiring a manual project-type flag adds friction and goes stale; generating reading guides via an LLM hop on every project open adds latency, cost, and nondeterminism compared to deterministic manuscript extraction backed by SyncTeX and check receipts.
 
+## Figure 1 concept/hero contract
+
+**Problem:** The opening-figure prompt copied linked result excerpts into the
+opening visual and defaulted to a two-path `paradigm_contrast`. Figure 1 nodes
+filled with metric numbers, bullet lists and sentence text, crowding the single
+column and reading as a generic diagram instead of an intuitive paper hero
+figure. Missing examples and numeric label piles passed the outline gate.
+
+**Decision:** `concept_hero` (aliases `worked_example`, `hero_example`) is the
+default Figure 1 spec in `research_document.rs` (`outline_sys`), the Paper
+Studio workflow guide, and the `paper_figure` tool description. Its contract in
+`packages/tofu-research/src/research/figures.rs` requires:
+- `concrete_example`: one concrete, everyday or playful scenario (rendered as
+  the figure header), never empty, numeric, bulleted or sentence-like.
+- `stages`: the owner-required 3–6 semantic stages, with the first `role`
+  `input`, the last `output` and middle roles `process`.
+- per-stage `short_label`: one short concrete noun phrase or verb naming the
+  visible object or action; labels with any digit, bullet/list entry, multi-line
+  block, sentence punctuation or colon are rejected as numeric piles/lists.
+
+`figures::worked_example_errors` is called by `render_worked_example_tex`,
+`render_figure_spec_json`, and `document::opening_figure`, so both the resident
+outline gate (`research_document.rs` retry prompt includes these errors) and
+Paper Studio's `paper_figure` refuse an invalid hero spec before rendering.
+Metrics and experimental results stay in charts and captions; empirical `bar`
+specs still pass result-number provenance checks. Constraints are expressed by
+contract fields and semantic structure, not tuning thresholds: digits, bullets
+and sentence punctuation are structurally disallowed, and the only numeric
+bounds are the owner-required 3–6 stage count.
+
+**Alternatives considered:** Word-count or label-length caps would be magic
+tuning hyperparameters; structural rejection of numerical piles, list syntax
+and sentences enforces the same intent without them. Keeping
+`paradigm_contrast` as the Figure 1 default preserves the dense two-path
+comparison that motivated the complaint; it remains accepted for genuine
+two-path mechanism contrasts.
+
 ## Verification
 
 `cargo test --locked --offline -p tofu-paper` and `cargo test --locked --offline -p tofu-front-host --test paper_project_overview_route` cover every source rule, graphics resolution, poppler parsing and absence, report shape, dossier budget/content, scaffold slugs, paper-project auto-detection (single/multi-manuscript and non-paper code repo suppression), ETag/304 conditional reads, authz fail-closed 401, and confined Range asset serving. Regression neighbors: `packages/tofu-paper/` and `packages/tofu-front-rs/host/tests/`.

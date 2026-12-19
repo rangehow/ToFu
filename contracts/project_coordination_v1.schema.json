@@ -615,7 +615,8 @@
         "title": {"$ref": "#/$defs/progressText"},
         "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]},
         "progress": {"$ref": "#/$defs/progressText"},
-        "reason": {"$ref": "#/$defs/progressText", "description": "Supplemental note. For cancelled: why work stopped. For pending: prose beside the required blocker (progressBlocker), never instead of it — a note alone never says what the task waits for. Omit for other statuses; changing status clears any old reason."},
+        "evidence": {"$ref": "#/$defs/progressText", "description": "Verification evidence for a completed task: changed files, commit SHA, or the verification/test result that proves it. When verification is not needed, state that reason explicitly as `verified-free: <reason>`. Required whenever a row moves to completed; omitted on legacy rows completed before this field existed; changing status clears any old evidence."},
+        "reason": {"$ref": "#/$defs/progressText", "description": "Supplemental note. For cancelled: why work stopped. For pending: prose beside the required blocker (progressBlocker), never instead of it — a note alone never says what the task waits for. Omit for other statuses; changing status clears any old reason. For completed: an explicit `verified-free: <reason>` here is accepted in place of evidence."},
         "blocker": {"$ref": "#/$defs/progressBlocker", "description": "Required for a new or changed pending task: the typed claim that names what it waits for, or the next action a Worker can start now. Optional for in_progress (use it when the running work waits on something specific). Omitted on an unchanged legacy row; changing status clears any old blocker."},
         "due": {"type": "string", "minLength": 16, "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,6})?)?(Z|[+-]\\d{2}:?\\d{2})?$", "description": "ISO 8601 date-time (with offset; without one it is the server's local time) by which the Coordinator committed to the owner that this task is done or reported. A task carrying it while pending or in_progress is an open commitment (docs/PROJECT_COORDINATION.md, Commitments on the task board)."}
       }
@@ -667,6 +668,7 @@
         "title": {"$ref": "#/$defs/progressTask/properties/title"},
         "status": {"$ref": "#/$defs/progressTask/properties/status"},
         "progress": {"$ref": "#/$defs/progressTask/properties/progress"},
+        "evidence": {"anyOf": [{"$ref": "#/$defs/progressTask/properties/evidence"}, {"type": "null"}], "description": "Set the completion evidence for a row moving to completed, or null to clear it. On status changes an omitted evidence never carries forward; a row moving to completed must carry concrete evidence or an explicit verified-free reason."},
         "reason": {"anyOf": [{"$ref": "#/$defs/progressTask/properties/reason"}, {"type": "null"}], "description": "Set the note for the resulting status, or null to clear it. On status changes an omitted reason never carries forward."},
         "blocker": {"anyOf": [{"$ref": "#/$defs/progressBlocker"}, {"type": "null"}], "description": "Set the typed blocker for the resulting status, or null to clear it. On status changes an omitted blocker never carries forward; a pending result needs one."},
         "due": {"$ref": "#/$defs/progressTask/properties/due"}

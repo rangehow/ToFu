@@ -150,37 +150,86 @@ pub fn task_is_limit(task: &Value) -> bool {
         })
 }
 
-/// True when a `needs_external_resource` blocker's `check` or `ownerAction`
-/// says the wait ends only when the owner answers in this conversation (a
-/// choice/decision). Such a wait is an owner decision, not an autonomous
-/// external probe: the contract requires `needs_owner_decision` with a live
-/// `questionId`, and no scheduled recheck can ever satisfy it.
+/// True when a `needs_external_resource` blocker says the wait ends only
+/// through the owner's own act: an answer/choice/confirmation in this
+/// conversation, an explicit owner-only marker (`owner-only`, `owner must`,
+/// `本人`/`亲自`), or an owner account step (activate, register, bind, sign
+/// in). Such a wait is an owner decision, not an autonomous external probe:
+/// the contract requires `needs_owner_decision` with a live `questionId`, and
+/// no scheduled recheck can ever satisfy it.
 pub fn blocker_requires_owner_reply(blocker: &Map<String, Value>) -> bool {
-    fn text_names_owner_reply(text: &str) -> bool {
+    fn text_requires_owner_action(text: &str) -> bool {
         let lower = text.to_lowercase();
         let in_conversation = [
             "本对话",
             "此对话",
             "这个对话",
+            "对话里",
+            "对话中",
             "this conversation",
             "in this chat",
             "in chat",
+            "in the conversation",
         ]
         .iter()
         .any(|needle| lower.contains(needle));
         let reply_words = [
-            "答复", "回答", "回复", "选择", "决定", "reply", "answer", "choice", "decide",
+            "答复", "回答", "回复", "选择", "决定", "确认", "告诉", "批准", "选", "贴回", "reply",
+            "answer", "choice", "choose", "decide", "confirm", "tell me", "approve",
         ];
-        let owner_words = ["owner", "负责人", "用户", "user", "you"];
+        let owner_words = ["owner", "负责人", "用户", "user", "you", "你", "您"];
+        let owner_only_markers = [
+            "本人",
+            "亲自",
+            "owner-only",
+            "owner only",
+            "only the owner",
+            "only owner",
+            "owner must",
+            "owner needs",
+            "owner has to",
+            "owner 自己",
+            "需 owner",
+            "需要 owner",
+            "由 owner",
+            "owner 手动",
+        ];
+        let account_actions = [
+            "激活",
+            "activate",
+            "activation",
+            "注册",
+            "register",
+            "sign up",
+            "登录",
+            "login",
+            "log in",
+            "sign in",
+            "绑定",
+            "bind",
+        ];
         let has_reply = reply_words.iter().any(|needle| lower.contains(needle));
         let has_owner = owner_words.iter().any(|needle| lower.contains(needle));
-        (in_conversation && has_reply) || (has_owner && has_reply)
+        let owner_only = owner_only_markers
+            .iter()
+            .any(|needle| lower.contains(needle));
+        let owner_account_step =
+            has_owner && account_actions.iter().any(|needle| lower.contains(needle));
+        (in_conversation && has_reply)
+            || (has_owner && has_reply)
+            || owner_only
+            || owner_account_step
     }
-    ["check", "ownerAction"].iter().any(|field| {
+    if blocker.get("requiresOwner") == Some(&Value::Bool(true))
+        || blocker.get("ownerOnly") == Some(&Value::Bool(true))
+    {
+        return true;
+    }
+    ["resource", "check", "ownerAction"].iter().any(|field| {
         blocker
             .get(*field)
             .and_then(Value::as_str)
-            .is_some_and(text_names_owner_reply)
+            .is_some_and(text_requires_owner_action)
     })
 }
 
@@ -196,11 +245,47 @@ pub fn blocker_is_recheckable_external(blocker: &Value) -> bool {
         && !blocker_requires_owner_reply(obj)
 }
 
+/// Optional read-time next-review time point: the task's contract `due`
+/// (ISO 8601, the board's only scheduled time point) or an explicit
+/// `nextReviewAt` / `reviewAfter` epoch-ms or ISO timestamp carried by a
+/// legacy row (on the task or its blocker). A future time point defers the
+/// wait until it arrives; no fixed timeout or magic threshold is involved.
+pub fn task_review_not_before_ms(task: &Value) -> Option<i64> {
+    fn parse(value: &Value) -> Option<i64> {
+        match value {
+            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|v| v as i64)),
+            Value::String(_) => crate::commitments::due_ms(value)
+                .ok()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok())),
+            _ => None,
+        }
+    }
+    let mut times = Vec::new();
+    if let Some(due) = task.get("due").filter(|v| !v.is_null()) {
+        if let Ok(ms) = crate::commitments::due_ms(due) {
+            times.push(ms);
+        }
+    }
+    let blocker = task.get("blocker").unwrap_or(&Value::Null);
+    for container in [task, blocker] {
+        for field in ["nextReviewAt", "reviewAfter"] {
+            if let Some(ms) = container.get(field).and_then(parse) {
+                times.push(ms);
+            }
+        }
+    }
+    times.into_iter().max()
+}
+
 /// True when a `pending` task declares an actionable external resource wait
 /// (`needs_external_resource` without `unavailable: true`) whose check can be
-/// probed autonomously (never an owner reply/decision).
-pub fn task_is_actionable_external_wait(task: &Value) -> bool {
+/// probed autonomously (never an owner-only reply/decision) and whose next
+/// review time point, if any, has arrived.
+pub fn task_is_actionable_external_wait(task: &Value, now_ms: i64) -> bool {
     if task.get("status").and_then(Value::as_str) != Some("pending") {
+        return false;
+    }
+    if task_review_not_before_ms(task).is_some_and(|at| at > now_ms) {
         return false;
     }
     task.get("blocker")
@@ -468,6 +553,11 @@ pub struct BoardRevivalAssessment {
     pub dangling_decision_task_keys: Vec<String>,
     pub recheckable_external_wait_task_keys: Vec<String>,
     pub unverified_in_progress_task_keys: Vec<String>,
+    /// Canonical hash of the actionable rows' facts (task key, category,
+    /// blocker, time point) so settlement revival can dedupe across board
+    /// revisions when prose or revision changed but the actionable facts did
+    /// not (no repeat wake without new information or an arrived time point).
+    pub fact_signature: String,
 }
 
 impl BoardRevivalAssessment {
@@ -492,6 +582,7 @@ impl BoardRevivalAssessment {
             "danglingDecision": self.dangling_decision,
             "recheckableExternalWait": self.recheckable_external_wait,
             "unverifiedInProgress": self.unverified_in_progress,
+            "factSignature": self.fact_signature,
             "readyTaskKeys": self.ready_task_keys,
             "orphanedTaskKeys": self.orphaned_task_keys,
             "danglingDecisionTaskKeys": self.dangling_decision_task_keys,
@@ -634,11 +725,41 @@ fn push_assessment_key(bucket: &mut Vec<String>, key: &str) {
     }
 }
 
+fn push_revival_fact(
+    facts: &mut Vec<Value>,
+    key: &str,
+    category: &str,
+    task: &Value,
+    evidence_row: Option<&Value>,
+) {
+    facts.push(json!({
+        "taskKey": key,
+        "category": category,
+        "blocker": task.get("blocker").cloned().unwrap_or(Value::Null),
+        "due": task.get("due").cloned().unwrap_or(Value::Null),
+        "nextReviewAt": task
+            .get("nextReviewAt")
+            .or_else(|| task.pointer("/blocker/nextReviewAt"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "reviewAfter": task
+            .get("reviewAfter")
+            .or_else(|| task.pointer("/blocker/reviewAfter"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "assignmentId": evidence_row
+            .and_then(|row| row.get("assignmentId"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    }));
+}
+
 /// Pure board revival classifier shared by both settlement owners.
 pub fn board_revival_assessment(
     board: &Value,
     live_assignments: &HashSet<String>,
     evidence_rows: &[Value],
+    now_ms: i64,
 ) -> BoardRevivalAssessment {
     let mut out = BoardRevivalAssessment::default();
     if !live_assignments.is_empty() {
@@ -647,6 +768,7 @@ pub fn board_revival_assessment(
     let Some(tasks) = board.get("tasks").and_then(Value::as_array) else {
         return out;
     };
+    let mut facts: Vec<Value> = Vec::new();
     for (idx, task) in tasks.iter().enumerate() {
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
         if !matches!(status, "pending" | "in_progress") {
@@ -665,6 +787,10 @@ pub fn board_revival_assessment(
         let wait_kind = ev
             .and_then(|row| row.get("waitKind"))
             .and_then(Value::as_str);
+        // A future contract time point (`due`, or a legacy `nextReviewAt` /
+        // `reviewAfter`) defers an external wait until the time point arrives;
+        // a new time point changes the fact signature and re-enables revival.
+        let review_deferred = task_review_not_before_ms(task).is_some_and(|at| at > now_ms);
         if status == "in_progress" {
             let blocker = task.get("blocker").and_then(Value::as_object);
             let active_aid = blocker
@@ -686,14 +812,17 @@ pub fn board_revival_assessment(
             if derived_phase == "unverified" {
                 out.unverified_in_progress += 1;
                 push_assessment_key(&mut out.unverified_in_progress_task_keys, key);
+                push_revival_fact(&mut facts, key, "unverified_in_progress", task, ev);
             } else if matches!(derived_phase, "orphaned" | "ended" | "delivered")
                 || wait_kind == Some("orphaned_dispatch")
             {
                 out.orphaned_dispatch += 1;
                 push_assessment_key(&mut out.orphaned_task_keys, key);
+                push_revival_fact(&mut facts, key, "orphaned_dispatch", task, ev);
             } else if derived_phase == "ready_to_dispatch" {
                 out.ready_to_dispatch += 1;
                 push_assessment_key(&mut out.ready_task_keys, key);
+                push_revival_fact(&mut facts, key, "ready_to_dispatch", task, ev);
             }
             continue;
         }
@@ -702,7 +831,7 @@ pub fn board_revival_assessment(
                 "ready_to_dispatch" => Some("ready"),
                 "orphaned_dispatch" => Some("orphaned"),
                 "dangling_decision" => Some("dangling"),
-                "external_resource" => Some("external"),
+                "external_resource" if !review_deferred => Some("external"),
                 _ => None,
             }
         } else if let Some(phase) = phase {
@@ -720,10 +849,25 @@ pub fn board_revival_assessment(
                 .unwrap_or("")
             {
                 "active_dispatch" => Some("orphaned"),
-                "needs_external_resource" if task_is_actionable_external_wait(task) => {
+                "needs_external_resource"
+                    if !review_deferred && task_is_actionable_external_wait(task, now_ms) =>
+                {
                     Some("external")
                 }
-                "needs_owner_decision" => Some("dangling"),
+                // Only an unanswered decision whose questionId is missing is
+                // dangling; a live pending owner decision is not actionable.
+                "needs_owner_decision" => {
+                    let qid = blocker
+                        .and_then(|b| b.get("questionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if qid.is_empty() {
+                        Some("dangling")
+                    } else {
+                        None
+                    }
+                }
                 "next_action" => Some("ready"),
                 _ => None,
             }
@@ -732,22 +876,28 @@ pub fn board_revival_assessment(
             Some("ready") => {
                 out.ready_to_dispatch += 1;
                 push_assessment_key(&mut out.ready_task_keys, key);
+                push_revival_fact(&mut facts, key, "ready_to_dispatch", task, ev);
             }
             Some("orphaned") => {
                 out.orphaned_dispatch += 1;
                 push_assessment_key(&mut out.orphaned_task_keys, key);
+                push_revival_fact(&mut facts, key, "orphaned_dispatch", task, ev);
             }
             Some("dangling") => {
                 out.dangling_decision += 1;
                 push_assessment_key(&mut out.dangling_decision_task_keys, key);
+                push_revival_fact(&mut facts, key, "dangling_decision", task, ev);
             }
             Some("external") => {
                 out.recheckable_external_wait += 1;
                 push_assessment_key(&mut out.recheckable_external_wait_task_keys, key);
+                push_revival_fact(&mut facts, key, "recheckable_external_wait", task, ev);
             }
             _ => {}
         }
     }
+    let canonical = crate::text::py_json_dumps(&Value::Array(facts), true, true, false);
+    out.fact_signature = sha256_hex(canonical.as_bytes());
     out
 }
 
@@ -757,8 +907,9 @@ pub fn board_needs_revival(
     board: &Value,
     live_assignments: &HashSet<String>,
     evidence_rows: &[Value],
+    now_ms: i64,
 ) -> bool {
-    board_revival_assessment(board, live_assignments, evidence_rows).needs_revival()
+    board_revival_assessment(board, live_assignments, evidence_rows, now_ms).needs_revival()
 }
 
 pub fn task_is_idle(
@@ -2601,8 +2752,14 @@ mod tests {
             ),
             PendingWaitKind::ExternalResource
         );
-        assert!(task_is_actionable_external_wait(&tasks[3]));
-        assert!(!task_is_actionable_external_wait(&tasks[4]));
+        assert!(task_is_actionable_external_wait(
+            &tasks[3],
+            1_700_000_000_000
+        ));
+        assert!(!task_is_actionable_external_wait(
+            &tasks[4],
+            1_700_000_000_000
+        ));
         assert_eq!(
             classify_pending_wait_kind(
                 &tasks[4],
@@ -2740,7 +2897,10 @@ mod tests {
             classify_pending_wait_kind(&owner_reply_row, Some(&empty_q), None, None, None);
         assert_eq!(owner_reply_kind, PendingWaitKind::OwnerDecision);
         assert!(!owner_reply_kind.is_revivable());
-        assert!(!task_is_actionable_external_wait(&owner_reply_row));
+        assert!(!task_is_actionable_external_wait(
+            &owner_reply_row,
+            1_700_000_000_000
+        ));
         assert!(!blocker_is_recheckable_external(
             owner_reply_row.get("blocker").unwrap()
         ));
@@ -2749,7 +2909,10 @@ mod tests {
             classify_pending_wait_kind(&recheckable_row, Some(&empty_q), None, None, None);
         assert_eq!(recheckable_kind, PendingWaitKind::ExternalResource);
         assert!(recheckable_kind.is_revivable());
-        assert!(task_is_actionable_external_wait(&recheckable_row));
+        assert!(task_is_actionable_external_wait(
+            &recheckable_row,
+            1_700_000_000_000
+        ));
         assert!(blocker_is_recheckable_external(
             recheckable_row.get("blocker").unwrap()
         ));
@@ -2789,7 +2952,7 @@ mod tests {
         let live = HashSet::new();
         let questions = HashSet::new();
         let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
-        let assessment = board_revival_assessment(&board, &live, &rows);
+        let assessment = board_revival_assessment(&board, &live, &rows, 1_700_000_000_000);
         assert!(assessment.needs_revival());
         assert_eq!(assessment.ready_to_dispatch, 1);
         assert_eq!(assessment.dangling_decision, 1);
@@ -2805,7 +2968,7 @@ mod tests {
             vec!["k-external".to_owned()]
         );
         assert_eq!(assessment.orphaned_task_keys, vec!["k-orphaned".to_owned()]);
-        assert!(board_needs_revival(&board, &live, &rows));
+        assert!(board_needs_revival(&board, &live, &rows, 1_700_000_000_000));
     }
 
     #[test]
@@ -2821,17 +2984,22 @@ mod tests {
         let questions = HashSet::new();
         let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
         assert_eq!(rows[0]["phase"], json!("unverified"));
-        let assessment = board_revival_assessment(&board, &live, &rows);
+        let assessment = board_revival_assessment(&board, &live, &rows, 1_700_000_000_000);
         assert_eq!(assessment.unverified_in_progress, 1);
         assert_eq!(
             assessment.unverified_in_progress_task_keys,
             vec!["k-unverified".to_owned()]
         );
-        assert!(board_needs_revival(&board, &live, &rows));
+        assert!(board_needs_revival(&board, &live, &rows, 1_700_000_000_000));
 
         // Any live assignment suppresses revival: the Worker settlement wake owns the turn.
         let running: HashSet<String> = HashSet::from(["asgn-live".to_owned()]);
-        assert!(!board_needs_revival(&board, &running, &rows));
+        assert!(!board_needs_revival(
+            &board,
+            &running,
+            &rows,
+            1_700_000_000_000
+        ));
     }
 
     #[test]
@@ -2855,9 +3023,195 @@ mod tests {
         let live = HashSet::new();
         let questions: HashSet<String> = HashSet::from(["q-live".to_owned()]);
         let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
-        let assessment = board_revival_assessment(&board, &live, &rows);
+        let assessment = board_revival_assessment(&board, &live, &rows, 1_700_000_000_000);
         assert_eq!(assessment.actionable_count(), 0);
         assert!(!assessment.needs_revival());
-        assert!(!board_needs_revival(&board, &live, &rows));
+        assert!(!board_needs_revival(
+            &board,
+            &live,
+            &rows,
+            1_700_000_000_000
+        ));
+    }
+
+    #[test]
+    fn board_needs_revival_false_for_owner_only_external_waits_and_live_owner_decisions() {
+        let now_ms = 1_797_000_000_000i64;
+        let board = json!({
+            "revision": 7,
+            "tasks": [
+                {"title": "ICML 绑定门", "status": "pending",
+                 "blocker": {
+                     "kind": "needs_external_resource",
+                     "resource": "OpenReview 账号激活",
+                     "check": "OpenReview 账号显示已激活并绑定 ICML 2027",
+                     "ownerAction": "owner 本人激活 OpenReview 账号并绑定会议"
+                 }},
+                {"title": "owner-only choice", "status": "pending",
+                 "blocker": {
+                     "kind": "needs_external_resource",
+                     "resource": "owner 对 A3/A4 的决定",
+                     "check": "owner 在对话里确认 A3 作者名单冻结与 A4 投稿数",
+                     "ownerAction": "在对话里选择并确认 A3/A4"
+                 }},
+                {"title": "ownerOnly flag", "status": "pending",
+                 "blocker": {
+                     "kind": "needs_external_resource",
+                     "resource": "绑定门",
+                     "check": "外部站点显示已绑定",
+                     "ownerAction": "owner 操作",
+                     "ownerOnly": true
+                 }},
+                {"title": "Live owner decision", "status": "pending",
+                 "blocker": {
+                     "kind": "needs_owner_decision",
+                     "questionId": "hg_live",
+                     "question": "Which venue?"
+                 }},
+                {"title": "Future next review", "status": "pending",
+                 "blocker": {
+                     "kind": "needs_external_resource",
+                     "resource": "GPU 0",
+                     "check": "nvidia-smi free > 40GB",
+                     "ownerAction": "Wait for slot"
+                 },
+                 "nextReviewAt": now_ms + 3_600_000i64},
+                {"title": "Future due wait", "status": "pending",
+                 "blocker": {
+                     "kind": "needs_external_resource",
+                     "resource": "GPU 1",
+                     "check": "nvidia-smi free > 40GB",
+                     "ownerAction": "Wait for slot"
+                 },
+                 "due": "2026-12-31T00:00:00Z"}
+            ]
+        });
+        let keys: Vec<String> = (0..6).map(|i| format!("k-{i}")).collect();
+        let live = HashSet::new();
+        let questions: HashSet<String> = HashSet::from(["hg_live".to_owned()]);
+        let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
+        assert_eq!(rows[0]["waitKind"], json!("owner_decision"));
+        assert_eq!(rows[1]["waitKind"], json!("owner_decision"));
+        assert_eq!(rows[2]["waitKind"], json!("owner_decision"));
+        assert_eq!(rows[3]["waitKind"], json!("owner_decision"));
+        assert_eq!(rows[4]["waitKind"], json!("external_resource"));
+        assert_eq!(rows[5]["waitKind"], json!("external_resource"));
+
+        let tasks = board["tasks"].as_array().unwrap();
+        for idx in 0..4 {
+            assert!(!task_is_actionable_external_wait(&tasks[idx], now_ms));
+        }
+        assert!(!task_is_actionable_external_wait(&tasks[4], now_ms));
+        assert!(!task_is_actionable_external_wait(&tasks[5], now_ms));
+
+        let assessment = board_revival_assessment(&board, &live, &rows, now_ms);
+        assert_eq!(assessment.actionable_count(), 0, "{assessment:?}");
+        assert!(!assessment.needs_revival());
+        assert!(!board_needs_revival(&board, &live, &rows, now_ms));
+
+        // Without evidence rows a live pending decision is not dangling either;
+        // only a missing/blank questionId is.
+        let fallback = board_revival_assessment(&board, &live, &[], now_ms);
+        assert_eq!(fallback.actionable_count(), 0, "{fallback:?}");
+        let blank_qid = json!({
+            "revision": 8,
+            "tasks": [{"title": "Broken decision", "status": "pending",
+                       "blocker": {"kind": "needs_owner_decision", "questionId": "", "question": "?"}}]
+        });
+        assert!(board_needs_revival(&blank_qid, &live, &[], now_ms));
+
+        // The future time points become actionable only once they arrive.
+        let due_at = crate::commitments::due_ms(&json!("2026-12-31T00:00:00Z")).unwrap();
+        let due_board = json!({
+            "revision": 9,
+            "tasks": [{
+                "title": "Future due wait", "status": "pending",
+                "blocker": {"kind": "needs_external_resource", "resource": "GPU 1",
+                            "check": "nvidia-smi free > 40GB", "ownerAction": "Wait for slot"},
+                "due": "2026-12-31T00:00:00Z"
+            }]
+        });
+        let due_keys = vec!["k-due".to_owned()];
+        let before_rows = build_board_evidence_rows(&due_board, &due_keys, &live, &questions);
+        assert!(!board_needs_revival(
+            &due_board,
+            &live,
+            &before_rows,
+            due_at - 1
+        ));
+        assert!(board_needs_revival(&due_board, &live, &before_rows, due_at));
+
+        let review_at = now_ms + 3_600_000;
+        let review_board = json!({
+            "revision": 10,
+            "tasks": [{
+                "title": "Future next review", "status": "pending",
+                "blocker": {"kind": "needs_external_resource", "resource": "GPU 0",
+                            "check": "nvidia-smi free > 40GB", "ownerAction": "Wait for slot"},
+                "nextReviewAt": review_at
+            }]
+        });
+        let review_keys = vec!["k-review".to_owned()];
+        let review_rows = build_board_evidence_rows(&review_board, &review_keys, &live, &questions);
+        assert!(!board_needs_revival(
+            &review_board,
+            &live,
+            &review_rows,
+            review_at - 1
+        ));
+        assert!(board_needs_revival(
+            &review_board,
+            &live,
+            &review_rows,
+            review_at
+        ));
+    }
+
+    #[test]
+    fn board_revival_fact_signature_tracks_actionable_facts_not_revision_or_prose() {
+        let now_ms = 1_797_000_000_000i64;
+        let keys = vec!["k-ready".to_owned()];
+        let live = HashSet::new();
+        let questions = HashSet::new();
+        let board_a = json!({
+            "revision": 1,
+            "summary": "Probe 1: unmet, no change",
+            "tasks": [{
+                "title": "Run tests",
+                "status": "pending",
+                "progress": "rechecked at t1",
+                "blocker": {"kind": "next_action", "action": "run the tests"}
+            }]
+        });
+        let board_b = json!({
+            "revision": 2,
+            "summary": "Probe 2: still unmet, no change",
+            "tasks": [{
+                "title": "Run tests",
+                "status": "pending",
+                "progress": "rechecked at t2",
+                "blocker": {"kind": "next_action", "action": "run the tests"}
+            }]
+        });
+        let rows_a = build_board_evidence_rows(&board_a, &keys, &live, &questions);
+        let rows_b = build_board_evidence_rows(&board_b, &keys, &live, &questions);
+        let a = board_revival_assessment(&board_a, &live, &rows_a, now_ms);
+        let b = board_revival_assessment(&board_b, &live, &rows_b, now_ms);
+        assert!(a.needs_revival());
+        assert_eq!(a.fact_signature, b.fact_signature);
+
+        let board_c = json!({
+            "revision": 3,
+            "summary": "Probe 3: concrete new action",
+            "tasks": [{
+                "title": "Run tests",
+                "status": "pending",
+                "progress": "rechecked at t3",
+                "blocker": {"kind": "next_action", "action": "run the full workspace suite"}
+            }]
+        });
+        let rows_c = build_board_evidence_rows(&board_c, &keys, &live, &questions);
+        let c = board_revival_assessment(&board_c, &live, &rows_c, now_ms);
+        assert_ne!(a.fact_signature, c.fact_signature);
     }
 }

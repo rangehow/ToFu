@@ -4205,6 +4205,185 @@ async fn record_watchdog_review_state(
     }
 }
 
+/// Stable owner-scoped namespace for Watchdog owner notices, keyed by
+/// `{user_id}:{dedupe_key}` so one digest notifies the owner at most once.
+const WATCHDOG_NOTICE_NAMESPACE: &str = "watchdog.notices.v1";
+
+fn watchdog_owner_dedupe_key(review_digest: &str) -> String {
+    format!("watchdog-action:{review_digest}")
+}
+
+/// Per-project structured Watchdog action fields: existing board-review fields
+/// plus deterministic severity/action kind/target/dedupe key (no clock input).
+fn watchdog_action_fields(
+    project: &ProjectBoardAttentionItem,
+    review_digest: &str,
+    user_id: i64,
+) -> Map<String, Value> {
+    let actionable = project.actionable_count();
+    let recheckable = project.recheckable_external_wait;
+    let (severity, action_kind) = if actionable > 0 {
+        ("attention", "board_revival")
+    } else {
+        ("info", "external_recheck")
+    };
+    let mut fields = Map::new();
+    fields.insert("owner".into(), json!(user_id));
+    fields.insert("projectPath".into(), json!(project.project_path));
+    fields.insert("conversationId".into(), json!(project.conversation_id));
+    fields.insert("actionable".into(), json!(actionable));
+    fields.insert("recheckable".into(), json!(recheckable));
+    fields.insert("revivable".into(), json!(actionable + recheckable));
+    fields.insert("danglingDecision".into(), json!(project.dangling_decision));
+    fields.insert("orphanedDispatch".into(), json!(project.orphaned_dispatch));
+    fields.insert("readyToDispatch".into(), json!(project.ready_to_dispatch));
+    fields.insert(
+        "recheckableExternalWait".into(),
+        json!(project.recheckable_external_wait),
+    );
+    fields.insert("taskCount".into(), json!(project.task_count));
+    fields.insert("taskKeyCount".into(), json!(project.task_key_count));
+    fields.insert("boardRevision".into(), json!(project.board_revision));
+    fields.insert("severity".into(), json!(severity));
+    fields.insert("action_kind".into(), json!(action_kind));
+    fields.insert(
+        "owner_action_target".into(),
+        json!(format!(
+            "{}#{}",
+            project.project_path, project.conversation_id
+        )),
+    );
+    fields.insert(
+        "dedupe_key".into(),
+        json!(watchdog_owner_dedupe_key(review_digest)),
+    );
+    fields
+}
+
+/// Deterministic owner notice payload derived from the first actionable board
+/// (or first board for info-only notices); order-independent over projects.
+fn watchdog_owner_notice_payload(
+    projects: &[ProjectBoardAttentionItem],
+    review_digest: &str,
+    user_id: i64,
+    open_signals: usize,
+    now_iso: &str,
+    now_unix_ms: i64,
+) -> Map<String, Value> {
+    let mut ordered: Vec<&ProjectBoardAttentionItem> = projects.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.project_path
+            .cmp(&b.project_path)
+            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+    });
+    let primary = ordered
+        .iter()
+        .find(|p| p.actionable_count() > 0)
+        .or_else(|| ordered.first())
+        .copied();
+    let actionable_total: usize = projects
+        .iter()
+        .map(ProjectBoardAttentionItem::actionable_count)
+        .sum();
+    let recheckable_total: usize = projects.iter().map(|p| p.recheckable_external_wait).sum();
+    let notice = primary.map_or_else(
+        || {
+            let mut f = Map::new();
+            f.insert("owner".into(), json!(user_id));
+            f.insert("severity".into(), json!("info"));
+            f.insert("action_kind".into(), json!("external_recheck"));
+            f.insert("owner_action_target".into(), Value::Null);
+            f.insert(
+                "dedupe_key".into(),
+                json!(watchdog_owner_dedupe_key(review_digest)),
+            );
+            f
+        },
+        |p| watchdog_action_fields(p, review_digest, user_id),
+    );
+    let mut payload = Map::new();
+    payload.insert("owner".into(), json!(user_id));
+    payload.insert("kind".into(), json!("watchdog.owner_notice"));
+    payload.insert("seen".into(), Value::Bool(false));
+    payload.insert("observedAt".into(), json!(now_iso));
+    payload.insert("observedAtMs".into(), json!(now_unix_ms));
+    payload.insert("actionable".into(), json!(actionable_total));
+    payload.insert("recheckable".into(), json!(recheckable_total));
+    payload.insert("openSignals".into(), json!(open_signals));
+    payload.insert("stateDigest".into(), json!(review_digest));
+    for (k, v) in notice {
+        payload.insert(k, v);
+    }
+    payload
+}
+
+/// Write the owner notice once per dedupe key via the existing owner-scoped
+/// `record.put` API; an existing record for the same key is a silent no-op.
+#[allow(clippy::too_many_arguments)]
+async fn record_watchdog_owner_notice(
+    routes: &NativeRoutes,
+    user_id: i64,
+    review_digest: &str,
+    projects: &[ProjectBoardAttentionItem],
+    open_signals: usize,
+    now_iso: &str,
+    now_unix_ms: i64,
+) {
+    let dedupe_key = watchdog_owner_dedupe_key(review_digest);
+    let key = format!("{user_id}:{dedupe_key}");
+    let mut q = Map::new();
+    q.insert(
+        "namespace".to_owned(),
+        Value::String(WATCHDOG_NOTICE_NAMESPACE.to_owned()),
+    );
+    q.insert("user_id".to_owned(), Value::from(user_id));
+    q.insert("key".to_owned(), Value::String(key.clone()));
+    let already_recorded = routes
+        .query("record.get", q)
+        .await
+        .ok()
+        .is_some_and(|rec| rec.get("value").is_some_and(|v| !v.is_null()));
+    if already_recorded {
+        return;
+    }
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String(WATCHDOG_NOTICE_NAMESPACE.to_owned()),
+    );
+    put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert("user_id".to_owned(), Value::from(user_id));
+    put_payload.insert(
+        "value".to_owned(),
+        Value::Object(watchdog_owner_notice_payload(
+            projects,
+            review_digest,
+            user_id,
+            open_signals,
+            now_iso,
+            now_unix_ms,
+        )),
+    );
+    let user_scope = user_id.to_string();
+    let (put_payload, cmd_id) = scheduled_task_command_id(
+        "record.put",
+        user_id,
+        "watchdog.owner_notice",
+        &user_scope,
+        now_iso,
+        put_payload,
+    );
+    if let Err(err) = routes
+        .command("record.put", put_payload, Some(cmd_id))
+        .await
+    {
+        eprintln!(
+            "tofu-front-host: watchdog owner notice persistence failed: {}",
+            err.message
+        );
+    }
+}
+
 async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i64) -> usize {
     let prefix = format!("{user_id}:");
     let rows = record_list_all(routes, user_id, "router.portfolio.opportunity.v1", &prefix).await;
@@ -5131,17 +5310,14 @@ async fn execute_claimed_router_scheduler_task(
                                 && !(last_reviewed_ms > 0
                                     && open_signals.newest_seen_ms > 0
                                     && open_signals.newest_seen_ms <= last_reviewed_ms);
-                            if !state_changed
-                                && !has_new_signals
-                                && actionable_total == 0
-                                && board_attention.has_attention()
-                            {
-                                // Unchanged non-actionable state (e.g. an idle
-                                // external-resource wait): lightweight no-op, no
-                                // per-board review spam and no Watchdog wake.
+                            if stored_review_digest.is_some() && !state_changed {
+                                // Same review-state fingerprint as the last stored
+                                // observation: never wake Watchdog or notify the
+                                // owner, even when actionable rows or signals
+                                // remain pending.
                                 skip_reason_code = Some("watchdog_state_unchanged");
                                 skip_reason = Some(
-                                    "Watchdog review state fingerprint unchanged with no actionable board or new signal; skipped redundant LLM review wake"
+                                    "Watchdog review state fingerprint unchanged since last observation; skipped redundant LLM review wake and owner notification"
                                         .to_owned(),
                                 );
                                 (None, watchdog_home.clone())
@@ -5173,47 +5349,8 @@ async fn execute_claimed_router_scheduler_task(
                                 (None, watchdog_home.clone())
                             } else if board_attention.has_attention() {
                                 for project in &board_attention.projects {
-                                    let actionable = project.actionable_count();
-                                    let recheckable = project.recheckable_external_wait;
-                                    let mut fields = Map::new();
-                                    fields.insert("owner".into(), json!(user_id));
-                                    fields
-                                        .insert("projectPath".into(), json!(project.project_path));
-                                    fields.insert(
-                                        "conversationId".into(),
-                                        json!(project.conversation_id),
-                                    );
-                                    fields.insert("actionable".into(), json!(actionable));
-                                    fields.insert("recheckable".into(), json!(recheckable));
-                                    fields.insert(
-                                        "revivable".into(),
-                                        json!(actionable + recheckable),
-                                    );
-                                    fields.insert(
-                                        "danglingDecision".into(),
-                                        json!(project.dangling_decision),
-                                    );
-                                    fields.insert(
-                                        "orphanedDispatch".into(),
-                                        json!(project.orphaned_dispatch),
-                                    );
-                                    fields.insert(
-                                        "readyToDispatch".into(),
-                                        json!(project.ready_to_dispatch),
-                                    );
-                                    fields.insert(
-                                        "recheckableExternalWait".into(),
-                                        json!(project.recheckable_external_wait),
-                                    );
-                                    fields.insert("taskCount".into(), json!(project.task_count));
-                                    fields.insert(
-                                        "taskKeyCount".into(),
-                                        json!(project.task_key_count),
-                                    );
-                                    fields.insert(
-                                        "boardRevision".into(),
-                                        json!(project.board_revision),
-                                    );
+                                    let mut fields =
+                                        watchdog_action_fields(project, &review_digest, user_id);
                                     fields.insert("openSignals".into(), json!(open_signals.total));
                                     fields.insert("stateDigest".into(), json!(review_digest));
                                     dispatch_events::record(
@@ -5221,6 +5358,18 @@ async fn execute_claimed_router_scheduler_task(
                                         dispatch_events::WATCHDOG_REVIEW_KIND,
                                         &fields,
                                     );
+                                }
+                                if actionable_total > 0 {
+                                    record_watchdog_owner_notice(
+                                        routes,
+                                        user_id,
+                                        &review_digest,
+                                        &board_attention.projects,
+                                        open_signals.total,
+                                        now_iso,
+                                        now_unix_ms,
+                                    )
+                                    .await;
                                 }
                                 let signal_clause = if open_signals.total > 0 {
                                     format!("{} open fault signal(s) and ", open_signals.total)
@@ -9387,9 +9536,511 @@ mod tests {
         .unwrap();
         assert_eq!(
             wd_wakes(),
-            5,
-            "unchanged actionable board state must still wake Watchdog immediately"
+            4,
+            "unchanged actionable board state must not wake Watchdog again"
         );
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let sched = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(sched["outcome"], json!("skipped"));
+        assert_eq!(sched["reasonCode"], json!("watchdog_state_unchanged"));
+        assert_eq!(sched["stateDigest"], json!(digest_v4));
+    }
+
+    fn watchdog_notice_records(store: &InMemoryDispatchStore, owner: i64) -> Vec<Value> {
+        let prefix = format!("{owner}:");
+        store
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((ns, key), _)| ns == "watchdog.notices.v1" && key.starts_with(&prefix))
+            .map(|(_, (_, value))| value.clone())
+            .collect()
+    }
+
+    #[test]
+    fn watchdog_action_fields_and_notice_payload_are_deterministic_and_clock_free() {
+        let actionable = attention_item("/p/action", "coord-action", 1, 0, 0, 0, 2);
+        let recheckable = attention_item("/p/recheck", "coord-recheck", 0, 0, 0, 2, 5);
+        let attention = BoardRevivalAttention {
+            projects: vec![actionable.clone(), recheckable.clone()],
+        };
+        let reordered = BoardRevivalAttention {
+            projects: vec![recheckable.clone(), actionable.clone()],
+        };
+        let signals = OpenWatchdogSignals {
+            total: 1,
+            newest_seen_ms: 1_000,
+            entries: vec![("sig:x".into(), 1_000)],
+        };
+        let digest = watchdog_review_state_digest(&attention, &signals);
+        assert_eq!(
+            digest,
+            watchdog_review_state_digest(&reordered, &signals),
+            "digest must be order-independent and clock-free"
+        );
+        let dedupe = format!("watchdog-action:{digest}");
+        assert_eq!(dedupe, watchdog_owner_dedupe_key(&digest));
+
+        let actionable_fields = watchdog_action_fields(&actionable, &digest, 9);
+        assert_eq!(actionable_fields["severity"], json!("attention"));
+        assert_eq!(actionable_fields["action_kind"], json!("board_revival"));
+        assert_eq!(
+            actionable_fields["owner_action_target"],
+            json!("/p/action#coord-action")
+        );
+        assert_eq!(actionable_fields["dedupe_key"], json!(dedupe));
+        assert_eq!(actionable_fields["projectPath"], json!("/p/action"));
+        assert_eq!(actionable_fields["actionable"], json!(1));
+        assert_eq!(actionable_fields["boardRevision"], json!(2));
+
+        let recheck_fields = watchdog_action_fields(&recheckable, &digest, 9);
+        assert_eq!(recheck_fields["severity"], json!("info"));
+        assert_eq!(recheck_fields["action_kind"], json!("external_recheck"));
+        assert_eq!(
+            recheck_fields["owner_action_target"],
+            json!("/p/recheck#coord-recheck")
+        );
+
+        let payload_a = watchdog_owner_notice_payload(
+            &attention.projects,
+            &digest,
+            9,
+            1,
+            "2026-12-10T10:00:00",
+            1_796_897_460_000,
+        );
+        let payload_b = watchdog_owner_notice_payload(
+            &reordered.projects,
+            &digest,
+            9,
+            1,
+            "2026-12-10T10:00:00",
+            1_796_897_460_000,
+        );
+        assert_eq!(Value::Object(payload_a.clone()), Value::Object(payload_b));
+        assert_eq!(payload_a["severity"], json!("attention"));
+        assert_eq!(payload_a["action_kind"], json!("board_revival"));
+        assert_eq!(
+            payload_a["owner_action_target"],
+            json!("/p/action#coord-action")
+        );
+        assert_eq!(payload_a["dedupe_key"], json!(dedupe));
+        assert_eq!(payload_a["actionable"], json!(1));
+
+        let info_only = watchdog_owner_notice_payload(
+            std::slice::from_ref(&recheckable),
+            &digest,
+            9,
+            0,
+            "2026-12-10T10:00:00",
+            1_796_897_460_000,
+        );
+        assert_eq!(info_only["severity"], json!("info"));
+        assert_eq!(info_only["action_kind"], json!("external_recheck"));
+        assert_eq!(info_only["actionable"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn watchdog_actionable_wakes_once_per_digest_and_dedupes_owner_notice() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &data_dir.join("router").join(owner.to_string()),
+        );
+        let watchdog_home =
+            crate::routes::resolve_realpath_lexical(&router_home.join(".tofu-watchdog"));
+        let router_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&router_home.to_string_lossy()).as_bytes(),
+        );
+        let wd_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&watchdog_home.to_string_lossy()).as_bytes(),
+        );
+        let project = "/tmp/wd_notice_actionable";
+        let project_binding_key =
+            format!("{owner}:{}", crate::routes::sha256_hex(project.as_bytes()));
+        let progress_key =
+            tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, project);
+        let actionable_board = |revision: u64| {
+            json!({
+                "taskKeys": ["k1"],
+                "board": {
+                    "revision": revision,
+                    "updatedAt": 1_796_897_350_000i64,
+                    "summary": "Dangling decision",
+                    "tasks": [{
+                        "title": "Dangling decision row",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_owner_decision",
+                            "questionId": "fabricated-qid",
+                            "question": "Pick option"
+                        }
+                    }]
+                }
+            })
+        };
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.insert(
+                ("project.coordination.binding.v1".into(), format!("{owner}:{router_digest}")),
+                (1, json!({"conversationId": "coordinator-global", "projectPath": router_home.to_string_lossy()})),
+            );
+            recs.insert(
+                ("project.coordination.binding.v1".into(), format!("{owner}:{wd_digest}")),
+                (1, json!({"conversationId": "coordinator-watchdog", "projectPath": watchdog_home.to_string_lossy()})),
+            );
+            recs.insert(
+                ("project.coordination.binding.v1".into(), project_binding_key),
+                (1, json!({"user_id": owner, "projectPath": project, "conversationId": "coord-actionable", "availability": "available"})),
+            );
+            recs.insert(
+                (
+                    "project.coordinator.progress.v1".into(),
+                    progress_key.clone(),
+                ),
+                (1, actionable_board(1)),
+            );
+        }
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-router-watchdog-review",
+            "user_id": owner,
+            "system_key": "router-watchdog-review",
+            "name": "Watchdog review",
+            "schedule": "* * * * *",
+            "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review",
+            "enabled": true
+        })];
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let wd_wakes = || {
+            port.wakes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+                .count()
+        };
+        let stored_fingerprint = || {
+            store
+                .records
+                .lock()
+                .unwrap()
+                .get(&("watchdog.meta.v1".into(), format!("{owner}:review_state")))
+                .and_then(|(_, value)| value["fingerprint"].as_str().map(str::to_owned))
+        };
+
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:11:00",
+            1_796_897_460_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 1);
+        let digest_v1 = stored_fingerprint().expect("stored fingerprint");
+        let notices = watchdog_notice_records(&store, owner);
+        assert_eq!(
+            notices.len(),
+            1,
+            "actionable watch writes exactly one owner notice"
+        );
+        assert_eq!(notices[0]["severity"], json!("attention"));
+        assert_eq!(notices[0]["action_kind"], json!("board_revival"));
+        assert_eq!(
+            notices[0]["owner_action_target"],
+            json!(format!("{project}#coord-actionable"))
+        );
+        assert_eq!(
+            notices[0]["dedupe_key"],
+            json!(format!("watchdog-action:{digest_v1}"))
+        );
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .collect();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["severity"], json!("attention"));
+        assert_eq!(reviews[0]["action_kind"], json!("board_revival"));
+        assert_eq!(
+            reviews[0]["owner_action_target"],
+            json!(format!("{project}#coord-actionable"))
+        );
+        assert_eq!(
+            reviews[0]["dedupe_key"],
+            json!(format!("watchdog-action:{digest_v1}"))
+        );
+        assert_eq!(reviews[0]["stateDigest"], json!(digest_v1));
+
+        // Same digest with actionable rows pending: skip, zero wake, zero new notice.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:12:00",
+            1_796_897_520_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 1, "same digest must never wake again");
+        assert_eq!(watchdog_notice_records(&store, owner).len(), 1);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["kind"] == "watchdog.review")
+                .count(),
+            1
+        );
+        let sched = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(sched["outcome"], json!("skipped"));
+        assert_eq!(sched["reasonCode"], json!("watchdog_state_unchanged"));
+        assert_eq!(sched["stateDigest"], json!(digest_v1));
+
+        // Explicit repeat of the same notice digest is a no-op (deterministic dedupe).
+        let projects = vec![attention_item(project, "coord-actionable", 1, 0, 0, 0, 1)];
+        record_watchdog_owner_notice(
+            &routes,
+            owner,
+            &digest_v1,
+            &projects,
+            0,
+            "2026-12-10T10:12:30",
+            1_796_897_550_000,
+        )
+        .await;
+        assert_eq!(
+            watchdog_notice_records(&store, owner).len(),
+            1,
+            "duplicate dedupe_key must not write again"
+        );
+
+        // A real board change produces a new digest: one new wake and one new notice.
+        store.records.lock().unwrap().insert(
+            ("project.coordinator.progress.v1".into(), progress_key),
+            (2, actionable_board(2)),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:13:00",
+            1_796_897_580_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 2);
+        let digest_v2 = stored_fingerprint().expect("stored fingerprint v2");
+        assert_ne!(digest_v2, digest_v1);
+        let notices = watchdog_notice_records(&store, owner);
+        assert_eq!(notices.len(), 2);
+        assert_eq!(
+            notices[1]["dedupe_key"],
+            json!(format!("watchdog-action:{digest_v2}"))
+        );
+        assert_eq!(notices[1]["severity"], json!("attention"));
+    }
+
+    #[tokio::test]
+    async fn watchdog_recheckable_only_wakes_with_info_and_never_notifies_owner() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &data_dir.join("router").join(owner.to_string()),
+        );
+        let watchdog_home =
+            crate::routes::resolve_realpath_lexical(&router_home.join(".tofu-watchdog"));
+        let router_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&router_home.to_string_lossy()).as_bytes(),
+        );
+        let wd_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&watchdog_home.to_string_lossy()).as_bytes(),
+        );
+        let project = "/tmp/wd_notice_recheckable";
+        let project_binding_key =
+            format!("{owner}:{}", crate::routes::sha256_hex(project.as_bytes()));
+        let progress_key =
+            tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, project);
+        let recheckable_board = |revision: u64| {
+            json!({
+                "taskKeys": ["k1"],
+                "board": {
+                    "revision": revision,
+                    "updatedAt": 1_796_897_350_000i64,
+                    "summary": "Idle external wait",
+                    "tasks": [{
+                        "title": "Wait for GPU slot",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "GPU 0",
+                            "check": "nvidia-smi free > 40GB"
+                        }
+                    }]
+                }
+            })
+        };
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.insert(
+                ("project.coordination.binding.v1".into(), format!("{owner}:{router_digest}")),
+                (1, json!({"conversationId": "coordinator-global", "projectPath": router_home.to_string_lossy()})),
+            );
+            recs.insert(
+                ("project.coordination.binding.v1".into(), format!("{owner}:{wd_digest}")),
+                (1, json!({"conversationId": "coordinator-watchdog", "projectPath": watchdog_home.to_string_lossy()})),
+            );
+            recs.insert(
+                ("project.coordination.binding.v1".into(), project_binding_key),
+                (1, json!({"user_id": owner, "projectPath": project, "conversationId": "coord-recheckable", "availability": "available"})),
+            );
+            recs.insert(
+                (
+                    "project.coordinator.progress.v1".into(),
+                    progress_key.clone(),
+                ),
+                (1, recheckable_board(1)),
+            );
+        }
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-router-watchdog-review",
+            "user_id": owner,
+            "system_key": "router-watchdog-review",
+            "name": "Watchdog review",
+            "schedule": "* * * * *",
+            "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review",
+            "enabled": true
+        })];
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let wd_wakes = || {
+            port.wakes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+                .count()
+        };
+
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:11:00",
+            1_796_897_460_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 1, "first sight of recheckable state wakes once");
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .collect();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0]["severity"],
+            json!("info"),
+            "recheckable-only rows are info, not attention"
+        );
+        assert_eq!(reviews[0]["action_kind"], json!("external_recheck"));
+        assert_eq!(
+            reviews[0]["owner_action_target"],
+            json!(format!("{project}#coord-recheckable"))
+        );
+        assert!(reviews[0]["dedupe_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("watchdog-action:"));
+        assert!(
+            watchdog_notice_records(&store, owner).is_empty(),
+            "non-actionable rows must not notify owner"
+        );
+
+        // Unchanged recheckable state: no wake, no review, no notice.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:12:00",
+            1_796_897_520_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 1);
+        assert!(watchdog_notice_records(&store, owner).is_empty());
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["kind"] == "watchdog.review")
+                .count(),
+            1
+        );
+        let sched = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .unwrap();
+        assert_eq!(sched["reasonCode"], json!("watchdog_state_unchanged"));
+
+        // Changed recheckable state still stays info and never notifies the owner.
+        store.records.lock().unwrap().insert(
+            ("project.coordinator.progress.v1".into(), progress_key),
+            (2, recheckable_board(2)),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:13:00",
+            1_796_897_580_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wd_wakes(), 2);
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "watchdog.review")
+            .collect();
+        assert_eq!(reviews.len(), 2);
+        assert_eq!(reviews[1]["severity"], json!("info"));
+        assert_eq!(reviews[1]["action_kind"], json!("external_recheck"));
+        assert!(watchdog_notice_records(&store, owner).is_empty());
     }
 
     #[tokio::test]

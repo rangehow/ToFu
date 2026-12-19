@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  blendedModelCost,
   buildVendorGroups,
   countModelKinds,
   filterGroupsByKind,
@@ -90,5 +91,14 @@ describe('catalog model kinds', () => {
     const [row] = groups.flatMap((group) => group.models);
     expect(row.modelId).toBe('veo-x');
     expect(row.kind).toBe('video_generation');
+  });
+});
+
+describe('Artificial Analysis blended price', () => {
+  it('uses AA 7:2:1 cache-hit/input/output weights and falls back to input for missing cache price', () => {
+    expect(blendedModelCost({ input: 8, output: 40, cache_read: 0.4 })).toBeCloseTo(5.88, 6);
+    expect(blendedModelCost({ input: 2, output: 10 })).toBeCloseTo(2.8, 6);
+    expect(blendedModelCost({ input: 0, output: 0, cache_read: 0 })).toBeNull();
+    expect(blendedModelCost(null)).toBeNull();
   });
 });

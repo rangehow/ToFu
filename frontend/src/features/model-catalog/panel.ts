@@ -179,7 +179,7 @@ function renderParetoEntry(groups: VendorGroup[]): HTMLElement {
     + '<span class="stg-mc-pareto-entry-text">'
     + `<strong>成本 × AA Index${aaIndexVersionSuffix(activeAa?.index_version)}</strong>`
     + `<span>${points.length >= 2
-      ? `${points.length} 个模型 · 官方价格 · Pareto 前沿`
+      ? `${points.length} 个模型 / 思考档位 · 官方价格 · Pareto 前沿`
       : t('modelCatalog.aa.chartWaiting')}</span></span>`
     + '<svg class="stg-mc-pareto-entry-chevron" viewBox="0 0 24 24" aria-hidden="true">'
     + '<path d="M9 5l7 7-7 7"/></svg>';
@@ -663,6 +663,36 @@ function renderModel(row: ModelCatalogRow, editors: Map<string, HTMLElement>): H
         agentic: row.aa.agentic == null ? '—' : Number(row.aa.agentic.toFixed(1)),
       }),
     ));
+    const variants = (row.aa.variants ?? [])
+      .filter((variant) => variant.intelligence !== null && variant.intelligence !== undefined);
+    if (variants.length > 1) {
+      const effortName = (effort: string | null, aaName: string): string => {
+        if (!effort) return aaName;
+        if (effort === 'non_reasoning') return 'Non-reasoning';
+        if (effort === 'xhigh') return 'Xhigh';
+        return effort.charAt(0).toUpperCase() + effort.slice(1);
+      };
+      const ladder = variants
+        .map((variant) => (
+          `${effortName(variant.effort, variant.aa_name)} ${Number(Number(variant.intelligence).toFixed(1))}`
+        ))
+        .join(' · ');
+      const ladderLine = element('p', 'stg-mc-score-source stg-mc-score-ladder', ladder);
+      ladderLine.title = t('modelCatalog.aa.sourceTitle');
+      detail.appendChild(ladderLine);
+    }
+    if (row.aa.cost_per_task != null || row.aa.total_cost != null) {
+      const parts: string[] = [];
+      if (row.aa.cost_per_task != null) {
+        parts.push(`AA 单任务成本 $${Number(row.aa.cost_per_task.toFixed(2))}`);
+      }
+      if (row.aa.total_cost != null) {
+        parts.push(`Intelligence Index 总成本 $${Math.round(row.aa.total_cost)}`);
+      }
+      const costLine = element('p', 'stg-mc-score-source stg-mc-score-cost', parts.join(' · '));
+      costLine.title = t('modelCatalog.aa.sourceTitle');
+      detail.appendChild(costLine);
+    }
   }
   if (row.capabilities.length) {
     const capabilities = element('div', 'stg-mc-capabilities');

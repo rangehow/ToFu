@@ -31,17 +31,23 @@ function priceAmount(value: unknown): number | null {
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
-/** Standard 3:1 input/output blended cost per million tokens. */
+/**
+ * Artificial Analysis 7:2:1 blended price per million tokens:
+ * 70% cache-hit input, 20% uncached input, 10% output — the definition AA
+ * uses on its official price charts. A Model without a published cache-hit
+ * price assumes no cache discount (cache-hit = input price).
+ */
 export function blendedModelCost(pricing: ModelPricing | null): number | null {
   if (!pricing) return null;
   const input = priceAmount(pricing.input);
   const output = priceAmount(pricing.output);
   if (input === null || output === null) return null;
+  const cacheHit = priceAmount(pricing.cache_read) ?? input;
   // An all-zero card is a scan placeholder for "price unknown", never an
   // official free tier: report it as unplottable so the chart lists the
   // Model under missing-price exclusions instead of a fake $0 frontier.
-  if (input <= 0 && output <= 0) return null;
-  return (3 * input + output) / 4;
+  if (input <= 0 && output <= 0 && cacheHit <= 0) return null;
+  return 0.7 * cacheHit + 0.2 * input + 0.1 * output;
 }
 
 /** Catalog Models carrying a published AA Intelligence Index score. */
@@ -49,7 +55,11 @@ export function countAaScoredModels(groups: readonly VendorGroup[]): number {
   let scored = 0;
   for (const group of groups) {
     for (const row of group.models) {
-      if (row.aa?.intelligence !== null && row.aa?.intelligence !== undefined) scored += 1;
+      const headline = row.aa?.intelligence !== null && row.aa?.intelligence !== undefined;
+      const variant = (row.aa?.variants ?? []).some(
+        (entry) => entry.intelligence !== null && entry.intelligence !== undefined,
+      );
+      if (headline || variant) scored += 1;
     }
   }
   return scored;

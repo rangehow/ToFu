@@ -2903,9 +2903,10 @@ fn error_response(
             };
             let code = execution.code();
             // Integrity and internal failures, literal validation and
-            // conflict fences and deterministic resource bounds carry their
-            // exact diagnostic, and a full volume its fixed cause; every other
-            // code keeps echoing the code as the message.
+            // conflict fences, deterministic resource bounds and counted
+            // transient refusals carry their exact fixed diagnostic, and a
+            // full volume its fixed cause; every other code keeps echoing the
+            // code as the message.
             let error_message = match &execution {
                 SemanticExecutionError::Integrity(message)
                 | SemanticExecutionError::Internal(message) => message.clone(),
@@ -2926,6 +2927,7 @@ fn error_response(
                 }
                 SemanticExecutionError::StorageFull => "storage_full".to_owned(),
                 SemanticExecutionError::ResourceBound(bound) => bound.message().to_owned(),
+                SemanticExecutionError::ResourceExhausted(refusal) => refusal.message().to_owned(),
                 _ => code.to_owned(),
             };
             (status, code, execution.retryable(), error_message)
@@ -2934,14 +2936,22 @@ fn error_response(
     // Every refused request leaves a server-side trace naming the operation,
     // the wire code, the fence/diagnostic message and the correlation id, so
     // a client-side `database_protocol_error` can be matched to the exact
-    // request and validation fence in the daemon log. Client logs only carry
-    // what the wire sends; bare-code refusals would otherwise be anonymous.
+    // request and validation fence in the daemon log. A counted resource
+    // refusal also names its fixed reason class (never payload bytes).
+    // Client logs only carry what the wire sends; bare-code refusals would
+    // otherwise be anonymous.
     let correlation_id = hex::encode(request.correlation_id);
+    let resource_reason = match &error {
+        SessionDispatchError::Execution(SemanticExecutionError::ResourceExhausted(refusal)) => {
+            format!(" resource_exhaustion_reason={}", refusal.reason())
+        }
+        _ => String::new(),
+    };
     crate::engine_log::error(
         "request_error",
         &format!(
-            "operation={} code={} retryable={} correlation_id={} message={}",
-            request.operation, code, retryable, correlation_id, error_message
+            "operation={} code={} retryable={} correlation_id={} message={}{}",
+            request.operation, code, retryable, correlation_id, error_message, resource_reason
         ),
     );
     Response {

@@ -520,3 +520,34 @@ fn every_resource_refusal_declares_its_class() {
         assert!(semantic_refusal(&err).is_none(), "{non_refusal_kind:?}");
     }
 }
+
+#[test]
+fn retryable_refusals_keep_their_class_and_fixed_literal() {
+    let cases = [
+        (
+            capacity_quota("compaction archive collection is full"),
+            "capacity_quota",
+            "compaction archive collection is full",
+        ),
+        (
+            raw_archive_owner_capacity("raw archive owner capacity is exhausted"),
+            "raw_archive_owner_capacity",
+            "raw archive owner capacity is exhausted",
+        ),
+        (
+            reservation_error(reservation()),
+            "allocation_reservation_failure",
+            "allocation_reservation_failure",
+        ),
+    ];
+    for (error, expected_reason, expected_message) in cases {
+        let mapped = map_storage_error(error);
+        let SemanticExecutionError::ResourceExhausted(refusal) = &mapped else {
+            panic!("expected retryable ResourceExhausted for {expected_reason}");
+        };
+        assert_eq!((*refusal).reason(), expected_reason);
+        assert_eq!((*refusal).message(), expected_message);
+        assert_eq!(mapped.code(), "database_resource_exhausted");
+        assert!(mapped.retryable());
+    }
+}

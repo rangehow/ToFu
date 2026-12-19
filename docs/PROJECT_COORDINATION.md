@@ -486,29 +486,26 @@ classification).
   authoritative liveness with zero magic thresholds); adding per-project fan-out caps (violates
   Standing Principle 3, `ResourceClass::Unlimited`).
 
-### Deferred (`suspended`) worker jobs are not live execution (2026-12-18)
+### Deferred (`suspended`) worker jobs are live, queue-owned execution (2026-12-19)
 
 - **Problem:** A delegated worker attempt that returns `terminal_committed=false`
   (`execute_job.rs`) leaves its Turn `running` in storage and parks its worker job via
   `worker_job.defer` (`status: "suspended"`, queued at a future `available_at_ms`).
-  `reconcile_orphaned_delegated_workers` treated every `worker_job.active.list` row —
-  including `suspended` — as live execution, so an assignment whose deferred job kept
-  bouncing in takeover retirement stayed `running` with no settlement, no
-  `parent_notified_status`, and no parent wake. Live `logs/server-console.log` showed 22
-  `deferring worker job` lines across 2026-12-13..18; several corresponding attempts were
-  only later retired as `interrupted`, and some assignments settled days after their
-  deferral.
-- **Decision:** `reconcile_orphaned_delegated_workers` ignores `status == "suspended"`
-  jobs when building its live task/conversation sets (`job_is_deferred_suspension`).
-  `running` (claimed executor) and `queued` (fresh dispatch awaiting its first claim)
-  rows still prove live or pending execution. A suspended job therefore falls through to
-  the existing deterministic settlement path (`turn.attempt.get` classification +
-  `settle_delegated_worker_attempt`), which stamps `parent_notified_status` and enqueues
-  the idempotent parent wake; repeating the sweep duplicates nothing. No new timers or
-  thresholds.
-- **Alternatives rejected:** Treating a suspended job as live until a timeout (violates
-  Standing Principle 5); adding a second reconciliation loop instead of reusing the
-  assignment settlement owner.
+  `worker_job.claim_next` claims both `queued` and `suspended` rows once due, so a
+  suspended job is waiting queue-owned execution that will be reclaimed and resumed.
+  Treating `suspended` as no live execution let `reconcile_orphaned_delegated_workers`
+  settle the assignment as `failed`/`orphaned_no_live_worker` and wake the coordinator
+  while the deferred job could still resume.
+- **Decision:** Every row in `worker_job.active.list` — `queued` (fresh dispatch awaiting
+  its first claim), `running` (claimed executor), and `suspended` (deferred job awaiting
+  its next claim) — names live work for its task and conversation. Reconciliation
+  settles an assignment only when no queued, running, or suspended job remains and no
+  active turn holds the worker; this supersedes the 2026-12-18 choice to ignore
+  `suspended` rows.
+- **Alternatives rejected:** Treating a suspended job as dead (spurious `failed`
+  settlement and duplicate wake for work still in the queue); adding a timeout to guess
+  whether a deferred job will resume (violates Standing Principle 5); adding a second
+  reconciliation loop instead of reusing the assignment settlement owner.
 
 ### Office facts & real-time sync consistency (2026-12-15)
 

@@ -8341,8 +8341,7 @@ pub(super) mod settlement_and_queue_tests {
     }
 
     #[test]
-    fn deferred_worker_job_with_terminal_commit_failure_settles_assignment_and_wakes_coordinator_once(
-    ) {
+    fn deferred_worker_job_with_terminal_commit_failure_stays_live_for_queue_owned_retry() {
         const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
         let owner = 44u64;
         let root_path = std::env::temp_dir().join(format!(
@@ -8597,43 +8596,87 @@ pub(super) mod settlement_and_queue_tests {
             (row["value"].clone(), row["version"].as_u64().unwrap_or(0))
         };
 
+        let (doc_before, version_before) = read_assignment(&client);
+        assert_eq!(doc_before["status"], json!("running"), "{doc_before}");
+
+        // A `suspended` job is parked by `worker_job.defer` after its execution
+        // returned without committing a terminal state while the bound Turn/attempt
+        // stays `running` by design. It is waiting queue-owned execution that will be
+        // reclaimed and resumed, so sweep reconciliation must leave the assignment
+        // running and must not settle or wake the coordinator.
         sweep_idle_queues_and_dispatchables(&ctx);
 
-        let (settled_doc, settled_version) = read_assignment(&client);
-        assert_eq!(settled_doc["status"], json!("failed"), "{settled_doc}");
+        let (doc_after, version_after) = read_assignment(&client);
         assert_eq!(
-            settled_doc["settled_attempt_id"],
-            json!(attempt_id),
-            "{settled_doc}"
+            doc_after["status"],
+            json!("running"),
+            "suspended deferred job is live queue-owned execution; sweep must leave the assignment running: {doc_after}"
         );
         assert_eq!(
-            settled_doc["parent_notified_status"],
-            json!("failed"),
-            "sweep must stamp parent_notified_status after the wake is enqueued: {settled_doc}"
-        );
-        assert_eq!(
-            settled_doc["parent_notified_attempt_id"],
-            json!(attempt_id),
-            "{settled_doc}"
+            version_after, version_before,
+            "sweep must not rewrite an assignment whose suspended job is waiting for retry: {doc_after}"
         );
         assert!(
-            coord_wake_artifacts(&client) >= 1,
-            "coordinator wake turn or queue item must exist after settlement"
+            doc_after.get("settled_attempt_id").is_none(),
+            "sweep must not stamp settlement on a running assignment: {doc_after}"
         );
-        let wake_after_first = coord_wake_artifacts(&client);
+        assert!(
+            doc_after.get("parent_notified_status").is_none(),
+            "sweep must not notify the parent while the suspended job stays live: {doc_after}"
+        );
+        assert_eq!(
+            coord_wake_artifacts(&client),
+            0,
+            "coordinator must not be woken while the suspended job stays live"
+        );
+        let job_after_sweep = client
+            .query(
+                "worker_job.get",
+                json!({"task_id": task_id, "user_id": owner}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            job_after_sweep["status"],
+            json!("suspended"),
+            "sweep must leave the deferred job queued for queue-owned retry: {job_after_sweep}"
+        );
+        let attempt_after_sweep = client
+            .query(
+                "turn.attempt.get",
+                json!({
+                    "user_id": owner,
+                    "attempt_id": attempt_id,
+                    "include_execution_config": false,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            attempt_after_sweep["status"],
+            json!("running"),
+            "sweep must leave the deferred attempt running: {attempt_after_sweep}"
+        );
 
-        // Repeating the sweep must not enqueue a duplicate wake or rewrite the row.
+        // Repeating the sweep must not settle, rewrite, or wake either.
         sweep_idle_queues_and_dispatchables(&ctx);
         let (doc_after_second, version_after_second) = read_assignment(&client);
         assert_eq!(
-            version_after_second, settled_version,
-            "second sweep must not rewrite the settled assignment"
+            version_after_second, version_before,
+            "second sweep must not rewrite the running assignment"
         );
-        assert_eq!(doc_after_second["parent_notified_status"], json!("failed"));
+        assert_eq!(doc_after_second["status"], json!("running"));
+        assert!(
+            doc_after_second.get("parent_notified_status").is_none(),
+            "{doc_after_second}"
+        );
         assert_eq!(
             coord_wake_artifacts(&client),
-            wake_after_first,
-            "repeating the sweep must not duplicate the coordinator wake"
+            0,
+            "repeating the sweep must not wake the coordinator"
         );
 
         drop(ctx);

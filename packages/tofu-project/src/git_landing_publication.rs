@@ -1627,6 +1627,39 @@ fn publish_verified(
     mode: PublicationMode<'_>,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    let repo_root = top.clone();
+    let outcome = publish_verified_inner(top, index, branch, mode, env)?;
+    note_landed_green_spine_sweep(Path::new(&repo_root), &outcome);
+    Ok(outcome)
+}
+
+/// An accepted landing queues the idempotent post-land Green Spine regression
+/// sweep for the exact merged commit (no duplicate per revision).
+fn note_landed_green_spine_sweep(repo_root: &Path, outcome: &Value) {
+    if outcome.get("status").and_then(Value::as_str) != Some("landed") {
+        return;
+    }
+    let Some(commit) = outcome
+        .get("commit")
+        .and_then(Value::as_str)
+        .filter(|commit| !commit.is_empty())
+    else {
+        return;
+    };
+    let _ = crate::green_spine::enqueue_green_spine_sweep(
+        repo_root,
+        commit,
+        crate::green_spine::GreenSpineSweepTrigger::Land,
+    );
+}
+
+fn publish_verified_inner(
+    top: String,
+    index: PathBuf,
+    branch: &str,
+    mode: PublicationMode<'_>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
     let record_path = pending_path(&index);
     // A record that names `aborted-before-mutation` describes an attempt that
     // changed nothing, so it does not block this landing: the locked decision
@@ -2108,6 +2141,17 @@ fn recover_with_pin(
 }
 
 fn recover_verified(
+    top: String,
+    index: PathBuf,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let repo_root = top.clone();
+    let outcome = recover_verified_inner(top, index, env)?;
+    note_landed_green_spine_sweep(Path::new(&repo_root), &outcome);
+    Ok(outcome)
+}
+
+fn recover_verified_inner(
     top: String,
     index: PathBuf,
     env: &HashMap<String, String>,

@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const IDLE_RECONCILE: Duration = Duration::from_secs(1);
+pub const IDLE_RECONCILE: Duration = Duration::from_secs(1);
 
 pub struct LandingQueue {
     checkout: PathBuf,

@@ -10,6 +10,9 @@ use std::sync::{
 use serde_json::{json, Map, Value};
 use tofu_project::error::{ProjectError, ProjectResult};
 use tofu_project::git_landing_engine::queue::LandingQueue;
+use tofu_project::green_spine::{
+    drain_pending_green_spine_sweeps, GreenSpineSweepReceipt, GreenSpineSweepStatus,
+};
 use tofu_storage_client::StorageV2Client;
 
 use crate::Logger;
@@ -109,36 +112,21 @@ impl IntegrationService {
             .map_err(|error| error.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
-        let checkout_owned = checkout.to_path_buf();
-        let (gs_tx, gs_rx) =
-            std::sync::mpsc::channel::<(String, tofu_project::green_spine::GreenSpineConfig)>();
-        let gs_checkout = checkout_owned.clone();
+        let gs_checkout = checkout.to_path_buf();
         let gs_logger = Arc::clone(&logger);
         let gs_stopping = Arc::clone(&stop);
-        // Offload Green Spine verification/bisection onto its own per-checkout
-        // thread so slow test bisects never stall repair dispatch or the
-        // landing queue loop.
+        // Offload automatic post-land / post-ship Green Spine sweeps onto its
+        // own per-checkout thread so slow test bisects never stall repair
+        // dispatch or the landing queue loop. Sweeps are durable in the shared
+        // per-repository ledger, so accepted landings and `ship` requests made
+        // by another process are observed without an in-process channel.
         std::thread::Builder::new()
             .name("tofu-green-spine".into())
             .spawn(move || {
-                while let Ok((landed_sha, gs_cfg)) = gs_rx.recv() {
-                    if gs_stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let report = tofu_project::green_spine::verify_and_bisect_green_spine(
-                        &gs_checkout,
-                        &[landed_sha],
-                        &gs_cfg,
-                    );
-                    if !report.passed {
-                        gs_logger.warn(
-                            "integration.green_spine.regression",
-                            &[
-                                ("repo", report.repo_root),
-                                ("culprit", report.bisect.culprit_commit.unwrap_or_default()),
-                                ("reverted", report.reverted_commit.unwrap_or_default()),
-                            ],
-                        );
+                while !gs_stopping.load(Ordering::Acquire) {
+                    let completed = drain_and_log_green_spine_sweeps(&gs_checkout, &gs_logger);
+                    if completed == 0 {
+                        std::thread::sleep(tofu_project::git_landing_engine::queue::IDLE_RECONCILE);
                     }
                 }
             })
@@ -147,20 +135,7 @@ impl IntegrationService {
             .name("tofu-integration".into())
             .spawn(move || {
                 if let Err(error) = queue.serve_with_dispatch(&stopping, &|request| {
-                    let result = dispatch_repair(&queue, &client, request)?;
-                    if let Some(gs_cfg) =
-                        tofu_project::green_spine::load_green_spine_config(&checkout_owned)
-                    {
-                        if let Some(landed_sha) = request
-                            .get("landedCommit")
-                            .or_else(|| request.get("source"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let _ = gs_tx.send((landed_sha.to_owned(), gs_cfg));
-                        }
-                    }
-                    Ok(result)
+                    dispatch_repair(&queue, &client, request)
                 }) {
                     logger.warn(
                         "integration.driver.stopped",
@@ -170,6 +145,51 @@ impl IntegrationService {
             })
             .map_err(|error| error.to_string())?;
         Ok(stop)
+    }
+}
+
+/// Drain every pending automatic Green Spine sweep for `checkout`, emitting
+/// one typed log record per completed receipt. Returns the number of receipts
+/// completed by this call.
+fn drain_and_log_green_spine_sweeps(checkout: &Path, logger: &Logger) -> usize {
+    let completed = drain_pending_green_spine_sweeps(checkout);
+    for receipt in &completed {
+        log_green_spine_sweep_receipt(logger, receipt);
+    }
+    completed.len()
+}
+
+fn log_green_spine_sweep_receipt(logger: &Logger, receipt: &GreenSpineSweepReceipt) {
+    let report = receipt.report.as_ref();
+    let fields = [
+        ("revision", receipt.revision.clone()),
+        ("trigger", receipt.trigger.as_str().to_owned()),
+        ("status", receipt.status.as_str().to_owned()),
+        (
+            "culprit",
+            report
+                .and_then(|value| value.bisect.culprit_commit.clone())
+                .unwrap_or_default(),
+        ),
+        (
+            "reverted",
+            report
+                .and_then(|value| value.reverted_commit.clone())
+                .unwrap_or_default(),
+        ),
+        (
+            "error",
+            receipt
+                .error
+                .clone()
+                .or_else(|| report.and_then(|value| value.error.clone()))
+                .unwrap_or_default(),
+        ),
+    ];
+    if receipt.status == GreenSpineSweepStatus::Passed {
+        logger.info("integration.green_spine.sweep.passed", &fields);
+    } else {
+        logger.warn("integration.green_spine.regression", &fields);
     }
 }
 

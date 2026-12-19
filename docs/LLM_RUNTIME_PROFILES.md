@@ -25,6 +25,12 @@ matches cannot influence selection. Price is a tie-breaker, not the capability
 objective. Capacity, retry, and authorization remain with canonical dispatch;
 this policy does not add an independent health or cooldown system.
 
+The same cache retains each matched AA model's scored reasoning-depth rows
+(Low/Medium/High/Xhigh/Max/Persistent/Non-reasoning/Reasoning) as `variants`,
+plus AA's published token pricing and Intelligence Index cost per task; the
+headline score still comes only from the exact base identity, and the depth
+ladder is evidence, not an invented tier threshold.
+
 ## Paired Kimi benchmark paths
 
 evaluations/ (retired to git history) is a benchmark-only, one-request/one-Kimi-call

@@ -18,14 +18,13 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use tofu_model_routing::creator_identity::FAMILY_BRAND_KEYS;
+use tofu_model_routing::aa_index::{effort_from_name, AaDatasetIndex, AA_CACHE_SCHEMA};
 
 const AA_SECRET_REFERENCE: &str = "settings_model_intelligence_aa";
 const MAX_API_KEY_CHARS: usize = 256;
 const DEFAULT_TTL_SECS: f64 = 86_400.0;
-const AA_CACHE_SCHEMA: i64 = 2;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 /// Current Artificial Analysis v2 paginated language-models endpoint
 /// (replaces retired `/api/v2/data/llms/models` which returns HTTP 410 Gone).
@@ -336,7 +335,14 @@ fn blended_price(pricing: &Map<String, Value>) -> Option<f64> {
     if inp <= 0.0 && out <= 0.0 {
         return None;
     }
-    Some((3.0 * inp + out) / 4.0)
+    // Artificial Analysis' published blend (7:2:1 cache-hit : input : output).
+    // A missing cache-hit price assumes no cache discount (input price).
+    let cache_hit = pricing
+        .get("cache_read")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(inp);
+    Some(0.7 * cache_hit + 0.2 * inp + 0.1 * out)
 }
 
 fn project_openrouter_block(
@@ -540,20 +546,6 @@ async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
 
 // ── Artificial Analysis dataset parsing, disk cache, score & speed projection ──
 
-fn normalize_alnum(text: &str) -> String {
-    text.chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect()
-}
-
-fn normalize_name_val(value: Option<&Value>) -> String {
-    value
-        .and_then(Value::as_str)
-        .map(normalize_alnum)
-        .unwrap_or_default()
-}
-
 fn aa_index_version(value: Option<&Value>) -> Value {
     match value {
         Some(Value::Number(n)) if n.as_f64().is_some_and(|v| v.is_finite() && v > 0.0) => {
@@ -582,46 +574,94 @@ fn aa_str_trimmed(value: Option<&Value>) -> String {
         .to_owned()
 }
 
-fn aa_key_array(parts: &[&str]) -> Vec<Value> {
-    let mut set = BTreeSet::new();
-    for part in parts {
-        let norm = normalize_alnum(part);
-        if !norm.is_empty() {
-            set.insert(norm);
-        }
-    }
-    set.into_iter().map(Value::String).collect()
+fn aa_pricing_fields(
+    raw_obj: &Map<String, Value>,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let Some(pricing) = raw_obj.get("pricing").and_then(Value::as_object) else {
+        return (None, None, None, None);
+    };
+    let pick = |keys: &[&str]| -> Option<f64> {
+        keys.iter()
+            .find_map(|key| aa_measurement(pricing.get(*key)))
+    };
+    (
+        pick(&["price_1m_input_tokens", "input"]),
+        pick(&["price_1m_output_tokens", "output"]),
+        pick(&[
+            "price_1m_cache_hit_tokens",
+            "price_1m_cache_hit",
+            "cache_hit",
+        ]),
+        pick(&[
+            "price_1m_cache_write_tokens",
+            "price_1m_cache_write",
+            "cache_write",
+        ]),
+    )
 }
 
-fn aa_creator_identities(creator: &str) -> HashSet<String> {
-    let mut identities = HashSet::new();
-    if !creator.is_empty() {
-        identities.insert(creator.to_owned());
-    }
-    for &(family, brands) in FAMILY_BRAND_KEYS {
-        let mut keys = HashSet::new();
-        let fam_norm = normalize_alnum(family);
-        if !fam_norm.is_empty() {
-            keys.insert(fam_norm);
-        }
-        for &brand in brands {
-            let b_norm = normalize_alnum(brand);
-            if !b_norm.is_empty() {
-                keys.insert(b_norm);
-            }
-        }
-        if keys.contains(creator) {
-            identities.extend(keys);
-        }
-    }
-    identities
+fn aa_cost_fields(raw_obj: &Map<String, Value>) -> (Option<f64>, Option<f64>) {
+    let Some(cost) = raw_obj
+        .get("artificial_analysis_intelligence_index_cost")
+        .and_then(Value::as_object)
+    else {
+        return (None, None);
+    };
+    let per_task = cost
+        .get("cost_per_task")
+        .and_then(Value::as_object)
+        .and_then(|per| aa_measurement(per.get("total_cost")));
+    let total = aa_measurement(cost.get("total_cost"));
+    (per_task, total)
 }
 
-fn extract_str_slice(value: Option<&Value>) -> Vec<&str> {
-    value
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+fn aa_scored(row: &Value) -> bool {
+    ["intelligence", "coding", "agentic", "math"]
+        .iter()
+        .any(|field| aa_measurement(row.get(*field)).is_some())
+}
+
+fn aa_pricing_json(row: &Value) -> Option<Value> {
+    let mut pricing = Map::new();
+    for (field, source) in [
+        ("input", "input_price"),
+        ("output", "output_price"),
+        ("cache_read", "cache_hit_price"),
+        ("cache_write", "cache_write_price"),
+    ] {
+        if let Some(value) = aa_measurement(row.get(source)) {
+            pricing.insert(field.to_owned(), json!(value));
+        }
+    }
+    (!pricing.is_empty()).then_some(Value::Object(pricing))
+}
+
+fn aa_variant_entry(row: &Value) -> Value {
+    let name = aa_str_trimmed(row.get("aa_name"));
+    let mut entry = Map::new();
+    entry.insert(
+        "effort".to_owned(),
+        effort_from_name(&name)
+            .map(|effort| Value::String(effort.to_owned()))
+            .unwrap_or(Value::Null),
+    );
+    entry.insert("aa_name".to_owned(), Value::String(name));
+    entry.insert(
+        "aa_slug".to_owned(),
+        Value::String(aa_str_trimmed(row.get("aa_slug"))),
+    );
+    for field in ["intelligence", "coding", "agentic", "math"] {
+        entry.insert(field.to_owned(), aa_opt_f64(aa_measurement(row.get(field))));
+    }
+    for (field, source) in [
+        ("cost_per_task", "cost_per_task"),
+        ("total_cost", "total_cost"),
+    ] {
+        if let Some(value) = aa_measurement(row.get(source)) {
+            entry.insert(field.to_owned(), json!(value));
+        }
+    }
+    Value::Object(entry)
 }
 
 fn parse_aa_dataset(payload: &Value) -> Result<Vec<Value>, String> {
@@ -654,11 +694,12 @@ fn parse_aa_dataset(payload: &Value) -> Result<Vec<Value>, String> {
             .and_then(Value::as_object)
             .map_or_else(String::new, |c| aa_str_trimmed(c.get("name")));
 
-        let keys = aa_key_array(&[&name, &slug]);
-        if keys.is_empty() {
+        if name.is_empty() && slug.is_empty() {
             continue;
         }
-        let creator_keys = aa_key_array(&[&creator_name]);
+        let (input_price, output_price, cache_hit_price, cache_write_price) =
+            aa_pricing_fields(raw_obj);
+        let (cost_per_task, total_cost) = aa_cost_fields(raw_obj);
 
         let mut row = Map::new();
         row.insert("aa_name".to_owned(), Value::String(name));
@@ -694,8 +735,24 @@ fn parse_aa_dataset(payload: &Value) -> Result<Vec<Value>, String> {
                 aa_opt_f64(aa_measurement(performance.get(source))),
             );
         }
-        row.insert("_keys".to_owned(), Value::Array(keys));
-        row.insert("_creator_keys".to_owned(), Value::Array(creator_keys));
+        for (field, value) in [
+            ("input_price", input_price),
+            ("output_price", output_price),
+            ("cache_hit_price", cache_hit_price),
+            ("cache_write_price", cache_write_price),
+            ("cost_per_task", cost_per_task),
+            ("total_cost", total_cost),
+        ] {
+            row.insert(field.to_owned(), aa_opt_f64(value));
+        }
+        if let Some(release) = raw_obj
+            .get("release_date")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            row.insert("release_date".to_owned(), Value::String(release.to_owned()));
+        }
         parsed.push(Value::Object(row));
     }
     Ok(parsed)
@@ -731,22 +788,10 @@ fn parse_aa_page(
 fn hydrate_aa_cached_rows(raw_models: &[Value]) -> Vec<Value> {
     let mut models = Vec::with_capacity(raw_models.len().min(AA_MAX_DATASET_ROWS));
     for raw in raw_models.iter().take(AA_MAX_DATASET_ROWS) {
-        let Some(raw_obj) = raw.as_object() else {
+        if raw.as_object().is_none() {
             continue;
         };
-        let mut row = raw_obj.clone();
-        let name = aa_str_trimmed(row.get("aa_name"));
-        let slug = aa_str_trimmed(row.get("aa_slug"));
-        let creator = aa_str_trimmed(row.get("aa_creator"));
-        row.insert(
-            "_keys".to_owned(),
-            Value::Array(aa_key_array(&[&name, &slug])),
-        );
-        row.insert(
-            "_creator_keys".to_owned(),
-            Value::Array(aa_key_array(&[&creator])),
-        );
-        models.push(Value::Object(row));
+        models.push(raw.clone());
     }
     models
 }
@@ -796,58 +841,6 @@ fn write_aa_disk_cache(data_dir: &Path, fetched_at: f64, index_version: &Value, 
     });
 }
 
-fn match_aa_model_index(model: &Value, rows: &[Value]) -> Option<usize> {
-    let model_id_val = model.get("model_id");
-    let mut names: HashSet<String> = HashSet::new();
-    let mid_norm = normalize_name_val(model_id_val);
-    if !mid_norm.is_empty() {
-        names.insert(mid_norm);
-    }
-    let display_norm = normalize_name_val(model.get("display_name"));
-    if !display_norm.is_empty() {
-        names.insert(display_norm);
-    }
-    if let Some(mid_str) = model_id_val.and_then(Value::as_str) {
-        if let Some((_, leaf)) = mid_str.rsplit_once('/') {
-            let leaf_norm = normalize_alnum(leaf);
-            if !leaf_norm.is_empty() {
-                names.insert(leaf_norm);
-            }
-        }
-    }
-    if names.is_empty() {
-        return None;
-    }
-
-    let identities = aa_creator_identities(&normalize_name_val(model.get("creator_id")));
-    let any_creator_keys = rows
-        .iter()
-        .any(|row| !extract_str_slice(row.get("_creator_keys")).is_empty());
-
-    let mut matched: Option<usize> = None;
-    for (idx, row) in rows.iter().enumerate() {
-        if !identities.is_empty() && any_creator_keys {
-            let row_creators = extract_str_slice(row.get("_creator_keys"));
-            let creator_ok = row_creators.iter().any(|&ck| {
-                identities
-                    .iter()
-                    .any(|id| ck == id || ck.starts_with(id.as_str()) || id.starts_with(ck))
-            });
-            if !creator_ok {
-                continue;
-            }
-        }
-        let row_keys = extract_str_slice(row.get("_keys"));
-        if row_keys.iter().any(|&k| names.contains(k)) {
-            if matched.is_some() {
-                return None;
-            }
-            matched = Some(idx);
-        }
-    }
-    matched
-}
-
 fn speed_reference_stats(rows: &[Value]) -> Option<(f64, usize)> {
     let mut speeds: Vec<f64> = rows
         .iter()
@@ -876,6 +869,7 @@ fn project_aa_block(
     key_hint: &str,
 ) -> Value {
     let reference = speed_reference_stats(rows);
+    let dataset = AaDatasetIndex::build(rows);
     let mut scores = Map::new();
     let mut speeds = Map::new();
 
@@ -883,7 +877,7 @@ fn project_aa_block(
         let Some(model_obj) = model.as_object() else {
             continue;
         };
-        let Some(idx) = match_aa_model_index(model, rows) else {
+        let Some(idx) = dataset.match_exact(model) else {
             continue;
         };
         let matched = &rows[idx];
@@ -921,7 +915,18 @@ fn project_aa_block(
             ),
             ("math", matched.get("math").cloned().unwrap_or(Value::Null)),
         ];
-        if metrics.iter().all(|(_, v)| v.is_null()) {
+        let mut variant_entries = Vec::new();
+        let variant_indices = dataset.match_variants(rows, model);
+        for vidx in variant_indices {
+            let Some(vrow) = rows.get(vidx) else {
+                continue;
+            };
+            if aa_scored(vrow) {
+                variant_entries.push(aa_variant_entry(vrow));
+            }
+        }
+        let primary_scored = metrics.iter().any(|(_, v)| !v.is_null());
+        if !primary_scored && variant_entries.is_empty() {
             continue;
         }
         let mut entry = Map::new();
@@ -936,6 +941,20 @@ fn project_aa_block(
             "aa_slug".to_owned(),
             Value::String(aa_str_trimmed(matched.get("aa_slug"))),
         );
+        if let Some(effort) = effort_from_name(aa_str_trimmed(matched.get("aa_name")).as_str()) {
+            entry.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        }
+        if let Some(pricing) = aa_pricing_json(matched) {
+            entry.insert("pricing".to_owned(), pricing);
+        }
+        for field in ["cost_per_task", "total_cost"] {
+            if let Some(value) = aa_measurement(matched.get(field)) {
+                entry.insert(field.to_owned(), json!(value));
+            }
+        }
+        if variant_entries.len() > 1 || (!primary_scored && !variant_entries.is_empty()) {
+            entry.insert("variants".to_owned(), Value::Array(variant_entries));
+        }
         scores.insert(skey, Value::Object(entry));
     }
 
@@ -1515,6 +1534,20 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn blended_price_uses_aa_7_2_1_cache_hit_weights() {
+        let priced = json!({"input": 8.0, "output": 40.0, "cache_read": 0.4})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!((blended_price(&priced).unwrap() - 5.88).abs() < 1e-9);
+        let uncached = json!({"input": 2.0, "output": 10.0})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!((blended_price(&uncached).unwrap() - 2.8).abs() < 1e-9);
+    }
+
+    #[test]
     fn aa_parse_page_and_project_scores_speeds_and_creator_aliases() {
         let page1 = json!({
             "intelligence_index_version": 5,
@@ -1610,6 +1643,144 @@ mod tests {
                 "measured_models": 2,
             })
         );
+    }
+
+    #[test]
+    fn aa_projects_reasoning_depth_variants_official_pricing_and_cost_per_task() {
+        let page = json!({
+            "intelligence_index_version": 5.1,
+            "pagination": { "page": 1, "has_more": false },
+            "data": [
+                {
+                    "name": "GPT-6.3 Astra (Low)",
+                    "slug": "gpt-6-3-astra-low",
+                    "model_creator": { "name": "OpenAI" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 43.0 },
+                    "artificial_analysis_intelligence_index_cost": {
+                        "total_cost": 1200.0,
+                        "cost_per_task": { "total_cost": 1.43 }
+                    },
+                    "pricing": {
+                        "price_1m_input_tokens": 8.0,
+                        "price_1m_output_tokens": 40.0,
+                        "price_1m_cache_hit_tokens": 0.4,
+                        "price_1m_cache_write_tokens": null
+                    }
+                },
+                {
+                    "name": "GPT-6.3 Astra (High)",
+                    "slug": "gpt-6-3-astra-high",
+                    "model_creator": { "name": "OpenAI" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 61.0 },
+                    "pricing": {
+                        "price_1m_input_tokens": 8.0,
+                        "price_1m_output_tokens": 40.0,
+                        "price_1m_cache_hit_tokens": 0.4
+                    }
+                },
+                {
+                    "name": "GPT-6.3 Astra (Max)",
+                    "slug": "gpt-6-3-astra",
+                    "model_creator": { "name": "OpenAI" },
+                    "evaluations": {
+                        "artificial_analysis_intelligence_index": 64.0,
+                        "artificial_analysis_coding_index": 60.0,
+                        "artificial_analysis_agentic_index": 55.0,
+                        "artificial_analysis_math_index": 80.0
+                    },
+                    "artificial_analysis_intelligence_index_cost": {
+                        "total_cost": 3500.0,
+                        "cost_per_task": { "total_cost": 8.06 }
+                    },
+                    "pricing": {
+                        "price_1m_input_tokens": 8.0,
+                        "price_1m_output_tokens": 40.0,
+                        "price_1m_cache_hit_tokens": 0.4,
+                        "price_1m_cache_write_tokens": 10.0
+                    }
+                },
+                {
+                    "name": "GPT-6 Astra (Max)",
+                    "slug": "gpt-6-astra",
+                    "model_creator": { "name": "OpenAI" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 57.0 }
+                },
+                {
+                    "name": "Kimi K3 (Max)",
+                    "slug": "kimi-k3",
+                    "model_creator": { "name": "Moonshot" },
+                    "evaluations": { "artificial_analysis_intelligence_index": null }
+                },
+                {
+                    "name": "Kimi K3 (Low)",
+                    "slug": "kimi-k3-low",
+                    "model_creator": { "name": "Moonshot" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 17.0 }
+                }
+            ]
+        });
+        let (rows, ver, next) = parse_aa_page(&page, 1).expect("parse page");
+        assert_eq!(ver, json!(5.1));
+        assert_eq!(next, None);
+        let catalog = vec![
+            json!({
+                "creator_id": "openai",
+                "model_id": "gpt-6.3-astra",
+                "display_name": "GPT-6.3 Astra"
+            }),
+            json!({
+                "creator_id": "moonshot",
+                "model_id": "kimi-k3",
+                "display_name": "Kimi K3"
+            }),
+        ];
+        let block = project_aa_block(
+            &catalog,
+            "ok",
+            Some(1_797_000_000.0),
+            ver,
+            &rows,
+            "settings",
+            "aa_v***test",
+        );
+        let score = &block["scores"]["openai::gpt-6.3-astra"];
+        assert_eq!(score["intelligence"], json!(64.0));
+        assert_eq!(score["effort"], json!("max"));
+        assert_eq!(
+            score["pricing"],
+            json!({"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0})
+        );
+        assert_eq!(score["cost_per_task"], json!(8.06));
+        assert_eq!(score["total_cost"], json!(3500.0));
+        let variants = score["variants"].as_array().expect("variants");
+        let summary: Vec<(&str, &str, f64)> = variants
+            .iter()
+            .map(|variant| {
+                (
+                    variant["effort"].as_str().unwrap(),
+                    variant["aa_slug"].as_str().unwrap(),
+                    variant["intelligence"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("low", "gpt-6-3-astra-low", 43.0),
+                ("high", "gpt-6-3-astra-high", 61.0),
+                ("max", "gpt-6-3-astra", 64.0),
+            ]
+        );
+        assert_eq!(variants[0]["cost_per_task"], json!(1.43));
+        assert_eq!(variants[0]["total_cost"], json!(1200.0));
+        let variant_only = &block["scores"]["moonshot::kimi-k3"];
+        assert!(variant_only["intelligence"].is_null());
+        let fallback_variants = variant_only["variants"]
+            .as_array()
+            .expect("variant-only ladder");
+        assert_eq!(fallback_variants.len(), 1);
+        assert_eq!(fallback_variants[0]["effort"], json!("low"));
+        assert_eq!(fallback_variants[0]["intelligence"], json!(17.0));
     }
 
     #[test]

@@ -457,6 +457,9 @@ reserve the larger allowance conservatively. Legacy API compatibility preserves
 its historical default behavior.
 The existing `cached_routing_scores` authority excludes stale, ambiguous and
 unmatched score evidence, not otherwise usable routes, without fetching inline.
+Routing reads fresh exact AA Intelligence evidence from the same bounded
+24-hour `aa_index/models.json` cache that feeds the Settings projection;
+creator-mismatched, ambiguous, expired and variant-prefix rows never rank.
 Missing AA is unknown, not zero;
 zero is a valid known score. Ordinal quality/roles/auto-selectability are not
 summary-specific AA thresholds. This compression policy does not change their

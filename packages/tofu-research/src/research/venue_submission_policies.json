@@ -1,0 +1,48 @@
+{
+  "schema": "tofu.venue_submission_policies.v1",
+  "document_status": "unverified_draft",
+  "venues": [
+    {
+      "venue_id": "acl-arr",
+      "display_name": "ACL Rolling Review",
+      "edition": "acl-sustainable-reviewing-2026",
+      "status": "unknown",
+      "source_url": null,
+      "quote": null,
+      "rules": [
+        {
+          "rule_id": "author_submission_limit",
+          "label": null,
+          "limit": null,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "unknown",
+          "source_url": null,
+          "quote": null
+        }
+      ]
+    },
+    {
+      "venue_id": "iclr-2027",
+      "display_name": "International Conference on Learning Representations 2027",
+      "edition": "iclr-2027",
+      "status": "unknown",
+      "source_url": null,
+      "quote": null,
+      "rules": [
+        {
+          "rule_id": "author_submission_limit",
+          "label": null,
+          "limit": null,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "unknown",
+          "source_url": null,
+          "quote": null
+        }
+      ]
+    }
+  ]
+}

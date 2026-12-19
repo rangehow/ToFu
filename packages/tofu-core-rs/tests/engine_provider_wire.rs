@@ -3604,3 +3604,206 @@ fn record_quota_exhausted_and_provider_deliver_distinct_owner_user_ids() {
     assert_eq!(events[3].1, "cred:openai:cred-13:");
     assert_eq!(events[3].3, "Plan exhausted");
 }
+
+#[test]
+fn route_service_unconfigured_and_all_unhealthy_are_distinguishable_typed_failures() {
+    use tofu_core_rs::engine::provider_wire::{
+        build_engine_route_service_with_env, HttpStreamingTransport, RouteAvailabilityFailure,
+        StreamingTransportPort, TransportFailure,
+    };
+    use tofu_core_rs::wire::SealedRequest;
+    use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let unconfigured = std::env::temp_dir().join(format!(
+        "tofu-engine-route-unconfigured-{}-{stamp}",
+        std::process::id()
+    ));
+    let unhealthy = std::env::temp_dir().join(format!(
+        "tofu-engine-route-unhealthy-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&unconfigured).unwrap();
+    std::fs::create_dir_all(&unhealthy).unwrap();
+    std::fs::write(
+        unhealthy.join("server_config.json"),
+        serde_json::json!({"proxy_pool":[{"id":"models","scope":"subscription",
+            "enabled":true,"url":"http://127.0.0.1:9"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let request = SealedRequest {
+        url: "https://codex-test.invalid/backend-api/codex/responses".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        payload: br#"{"model":"gpt-6.2-sol"}"#.to_vec(),
+        tool_names: Vec::new(),
+    };
+    let attempt = |dir: &std::path::Path, trace: &str| {
+        let svc =
+            build_engine_route_service_with_env(1, dir.to_path_buf(), ProxyEnvironment::default())
+                .unwrap();
+        let transport = HttpStreamingTransport::new()
+            .unwrap()
+            .with_route_service_scope(1, svc, "subscription");
+        transport.open_stream(&request, trace, &CancelToken::new())
+    };
+
+    let unconfigured_error = match attempt(&unconfigured, "route-unconfigured") {
+        Err(error) => error,
+        Ok(_) => panic!("an unconfigured route authority must not open a stream"),
+    };
+    assert!(
+        matches!(
+            &unconfigured_error,
+            TransportFailure::RouteUnavailable(RouteAvailabilityFailure::NotConfigured)
+        ),
+        "{unconfigured_error:?}"
+    );
+
+    let unhealthy_error = match attempt(&unhealthy, "route-unhealthy") {
+        Err(error) => error,
+        Ok(_) => panic!("a route authority with only dead candidates must not open a stream"),
+    };
+    assert!(
+        matches!(
+            &unhealthy_error,
+            TransportFailure::RouteUnavailable(RouteAvailabilityFailure::AllUnhealthy)
+        ),
+        "{unhealthy_error:?}"
+    );
+
+    let unconfigured_reason = match &unconfigured_error {
+        TransportFailure::RouteUnavailable(reason) => reason,
+        other => panic!("expected typed route availability failure, got {other:?}"),
+    };
+    let unhealthy_reason = match &unhealthy_error {
+        TransportFailure::RouteUnavailable(reason) => reason,
+        other => panic!("expected typed route availability failure, got {other:?}"),
+    };
+    assert!(unconfigured_reason.retryable());
+    assert!(unhealthy_reason.retryable());
+    assert_ne!(unconfigured_reason.reason(), unhealthy_reason.reason());
+    assert!(!format!("{unconfigured_error:?}").contains("delivery is unknown"));
+    assert!(!format!("{unhealthy_error:?}").contains("delivery is unknown"));
+
+    let _ = std::fs::remove_dir_all(&unconfigured);
+    let _ = std::fs::remove_dir_all(&unhealthy);
+}
+
+#[test]
+fn resilient_provider_retries_typed_route_availability_without_delivery_unknown() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest};
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, RouteAvailabilityFailure,
+        StreamingHttpBody, StreamingTransportPort, TransportFailure, WireEndpointTarget,
+    };
+    use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role};
+    use tofu_core_rs::wire::{Protocol, SealedRequest};
+
+    struct AvailabilityTransport {
+        calls: AtomicUsize,
+        always_unhealthy: bool,
+    }
+    impl StreamingTransportPort for AvailabilityTransport {
+        fn open_stream(
+            &self,
+            _request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err(TransportFailure::RouteUnavailable(
+                    RouteAvailabilityFailure::NotConfigured,
+                ));
+            }
+            if self.always_unhealthy || call == 1 {
+                return Err(TransportFailure::RouteUnavailable(
+                    RouteAvailabilityFailure::AllUnhealthy,
+                ));
+            }
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            Ok(StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                response_meta: Default::default(),
+                reader: Box::new(Cursor::new(sse.as_bytes().to_vec())),
+            })
+        }
+    }
+    let provider = |transport: AvailabilityTransport| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "route-availability-test".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "route-availability-test".into(),
+                base_url: "https://provider.invalid/v1".into(),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 256,
+                ..WireEndpointTarget::default()
+            }],
+        );
+        ResilientStreamingProvider {
+            routes,
+            transport,
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "route-availability".into(),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        }
+    };
+    let request = ProviderRequest::new(
+        "route-availability-test".into(),
+        vec![Message::text(Role::User, "ping")],
+        1,
+        false,
+    );
+
+    let retrying = provider(AvailabilityTransport {
+        calls: AtomicUsize::new(0),
+        always_unhealthy: false,
+    });
+    let outcome = retrying.stream(&request, &mut |_| {}, &CancelToken::new());
+    assert!(
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "ok"),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        retrying.transport.calls.load(Ordering::SeqCst),
+        3,
+        "pre-dispatch route availability failures are retryable"
+    );
+
+    let exhausted = provider(AvailabilityTransport {
+        calls: AtomicUsize::new(0),
+        always_unhealthy: true,
+    });
+    let outcome = exhausted.stream(&request, &mut |_| {}, &CancelToken::new());
+    let reason = match outcome {
+        ProviderOutcome::RouteUnavailable { reason } => reason,
+        other => panic!("expected typed route availability outcome, got {other:?}"),
+    };
+    assert_eq!(reason, RouteAvailabilityFailure::AllUnhealthy);
+    assert!(reason.retryable());
+    assert_eq!(reason.reason(), "all_unhealthy");
+    assert!(
+        exhausted.transport.calls.load(Ordering::SeqCst) > 1,
+        "typed availability failures retry before exhausting the budget"
+    );
+}

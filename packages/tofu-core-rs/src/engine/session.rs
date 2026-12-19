@@ -5129,6 +5129,7 @@ fn failure_text(kind: &FailureKind, outcome: &ProviderOutcome) -> (String, Strin
         | ProviderOutcome::HttpError { detail, .. }
         | ProviderOutcome::Dropped { detail, .. }
         | ProviderOutcome::Internal { detail } => detail.clone(),
+        ProviderOutcome::RouteUnavailable { reason } => reason.detail(),
         other => format!("{other:?}"),
     };
     match kind {

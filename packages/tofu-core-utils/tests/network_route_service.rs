@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tofu_core_utils::network_auth::route_health::ProbeMethod;
 use tofu_core_utils::network_auth::route_service::{
     OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe, RouteServiceError,
+    RouteUnavailableReason,
 };
 use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
 
@@ -198,10 +199,10 @@ fn callback_roundtrip_uses_healthy_loopback_proxy_and_signed_one_use_reports() {
         json!({"accepted": true})
     );
     assert_eq!(
-        service
-            .dispatch(OWNER, "network.route_candidates", &request)
-            .unwrap(),
-        json!([])
+        service.dispatch(OWNER, "network.route_candidates", &request),
+        Err(RouteServiceError::RouteUnavailable(
+            RouteUnavailableReason::AllUnhealthy
+        ))
     );
 }
 
@@ -236,9 +237,10 @@ fn warmed_direct_route_cannot_escape_a_failed_subscription_proxy() {
         json!({"accepted":true})
     );
     assert_eq!(
-        svc.dispatch(OWNER, "network.route_candidates", &model)
-            .unwrap(),
-        json!([])
+        svc.dispatch(OWNER, "network.route_candidates", &model),
+        Err(RouteServiceError::RouteUnavailable(
+            RouteUnavailableReason::AllUnhealthy
+        ))
     );
     config.save(&json!({"proxy_bypass_domains":["destination.test"]}));
     assert_eq!(
@@ -279,10 +281,10 @@ fn settings_failure_override_and_changed_topology_fail_closed() {
         json!({"accepted": false})
     );
     assert_eq!(
-        service
-            .dispatch(OWNER, "network.route_candidates", &request)
-            .unwrap(),
-        json!([])
+        service.dispatch(OWNER, "network.route_candidates", &request),
+        Err(RouteServiceError::RouteUnavailable(
+            RouteUnavailableReason::AllUnhealthy
+        ))
     );
     config.save(&json!({"proxy_pool": "bad"}));
     assert_eq!(
@@ -349,5 +351,42 @@ fn shutdown_wakes_cold_waiters_and_signals_probes() {
     assert_eq!(
         service.dispatch(OWNER, "network.route_candidates", &json!({"url": URL})),
         Err(RouteServiceError::Unavailable)
+    );
+}
+
+#[test]
+fn empty_candidates_distinguish_unconfigured_from_all_unhealthy() {
+    let unconfigured = Settings::new();
+    let unconfigured_service = service(&unconfigured, Arc::new(AlwaysDead));
+    let request = json!({"url": URL, "scope": "subscription"});
+    let missing = unconfigured_service
+        .dispatch(OWNER, "network.route_candidates", &request)
+        .unwrap_err();
+    assert_eq!(
+        missing,
+        RouteServiceError::Policy(RoutePolicyError::SettingsUnavailable)
+    );
+
+    let configured = Settings::new();
+    configured.save(&json!({"proxy_pool":[{"id":"models","scope":"subscription",
+        "enabled":true,"url":"http://proxy.test:3128"}]}));
+    let configured_service = service(&configured, Arc::new(AlwaysDead));
+    let unhealthy = configured_service
+        .dispatch(OWNER, "network.route_candidates", &request)
+        .unwrap_err();
+    assert_eq!(
+        unhealthy,
+        RouteServiceError::RouteUnavailable(RouteUnavailableReason::AllUnhealthy)
+    );
+    assert_ne!(missing, unhealthy);
+    assert!(RouteUnavailableReason::AllUnhealthy.retryable());
+    assert_ne!(
+        RouteUnavailableReason::NotConfigured.as_str(),
+        RouteUnavailableReason::AllUnhealthy.as_str()
+    );
+    assert_eq!(
+        RouteServiceError::RouteUnavailable(RouteUnavailableReason::NotConfigured).binding_error()
+            ["message"],
+        "No outbound network route is configured"
     );
 }

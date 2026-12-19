@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use tofu_core_utils::network_auth::route_health::ProbeMethod;
 use tofu_core_utils::network_auth::route_service::{
     OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe, RouteServiceError,
+    RouteUnavailableReason,
 };
 use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
 use tofu_core_utils::network_auth::sync_http::{
@@ -1092,11 +1093,56 @@ pub trait TransportPort: Send + Sync {
     ) -> TransportResponse;
 }
 
+/// Typed pre-dispatch outbound route availability failure.
+///
+/// Produced before any request byte is written, so it is distinct from
+/// `TransportFailure::Dropped` / `delivery_unknown` and safe to retry without
+/// replaying a delivered body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteAvailabilityFailure {
+    /// No route is configured for this destination/scope.
+    NotConfigured,
+    /// Configured routes exist, but every candidate is currently unhealthy or
+    /// quota-exhausted.
+    AllUnhealthy,
+    /// The route policy could not be evaluated.
+    PolicyFailed(String),
+}
+
+impl RouteAvailabilityFailure {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::AllUnhealthy => "all_unhealthy",
+            Self::PolicyFailed(_) => "policy_failed",
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        true
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::NotConfigured => "No outbound network route is configured".into(),
+            Self::AllUnhealthy => "All configured outbound network routes are unhealthy".into(),
+            Self::PolicyFailed(detail) => {
+                format!("Outbound network route policy could not be evaluated: {detail}")
+            }
+        }
+    }
+}
+
+fn route_unavailable(reason: RouteAvailabilityFailure) -> TransportFailure {
+    TransportFailure::RouteUnavailable(reason)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportFailure {
     Dropped(String),
     Cancelled,
     Internal(String),
+    RouteUnavailable(RouteAvailabilityFailure),
 }
 
 impl TransportFailure {
@@ -1491,6 +1537,9 @@ pub fn decode(
         },
         Some(TransportFailure::Internal(detail)) => ProviderOutcome::Internal {
             detail: detail.clone(),
+        },
+        Some(TransportFailure::RouteUnavailable(reason)) => ProviderOutcome::RouteUnavailable {
+            reason: reason.clone(),
         },
         None => match response.status {
             Some(status) if status != 200 => classify_http_error_outcome(
@@ -3558,6 +3607,9 @@ fn send_on_h2(
         Err(TransportFailure::Internal(detail)) => return Err(H2SendError::Internal(detail)),
         Err(TransportFailure::Cancelled) => return Err(H2SendError::Cancelled),
         Err(TransportFailure::Dropped(detail)) => return Err(H2SendError::Dropped(detail)),
+        Err(TransportFailure::RouteUnavailable(reason)) => {
+            return Err(H2SendError::Internal(reason.detail()))
+        }
     };
     let payload = Bytes::copy_from_slice(&request.payload);
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
@@ -4502,24 +4554,42 @@ impl StreamingTransportPort for HttpStreamingTransport {
             "network.route_candidates",
             &Value::Object(route_params),
         ) {
-            Ok(Value::Array(items)) => items,
-            Ok(_) => Vec::new(),
+            Ok(Value::Array(items)) if !items.is_empty() => items,
+            Ok(Value::Array(_)) => {
+                return Err(route_unavailable(RouteAvailabilityFailure::AllUnhealthy));
+            }
+            Ok(_) => {
+                return Err(route_unavailable(RouteAvailabilityFailure::PolicyFailed(
+                    "route candidates reply is not an array".into(),
+                )));
+            }
             Err(RouteServiceError::Policy(RoutePolicyError::SettingsUnavailable))
                 if target_is_loopback(&target.host) =>
             {
                 return self.open_stream_with_proxy(&target, request, trace_id, cancel, None);
             }
+            Err(RouteServiceError::Policy(RoutePolicyError::SettingsUnavailable)) => {
+                return Err(route_unavailable(RouteAvailabilityFailure::NotConfigured));
+            }
+            Err(RouteServiceError::Policy(err)) => {
+                return Err(route_unavailable(RouteAvailabilityFailure::PolicyFailed(
+                    format!("{err:?}"),
+                )));
+            }
+            Err(RouteServiceError::RouteUnavailable(reason)) => {
+                return Err(route_unavailable(match reason {
+                    RouteUnavailableReason::NotConfigured => {
+                        RouteAvailabilityFailure::NotConfigured
+                    }
+                    RouteUnavailableReason::AllUnhealthy => RouteAvailabilityFailure::AllUnhealthy,
+                }));
+            }
             Err(err) => {
-                return Err(TransportFailure::Dropped(format!(
-                    "outbound network route policy failed: {err:?}"
+                return Err(route_unavailable(RouteAvailabilityFailure::PolicyFailed(
+                    format!("{err:?}"),
                 )));
             }
         };
-        if candidates.is_empty() {
-            return Err(TransportFailure::Dropped(
-                "no healthy outbound network route available".into(),
-            ));
-        }
 
         let mut last_err: Option<TransportFailure> = None;
         for entry in candidates {
@@ -5445,6 +5515,11 @@ impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
                     TransportFailure::Internal(detail) => ProviderOutcome::Internal {
                         detail: detail.clone(),
                     },
+                    TransportFailure::RouteUnavailable(reason) => {
+                        ProviderOutcome::RouteUnavailable {
+                            reason: reason.clone(),
+                        }
+                    }
                 };
                 Ok(ProviderReport {
                     outcome,
@@ -7888,6 +7963,16 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 partial_text: String::new(),
                                 detail,
                             });
+                            break;
+                        }
+                        Err(TransportFailure::RouteUnavailable(reason)) => {
+                            // Pre-dispatch availability failure: retryable without
+                            // treating the request as delivered or marking the
+                            // provider endpoint itself unhealthy.
+                            had_transient = true;
+                            pass_saw_transient = true;
+                            pass_all_have_long_reset = false;
+                            last_outcome = Some(ProviderOutcome::RouteUnavailable { reason });
                             break;
                         }
                         Ok(stream) => {

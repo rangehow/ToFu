@@ -160,8 +160,8 @@ pub(crate) use keys_and_indexes::{
 #[cfg(test)]
 pub(crate) use keys_and_indexes::{
     append_attempt_event, attempt_event_retention_index_key, encode_attempt_locator,
-    main_turn_count, reference_attempt_events_for_test, without_sync_lineage, AttemptEventAppend,
-    LaneState,
+    main_turn_count, reference_attempt_events_for_test, remove_attempt_command_for_test,
+    without_sync_lineage, AttemptEventAppend, LaneState,
 };
 use keys_and_indexes::{
     attempt_is_live, attempt_key, attempt_sync_reference_key, conflict, conversation_prefix,

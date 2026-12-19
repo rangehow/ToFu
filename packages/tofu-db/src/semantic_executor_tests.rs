@@ -125,6 +125,43 @@
     }
 
     #[test]
+    fn create_pair_replays_live_command_attempt_when_command_index_row_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let create = request(
+            "turn.create_pair",
+            11,
+            json!({
+                "conversation_id": "replay-live-command",
+                "user_id": 11,
+                "command_id": "birth-replay-live",
+                "input_projection": {"content": "hello"},
+                "config": {},
+                "conversation_defaults": {"allowCreate": true, "title": "Replay", "settings": {}}
+            }),
+            Some("birth-replay-live"),
+        );
+        let created = execute(&mut database, &create, 1_000).unwrap();
+        assert_eq!(created["idempotentReplay"], false, "{created:?}");
+        let attempt_id = created["attempt"]["attemptId"].as_str().unwrap().to_owned();
+
+        let mut transaction = database.begin(7, 11).unwrap();
+        crate::turn::remove_attempt_command_for_test(
+            &database,
+            &mut transaction,
+            "replay-live-command",
+            "birth-replay-live",
+        )
+        .unwrap();
+        database.commit(transaction).unwrap();
+
+        let replayed = execute(&mut database, &create, 1_001).unwrap();
+        assert_eq!(replayed["idempotentReplay"], true, "{replayed:?}");
+        assert_eq!(replayed["attempt"]["attemptId"], attempt_id);
+        assert_eq!(replayed["turn"], created["turn"]);
+    }
+
+    #[test]
     fn large_agent_checkpoint_uses_blob_budget_and_compact_outbox() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

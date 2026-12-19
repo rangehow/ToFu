@@ -1230,6 +1230,108 @@ fn stage_created_attempt(
     Ok(())
 }
 
+fn create_pair_replay_attempt_id(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &CreatePairRequest,
+) -> io::Result<Option<String>> {
+    let command_key =
+        attempt_command_key(transaction, &request.conversation_id, &request.command_id)?;
+    if let Some(existing_id) = database.entity_get(transaction, &command_key)? {
+        return std::str::from_utf8(&existing_id)
+            .map(|attempt_id| Some(attempt_id.to_owned()))
+            .map_err(|_| invalid_data("attempt command identity is malformed"));
+    }
+    // The lane may already point at the accepted attempt for this command even
+    // when its command-key row is missing (pre-index/legacy state). Match the
+    // stored command identity before reporting an in-progress conflict.
+    let Some((attempt_id, _)) = crate::turn::dispatchable_index::single_live_attempt(
+        database,
+        transaction,
+        &request.conversation_id,
+        &request.lane_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let loaded = load_attempt_for_update(database, transaction, &attempt_id)?
+        .ok_or_else(|| invalid_data("lane live attempt target is missing"))?;
+    if loaded.conversation_id != request.conversation_id
+        || loaded.document.get("attemptId").and_then(Value::as_str) != Some(attempt_id.as_str())
+    {
+        return Err(invalid_data("lane live attempt target differs"));
+    }
+    if loaded.document.get("commandId").and_then(Value::as_str) == Some(request.command_id.as_str())
+    {
+        Ok(Some(attempt_id))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_create_pair_replay(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &CreatePairRequest,
+    existing_id: &str,
+) -> io::Result<Vec<u8>> {
+    let loaded = load_attempt_for_update(database, transaction, existing_id)?
+        .ok_or_else(|| invalid_data("attempt command target is missing"))?;
+    let output_turn_id = loaded
+        .document
+        .get("turnId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_data("attempt turn identity is malformed"))?;
+    let output = get(
+        database,
+        transaction,
+        &request.conversation_id,
+        output_turn_id,
+    )?
+    .ok_or_else(|| invalid_data("attempt Turn is missing"))?;
+    let output: Value =
+        serde_json::from_slice(&output).map_err(|_| invalid_data("Turn response is malformed"))?;
+    let submitted = match output.get("parentTurnId").and_then(Value::as_str) {
+        Some(turn_id) => get(database, transaction, &request.conversation_id, turn_id)?
+            .map(|bytes| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|_| invalid_data("Turn response is malformed"))
+            })
+            .transpose()?,
+        None => None,
+    };
+    let attempt = public_attempt(&loaded.document)?;
+    let queue_id = loaded
+        .document
+        .get("_queueId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let queue_pending =
+        loaded.document.get("_queueState").and_then(Value::as_str) == Some("pending");
+    let mut result = json!({
+        "submittedTurn": submitted,
+        "turn": output,
+        "attempt": attempt,
+        "conversationRevision": crate::conversation_header::revision(database, transaction, &request.conversation_id)?,
+        "streamCursor": 1,
+        "idempotentReplay": true,
+        "_needsStart": attempt.get("status").and_then(Value::as_str) == Some("pending")
+            && attempt.get("taskId").and_then(Value::as_str) == Some("") && !queue_pending
+    });
+    if queue_pending {
+        if let Some(mut item) = crate::queue::item_by_id(database, transaction, queue_id)? {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("deduped");
+            }
+            result["queued"] = Value::Bool(true);
+            result["queueId"] = Value::String(queue_id.to_owned());
+            result["position"] = item.get("position").cloned().unwrap_or(Value::Null);
+            result["queueItem"] = item;
+        }
+    }
+    encode_response(&result)
+}
+
 pub(crate) fn create_pair(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1238,66 +1340,8 @@ pub(crate) fn create_pair(
     if let Some(birth) = &request.project_birth {
         return project_birth::create_pair(database, transaction, request, birth);
     }
-    let command_key =
-        attempt_command_key(transaction, &request.conversation_id, &request.command_id)?;
-    if let Some(existing_id) = database.entity_get(transaction, &command_key)? {
-        let existing_id = std::str::from_utf8(&existing_id)
-            .map_err(|_| invalid_data("attempt command identity is malformed"))?;
-        let loaded = load_attempt_for_update(database, transaction, existing_id)?
-            .ok_or_else(|| invalid_data("attempt command target is missing"))?;
-        let output_turn_id = loaded
-            .document
-            .get("turnId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_data("attempt turn identity is malformed"))?;
-        let output = get(
-            database,
-            transaction,
-            &request.conversation_id,
-            output_turn_id,
-        )?
-        .ok_or_else(|| invalid_data("attempt Turn is missing"))?;
-        let output: Value = serde_json::from_slice(&output)
-            .map_err(|_| invalid_data("Turn response is malformed"))?;
-        let submitted = match output.get("parentTurnId").and_then(Value::as_str) {
-            Some(turn_id) => get(database, transaction, &request.conversation_id, turn_id)?
-                .map(|bytes| {
-                    serde_json::from_slice::<Value>(&bytes)
-                        .map_err(|_| invalid_data("Turn response is malformed"))
-                })
-                .transpose()?,
-            None => None,
-        };
-        let attempt = public_attempt(&loaded.document)?;
-        let queue_id = loaded
-            .document
-            .get("_queueId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let queue_pending =
-            loaded.document.get("_queueState").and_then(Value::as_str) == Some("pending");
-        let mut result = json!({
-            "submittedTurn": submitted,
-            "turn": output,
-            "attempt": attempt,
-            "conversationRevision": crate::conversation_header::revision(database, transaction, &request.conversation_id)?,
-            "streamCursor": 1,
-            "idempotentReplay": true,
-            "_needsStart": attempt.get("status").and_then(Value::as_str) == Some("pending")
-                && attempt.get("taskId").and_then(Value::as_str) == Some("") && !queue_pending
-        });
-        if queue_pending {
-            if let Some(mut item) = crate::queue::item_by_id(database, transaction, queue_id)? {
-                if let Some(map) = item.as_object_mut() {
-                    map.remove("deduped");
-                }
-                result["queued"] = Value::Bool(true);
-                result["queueId"] = Value::String(queue_id.to_owned());
-                result["position"] = item.get("position").cloned().unwrap_or(Value::Null);
-                result["queueItem"] = item;
-            }
-        }
-        return encode_response(&result);
+    if let Some(existing_id) = create_pair_replay_attempt_id(database, transaction, request)? {
+        return encode_create_pair_replay(database, transaction, request, &existing_id);
     }
 
     if let Some(scope) = request

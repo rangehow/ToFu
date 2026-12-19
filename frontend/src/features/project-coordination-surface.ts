@@ -11,6 +11,11 @@ import { request as transportRequest } from '../api/transport';
 import { readLiveRuntimeBinding } from '../feature-registry';
 import type { CoordinatorProgressCard, CoordinatorProgressPruneResult, CoordinatorProgressView } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressText } from './coordinator-progress-summary';
+import {
+  buildCoordinatorOverview, coordinatorOwnerLabel, type CoordinatorOwnerIdentity, type CoordinatorOwnerKind,
+} from './coordinator-progress-overview-model';
+import { openCoordinatorOverview } from './coordinator-progress-overview';
+import type { CoordinationSummary } from '../api/endpoint-registry/project';
 import type {
   CoordinatorProgressBoard,
   CoordinatorProgressReviveRequest,
@@ -84,6 +89,8 @@ export function createProjectCoordinationSurface(ports: {
   mode?: 'sidebar' | 'canvas';
   scope(): ProjectCoordinationPorts | null;
   sidebarPath(): string;
+  /** Owner identity of a directory: router home, watchdog location, or a project folder. */
+  owner?(path: string): { kind: CoordinatorOwnerKind; folderName?: string } | undefined;
   /** Sidebar: opens the selected folder's settings while that folder names no project directory; otherwise null. */
   folderSetup?(): (() => void) | null;
   /** Sidebar 负责人设置 of a project whose Coordinator is unbound or unavailable: opens the project workspace. */
@@ -371,11 +378,33 @@ export function createProjectCoordinationSurface(ports: {
     const allReads = projectReads.all;
     let reportSettled = false;
     void projectReads.reports.then(() => { reportSettled = true; }, () => { reportSettled = true; });
+    /* Owner names and the all-coordinators overview come from one owner-wide
+     * summary joined through the presence epoch cache. A slow or failed summary
+     * never holds the board's first paint: the board paints with role/folder
+     * fallbacks and repaints when the summary settles. */
+    let ownerSummary: CoordinationSummary | undefined;
+    const ownerSummaryRead = scope.summary
+      ? read(() => scope.summary!(controller.signal)).catch(() => undefined)
+      : null;
+    if (ownerSummaryRead) {
+      void ownerSummaryRead.then(value => {
+        if (!valid()) return;
+        ownerSummary = value && typeof value === 'object' ? value : undefined;
+        void allReads.then(results => { if (valid() && own === generation) void paint(results); });
+      });
+    }
     /* `resumed` repaints from settled reads inside a conversation switch; the
      * conversation list it would refresh has not changed. */
     const paint = async (results: ProjectReads, detailsPending = false, resumed = false, reportPending = false) => {
       const [bindingRead, progressRead, reportRead] = results;
       if (!valid()) return;
+      const ownerInfo = ports.owner?.(scope.path);
+      const ownerIdentity: CoordinatorOwnerIdentity = {
+        kind: ownerInfo?.kind ?? 'project', projectPath: scope.path, folderName: ownerInfo?.folderName,
+      };
+      const ownerLabel = coordinatorOwnerLabel(ownerIdentity, ownerSummary);
+      const overview = buildCoordinatorOverview(ownerSummary, path =>
+        (norm(path) === norm(scope.path) ? ownerIdentity.folderName : ports.owner?.(path)?.folderName));
       if (bindingRead.status === 'rejected' && (ports.canvas.childElementCount || ports.mode === 'sidebar' && ports.sidebar.childElementCount)) {
         const failure = apiFailure(bindingRead.reason);
         console.warn(`[ProjectCoordination] Binding read failed: code=${failure.code ?? 'unknown'} status=${failure.status} requestId=${failure.requestId ?? 'unknown'}`);
@@ -502,7 +531,7 @@ export function createProjectCoordinationSurface(ports: {
       const live = binding?.availability === 'available'
         ? ports.liveActivity?.(binding.conversationId) ?? null
         : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys, progressUnavailable, boardViewUnavailable, visibleReport, live,
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys, progressUnavailable, boardViewUnavailable, visibleReport, live, ownerLabel, overview,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
@@ -568,7 +597,7 @@ export function createProjectCoordinationSurface(ports: {
         mark.setAttribute('aria-hidden', 'true'); mark.append(coordinationMark());
         const body = document.createElement('span'); body.className = 'coordination-leader-body';
         const leader = document.createElement('span'); leader.className = 'coordination-leader-label';
-        leader.textContent = t('projectCoordination.coordinator'); body.append(leader);
+        leader.textContent = ownerLabel || t('projectCoordination.coordinator'); body.append(leader);
         const meta = document.createElement('span'); meta.className = 'coordination-leader-meta';
         if (available) {
           const baseMeta = detailsPending ? t('common.loading')
@@ -638,18 +667,18 @@ export function createProjectCoordinationSurface(ports: {
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
-          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys]);
+          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys, ownerLabel, overview]);
           if (boardSig !== renderedBoard) {
             renderedBoard = boardSig;
-            const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
+            const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable', ownerLabel }
               : progressBoard ? {
                   kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys,
                   workEvidence, progressEvidence, openQuestions: progressOpenQuestions,
                   waitDiagnostics: progressWaitDiagnostics,
                   stalledTaskKeys: progressStalledTaskKeys, orphanedTaskKeys: progressOrphanedTaskKeys,
-                  unverifiedTaskKeys: progressUnverifiedTaskKeys, projectPath: scope.path,
+                  unverifiedTaskKeys: progressUnverifiedTaskKeys, projectPath: scope.path, ownerLabel,
                 }
-                : { kind: 'empty' };
+                : { kind: 'empty', ownerLabel };
             const prune = async (opts?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult> => {
               const payload = opts?.onlyLimits
                 ? {
@@ -701,8 +730,13 @@ export function createProjectCoordinationSurface(ports: {
                 navigate(question.conversationId);
               }
             };
+            const openOverview = () => {
+              void openCoordinatorOverview({ model: overview, openConversation: navigate }).catch(error => {
+                console.warn('[ProjectCoordination] coordinator overview unavailable', error);
+              });
+            };
             boardCard.card.render(view, {
-              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion,
+              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion, openOverview,
             });
           }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {

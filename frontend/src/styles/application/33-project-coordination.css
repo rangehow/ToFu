@@ -626,3 +626,23 @@
 .pm-rule-info { display: flex; flex-direction: column; gap: var(--space-1); flex: 1 1 14rem; min-width: 0; }
 .pm-rule-key { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 .pm-rule-info p { font-size: var(--font-size-sm); color: var(--text-secondary); }
+
+/* All-coordinators overview: pinned owner blockers first, then remaining work by owner. */
+.coordinator-progress-overview { display: flex; flex-direction: column; gap: var(--space-4); }
+.coordinator-overview-status { color: var(--text-secondary); font-size: var(--font-size-sm); }
+.coordinator-overview-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.coordinator-overview-group[data-pinned="true"] { padding-inline-start: var(--space-3); border-inline-start: var(--space-1) solid var(--accent); }
+.coordinator-overview-group-title { margin: var(--space-0); font-size: var(--font-size-sm); color: var(--text-secondary); }
+.coordinator-overview-items { display: flex; flex-direction: column; gap: var(--space-1); }
+.coordinator-overview-item {
+  display: flex; flex-direction: column; gap: var(--space-1); text-align: start;
+  padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-primary); color: var(--text-primary);
+}
+button.coordinator-overview-item { cursor: pointer; }
+button.coordinator-overview-item:hover,
+button.coordinator-overview-item:focus-visible { border-color: var(--accent); background: var(--bg-hover); }
+.coordinator-overview-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.coordinator-overview-item-owner { font-size: var(--font-size-sm); color: var(--text-secondary); }
+.coordinator-overview-item-title { font-weight: var(--weight-medium); }
+.coordinator-overview-item-detail { font-size: var(--font-size-sm); color: var(--text-secondary); }

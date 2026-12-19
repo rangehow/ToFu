@@ -10,6 +10,7 @@ pub mod execution_observation;
 pub mod figures;
 pub mod manuscript_resume;
 pub mod observation_audit;
+pub mod paper_depth;
 pub mod portfolio;
 pub mod program;
 pub mod protocol_draft;

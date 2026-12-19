@@ -283,6 +283,9 @@
     "scheduledWait": "epoch-outcome-within-recovery-point",
     "restore": "read-only-source-post-order-hash-shard-parallel",
     "automaticEpochs": "held-while-the-owner-scheduler-system-task-is-disabled-a-disable-stops-the-running-epoch-doorbells-rung-while-disabled-run",
+    "shutdownInterruption": "typed-outcome-interrupted-never-failed-a-running-copy-checkpoints-its-finished-block-shards-records-LAST_EPOCH-interrupted-and-starts-no-fallback-epoch-while-a-stop-is-pending",
+    "interruptedResume": "startup-reads-LAST_EPOCH-interrupted-schedules-the-next-fallback-within-the-boot-grace-and-the-next-epoch-resumes-the-copied-blocks-present-in-the-closed-store",
+    "health": "system-health-onlineBackup-reports-lastOutcome-epochsFailed-epochsInterrupted-lastFailureUnixMs-lastInterruptionUnixMs-resumingInterruptedEpoch",
     "schedulerSystemKey": "storage-backup"
   },
   "nativeOnlineGc": {

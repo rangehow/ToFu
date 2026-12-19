@@ -82,6 +82,49 @@
     }
 
     #[test]
+    fn record_put_conflicts_distinguish_version_cas_from_command_id_reuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let put = |expected_version, value, command| {
+            request(
+                "record.put",
+                11,
+                json!({
+                    "namespace":"record.put.conflict.detail.v1","key":"entry",
+                    "expected_version":expected_version,"value":value,
+                }),
+                Some(command),
+            )
+        };
+        let created = execute(&mut database, &put(0, json!({"n":1}), "record-put-create"), 2_000)
+            .unwrap();
+        assert_eq!(created["version"], 1);
+        let cas = execute(
+            &mut database,
+            &put(0, json!({"n":2}), "record-put-stale-cas"),
+            2_001,
+        )
+        .unwrap_err();
+        assert_eq!(
+            cas,
+            SemanticExecutionError::ConflictFence(VERSION_CONFLICT),
+            "{cas:?}"
+        );
+        let reused = execute(
+            &mut database,
+            &put(1, json!({"n":2}), "record-put-create"),
+            2_002,
+        )
+        .unwrap_err();
+        assert_eq!(
+            reused,
+            SemanticExecutionError::ConflictFence(COMMAND_ID_REUSED),
+            "{reused:?}"
+        );
+        assert_ne!(cas, reused);
+    }
+
+    #[test]
     fn large_agent_checkpoint_uses_blob_budget_and_compact_outbox() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

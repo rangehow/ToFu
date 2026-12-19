@@ -81,7 +81,8 @@ pub(crate) use compile_domains::{
 use compile_turn::compile_turn;
 pub use error::SemanticExecutionError;
 pub(crate) use error::{
-    conflict_fence, integrity_failure, map_storage_error, validation_fence, COMMAND_ID_REUSED,
+    conflict_fence, integrity_failure, map_storage_error, validation_fence, version_conflict,
+    VersionConflict, COMMAND_ID_REUSED, VERSION_CONFLICT,
 };
 pub(crate) use search::execute_search_admitted_on_database;
 pub use search::execute_search_admitted_request;
@@ -290,6 +291,17 @@ fn execute_compiled_ir_inner(
         notices,
         deadline_budget,
     )
+    .map_err(|error| {
+        if operation == "record.put"
+            && error
+                .get_ref()
+                .is_some_and(|inner| inner.downcast_ref::<VersionConflict>().is_some())
+        {
+            conflict_fence(VERSION_CONFLICT)
+        } else {
+            error
+        }
+    })
     .map_err(map_storage_error)
     .map_err(|error| error.with_operation_context(operation))?;
     if admitted.operation.name.starts_with("desktop.egress_agent.") {

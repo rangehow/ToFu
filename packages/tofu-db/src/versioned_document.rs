@@ -117,6 +117,10 @@ fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "versioned document conflict")
 }
 
+fn version_conflict() -> io::Error {
+    crate::semantic_executor::version_conflict()
+}
+
 fn push_u16(output: &mut Vec<u8>, value: usize) -> io::Result<()> {
     output.extend_from_slice(
         &u16::try_from(value)
@@ -770,7 +774,7 @@ pub(crate) fn put_known_version_returning_envelope(
         return Err(invalid_input("invalid versioned document mutation"));
     }
     if expected_version.is_some_and(|expected| expected != known_current_version) {
-        return Err(conflict());
+        return Err(version_conflict());
     }
     let version = known_current_version
         .checked_add(1)
@@ -2139,7 +2143,7 @@ pub(crate) fn put_with_blob_owner_bounded_returning_envelope(
         .transpose()?
         .map_or(0, |document| document.version);
     if expected_version.is_some_and(|expected| expected != actual) {
-        return Err(conflict());
+        return Err(version_conflict());
     }
     let version = actual
         .checked_add(1)
@@ -2359,7 +2363,7 @@ pub(crate) fn delete_matching(
             return Err(invalid_data("versioned document identity mismatch"));
         }
         if expected_version.is_some_and(|expected| expected != document.version) {
-            return Err(conflict());
+            return Err(version_conflict());
         }
         if expected_value_json.is_some()
             || namespace == tofu_contracts::scheduled_compaction::NAMESPACE
@@ -2377,7 +2381,7 @@ pub(crate) fn delete_matching(
                 let expected: Value = serde_json::from_slice(expected)
                     .map_err(|_| invalid_input("conditional delete expected value is not JSON"))?;
                 if current != expected {
-                    return Err(conflict());
+                    return Err(version_conflict());
                 }
             }
             if namespace == tofu_contracts::scheduled_compaction::NAMESPACE

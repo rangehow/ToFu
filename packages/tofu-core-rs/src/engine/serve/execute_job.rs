@@ -2810,7 +2810,7 @@ fn execute_conversation_attempt(
         .map(|publication| publication.path.clone())
         .or(explicit_workspace_path)
         .unwrap_or_else(|| ctx.data_root.clone());
-    let extra_workspace_roots: Vec<PathBuf> = attempt_config
+    let mut extra_workspace_roots: Vec<PathBuf> = attempt_config
         .get("projectPaths")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -2821,6 +2821,20 @@ fn execute_conversation_attempt(
                 .collect()
         })
         .unwrap_or_default();
+    if session_role == super::super::tools::SessionRole::GlobalRouterL0 {
+        for root in super::super::tools::coordination_runtime::owner_project_workspace_roots(
+            ctx.client.as_ref(),
+            &ctx.data_root,
+            ctx.owner_user_id,
+        ) {
+            if !extra_workspace_roots
+                .iter()
+                .any(|existing| existing == &root)
+            {
+                extra_workspace_roots.push(root);
+            }
+        }
+    }
     let read_only_roots: Vec<PathBuf> = attempt_config
         .get("readOnlyPaths")
         .and_then(Value::as_array)

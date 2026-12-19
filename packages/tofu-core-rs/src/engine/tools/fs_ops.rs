@@ -415,6 +415,50 @@ pub fn workspace_relative_display(workspace_root: &Path, path: &Path) -> String 
         .replace('\\', "/")
 }
 
+/// Resolve the main repository root for a linked Git worktree: the workspace
+/// `.git` file carries `gitdir: <main>/.git/worktrees/<name>` (absolute or
+/// relative to the worktree). Returns `None` for an ordinary checkout or any
+/// other directory. Callers grant this root read-only so a Worker can inspect
+/// canonical docs/contracts without gaining write access to the main checkout.
+pub fn linked_worktree_main_root(workspace: &Path) -> Option<PathBuf> {
+    let dot_git = workspace.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_str = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    let gitdir = {
+        let p = PathBuf::from(gitdir_str);
+        if p.is_absolute() {
+            p
+        } else {
+            workspace.join(p)
+        }
+    };
+    let gitdir = fs::canonicalize(&gitdir).unwrap_or(gitdir);
+    let parent_repo = gitdir.parent()?.parent()?.parent()?;
+    layout_is_linked_worktree(parent_repo, &gitdir).then(|| parent_repo.to_path_buf())
+}
+
+/// Only the `<main>/.git/worktrees/<name>` layout qualifies. A plain repository
+/// whose `.git` is a directory has no `.git` file, so this guard prevents a
+/// crafted `gitdir:` from widening a workspace to an unrelated parent.
+fn layout_is_linked_worktree(main_repo: &Path, gitdir: &Path) -> bool {
+    main_repo.is_dir()
+        && gitdir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "worktrees")
+        && gitdir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".git")
+}
+
 // ── Atomic temp-file writer with sole fd ownership ───────────────────────────
 
 /// Atomically replace `target` using a same-directory temp file with sole file

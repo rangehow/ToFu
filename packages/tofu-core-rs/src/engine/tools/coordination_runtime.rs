@@ -4410,6 +4410,30 @@ fn worker_wake_command_id(assignment_id: &str, attempt_token: &str, mapped_statu
     format!("worker-wake:{assignment_id}:{attempt_token}:{mapped_status}")
 }
 
+/// Per-dispatch token binding a re-dispatch command id to the attempt it
+/// supersedes and the exact instruction it carries. Storage rejects a reused
+/// `command_id` whose request payload changed (`is_command_id_reused_error`),
+/// so a fixed `dispatch-asgn:{assignment_id}` made every dispatch after a
+/// completed attempt fail (or silently replay the old receipt). Including the
+/// prior settled/active attempt id and an instruction digest keeps an identical
+/// retry idempotent while giving a changed instruction/attempt a fresh receipt.
+fn dispatch_attempt_token(doc: &Value, instruction: &str) -> String {
+    let prior_attempt = doc
+        .get("settled_attempt_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            doc.get("attempt_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("initial");
+    let digest = sha256_hex(instruction.as_bytes());
+    format!("{prior_attempt}-{}", &digest[..16])
+}
+
 fn needs_parent_wake(doc: &Value) -> bool {
     let status = doc["status"].as_str().unwrap_or("");
     if !matches!(status, "completed" | "failed" | "cancelled") {
@@ -4622,6 +4646,7 @@ struct ParentWakeContext<'a> {
     cancellation: Option<&'a str>,
     auto_launched_deps: &'a [Value],
     blocked_deps: &'a [Value],
+    settled_empty: bool,
 }
 
 fn mark_parent_notified_cas(
@@ -4807,6 +4832,9 @@ fn send_and_record_parent_wake(
     } else {
         notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update the task board (`update_task_progress` — use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to keep the active board uncluttered while preserving durable task history), fan out ALL remaining ready independent tasks in parallel in ONE turn (`ResourceClass::Unlimited` with explicit `board_task_keys` and cost-optimal `work_class`), or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
     }
+    if ctx.settled_empty {
+        notice.push_str("\n\nThis Worker ended with an empty result: the attempt reported completion but its final output was empty. Inspect the assignment evidence (`review_project_work` / `get_project_assignment`) and re-dispatch the assignment with a concrete instruction (`dispatch_project_assignment`) when the deliverable is still missing, rather than treating this settlement as delivery.");
+    }
     if !parent_project.is_empty() {
         if let Some(hygiene) =
             board_hygiene_wake_notice(client, owner, &parent_project, ctx.parent_conv_id)
@@ -4902,6 +4930,12 @@ pub fn settle_delegated_worker_attempt(
         "aborted" | "cancelled" => "cancelled",
         _ => "failed",
     };
+    // Explicit empty-settlement marker: `done`/`completed` with an empty
+    // trimmed final result stays `completed` for existing consumers, but the
+    // assignment carries `settled_empty: true` and the parent notice tells the
+    // Coordinator to inspect/re-dispatch instead of discovering the blank
+    // result itself.
+    let mut settled_empty = mapped_status == "completed" && final_content.trim().is_empty();
 
     let mut cancellation: Option<String> = stop_attribution.map(|stop| stop.render());
     let explicit_attempt = worker_attempt_id.map(str::trim).filter(|s| !s.is_empty());
@@ -4982,6 +5016,10 @@ pub fn settle_delegated_worker_attempt(
             // Terminal state already persisted, but the prior parent wake failed
             // or crashed before acknowledgment; retry the idempotent wake below.
             just_settled = false;
+            settled_empty = doc
+                .get("settled_empty")
+                .and_then(Value::as_bool)
+                .unwrap_or(settled_empty);
             settled_record = Some((stored_key, doc, version));
         } else {
             let now_ms = now_unix_ms();
@@ -4991,6 +5029,11 @@ pub fn settle_delegated_worker_attempt(
                     .or_insert_with(|| json!(owner));
                 obj.insert("status".into(), json!(mapped_status));
                 obj.insert("settled_attempt_id".into(), json!(attempt_token));
+                if settled_empty {
+                    obj.insert("settled_empty".into(), json!(true));
+                } else {
+                    obj.remove("settled_empty");
+                }
                 // Do NOT stamp `parent_notified_*` until `enqueue_or_steer_live_turn`
                 // durably succeeds below; clear any stale markers from prior attempts.
                 obj.remove("parent_notified_attempt_id");
@@ -5080,6 +5123,7 @@ pub fn settle_delegated_worker_attempt(
         cancellation: cancellation.as_deref(),
         auto_launched_deps: &auto_launched_deps,
         blocked_deps: &blocked_deps,
+        settled_empty,
     };
     let wake_queued =
         send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record).is_some();
@@ -5331,6 +5375,7 @@ fn merge_enqueued_assignment_doc(
                 obj.remove("error_detail");
                 obj.remove("completed_at");
                 obj.remove("settled_attempt_id");
+                obj.remove("settled_empty");
                 obj.remove("parent_notified_status");
                 obj.remove("parent_notified_attempt_id");
             }
@@ -5823,6 +5868,10 @@ pub fn reconcile_orphaned_delegated_workers(
             cancellation: cancellation.as_deref(),
             auto_launched_deps: &[],
             blocked_deps: &[],
+            settled_empty: doc
+                .get("settled_empty")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         };
         if let Some((updated_key, updated_doc, updated_ver)) = send_and_record_parent_wake(
             client,
@@ -6445,7 +6494,10 @@ pub(super) fn tool_dispatch_project_assignment(
         }),
     );
 
-    let cmd_id = cc.storage.cmd_id(&format!("dispatch-asgn:{assignment_id}"));
+    let dispatch_token = dispatch_attempt_token(&doc, instruction);
+    let cmd_id = cc
+        .storage
+        .cmd_id(&format!("dispatch-asgn:{assignment_id}:{dispatch_token}"));
     match enqueue_or_steer_live_turn(
         cc.storage.client,
         cc.storage.owner_user_id,
@@ -6481,6 +6533,7 @@ pub(super) fn tool_dispatch_project_assignment(
             }
             if let Some(obj) = doc.as_object_mut() {
                 obj.remove("settled_attempt_id");
+                obj.remove("settled_empty");
                 obj.remove("parent_notified_status");
                 obj.remove("parent_notified_attempt_id");
             }
@@ -6491,8 +6544,9 @@ pub(super) fn tool_dispatch_project_assignment(
                 &key,
                 doc,
                 version,
-                &cc.storage
-                    .cmd_id(&format!("dispatch-asgn-rec:{assignment_id}")),
+                &cc.storage.cmd_id(&format!(
+                    "dispatch-asgn-rec:{assignment_id}:{dispatch_token}"
+                )),
             ) {
                 return ToolRun::Finished {
                     output: format!(
@@ -6686,6 +6740,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         obj.remove("pending_launch");
         obj.remove("waiting_on");
         obj.remove("settled_attempt_id");
+        obj.remove("settled_empty");
     }
     // Additive: the rendered structured reason keeps the existing `cancel_reason`
     // key readable, while `cancel_cause`/`cancel_actor`/`cancel_note` make the
@@ -9946,6 +10001,7 @@ fn dispatch_review_loop_rework(
     }
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("settled_attempt_id");
+        obj.remove("settled_empty");
         obj.remove("parent_notified_status");
         obj.remove("parent_notified_attempt_id");
     }
@@ -11196,10 +11252,11 @@ mod supply_and_liveness_tests {
         merge_enqueued_assignment_doc, normalize_project_path, now_unix_ms,
         reconcile_orphaned_delegated_workers, record_delegated_worker_restart_handoff, record_put,
         release_dependent_assignments, router_home_path, select_native_supply_models,
-        settle_delegated_worker_attempt, tool_cancel_project_work, tool_get_conversation,
-        tool_request_user_decision, tool_send_project_message, worker_assignment_key,
-        worker_restart_handoff_command_id, worker_wake_command_id, CoordinationContext,
-        COORDINATION_BINDING_NAMESPACE, MAX_RECEIPT_COMMAND_ID_BYTES, WORKER_ASSIGNMENT_NAMESPACE,
+        settle_delegated_worker_attempt, tool_cancel_project_work,
+        tool_dispatch_project_assignment, tool_get_conversation, tool_request_user_decision,
+        tool_send_project_message, worker_assignment_key, worker_restart_handoff_command_id,
+        worker_wake_command_id, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+        MAX_RECEIPT_COMMAND_ID_BYTES, WORKER_ASSIGNMENT_NAMESPACE,
     };
 
     const TENANT_ID: u64 = 1;
@@ -12872,6 +12929,173 @@ mod supply_and_liveness_tests {
         (turn_id, attempt_id, task_id)
     }
 
+    fn coord_turn_text(client: &StorageV2Client, conv_id: &str) -> String {
+        let turns = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": conv_id, "user_id": OWNER_ID, "include_projection": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("coord turns");
+        turns
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|t| t.pointer("/projection/content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn tool_json_output(run: crate::engine::types::ToolRun, label: &str) -> Value {
+        let crate::engine::types::ToolRun::Finished { output, is_error } = run else {
+            panic!("expected Finished tool output for {label}");
+        };
+        assert!(!is_error, "{label} failed: {output}");
+        serde_json::from_str(&output).expect("valid tool json")
+    }
+
+    fn start_enqueued_worker_attempt(
+        client: &StorageV2Client,
+        attempt_id: &str,
+        tag: &str,
+    ) -> (String, u64) {
+        let now_ms = now_unix_ms();
+        let claim = client
+            .command(
+                "worker_job.claim_next",
+                json!({
+                    "user_id": OWNER_ID,
+                    "task_kinds": ["conversation-attempt"],
+                    "worker_id": format!("worker-{tag}"),
+                    "lease_ms": 300_000,
+                    "now_ms": now_ms,
+                })
+                .as_object(),
+                Some(&format!("claim:{tag}")),
+                None,
+            )
+            .expect("claim worker job");
+        let task_id = claim["taskId"].as_str().expect("taskId").to_owned();
+        let fence = claim["fencingToken"].as_u64().expect("fencingToken");
+        client
+            .command(
+                "turn.attempt.start",
+                json!({
+                    "user_id": OWNER_ID,
+                    "attempt_id": attempt_id,
+                    "task_id": task_id,
+                    "worker_claim": {"worker_id": format!("worker-{tag}"), "fencing_token": fence},
+                })
+                .as_object(),
+                Some(&format!("start:{tag}")),
+                None,
+            )
+            .expect("start attempt");
+        (task_id, fence)
+    }
+
+    fn finish_worker_attempt(
+        client: &StorageV2Client,
+        conv_id: &str,
+        turn_id: &str,
+        attempt_id: &str,
+        task_id: &str,
+        fence: u64,
+        reply_content: &str,
+        tag: &str,
+    ) {
+        let now_ms = now_unix_ms();
+        let turn_meta = client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": conv_id,
+                    "user_id": OWNER_ID,
+                    "turn_id": turn_id,
+                    "include_projection": false,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .expect("read started turn revision");
+        let base_rev = turn_meta["projectionRevision"].as_u64().unwrap_or(0);
+        let settled = client
+            .command(
+                "turn.event.record",
+                json!({
+                    "attempt_id": attempt_id,
+                    "task_id": task_id,
+                    "user_id": OWNER_ID,
+                    "worker_claim": {"worker_id": format!("worker-{tag}"), "fencing_token": fence},
+                    "terminal": true,
+                    "status": "completed",
+                    "event_type": "terminal_settlement",
+                    "settlement": {
+                        "outcome": "completed",
+                        "cause": "completed",
+                        "resumeOptions": [],
+                    },
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": base_rev,
+                        "targetRevision": base_rev + 1,
+                        "operations": [{
+                            "op": "set",
+                            "path": [],
+                            "value": {
+                                "role": "assistant",
+                                "content": reply_content,
+                                "timestamp": now_ms,
+                            },
+                        }],
+                    },
+                })
+                .as_object(),
+                Some(&format!("settle:{tag}")),
+                None,
+            )
+            .expect("record completed terminal settlement");
+        assert_eq!(settled["applied"], json!(true), "settle failed: {settled}");
+        crate::engine::storage_v2::complete_worker_job(
+            client,
+            task_id,
+            &crate::engine::storage_v2::WorkerClaim {
+                worker_id: format!("worker-{tag}"),
+                fencing_token: fence,
+            },
+            "succeeded",
+            task_id,
+            json!({}),
+            now_ms + 1,
+            &format!("complete-job:{tag}"),
+        )
+        .expect("complete worker job");
+    }
+
+    fn complete_enqueued_worker_turn(
+        client: &StorageV2Client,
+        conv_id: &str,
+        turn_id: &str,
+        attempt_id: &str,
+        reply_content: &str,
+        tag: &str,
+    ) {
+        let (task_id, fence) = start_enqueued_worker_attempt(client, attempt_id, tag);
+        finish_worker_attempt(
+            client,
+            conv_id,
+            turn_id,
+            attempt_id,
+            &task_id,
+            fence,
+            reply_content,
+            tag,
+        );
+    }
+
     fn assert_bounded_reads_no_include_messages(calls: &[(String, Value)]) {
         for (op, payload) in calls {
             if op == "conversation.get" {
@@ -14043,6 +14267,363 @@ mod supply_and_liveness_tests {
         assert_eq!(
             read_supervisor_restart_status_line(&mut truncated_utf8),
             "HTTP/1.1 200 OK"
+        );
+    }
+
+    #[test]
+    fn empty_worker_settlement_marks_assignment_and_guides_coordinator() {
+        let db = IsolatedDb::start("empty-settle");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("empty-settle-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        for coord in ["coord-empty-a", "coord-empty-b", "coord-empty-c"] {
+            create_conv(&client, coord, &proj_str, "project_coordinator_l1");
+        }
+        for (aid, coord, worker, attempt, title) in [
+            (
+                "asgn-empty-a",
+                "coord-empty-a",
+                "worker-empty-a",
+                "att-ea",
+                "Empty A",
+            ),
+            (
+                "asgn-full-b",
+                "coord-empty-b",
+                "worker-full-b",
+                "att-fb",
+                "Full B",
+            ),
+            (
+                "asgn-empty-c",
+                "coord-empty-c",
+                "worker-empty-c",
+                "att-ec",
+                "Empty C",
+            ),
+        ] {
+            seed_assignment(
+                &client,
+                &worker_assignment_key(OWNER_ID, aid),
+                json!({
+                    "owner": OWNER_ID,
+                    "assignment_id": aid,
+                    "parent_conversation_id": coord,
+                    "worker_conversation_id": worker,
+                    "project_path": proj_str,
+                    "workspace": proj_str,
+                    "title": title,
+                    "status": "running",
+                    "attempt_id": attempt,
+                }),
+            );
+        }
+        let scope_a = json!({
+            "assignmentId": "asgn-empty-a",
+            "parentConversationId": "coord-empty-a",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Empty A",
+        });
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-empty-a",
+            Some("att-ea"),
+            &scope_a,
+            "done",
+            "  \n\t ",
+            None,
+            &data_root.0,
+            None,
+        );
+        let doc_a = find_assignment(&client, OWNER_ID, "asgn-empty-a")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_a["status"], json!("completed"));
+        assert_eq!(doc_a["settled_attempt_id"], json!("att-ea"));
+        assert_eq!(
+            doc_a["settled_empty"],
+            json!(true),
+            "empty completion must carry explicit settled_empty marker: {doc_a}"
+        );
+        let wake_a = coord_turn_text(&client, "coord-empty-a");
+        assert!(wake_a.contains("status=completed"), "{wake_a}");
+        assert!(
+            wake_a.contains("ended with an empty result"),
+            "notice must state the Worker ended empty: {wake_a}"
+        );
+        assert!(
+            wake_a.contains("dispatch_project_assignment"),
+            "notice must direct the Coordinator to inspect/re-dispatch: {wake_a}"
+        );
+
+        // Idempotency fence: replaying the same settlement emits no duplicate
+        // wake and keeps the recorded marker.
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-empty-a",
+            Some("att-ea"),
+            &scope_a,
+            "done",
+            "  \n\t ",
+            None,
+            &data_root.0,
+            None,
+        );
+        assert!(
+            proxy
+                .take_recorded()
+                .iter()
+                .all(|(op, _)| op != "turn.create_pair"),
+            "duplicate settlement must not wake parent again"
+        );
+        let doc_a2 = find_assignment(&client, OWNER_ID, "asgn-empty-a")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_a2["settled_empty"], json!(true));
+
+        // Non-empty completion: unchanged status, no marker, no empty guidance.
+        let scope_b = json!({
+            "assignmentId": "asgn-full-b",
+            "parentConversationId": "coord-empty-b",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Full B",
+        });
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-full-b",
+            Some("att-fb"),
+            &scope_b,
+            "completed",
+            "delivered the fix",
+            None,
+            &data_root.0,
+            None,
+        );
+        let doc_b = find_assignment(&client, OWNER_ID, "asgn-full-b")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_b["status"], json!("completed"));
+        assert!(doc_b.get("settled_empty").is_none(), "{doc_b}");
+        let wake_b = coord_turn_text(&client, "coord-empty-b");
+        assert!(wake_b.contains("delivered the fix"), "{wake_b}");
+        assert!(
+            !wake_b.contains("ended with an empty result"),
+            "non-empty settlement must not carry empty guidance: {wake_b}"
+        );
+
+        // Crash/retry sweep path: the durable marker reproduces the guidance.
+        let scope_c = json!({
+            "assignmentId": "asgn-empty-c",
+            "parentConversationId": "coord-empty-c",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Empty C",
+        });
+        proxy.set_fail_op(Some("turn.create_pair"));
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-empty-c",
+            Some("att-ec"),
+            &scope_c,
+            "completed",
+            "",
+            None,
+            &data_root.0,
+            None,
+        );
+        let doc_c = find_assignment(&client, OWNER_ID, "asgn-empty-c")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_c["settled_empty"], json!(true));
+        assert!(doc_c.get("parent_notified_status").is_none(), "{doc_c}");
+        proxy.set_fail_op(None);
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            1
+        );
+        let wake_c = coord_turn_text(&client, "coord-empty-c");
+        assert!(
+            wake_c.contains("ended with an empty result"),
+            "sweep wake must carry durable empty guidance: {wake_c}"
+        );
+    }
+
+    #[test]
+    fn dispatch_project_assignment_redispatches_after_completion_without_reused_command_id() {
+        let db = IsolatedDb::start("redispatch");
+        let proxy = FaultProxy::start(db.port);
+        let client = Arc::new(proxy.client());
+        let data_root = ScratchDir::new("redispatch-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-redispatch",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-redispatch", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-redispatch-1"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-redispatch-1",
+                "parent_conversation_id": "coord-redispatch",
+                "worker_conversation_id": "worker-redispatch",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Redispatch regression",
+                "status": "pending",
+                "attempt_id": "",
+                "turn_id": "",
+            }),
+        );
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: "coord-redispatch",
+            task_id: "task-coord-redispatch",
+            turn_id: "turn-coord-redispatch",
+            call_id: "call-redispatch",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let scope = json!({
+            "assignmentId": "asgn-redispatch-1",
+            "parentConversationId": "coord-redispatch",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Redispatch regression",
+        });
+
+        let first = tool_json_output(
+            tool_dispatch_project_assignment(
+                &cc,
+                &json!({"assignment_id": "asgn-redispatch-1", "instruction": "first instruction"}),
+            ),
+            "first dispatch",
+        );
+        assert_eq!(first["ok"], json!(true), "{first}");
+        assert_eq!(first["delivery"], json!("turn"), "{first}");
+        let a1 = first["attempt_id"].as_str().expect("attempt a1").to_owned();
+        let doc1 = find_assignment(&client, OWNER_ID, "asgn-redispatch-1")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc1["status"], json!("running"));
+        assert_eq!(doc1["attempt_id"], json!(a1));
+        let turn1 = doc1["turn_id"].as_str().expect("turn1").to_owned();
+        complete_enqueued_worker_turn(
+            &client,
+            "worker-redispatch",
+            &turn1,
+            &a1,
+            "first deliverable",
+            "rd1",
+        );
+        // Settle the completed attempt; keep the Coordinator wake from enqueuing
+        // an unrelated worker job that `claim_next` would pick up first.
+        proxy.set_fail_op(Some("turn.create_pair"));
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-redispatch",
+            Some(&a1),
+            &scope,
+            "completed",
+            "first deliverable",
+            None,
+            &data_root.0,
+            None,
+        );
+        proxy.set_fail_op(None);
+        let settled = find_assignment(&client, OWNER_ID, "asgn-redispatch-1")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(settled["status"], json!("completed"));
+        assert_eq!(settled["settled_attempt_id"], json!(a1));
+
+        // Re-dispatch after completion with a new instruction: fresh command id,
+        // new attempt, no reused-command-id refusal.
+        let second = tool_json_output(
+            tool_dispatch_project_assignment(
+                &cc,
+                &json!({"assignment_id": "asgn-redispatch-1", "instruction": "second instruction: finish remaining work"}),
+            ),
+            "second dispatch",
+        );
+        assert_eq!(second["ok"], json!(true), "{second}");
+        assert_eq!(second["delivery"], json!("turn"), "{second}");
+        let a2 = second["attempt_id"]
+            .as_str()
+            .expect("attempt a2")
+            .to_owned();
+        assert_ne!(a2, a1);
+        let doc2 = find_assignment(&client, OWNER_ID, "asgn-redispatch-1")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc2["status"], json!("running"));
+        assert_eq!(doc2["attempt_id"], json!(a2));
+        assert!(doc2.get("settled_attempt_id").is_none(), "{doc2}");
+        assert!(doc2.get("settled_empty").is_none(), "{doc2}");
+        let turn2 = doc2["turn_id"].as_str().expect("turn2").to_owned();
+        // The new attempt actually runs: claim/start under the new attempt id.
+        let (task2, fence2) = start_enqueued_worker_attempt(&client, &a2, "rd2");
+
+        // Steering a live attempt still steers that attempt instead of enqueueing a new turn.
+        let steered = tool_json_output(
+            tool_dispatch_project_assignment(
+                &cc,
+                &json!({"assignment_id": "asgn-redispatch-1", "instruction": "steer: focus on the failing test"}),
+            ),
+            "steer dispatch",
+        );
+        assert_eq!(steered["ok"], json!(true), "{steered}");
+        assert_eq!(steered["delivery"], json!("steered"), "{steered}");
+        assert_eq!(steered["attempt_id"], json!(a2), "{steered}");
+        let doc3 = find_assignment(&client, OWNER_ID, "asgn-redispatch-1")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc3["status"], json!("running"));
+        assert_eq!(doc3["attempt_id"], json!(a2));
+        finish_worker_attempt(
+            &client,
+            "worker-redispatch",
+            &turn2,
+            &a2,
+            &task2,
+            fence2,
+            "second deliverable",
+            "rd2",
         );
     }
 }

@@ -812,6 +812,15 @@ A pending background completion does not block immediate user insertion: a
 completion's durable queue row and inbox twin pending. The API boundary is
 covered by `test_conversation_command_inject_mode`.
 
+The `POST /turns` steer or queue acknowledgement is the same
+`TurnCommandResponse` contract as every other Turn command: it always carries
+`ok`, `conversationId` and the committed `conversationRevision`. A steer ACK
+carries `steered: true` with the committed `injectionId` and `blockId`; a
+queue ACK carries `queued: true`, `queueId`, `position`, the
+contract-projected `ConversationQueueItem` as `queueItem`, and
+`steerFallback: true` only when the requested steer degraded to the durable
+queue.
+
 A steer carries text only, so a message's `replyQuotes` travel inside it: each
 quote becomes a Markdown block quote before the content, in both the delivered
 inbox value and the committed injection preview (a queued Turn keeps

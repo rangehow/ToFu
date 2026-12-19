@@ -604,6 +604,39 @@ fn read_conversation_doc_window(
         .map_err(|e| e.diagnostic())
 }
 
+/// Read only the newest `requested_window` derived messages of a conversation.
+///
+/// `conversation.get` with `derive_messages: true` and no `message_window`
+/// hydrates the complete transcript, which the authority refuses as
+/// `database_resource_exhausted` once a long history exceeds its response
+/// bound. A positive `message_window` is the bounded tail contract, so on a
+/// resource-bound refusal halve the window (never below one) and keep the
+/// newest messages readable instead of failing the whole read.
+pub(super) fn read_conversation_doc_tail_window(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    requested_window: usize,
+) -> Result<Option<Value>, tofu_storage_client::StorageError> {
+    let mut window = requested_window.clamp(1, MAX_CONVERSATION_MESSAGE_WINDOW);
+    loop {
+        let payload = json!({
+            "conv_id": conv_id,
+            "user_id": owner,
+            "derive_messages": true,
+            "message_window": window,
+        });
+        match client.query("conversation.get", payload.as_object(), None, None) {
+            Ok(value) if value.is_null() => return Ok(None),
+            Ok(value) => return Ok(Some(value)),
+            Err(error) if error.code == "database_resource_exhausted" && window > 1 => {
+                window = (window / 2).max(1);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn bounded_final_content(raw: &str) -> String {
     raw.trim()
         .chars()

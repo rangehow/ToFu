@@ -1481,7 +1481,10 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   scan/display budgets are 512 catalog records / 64 cards / 8 arguments, 100
   web rows, 64 vertical records / 256 sources / 512 items / 12 rows per card,
   and 32 engines / 512 URLs. Localized limit rows disclose every truncated
-  family. The retained dispatcher owns branch order, not search grouping,
+  family. A zero-result or partial `search_tools` payload renders its
+  structured reason (already visible, previously disclosed, missing or
+  ambiguous names, unknown namespace, or notice) instead of claiming no
+  match. The retained dispatcher owns branch order, not search grouping,
   diagnostics, link safety, vertical merging, mutation, or resource policy.
 - Read/inspect/preview thumbnails and generated/edited image cards live in the
   DOM-free

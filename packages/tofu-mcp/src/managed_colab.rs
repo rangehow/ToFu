@@ -81,6 +81,7 @@ async fn send_colab_rest(
         .send(&url, |http| {
             let builder = match &body {
                 colab::Body::Empty => http.get(&url),
+                colab::Body::Delete => http.delete(&url),
                 colab::Body::Form(form) => http
                     .post(&url)
                     .header("content-type", "application/x-www-form-urlencoded")

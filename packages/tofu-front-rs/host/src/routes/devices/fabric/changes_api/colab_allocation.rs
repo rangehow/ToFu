@@ -176,7 +176,9 @@ pub(super) async fn confirm(
         };
     }
     let Settlement::Colab {
-        allocation: current @ ColabAllocation::Creating { grant_id, .. },
+        allocation:
+            current @ (ColabAllocation::Creating { grant_id, .. }
+            | ColabAllocation::Waiting { grant_id, .. }),
     } = &record.settlement
     else {
         return request.result(&record);
@@ -222,16 +224,24 @@ async fn reconcile(
     connection: &Access<'_>,
     current: &ColabAllocation,
 ) -> Result<Option<ColabAllocation>, AccessError> {
-    let ColabAllocation::Creating {
-        grant_id,
-        spec,
-        approver,
-        request_id,
-        runtime_id,
-        operation,
-    } = current
-    else {
-        unreachable!("only an approved allocation can reach the Colab effect");
+    let (grant_id, spec, approver, request_id, runtime_id, operation) = match current {
+        ColabAllocation::Creating {
+            grant_id,
+            spec,
+            approver,
+            request_id,
+            runtime_id,
+            operation,
+        } => (grant_id, spec, approver, request_id, runtime_id, operation),
+        ColabAllocation::Waiting {
+            grant_id,
+            spec,
+            approver,
+            request_id,
+            runtime_id,
+            operation,
+        } => (grant_id, spec, approver, request_id, runtime_id, operation),
+        _ => unreachable!("only an approved allocation can reach the Colab effect"),
     };
     let name = format!("runtimes/{runtime_id}");
     let unknown = || {
@@ -273,10 +283,23 @@ async fn reconcile(
     match colab::parse_operation(reply.body).map_err(|_| unknown())? {
         Operation::Succeeded(runtime) => ready(runtime),
         Operation::Failed(6) => Ok(None), // ALREADY_EXISTS, independently verify the deterministic runtime name.
+        Operation::Failed(provider_code) if colab::capacity_wait(provider_code, None) => {
+            // No slot right now: keep the approved request queued in the
+            // background with a fresh request id instead of failing it.
+            Ok(Some(ColabAllocation::Waiting {
+                grant_id: grant_id.clone(),
+                spec: spec.clone(),
+                approver: approver.clone(),
+                request_id: colab::next_request_id(request_id),
+                runtime_id: runtime_id.clone(),
+                operation: None,
+            }))
+        }
         Operation::Failed(provider_code) => Ok(Some(ColabAllocation::Failed {
             approver: approver.clone(),
             spec: spec.clone(),
             provider_code,
+            reason: None,
         })),
         Operation::Pending(name) if operation.as_ref() == Some(&name) => Ok(None),
         Operation::Pending(_) if operation.is_some() => Err(unknown()),

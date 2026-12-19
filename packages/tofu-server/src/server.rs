@@ -286,6 +286,26 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             }
         })
     });
+    let colab_grabber = composition.storage_owner_id.map(|primary_owner| {
+        let routes = Arc::clone(&composition.native_routes);
+        let owner_routes = Arc::clone(&composition.native_routes);
+        let uses_sql_sidecar = composition.uses_sql_sidecar();
+        tofu_front_host::routes::colab::spawn_colab_grabber(routes, move || {
+            let owner_routes = Arc::clone(&owner_routes);
+            async move {
+                crate::composition::enumerate_active_owners(
+                    &owner_routes,
+                    Some(primary_owner),
+                    uses_sql_sidecar,
+                )
+                .await
+                .into_iter()
+                .filter_map(|id| i64::try_from(id).ok())
+                .collect()
+            }
+        })
+    });
+    let _colab_grabber = colab_grabber;
     #[cfg(unix)]
     let knowledge_worker = composition.knowledge_enrichment.as_ref().map(|_| {
         let composition = Arc::clone(&composition);

@@ -24,6 +24,8 @@ pub enum Body {
     Empty,
     Form(String),
     Json(Value),
+    /// HTTP DELETE with an empty body (runtime release).
+    Delete,
 }
 
 #[derive(Deserialize)]
@@ -241,6 +243,39 @@ pub fn get_runtime(name: &str) -> Option<Request> {
     })
 }
 
+pub fn delete_runtime(name: &str) -> Option<Request> {
+    let id = runtime_id(name)?;
+    let mut url = api(&format!("/v1beta/runtimes/{id}"));
+    url.query_pairs_mut().append_pair("allowMissing", "true");
+    Some(Request {
+        url,
+        body: Body::Delete,
+    })
+}
+
+/// Whether a failed creation operation is a capacity / quota refusal that
+/// may clear on its own (keep retrying in the background) rather than a
+/// terminal error. Google's `runtimes.create` refuses with
+/// `FAILED_PRECONDITION` (code 9, details in `google.rpc.ErrorInfo`) when
+/// no slot is available, and the API enforces per-minute quotas, so
+/// code 8 (`RESOURCE_EXHAUSTED`) / 14 (`UNAVAILABLE`) / 429 mean the same
+/// thing operationally: wait and try again later.
+pub fn capacity_wait(provider_code: i64, status: Option<u16>) -> bool {
+    matches!(provider_code, 8 | 9 | 14) || status == Some(429)
+}
+
+/// The more specific reason inside a `FAILED_PRECONDITION` operation error,
+/// when Google returned one in `google.rpc.ErrorInfo` details.
+pub fn error_reason(body: &Value) -> Option<String> {
+    let details = body["error"]["details"].as_array()?;
+    details.iter().find_map(|detail| {
+        detail["reason"]
+            .as_str()
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 pub fn create_runtime(runtime_id: &str, request_id: &str, spec: &RuntimeSpec) -> Request {
     let mut url = api("/v1beta/runtimes");
     url.query_pairs_mut()
@@ -297,6 +332,21 @@ pub fn parse_operation(body: Value) -> Result<Operation, &'static str> {
         .filter(|name| get_operation(name).is_some())
         .ok_or("Google returned an invalid Colab operation.")?;
     Ok(Operation::Pending(name.into()))
+}
+
+/// The next creation attempt after a capacity refusal reuses the stable
+/// request id, but Google dedupes a request id whose operation already
+/// completed as failed: the retry must keep the deterministic runtime id
+/// (that name is the real idempotency guard) with a fresh request id.
+pub fn next_request_id(previous: &str) -> String {
+    match previous.rsplit_once('-').and_then(|(head, tail)| {
+        u64::from_str_radix(tail, 16)
+            .ok()
+            .map(|value| (head, value.wrapping_add(1)))
+    }) {
+        Some((head, value)) => format!("{head}-{value:04x}"),
+        None => format!("{previous}-r1"),
+    }
 }
 
 #[cfg(test)]

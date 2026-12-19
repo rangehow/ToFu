@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { t } from '../../i18n';
 import type { DevicesClient } from './client';
 import { openColab, type ColabInventory } from './colab';
@@ -32,7 +32,7 @@ describe('openColab graphical setup & zero-approval direct allocation', () => {
     const disconnectColab = vi.fn().mockResolvedValue({ connected: false });
     const close = openColab({ colabInventory, disconnectColab } as unknown as DevicesClient, false, vi.fn());
     try {
-      await vi.waitFor(() => expect(document.body.textContent).toContain('runtimes/assigned'));
+      await vi.waitFor(() => expect(document.body.textContent).toContain('assigned'));
       expect(document.body.textContent).toContain(t('devicesPage.colab.specs'));
       expect(document.body.textContent).not.toContain('hidden-ineligible-spec');
       expect(colabInventory).toHaveBeenCalledOnce();
@@ -41,7 +41,7 @@ describe('openColab graphical setup & zero-approval direct allocation', () => {
       disconnect.click();
       await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.connect')));
       expect(disconnectColab).toHaveBeenCalledOnce();
-      expect(document.body.textContent).not.toContain('runtimes/assigned');
+      expect(document.body.textContent).not.toContain('assigned');
     } finally {
       close();
     }
@@ -174,6 +174,100 @@ describe('Colab OAuth', () => {
       await vi.waitFor(() => expect(document.querySelector('dialog a')?.getAttribute('href')).toBe(action_url));
       Array.from(document.querySelectorAll('button')).find(b => b.textContent === t('devicesPage.colab.enabledRetry'))!.click();
       await vi.waitFor(() => expect(document.querySelector('.rh-colab__connected-banner')).not.toBeNull());
+    } finally { close(); }
+  });
+});
+
+describe('Colab runtime cards: release and background wait', () => {
+  const gpu = { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD' };
+
+  beforeEach(() => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+  });
+
+  it('shows a release button on copied runtimes and deletes at Google via the client', async () => {
+    const releaseColab = vi.fn(async () => ({ released: 'runtimes/tofu-a100' }));
+    const colabInventory = vi.fn().mockResolvedValue({
+      configured: true,
+      connected: true,
+      runtimes: [{ name: 'runtimes/tofu-a100', runtimeSpec: gpu, version: 'v3' }],
+      runtime_specs: [],
+      active_allocations: [],
+    });
+    const close = openColab(
+      { colabInventory, releaseColab } as unknown as DevicesClient,
+      false, vi.fn(),
+    );
+    try {
+      const releaseBtn = await vi.waitFor(() => {
+        const b = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
+          .find(x => x.textContent === t('devicesPage.colab.release'));
+        if (!b) throw new Error('release button not rendered');
+        return b;
+      });
+      expect(document.body.textContent).toContain('A100');
+      releaseBtn.click();
+      await vi.waitFor(() => expect(releaseColab).toHaveBeenCalledWith('runtimes/tofu-a100'));
+      // After a confirmed release the runtime leaves the card list.
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain('tofu-a100'));
+    } finally { close(); }
+  });
+
+  it('renders a waiting card with a cancel button and settles it locally', async () => {
+    const cancelColabWait = vi.fn(async () => ({ cancelled: 'rch-0123456789abcdef0123456789abcdef' }));
+    const colabInventory = vi.fn().mockResolvedValue({
+      configured: true,
+      connected: true,
+      runtimes: [],
+      runtime_specs: [],
+      active_allocations: [],
+      waiting_allocations: [
+        { id: 'rch-0123456789abcdef0123456789abcdef', spec: gpu },
+      ],
+    });
+    const close = openColab(
+      { colabInventory, cancelColabWait } as unknown as DevicesClient,
+      false, vi.fn(),
+    );
+    try {
+      const cancelBtn = await vi.waitFor(() => {
+        const b = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
+          .find(x => x.textContent === t('devicesPage.colab.cancelWait'));
+        if (!b) throw new Error('cancel-wait button not rendered');
+        return b;
+      });
+      expect(document.body.textContent).toContain(t('devicesPage.colab.waitingTitle'));
+      cancelBtn.click();
+      await vi.waitFor(() => expect(cancelColabWait).toHaveBeenCalledWith('rch-0123456789abcdef0123456789abcdef'));
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain(t('devicesPage.colab.waitingTitle')));
+    } finally { close(); }
+  });
+
+  it('keeps the runtime card when Google refuses the release', async () => {
+    const releaseColab = vi.fn(async () => { throw { code: 'colab_release_unconfirmed' }; });
+    const colabInventory = vi.fn().mockResolvedValue({
+      configured: true,
+      connected: true,
+      runtimes: [{ name: 'runtimes/tofu-a100', runtimeSpec: gpu, version: 'v3' }],
+      runtime_specs: [],
+      active_allocations: [],
+    });
+    const close = openColab(
+      { colabInventory, releaseColab } as unknown as DevicesClient,
+      false, vi.fn(),
+    );
+    try {
+      const releaseBtn = await vi.waitFor(() => {
+        const b = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
+          .find(x => x.textContent === t('devicesPage.colab.release'));
+        if (!b) throw new Error('release button not rendered');
+        return b;
+      });
+      releaseBtn.click();
+      await vi.waitFor(() => expect(releaseColab).toHaveBeenCalledOnce());
+      // The card stays: Google did not confirm the delete, so nothing is
+      // claimed as released.
+      await vi.waitFor(() => expect(document.body.textContent).toContain('tofu-a100'));
     } finally { close(); }
   });
 });

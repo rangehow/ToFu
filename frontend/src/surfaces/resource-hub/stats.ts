@@ -431,7 +431,11 @@ export function humanSummaryLine(item: HubResourceItem): string {
   }
 
   if (subtype === 'google_colab') {
-    if (item.status === 'online') return t('devicesPage.hub.summary.colabOnline');
+    if (item.status === 'online') {
+      const waiting = positiveFinite(item.meta?.waiting_allocations);
+      if (waiting && waiting > 0) return t('devicesPage.hub.summary.colabWaiting');
+      return t('devicesPage.hub.summary.colabOnline');
+    }
     if (item.status === 'attention') return t('devicesPage.hub.summary.colabPending');
     if (item.status === 'ready') return t('devicesPage.hub.summary.colabReady');
     return t('devicesPage.hub.summary.colabUnconfigured');

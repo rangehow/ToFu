@@ -119,7 +119,9 @@ fn now_seconds() -> i64 {
 fn refresh_form(body: Body) -> Result<String, &'static str> {
     match body {
         Body::Form(form) => Ok(form),
-        Body::Empty | Body::Json(_) => Err("The Colab refresh request is malformed."),
+        Body::Empty | Body::Json(_) | Body::Delete => {
+            Err("The Colab refresh request is malformed.")
+        }
     }
 }
 

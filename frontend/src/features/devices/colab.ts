@@ -13,6 +13,11 @@ export interface ColabActiveAllocation {
   runtime: { name: string; runtimeSpec: ColabSpec; version: string };
 }
 
+export interface ColabWaitingAllocation {
+  id: string;
+  spec: ColabSpec;
+}
+
 export interface ColabInventory {
   mode?: ColabMode;
   builtin_available?: boolean;
@@ -31,6 +36,7 @@ export interface ColabInventory {
   runtimes?: { name: string; runtimeSpec: ColabSpec; version: string }[];
   runtime_specs?: { key: ColabSpec; eligible: boolean }[];
   active_allocations?: ColabActiveAllocation[];
+  waiting_allocations?: ColabWaitingAllocation[];
 }
 
 export interface ColabConfigPayload {
@@ -49,7 +55,7 @@ export interface ColabConfigResult {
 
 export interface ColabAllocationResult {
   allocation_id: string;
-  state: 'ready' | 'creating' | 'failed' | 'offered';
+  state: 'ready' | 'creating' | 'failed' | 'offered' | 'waiting';
   outcome?: string;
   operation?: string;
   provider_code?: number;
@@ -100,6 +106,8 @@ export function openColab(
   let selectedSpec: ColabSpec | null = null;
   let latestAllocation: ColabAllocationResult | null = null;
   let error = '';
+  let releasing = '';
+  let cancelling = '';
 
   function resetError() { error = ''; issue = undefined; }
 
@@ -195,40 +203,95 @@ export function openColab(
 
     const runtimes = inventory.runtimes ?? [];
     const activeAllocs = inventory.active_allocations ?? [];
+    const waitingAllocs = inventory.waiting_allocations ?? [];
     const runtimesSection = el('section', 'rh-colab__section');
     runtimesSection.append(el('h3', 'rh-colab__section-title', t('devicesPage.colab.runtimes')));
-    if (runtimes.length || activeAllocs.length) {
+    if (runtimes.length || activeAllocs.length || waitingAllocs.length) {
       const list = el('div', 'rh-colab__runtime-list');
       const seen = new Set<string>();
+
+      const runtimeCard = (label: string, metaLine: string, actions: HTMLElement[]) => {
+        const card = el('div', 'rh-colab__runtime-card');
+        const head = el('div', 'rh-colab__runtime-head');
+        head.append(
+          el('span', 'rh-colab__status-dot', ''),
+          el('strong', 'rh-colab__runtime-title', label),
+        );
+        const meta = el('span', 'rh-colab__runtime-meta devices-muted', metaLine);
+        const actionsRow = el('div', 'rh-colab__runtime-actions');
+        actionsRow.append(...actions);
+        card.append(head, meta, actionsRow);
+        return card;
+      };
+
       for (const alloc of activeAllocs) {
         seen.add(alloc.runtime.name);
-        const row = el('div', 'rh-colab__runtime-row');
-        const info = el('div', 'rh-colab__runtime-info');
-        info.append(
-          el('strong', '', colabSpecLabel(alloc.runtime.runtimeSpec)),
-          el('span', 'devices-muted', `${alloc.runtime.name} · ${alloc.id}`),
-        );
-        row.append(info);
+        const actions: HTMLElement[] = [];
         if (onUseInChat) {
-          row.append(createButton({
+          actions.push(createButton({
             label: t('devicesPage.resources.openInChat'),
             variant: 'secondary',
             size: 'sm',
             onClick: () => { dialog.close(); onUseInChat(alloc.id); },
           }));
         }
-        list.append(row);
+        if (client.releaseColab) {
+          actions.push(createButton({
+            label: releasing === alloc.runtime.name ? t('devicesPage.colab.releasing') : t('devicesPage.colab.release'),
+            variant: 'danger',
+            size: 'sm',
+            disabled: busy || releasing !== '',
+            onClick: () => void releaseRuntime(alloc.runtime.name),
+          }));
+        }
+        const shortName = alloc.runtime.name.replace(/^runtimes\//, '');
+        const metaParts = [shortName, alloc.id];
+        if (alloc.runtime.version) metaParts.push(alloc.runtime.version);
+        list.append(runtimeCard(
+          colabSpecLabel(alloc.runtime.runtimeSpec),
+          metaParts.join(' · '),
+          actions,
+        ));
       }
       for (const rt of runtimes) {
         if (seen.has(rt.name)) continue;
-        const row = el('div', 'rh-colab__runtime-row');
-        const info = el('div', 'rh-colab__runtime-info');
-        info.append(
-          el('strong', '', colabSpecLabel(rt.runtimeSpec)),
-          el('span', 'devices-muted', rt.name),
+        const actions: HTMLElement[] = [];
+        if (client.releaseColab) {
+          actions.push(createButton({
+            label: releasing === rt.name ? t('devicesPage.colab.releasing') : t('devicesPage.colab.release'),
+            variant: 'danger',
+            size: 'sm',
+            disabled: busy || releasing !== '',
+            onClick: () => void releaseRuntime(rt.name),
+          }));
+        }
+        const shortName = rt.name.replace(/^runtimes\//, '');
+        const metaParts = [shortName];
+        if (rt.version) metaParts.push(rt.version);
+        list.append(runtimeCard(
+          colabSpecLabel(rt.runtimeSpec),
+          metaParts.join(' · '),
+          actions,
+        ));
+      }
+      for (const wait of waitingAllocs) {
+        const actions: HTMLElement[] = [];
+        if (client.cancelColabWait) {
+          actions.push(createButton({
+            label: cancelling === wait.id ? t('devicesPage.colab.cancellingWait') : t('devicesPage.colab.cancelWait'),
+            variant: 'danger',
+            size: 'sm',
+            disabled: busy || cancelling !== '',
+            onClick: () => void cancelWait(wait.id),
+          }));
+        }
+        const card = runtimeCard(
+          colabSpecLabel(wait.spec),
+          `${t('devicesPage.colab.waitingTitle')} · ${wait.id}`,
+          actions,
         );
-        row.append(info);
-        list.append(row);
+        card.classList.add('rh-colab__runtime-card--waiting');
+        list.append(card);
       }
       runtimesSection.append(list);
     } else {
@@ -417,6 +480,8 @@ export function openColab(
         toast(t('devicesPage.colab.allocatedReady'), { variant: 'success' });
       } else if (res.state === 'creating') {
         toast(t('devicesPage.colab.pending'), { variant: 'info' });
+      } else if (res.state === 'waiting') {
+        toast(t('devicesPage.colab.waitingTitle'), { variant: 'info' });
       } else if (res.state === 'failed') {
         error = t('devicesPage.colab.failed');
       }
@@ -441,6 +506,49 @@ export function openColab(
       issue = issueFrom(failure);
     } finally {
       busy = false;
+      render();
+    }
+  }
+
+  async function releaseRuntime(runtimeName: string): Promise<void> {
+    if (busy || releasing || !client.releaseColab) return;
+    if (!window.confirm(t('devicesPage.colab.releaseConfirm'))) return;
+    busy = true;
+    releasing = runtimeName;
+    resetError();
+    render();
+    try {
+      await client.releaseColab(runtimeName);
+      toast(t('devicesPage.colab.released'), { variant: 'success' });
+      await load();
+    } catch (failure) {
+      // Stay on the card: Google did not confirm the release, so the
+      // runtime is still assigned and the card must not claim otherwise.
+      error = t('devicesPage.colab.releaseFailed');
+      void failure;
+    } finally {
+      busy = false;
+      releasing = '';
+      render();
+    }
+  }
+
+  async function cancelWait(allocationId: string): Promise<void> {
+    if (busy || cancelling || !client.cancelColabWait) return;
+    busy = true;
+    cancelling = allocationId;
+    resetError();
+    render();
+    try {
+      await client.cancelColabWait(allocationId);
+      toast(t('devicesPage.colab.waitCancelled'), { variant: 'success' });
+      await load();
+    } catch (failure) {
+      error = t('devicesPage.colab.failed');
+      void failure;
+    } finally {
+      busy = false;
+      cancelling = '';
       render();
     }
   }

@@ -243,25 +243,27 @@ impl FileAutostartBackend {
         Ok(Self { home_dir, kind })
     }
 
-    pub fn entry_path(&self) -> PathBuf {
+    pub fn entry_path(&self) -> Result<PathBuf, String> {
         match self.kind {
-            AutostartKind::LinuxDesktop => self
+            AutostartKind::LinuxDesktop => Ok(self
                 .home_dir
                 .join(".config")
                 .join("autostart")
-                .join("tofu-companion.desktop"),
-            AutostartKind::LinuxSystemdUser => self
+                .join("tofu-companion.desktop")),
+            AutostartKind::LinuxSystemdUser => Ok(self
                 .home_dir
                 .join(".config")
                 .join("systemd")
                 .join("user")
-                .join("tofu-companion.service"),
-            AutostartKind::MacOsLaunchAgent => self
+                .join("tofu-companion.service")),
+            AutostartKind::MacOsLaunchAgent => Ok(self
                 .home_dir
                 .join("Library")
                 .join("LaunchAgents")
-                .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist")),
-            AutostartKind::WindowsRegistryRun => unreachable!(),
+                .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist"))),
+            AutostartKind::WindowsRegistryRun => {
+                Err("FileAutostartBackend does not handle WindowsRegistryRun".to_owned())
+            }
         }
     }
 
@@ -281,7 +283,7 @@ impl AutostartBackend for FileAutostartBackend {
     }
 
     fn status(&self) -> Result<AutostartStatus, String> {
-        let path = self.entry_path();
+        let path = self.entry_path()?;
         let enabled = match self.kind {
             AutostartKind::LinuxSystemdUser => {
                 path.is_file() && self.systemd_wants_symlink_path().exists()
@@ -296,7 +298,7 @@ impl AutostartBackend for FileAutostartBackend {
     }
 
     fn enable(&self, spec: &AutostartSpec) -> Result<AutostartStatus, String> {
-        let path = self.entry_path();
+        let path = self.entry_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
@@ -304,7 +306,9 @@ impl AutostartBackend for FileAutostartBackend {
             AutostartKind::LinuxDesktop => render_linux_desktop_entry(spec),
             AutostartKind::LinuxSystemdUser => render_linux_systemd_user_unit(spec),
             AutostartKind::MacOsLaunchAgent => render_macos_launch_agent_plist(spec),
-            AutostartKind::WindowsRegistryRun => unreachable!(),
+            AutostartKind::WindowsRegistryRun => {
+                return Err("FileAutostartBackend does not handle WindowsRegistryRun".to_owned())
+            }
         };
         fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
         if self.kind == AutostartKind::LinuxSystemdUser {
@@ -326,7 +330,7 @@ impl AutostartBackend for FileAutostartBackend {
     }
 
     fn disable(&self) -> Result<AutostartStatus, String> {
-        let path = self.entry_path();
+        let path = self.entry_path()?;
         if self.kind == AutostartKind::LinuxSystemdUser {
             let link = self.systemd_wants_symlink_path();
             if link.exists() || link.symlink_metadata().is_ok() {
@@ -2249,6 +2253,19 @@ mod tests {
     }
 
     #[test]
+    fn file_autostart_backend_rejects_windows_registry_kind_without_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let backend = FileAutostartBackend {
+            home_dir: tmp.path().to_path_buf(),
+            kind: AutostartKind::WindowsRegistryRun,
+        };
+        assert!(backend.entry_path().is_err());
+        assert!(backend.status().is_err());
+        assert!(backend.enable(&sample_spec(tmp.path())).is_err());
+        assert!(backend.disable().is_err());
+    }
+
+    #[test]
     fn autostart_backends_manage_linux_desktop_systemd_macos_and_windows_registry_in_isolation() {
         let tmp = TempDir::new().unwrap();
         let spec = sample_spec(tmp.path());
@@ -2260,7 +2277,7 @@ mod tests {
         assert!(!linux_desktop.status().unwrap().enabled);
         let enabled = linux_desktop.enable(&spec).unwrap();
         assert!(enabled.enabled);
-        let desktop_text = fs::read_to_string(linux_desktop.entry_path()).unwrap();
+        let desktop_text = fs::read_to_string(linux_desktop.entry_path().unwrap()).unwrap();
         assert!(desktop_text.contains("[Desktop Entry]"));
         assert!(desktop_text.contains("--tray"));
         assert!(!linux_desktop.disable().unwrap().enabled);
@@ -2272,12 +2289,12 @@ mod tests {
         assert!(!linux_systemd.status().unwrap().enabled);
         let enabled = linux_systemd.enable(&spec).unwrap();
         assert!(enabled.enabled);
-        let unit_text = fs::read_to_string(linux_systemd.entry_path()).unwrap();
+        let unit_text = fs::read_to_string(linux_systemd.entry_path().unwrap()).unwrap();
         assert!(unit_text.contains("[Service]"));
         assert!(unit_text.contains("ExecStart="));
         assert!(linux_systemd.systemd_wants_symlink_path().exists());
         assert!(!linux_systemd.disable().unwrap().enabled);
-        assert!(!linux_systemd.entry_path().exists());
+        assert!(!linux_systemd.entry_path().unwrap().exists());
 
         // 3. macOS LaunchAgent plist
         let macos =
@@ -2286,7 +2303,7 @@ mod tests {
         assert!(!macos.status().unwrap().enabled);
         let enabled = macos.enable(&spec).unwrap();
         assert!(enabled.enabled);
-        let plist = fs::read_to_string(macos.entry_path()).unwrap();
+        let plist = fs::read_to_string(macos.entry_path().unwrap()).unwrap();
         assert!(plist.contains(MACOS_LAUNCH_AGENT_LABEL));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(!macos.disable().unwrap().enabled);

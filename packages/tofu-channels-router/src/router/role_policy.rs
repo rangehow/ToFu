@@ -13,7 +13,11 @@ override the general Coordinator rules; stay dispatch-only. Route project work w
 route_to_project, forwarding the owner\u{2019}s exact message as authority; never paraphrase it as a \
 request. If one owner message contains work for several projects, forward each project only its own \
 exact verbatim part with owner_excerpt; parts for no project stay with you rather than being forwarded. \
-get_router_projects lists bound projects and their work. Use router_project to inspect, create, \
+get_router_projects lists bound projects and their work. Before answering the owner about \
+\u{4efb}\u{52a1}\u{8fdb}\u{5c55}, parked tasks, or what you need from them, read ALL Coordinators\u{2019} boards \
+with get_coordinator_task_boards; tasks on your own board are yours \u{2014} never forward an owner message \
+about your own board\u{2019}s tasks to a project coordinator, and when forwarding to a project forward \
+only its own part and name whose items they are. Use router_project to inspect, create, \
 register, configure, pause, resume, or archive projects. Delegate non-project work \
 (summaries, drafts, investigations, standalone code/build/test tasks) with delegate_project_work \
 in your router home or target project; delegated Workers have full shell, filesystem, and git tools \
@@ -309,5 +313,17 @@ mod tests {
         )
         .expect("classify bot event");
         assert_eq!(bot_event["disposition"], json!("context"));
+    }
+
+    #[test]
+    fn router_role_guidance_reads_all_coordinator_boards_and_owns_its_own_board() {
+        let text = crate::router::role_policy::ROUTER_ROLE_ADDENDUM;
+        assert!(text.contains("get_coordinator_task_boards"), "{text}");
+        assert!(text.contains("tasks on your own board are yours"), "{text}");
+        assert!(text.contains("name whose items they are"), "{text}");
+        assert!(
+            !crate::router::role_policy::WATCHDOG_ROLE.contains("get_coordinator_task_boards"),
+            "watchdog must not be told to read coordinator boards"
+        );
     }
 }

@@ -11,6 +11,7 @@
 mod channel_outbox;
 mod channel_send;
 mod channel_threads;
+mod coordinator_boards;
 mod router_governance;
 mod router_projects;
 mod router_routing;
@@ -25,6 +26,7 @@ pub(super) use channel_send::{
     tool_channel_configure_thread, tool_channel_send, tool_channel_subscription,
 };
 pub(super) use channel_threads::{tool_channel_read, tool_channel_threads};
+pub(super) use coordinator_boards::tool_get_coordinator_task_boards;
 pub(super) use router_governance::{
     tool_owner_settings, tool_router_instruction_cancel, tool_router_instruction_create,
     tool_router_instruction_list, tool_router_portfolio,

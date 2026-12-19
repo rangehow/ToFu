@@ -525,3 +525,272 @@ fn emit_watchdog_fault_signal_skips_ephemeral_probe_conversations() {
     assert_eq!(rows.len(), 1, "only real worker signal should be stored");
     assert_eq!(rows[0]["value"]["conversation_id"], "worker-real-1");
 }
+
+#[test]
+fn coordinator_task_boards_attribute_router_parked_items_and_project_board() {
+    use super::tool_get_coordinator_task_boards;
+    use crate::engine::tools::coordination_runtime::{
+        record_get, watchdog_home_path, QUESTIONS_NAMESPACE,
+    };
+
+    let db = RcwDb::start("coord-boards", 7);
+    let client = db.client();
+
+    let storage_ok = StorageToolContext {
+        client: &client,
+        owner_user_id: 7,
+        conversation_id: "conv-router-1",
+        task_id: "t-boards-1",
+        turn_id: "turn-boards-1",
+        call_id: "c-boards-1",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc_l0 = CoordinationContext {
+        storage: &storage_ok,
+        workspace: &db.root,
+        data_root: Some(&db.root),
+        role: SessionRole::GlobalRouterL0,
+        registry: None,
+        human_gates: None,
+        bound_project_path: None,
+        channel_outbox_wake: None,
+    };
+
+    let router_home = router_home_path(&db.root, 7);
+    let watchdog_home = watchdog_home_path(&db.root, 7);
+    let proj = "/workspace/proj-feishu";
+
+    let create_conv = |conv: &str, title: &str, path: &str| {
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv,
+                    "user_id": 7,
+                    "title": title,
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {"model": "test-model", "projectPath": path},
+                })
+                .as_object(),
+                Some(&format!("create-{conv}")),
+                None,
+            )
+            .unwrap();
+    };
+    create_conv("conv-router-1", "Global Router", &router_home);
+    create_conv("conv-watchdog-1", "Router Watchdog", &watchdog_home);
+    create_conv("conv-proj-1", "Feishu Tasks Coordinator", proj);
+
+    for (conv, path) in [
+        ("conv-router-1", router_home.as_str()),
+        ("conv-watchdog-1", watchdog_home.as_str()),
+        ("conv-proj-1", proj),
+    ] {
+        record_put(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(7, path),
+            json!({
+                "user_id": 7,
+                "projectPath": path,
+                "conversationId": conv,
+            }),
+            None,
+            &format!("seed-binding-{conv}"),
+        )
+        .unwrap();
+    }
+    let rev = |path: &str| -> i64 {
+        record_get(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(7, path),
+        )
+        .unwrap()["version"]
+            .as_i64()
+            .unwrap()
+    };
+
+    let board_ns = tofu_contracts::coordinator_board::namespace();
+    let router_head_key = tofu_turn_lifecycle::task_history::progress_head_key(7, &router_home);
+    record_put(
+        &client,
+        7,
+        board_ns,
+        &router_head_key,
+        json!({
+            "scope": {
+                "owner": 7,
+                "projectPath": router_home,
+                "coordinatorId": "conv-router-1",
+                "bindingRevision": rev(&router_home),
+            },
+            "board": {
+                "revision": 1,
+                "updatedAt": 1_700_000_012_000i64,
+                "summary": "Router board",
+                "tasks": [
+                    {
+                        "title": "Feishu auth review",
+                        "status": "pending",
+                        "progress": "Waiting on the owner to confirm the app",
+                        "blocker": {
+                            "kind": "needs_owner_decision",
+                            "questionId": "hg-1",
+                            "question": "Keep the Feishu app connected?"
+                        }
+                    },
+                    { "title": "Already delivered", "status": "completed" }
+                ]
+            }
+        }),
+        None,
+        "seed-router-board",
+    )
+    .unwrap();
+
+    let proj_head_key = tofu_turn_lifecycle::task_history::progress_head_key(7, proj);
+    record_put(
+        &client,
+        7,
+        board_ns,
+        &proj_head_key,
+        json!({
+            "scope": {
+                "owner": 7,
+                "projectPath": proj,
+                "coordinatorId": "conv-proj-1",
+                "bindingRevision": rev(proj),
+            },
+            "board": {
+                "revision": 2,
+                "updatedAt": 1_700_000_013_000i64,
+                "summary": "Project board",
+                "tasks": [
+                    {
+                        "title": "GPU quota for eval",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "2 GPUs",
+                            "check": "nvidia-smi",
+                            "ownerAction": "Request the shared queue"
+                        }
+                    },
+                    {
+                        "title": "Build the importer",
+                        "status": "in_progress",
+                        "progress": "Halfway through the parser",
+                        "blocker": { "kind": "active_dispatch", "assignmentId": "asgn-1" }
+                    }
+                ]
+            }
+        }),
+        None,
+        "seed-project-board",
+    )
+    .unwrap();
+
+    record_put(
+        &client,
+        7,
+        QUESTIONS_NAMESPACE,
+        "7:q-1",
+        json!({
+            "owner": 7,
+            "coordinatorId": "conv-router-1",
+            "guidanceId": "hg-1",
+            "turnId": "t-q1",
+            "ordinal": 2,
+            "blocking": true,
+            "question": "Keep the Feishu app connected?",
+            "defaultText": "yes",
+            "status": "open",
+            "createdAt": 1_700_000_012_500i64,
+        }),
+        None,
+        "seed-question-1",
+    )
+    .unwrap();
+
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = tool_get_coordinator_task_boards(&cc_l0, &json!({}))
+    else {
+        panic!("get_coordinator_task_boards must succeed");
+    };
+    let out: Value = serde_json::from_str(&output).unwrap();
+    let coords = out["coordinators"].as_array().expect("coordinators");
+    assert_eq!(coords.len(), 3);
+
+    assert_eq!(coords[0]["kind"], "router");
+    assert_eq!(coords[0]["coordinatorTitle"], "Global Router");
+    assert_eq!(coords[0]["availability"], "available");
+    assert_eq!(coords[0]["openTaskCount"], 1);
+    assert_eq!(coords[0]["tasks"][0]["title"], "Feishu auth review");
+    assert_eq!(
+        coords[0]["tasks"][0]["progress"],
+        "Waiting on the owner to confirm the app"
+    );
+    assert_eq!(
+        coords[0]["tasks"][0]["blocker"]["kind"],
+        "needs_owner_decision"
+    );
+    assert_eq!(coords[0]["openQuestions"][0]["guidanceId"], "hg-1");
+
+    assert_eq!(coords[1]["kind"], "watchdog");
+    assert_eq!(coords[1]["coordinatorTitle"], "Router Watchdog");
+    assert_eq!(coords[1]["openTaskCount"], 0);
+
+    assert_eq!(coords[2]["kind"], "project");
+    assert_eq!(coords[2]["projectPath"], proj);
+    assert_eq!(coords[2]["coordinatorTitle"], "Feishu Tasks Coordinator");
+    assert_eq!(coords[2]["openTaskCount"], 2);
+    assert_eq!(coords[2]["tasks"][1]["status"], "in_progress");
+    assert!(coords[2].get("openQuestions").is_none());
+
+    let attention = out["attention"].as_array().expect("attention");
+    assert_eq!(attention.len(), 2);
+    assert_eq!(attention[0]["why"], "needs_owner_decision");
+    assert_eq!(attention[0]["owner"]["kind"], "router");
+    assert_eq!(attention[0]["owner"]["coordinatorTitle"], "Global Router");
+    assert_eq!(attention[0]["owner"]["projectPath"], router_home);
+    assert_eq!(attention[0]["title"], "Feishu auth review");
+    assert_eq!(attention[0]["status"], "pending");
+    assert_eq!(attention[1]["why"], "needs_external_resource");
+    assert_eq!(attention[1]["owner"]["kind"], "project");
+    assert_eq!(attention[1]["owner"]["projectPath"], proj);
+    assert_eq!(attention[1]["title"], "GPU quota for eval");
+
+    // Owner mismatch refuses before entry.
+    let storage_wrong = StorageToolContext {
+        client: &client,
+        owner_user_id: 99,
+        conversation_id: "conv-router-1",
+        task_id: "t-boards-1",
+        turn_id: "turn-boards-1",
+        call_id: "c-boards-wrong",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc_wrong = CoordinationContext {
+        storage: &storage_wrong,
+        workspace: &db.root,
+        data_root: Some(&db.root),
+        role: SessionRole::GlobalRouterL0,
+        registry: None,
+        human_gates: None,
+        bound_project_path: None,
+        channel_outbox_wake: None,
+    };
+    match tool_get_coordinator_task_boards(&cc_wrong, &json!({})) {
+        ToolRun::RefusedBeforeEntry { reason } => {
+            assert!(reason.contains("owner_scope_mismatch"), "{reason}");
+        }
+        other => panic!("expected owner refusal, got: {other:?}"),
+    }
+}

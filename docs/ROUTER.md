@@ -41,6 +41,18 @@ project Coordinator. The Global Router is the home instance; a Project Router
 is the same role scoped to one project. Neither is a separate model loop,
 task state machine or presentation state machine.
 
+Each Coordinator owns its own task board (`update_task_progress`). The Global
+Router's board is its own; `get_coordinator_task_boards` is the one read-only
+cross-board view of every Coordinator's open tasks with attribution
+(`coordinatorTitle`, `kind`, `projectPath`, `conversationId`), open owner
+questions and a top-level `attention` list pinning `needs_owner_decision` and
+`needs_external_resource` items first. Before answering the owner about
+task progress, parked tasks or what you need from them, the Global Router reads
+all boards with that tool. Tasks on its own board are its own: it never
+forwards an owner message about its own board's tasks to a project coordinator,
+and when it forwards to a project it forwards only that project's part and
+names whose items they are.
+
 ### R2. Forwarded human requests carry human authority only verbatim
 
 `route_to_project` forwards one human message from the router's current request

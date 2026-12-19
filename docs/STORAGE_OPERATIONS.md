@@ -3600,8 +3600,8 @@ No background pool workers, persistent data or second resource probe are added.
 
 Problem: `io::OutOfMemory` becomes the same `database_resource_exhausted` wire
 error for domain quotas, reservation failure and OS errors. It is not evidence
-of host OOM. Decision: authenticated `system.metrics.resourceExhaustionReasons`
-exports nine process-local fixed counters under the storage.v2 contract
+of host OOM. Decision: authenticated `system.metrics` and `system.health` expose
+`resourceExhaustionReasons` with nine process-local fixed counters under the storage.v2 contract
 (`tofudb.resource-exhaustion-reasons/v2`); the existing opt-in exit stats print
 the same fixed snapshot. No request log I/O, worker, cache or durable state is
 added. Error text is never exported. The class is the one the construction site
@@ -3660,23 +3660,33 @@ the `io::Error` to `semantic_executor::map_storage_error`:
 | Constructor | Reason | Wire | Used for |
 |---|---|---|---|
 | `domain_bound` | `domain_resource_bound` | non-retryable, literal as `errorMessage` | a fixed bound on one request, response, page, scan, batch, document or entity (bytes, rows, entries, lanes, history length) |
-| `capacity_quota` | `capacity_quota` | retryable | a fixed quota on retained rows or bytes that retirement, reaping, deletion or completion frees: swarm session/agent capacity, paper/research/orchestration owner capacity, billing ledger/payment/redeem quotas, compaction archive collection, per-owner search budgets |
-| `raw_archive_*` | the three raw-archive reasons | retryable | unchanged archive ceilings; capture pauses on them (docs/LOGGING.md) |
-| `accounting_overflow` | `request_accounting_overflow` | retryable | a checked size, count or identifier computation that cannot be represented |
-| `reservation_failure` / `reservation_error` | `allocation_reservation_failure` | retryable | a refused `try_reserve` |
+| `capacity_quota` | `capacity_quota` | retryable, literal as `errorMessage` | a fixed quota on retained rows or bytes that retirement, reaping, deletion or completion frees: swarm session/agent capacity, paper/research/orchestration owner capacity, billing ledger/payment/redeem quotas, compaction archive collection, per-owner search budgets |
+| `raw_archive_*` | the three raw-archive reasons | retryable, literal as `errorMessage` | unchanged archive ceilings; capture pauses on them (docs/LOGGING.md) |
+| `accounting_overflow` | `request_accounting_overflow` | retryable, literal as `errorMessage` | a checked size, count or identifier computation that cannot be represented |
+| `reservation_failure` / `reservation_error` | `allocation_reservation_failure` | retryable, literal as `errorMessage` | a refused `try_reserve` |
 
 A bound enforced by the semantic surface uses `semantic_bound(literal)`, the
 same class and counter. `SemanticExecutionError::ResourceExhausted` holds a
 token only `resource_exhaustion` can mint, so no other module can emit a
-retryable refusal without a declared class (a compile error), and
+retryable refusal without a declared class (a compile error); the token keeps
+the fixed reason label and construction-site literal so diagnostics stay
+legible, and
 `resource_exhaustion_tests.rs::every_resource_refusal_declares_its_class`
 fails when production code outside the owner names `OutOfMemory` at all
 (construction or comparison; tests and `#[cfg(test)]` items are exempt, and the
 scanner is pinned by its own negative controls). Message text is never
 evidence: a raw `OutOfMemory` with a bound's exact wording classifies as
-`other`. The bound's literal is a `&'static str`, so the wire message cannot
-echo request bytes; retryable refusals keep echoing the code, which
-packages/tofu-db/src/history_payload.rs relies on to pause capture. No limit value changed. The
+`other`. Every refusal's literal is a `&'static str`, so the wire message cannot
+echo request bytes. The server maps `TransientRefusal::message` (or
+`BoundRefusal::message`) to `errorMessage`, while retained `reason` labels and
+counters stay observable through `system.health` and `system.metrics`
+`resourceExhaustionReasons`; quota, reservation and raw-archive capacity are
+therefore distinguishable without payload logs. Compaction archive creation at
+the per-conversation cap rotates the oldest archive in the same scope inside
+the creating transaction before inserting the new one (retention, not durable
+user state), so normal progress does not settle on a permanently full
+collection; replaying an already-claimed archive ID still returns `created:
+false` without rotating. No limit value changed. The
 Python client already keeps non-retryable `database_resource_exhausted` out of
 its replay loop; `is_resource_bound_refusal` shrinks a conversation read page
 on that code. The

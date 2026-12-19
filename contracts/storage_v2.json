@@ -464,13 +464,13 @@
       "other"
     ],
     "fixedCounterBytes": 72,
-    "scope": "process-cumulative reason and retry policy of every database_resource_exhausted refusal: io OutOfMemory classified by the semantic mapper and bounds the semantic surface enforces itself; no host OOM inference",
+    "scope": "process-cumulative reason and retry policy of every database_resource_exhausted refusal, exposed under system.health and system.metrics resourceExhaustionReasons: io OutOfMemory classified by the semantic mapper and bounds the semantic surface enforces itself; no host OOM inference",
     "classification": "the class the construction site declares through a typed resource_exhaustion constructor (domain bound, capacity quota, accounting overflow, reservation failure, raw-archive capacity), a typed TryReserveError, or a raw OS ENOMEM; anything else is other and message text is never evidence",
     "nonRetryableReasons": [
       "domain_resource_bound"
     ],
-    "retryPolicy": "a database_resource_exhausted refusal whose reason is a nonRetryableReason arrives retryable=false with its fixed construction-site literal as errorMessage (a deterministic bound that the identical request re-hits); every other reason stays retryable=true and echoes the code (transient capacity, quota or memory shedding)",
-    "privacy": "only fixed reason labels and counts; never paths, keys, request bodies or original error text; a bound's errorMessage is a compile-time literal",
+    "retryPolicy": "a database_resource_exhausted refusal arrives with its fixed construction-site literal as errorMessage: a reason listed in nonRetryableReasons arrives retryable=false (a deterministic bound that the identical request re-hits), while every other reason stays retryable=true with the same literal (transient capacity, quota or memory shedding)",
+    "privacy": "only fixed reason labels and counts; never paths, keys, request bodies or original error text; every errorMessage is a compile-time literal",
     "lifecycle": "process-local counters; no worker, cache, persistent state or per-request log IO",
     "snapshotConsistency": "independent atomic loads; not a transactional multi-counter snapshot"
   },

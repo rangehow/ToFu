@@ -78,6 +78,16 @@ fn full_collection_rotates_oldest_archive_and_replays_identical_create() {
     assert_eq!(ids.len(), capacity);
     assert_eq!(ids.first().unwrap(), "archive-0001");
     assert_eq!(ids.last().unwrap(), "archive-1000");
+    let old_claim = global_claim_key(&transaction, "archive-0000").unwrap();
+    let new_claim = global_claim_key(&transaction, "archive-1000").unwrap();
+    assert!(database
+        .entity_get(&mut transaction, &old_claim)
+        .unwrap()
+        .is_none());
+    assert!(database
+        .entity_get(&mut transaction, &new_claim)
+        .unwrap()
+        .is_some());
     assert!(load_value(
         &database,
         &mut transaction,

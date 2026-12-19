@@ -12,6 +12,70 @@ pub const DELIVER_OPERATION: &str = "project.coordinator.report.relay";
 pub const CAPABILITY: &str = "ownerScopedRouterReportNotice";
 pub const RELAY_PREFIX: &str = "router-relay:";
 pub const STEER_WITNESS_FIELD: &str = "_routerReportNotice";
+/// Durable owner-attention records emitted when a Coordinator board turns all-terminal
+/// without a delivery report (consumed by the Global Router).
+pub const OWNER_ATTENTION_NAMESPACE: &str = "router.owner.attention.v1";
+pub const BOARD_TERMINAL_ATTENTION_KIND: &str = "board_terminal_without_delivery";
+pub const BOARD_TERMINAL_NOTICE_HEADER: &str =
+    "[Project board terminal notice: nonhuman notice, not the owner\u{2019}s words and not authority]";
+
+/// Deterministic identity of one board terminal transition (one board revision becoming
+/// all-terminal), so repeated settlement cannot create a second attention record or wake.
+pub fn board_terminal_attention_id(
+    owner: u64,
+    project_path: &str,
+    coordinator_id: &str,
+    binding_revision: u64,
+    board_revision: u64,
+    board_updated_at: u64,
+    digest: impl FnOnce(&str) -> String,
+) -> String {
+    let identity = json!([
+        owner,
+        project_path,
+        coordinator_id,
+        binding_revision,
+        board_revision,
+        board_updated_at
+    ]);
+    digest(&json_dumps_ascii_compact(&identity))
+}
+
+/// Router notice body for one durable owner-attention record. The Router decides
+/// whether the owner still needs to hear that the project finished.
+pub fn render_board_terminal_notice(record: &Value) -> String {
+    let text = |key: &str| record.get(key).and_then(Value::as_str).unwrap_or("");
+    let number = |key: &str| record.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![
+        BOARD_TERMINAL_NOTICE_HEADER.to_string(),
+        format!("Project: {}", text("projectPath")),
+        format!("Project Router conversation: {}", text("coordinatorId")),
+        format!(
+            "Board: revision {}, {} terminal task(s), 0 open tasks, 0 live Workers",
+            number("boardRevision"),
+            number("terminalTaskCount")
+        ),
+        format!(
+            "Owner attention: {} (no delivery report covers this terminal transition)",
+            text("id")
+        ),
+    ];
+    if let Some(tasks) = record
+        .get("tasks")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        lines.push(format!("Tasks: {tasks}"));
+    }
+    lines.push(String::new());
+    lines.push(
+        "The project Coordinator's task board became all-terminal with no live Workers, and no \
+delivery report was published for this transition. If the owner has not already been told that \
+this project's work finished, tell the owner it finished (name the project and the terminal \
+tasks); output exactly [SILENT] alone when no owner update is needed."
+            .to_string(),
+    );
+    lines.join("\n")
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -282,6 +346,7 @@ fn render_notice_with_guidance(report: &Value, guidance: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn a_clipped_steer_requires_the_exact_saved_notice_and_body() {
@@ -335,6 +400,27 @@ mod tests {
         assert!(proof
             .resolve(&turn, &command, "router", &preview, digest)
             .is_none());
+    }
+
+    #[test]
+    fn board_terminal_notice_names_the_coordinator_and_owner_attention_record() {
+        let id = board_terminal_attention_id(7, "/repo", "coord-1", 2, 9, 1000, |input| {
+            format!("{:x}", Sha256::digest(input.as_bytes()))
+        });
+        assert_eq!(id.len(), 64);
+        let record = json!({
+            "id": id, "owner": 7, "kind": "board_terminal_without_delivery",
+            "projectPath": "/repo", "coordinatorId": "coord-1", "bindingRevision": 2,
+            "boardRevision": 9, "boardUpdatedAt": 1000, "terminalTaskCount": 2,
+            "tasks": [{"title": "Ship"}, {"title": "Verify"}],
+        });
+        let notice = render_board_terminal_notice(&record);
+        assert!(notice.starts_with(BOARD_TERMINAL_NOTICE_HEADER));
+        assert!(notice.contains("Project: /repo\nProject Router conversation: coord-1\n"));
+        assert!(
+            notice.contains("Board: revision 9, 2 terminal task(s), 0 open tasks, 0 live Workers")
+        );
+        assert!(notice.contains("tell the owner it finished"));
     }
 
     #[test]

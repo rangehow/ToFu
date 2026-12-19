@@ -3213,7 +3213,7 @@ impl ProductionToolPort {
                     };
                     self.run_storage_tool(call, |ctx| {
                         coordinator_board::execute(
-                            ctx, binding, &self.coordinator_board_observed, &self.checklist, args, cancel,
+                            ctx, binding, self.data_root.as_deref(), &self.coordinator_board_observed, &self.checklist, args, cancel,
                         )
                     })
                 }

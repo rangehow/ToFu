@@ -252,6 +252,16 @@ report Turn, short body). The Global Router decides whether to notify the
 owner. Repeating a report does not create a new attention row; a resolved
 attention is not revived by a stale wake.
 
+A Coordinator board that transitions to all-terminal (no `pending` or
+`in_progress` rows) with no live Worker assignment and no `delivery` report
+covering that transition records one durable owner-attention row in
+`router.owner.attention.v1` (`kind: board_terminal_without_delivery`, keyed by
+the terminal board revision) and wakes the Global Router home conversation with
+the typed board-terminal notice (`packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs`,
+`emit_board_terminal_owner_attention`). Repeated settlement is idempotent;
+empty boards, the Router/Watchdog home boards and unbound Router homes emit
+nothing.
+
 ### Office team facts (2026-11-13)
 
 Office team facts are projection data: lead/worker names, roles and current

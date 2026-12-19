@@ -14628,6 +14628,158 @@ mod supply_and_liveness_tests {
     }
 }
 
+/// Emit one durable owner-attention record and wake the Global Router home when a
+/// Coordinator board transitions to all-terminal with no live Workers and no delivery
+/// report covers that terminal transition. Idempotent per terminal transition; never for
+/// empty boards, unbound Router homes, or the Router/Watchdog home boards.
+pub(super) fn emit_board_terminal_owner_attention(
+    client: &StorageV2Client,
+    scope: &tofu_contracts::coordinator_report::ReportScope,
+    board: &Value,
+    previous_board_updated_at: u64,
+    data_root: Option<&Path>,
+) -> Option<Value> {
+    let root = data_root?;
+    let owner = scope.owner;
+    let norm_proj = normalize_project_path(&scope.project_path);
+    if owner == 0 || norm_proj.is_empty() {
+        return None;
+    }
+    let home = router_home_path(root, owner);
+    if norm_proj == home || norm_proj == watchdog_home_path(root, owner) {
+        return None;
+    }
+    let router_binding = record_get(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &home),
+    )
+    .ok()?;
+    let router_conv_id = router_binding["value"]["conversationId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id != scope.coordinator_id)?
+        .to_owned();
+    let report_head = record_get(
+        client,
+        owner,
+        tofu_contracts::coordinator_report::head_namespace(),
+        &tofu_contracts::coordinator_report::head_key(owner, &scope.project_path, |input| {
+            sha256_hex(input.as_bytes())
+        }),
+    )
+    .ok()?;
+    let head = &report_head["value"];
+    if head["scope"] == json!(scope)
+        && head["latest"]["kind"] == json!("delivery")
+        && head["latest"]["createdAt"]
+            .as_u64()
+            .is_some_and(|at| at >= previous_board_updated_at)
+    {
+        return None;
+    }
+    let assignments = list_owned_assignments(client, owner).ok()?;
+    let live_worker = assignments.iter().any(|(_, doc, _)| {
+        let status = doc["status"].as_str().unwrap_or("");
+        if !matches!(
+            status,
+            "running"
+                | "pending"
+                | "starting"
+                | "queued"
+                | "active"
+                | "waiting"
+                | "waiting_dependencies"
+        ) {
+            return false;
+        }
+        let parent = doc
+            .get("parent_conversation_id")
+            .or_else(|| doc.get("parentConversationId"))
+            .and_then(Value::as_str);
+        let project = doc
+            .get("project_path")
+            .or_else(|| doc.get("projectPath"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path);
+        parent == Some(scope.coordinator_id.as_str())
+            || project.as_deref() == Some(norm_proj.as_str())
+    });
+    if live_worker {
+        return None;
+    }
+    let tasks: Vec<Value> = board["tasks"].as_array().into_iter().flatten()
+        .map(|t| json!({"title": t.get("title").cloned().unwrap_or(Value::Null), "status": t.get("status").cloned().unwrap_or(Value::Null)})).collect();
+    if tasks.is_empty() {
+        return None;
+    }
+    let revision = board["revision"].as_u64().unwrap_or(0);
+    let updated_at = board["updatedAt"].as_u64().unwrap_or(0);
+    let id = tofu_contracts::router_report_notice::board_terminal_attention_id(
+        owner,
+        &scope.project_path,
+        &scope.coordinator_id,
+        scope.binding_revision,
+        revision,
+        updated_at,
+        |input| sha256_hex(input.as_bytes()),
+    );
+    let key = format!("{owner}:{id}");
+    let ns = tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE;
+    if record_get(client, owner, ns, &key)
+        .ok()
+        .is_some_and(|row| row["value"].is_object())
+    {
+        return None;
+    }
+    let record = json!({
+        "id": id, "owner": owner,
+        "kind": tofu_contracts::router_report_notice::BOARD_TERMINAL_ATTENTION_KIND,
+        "namespace": ns, "projectPath": scope.project_path, "coordinatorId": scope.coordinator_id,
+        "bindingRevision": scope.binding_revision, "boardRevision": revision, "boardUpdatedAt": updated_at,
+        "terminalTaskCount": tasks.len(), "tasks": tasks, "routerConversationId": router_conv_id,
+        "createdAt": now_iso(), "createdAtMs": now_unix_ms(), "status": "open",
+    });
+    record_put(
+        client,
+        owner,
+        ns,
+        &key,
+        record.clone(),
+        None,
+        &format!("owner-attention:{id}"),
+    )
+    .ok()?;
+    let router_model = resolve_conversation_model(client, owner, &router_conv_id, None, Some(root))
+        .unwrap_or_else(|| "default".to_owned());
+    let router_doc = read_conversation_doc(client, owner, &router_conv_id, false).ok();
+    let cfg = build_wake_execution_config(
+        client,
+        owner,
+        &router_model,
+        "global_router_l0",
+        &home,
+        router_doc.as_ref(),
+        Some(root),
+    );
+    let notice = tofu_contracts::router_report_notice::render_board_terminal_notice(&record);
+    let _ = enqueue_or_steer_live_turn(
+        client,
+        owner,
+        &router_conv_id,
+        &notice,
+        "virtual_user",
+        cfg,
+        None,
+        None,
+        false,
+        true,
+        "peer_msg",
+        &format!("board-terminal-attention:{id}"),
+    );
+    Some(record)
+}
+
 #[cfg(test)]
 mod owner_workspace_roots_tests {
     use super::*;

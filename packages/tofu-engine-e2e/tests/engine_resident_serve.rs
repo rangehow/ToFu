@@ -3167,6 +3167,8 @@ fn exercise_resident_local_background(
     let control = root.join("control.json");
     let (resumed_tx, resumed_rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel();
+    let (wake_release_tx, wake_release_rx) = mpsc::channel::<()>();
+    let wake_release_rx = Arc::new(Mutex::new(wake_release_rx));
     let (poll_tx, poll_rx) = mpsc::channel();
     let (wait_tx, wait_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
@@ -3230,6 +3232,13 @@ fn exercise_resident_local_background(
                 + &sse_finish("tool_calls")
         } else if wake {
             let _ = wake_tx.send(request);
+            // Hold the model's wake response until the test inspected the
+            // durable receipt row: the engine confirms the receipts only after
+            // the verified provider return, and the ACK removes the row.
+            let _ = wake_release_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(Duration::from_secs(30));
             sse_text("Background result reviewed.") + &sse_finish("stop")
         } else if trailing_unresolved_tool_failure(messages) {
             sse_text("Failure inspected.\n\n[END_TURN: done]") + &sse_finish("stop")
@@ -3595,9 +3604,12 @@ fn exercise_resident_local_background(
             assert!(preview.contains("captured-before-stop"), "{preview}");
             assert!(!preview.contains("exit code: -1"), "{preview}");
             assert_eq!(recover_activity(OWNER_ID), json!([]));
-            wake_rx
+            let _interrupted_wake = wake_rx
                 .recv_timeout(WATCHDOG)
                 .expect("interrupted completion was delivered");
+            wake_release_tx
+                .send(())
+                .expect("release interrupted wake provider");
             wait_until("interrupted result wake settled", || {
                 let scope =
                     json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
@@ -3610,6 +3622,9 @@ fn exercise_resident_local_background(
                 (state.to_string().contains("Background result reviewed.")
                     && health["activeTurns"] == 0)
                     .then_some(())
+            });
+            wait_until("interrupted result ACK removed its receipt", || {
+                (list(&client)["items"] == json!([])).then_some(())
             });
             assert!(!stop_from(conversation, "stop-already-finished").contains("kill signalled"));
             child.terminate_and_expect_clean_exit();
@@ -3753,6 +3768,9 @@ fn exercise_resident_local_background(
             .recv_timeout(WATCHDOG)
             .expect("manual handoff woke the origin");
         assert_wake_output(&resumed);
+        wake_release_tx
+            .send(())
+            .expect("release manual handoff wake provider");
         wait_until("manual handoff wake settled", || {
             let original =
                 json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
@@ -3763,6 +3781,9 @@ fn exercise_resident_local_background(
                 .to_string()
                 .contains("Background result reviewed.")
                 .then_some(())
+        });
+        wait_until("manual handoff wake ACK removed its receipt", || {
+            (list(&client)["items"] == json!([])).then_some(())
         });
         CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
         assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
@@ -3782,6 +3803,7 @@ fn exercise_resident_local_background(
             .unwrap();
         assert_eq!(unrelated["items"], json!([]));
     }
+    let recovery_path = recovery_test.is_some();
     if let Some((source_bytes, blocker)) = recovery_test {
         let replacement_endpoint = ControlEndpoint::from_file(&control).unwrap();
         let activity_after_exit = CommandControlClient::call(
@@ -3813,6 +3835,9 @@ fn exercise_resident_local_background(
             .recv_timeout(Duration::from_secs(15))
             .expect("replacement resident resumed the owner conversation after completion");
         assert_wake_output(&resumed);
+        wake_release_tx
+            .send(())
+            .expect("release replacement wake provider");
         wait_until("collective Wake Turn settled", || {
             let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
             let state = client
@@ -3822,6 +3847,9 @@ fn exercise_resident_local_background(
                 .to_string()
                 .contains("Background result reviewed.")
                 .then_some(())
+        });
+        wait_until("collective Wake ACK removed the delivered receipt", || {
+            (list(&client)["items"] == json!([])).then_some(())
         });
         wait_until("committed wake retires the local journal", || {
             (!record_dir.exists()).then_some(())
@@ -3848,13 +3876,15 @@ fn exercise_resident_local_background(
             fs::read_to_string(data.join("background-started")).unwrap(),
             "launched\n"
         );
+        // The model-consumed receipt was ACKed above, so the queue no longer
+        // offers a cold poll handle; its captured result must not leak back.
         let polled = poll_from(conversation, "Check", "poll-cold-completion");
         assert!(
-            polled.contains("completed") && polled.contains("[exit code: 7]"),
+            polled.contains("unavailable in this conversation"),
             "{polled}"
         );
         assert!(
-            polled.contains(CAPTURED) && polled.contains("outside-preview"),
+            !polled.contains(CAPTURED) && !polled.contains("outside-preview"),
             "{polled}"
         );
         let other = "conv-background-unrelated";
@@ -3872,6 +3902,24 @@ fn exercise_resident_local_background(
             .query("queue.list", scope.as_object(), None, None)
             .unwrap();
         assert_eq!(unrelated["items"], json!([]));
+    }
+    if !handoff_enabled && !recovery_path {
+        let resumed = wake_rx
+            .recv_timeout(WATCHDOG)
+            .expect("background completion woke the origin conversation");
+        assert_wake_output(&resumed);
+        wake_release_tx
+            .send(())
+            .expect("release background completion wake provider");
+        wait_until("background completion wake ACK removed its receipt", || {
+            let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
+            let state = client
+                .query("conversation.get", scope.as_object(), None, None)
+                .ok()?;
+            (state.to_string().contains("Background result reviewed.")
+                && list(&client)["items"] == json!([]))
+            .then_some(())
+        });
     }
     if sqlite {
         let foreign =
@@ -3907,11 +3955,11 @@ fn exercise_resident_local_background(
     drop(client);
     if let Some(db) = db {
         let db = IsolatedTofuDb::open_or_init(db.shutdown());
-        assert_eq!(list(&db.client())["items"], json!([queued]));
+        assert_eq!(list(&db.client())["items"], json!([]));
     } else {
         drop(sidecar);
         let reopened = SqlSidecar::start(&root, &storage);
-        assert_eq!(list(&reopened.client(&storage))["items"], json!([queued]));
+        assert_eq!(list(&reopened.client(&storage))["items"], json!([]));
     }
     fs::remove_dir_all(root).unwrap();
 }

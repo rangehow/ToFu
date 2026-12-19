@@ -4212,6 +4212,9 @@ fn execute_conversation_attempt(
                         task_id,
                         "suspended",
                         false,
+                        None,
+                        None,
+                        None,
                     ),
                 );
                 ctx.registry.set_status(task_id, "deferred");

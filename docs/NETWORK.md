@@ -210,6 +210,13 @@ with a nonblocking read. It reuses the stream only on `WouldBlock`. On EOF,
 other errors or unsolicited bytes, it discards the stream and obtains another
 connection on the same admitted route.
 
+An HTTP/2 peer can finalize its response before consuming the full request
+body, for example an early 413 or 429 while a large upload is still streaming.
+The engine polls the response head while sending request-body capacity waits,
+so that received HTTP response wins over the peer's required
+`RST_STREAM(NO_ERROR)` for the unfinished upload. The response enters normal
+provider policy without replaying the POST.
+
 A missing response head cannot prove a POST was never dispatched.
 Once an HTTP/1.1 write starts or HTTP/2
 accepts the request, a write failure or lost response head is terminal.

@@ -3386,6 +3386,11 @@ enum H2SendError {
     Internal(String),
 }
 
+enum H2SendStep {
+    Response(Result<http::Response<h2::RecvStream>, h2::Error>),
+    Capacity(Option<Result<usize, h2::Error>>),
+}
+
 /// Pull-on-read synchronous `Read` adapter over one HTTP/2 `RecvStream`.
 /// Releases HTTP/2 flow-control capacity immediately on each consumed chunk,
 /// uses zero queue-size knobs, and cancels strictly this single stream via
@@ -3583,35 +3588,60 @@ fn send_on_h2(
                     return;
                 }
             };
+        let mut response_fut = Box::pin(response_fut);
+        let mut early_response = None;
         if !payload.is_empty() {
             let mut remaining = payload;
             while !remaining.is_empty() {
                 send_stream.reserve_capacity(remaining.len());
-                let Some(cap) = race_cancel(
+                let step = race_cancel(
                     &cancel_task,
                     &cancel_token_task,
-                    poll_fn(|cx| send_stream.poll_capacity(cx)),
+                    poll_fn(|cx| {
+                        // A peer may answer before the request body finishes —
+                        // e.g. a gateway rejecting an oversized or rate-limited
+                        // upload. Per RFC 9113 §8.1 it then resets the request
+                        // stream (usually NO_ERROR), which closes the send half.
+                        // Poll the response head before send capacity so that
+                        // finalized reply wins over that reset instead of being
+                        // misreported as an uncertain delivery failure.
+                        if let std::task::Poll::Ready(resp) = response_fut.as_mut().poll(cx) {
+                            return std::task::Poll::Ready(H2SendStep::Response(resp));
+                        }
+                        match send_stream.poll_capacity(cx) {
+                            std::task::Poll::Ready(cap) => {
+                                std::task::Poll::Ready(H2SendStep::Capacity(cap))
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    }),
                 )
-                .await
-                else {
+                .await;
+                let Some(step) = step else {
                     send_stream.send_reset(h2::Reason::CANCEL);
                     let _ = head_tx.send(Err(H2SendError::Cancelled));
                     return;
                 };
-                let cap = match cap {
-                    Some(Ok(n)) => n,
-                    Some(Err(err)) => {
-                        let _ = head_tx.send(Err(H2SendError::Dropped(format!(
-                            "h2 send capacity failed: {err}"
-                        ))));
-                        return;
+                let cap = match step {
+                    H2SendStep::Response(resp) => {
+                        early_response = Some(resp);
+                        break;
                     }
-                    None => {
-                        let _ = head_tx.send(Err(H2SendError::Dropped(
-                            "h2 send stream closed before request body completed".into(),
-                        )));
-                        return;
-                    }
+                    H2SendStep::Capacity(cap) => match cap {
+                        Some(Ok(n)) => n,
+                        Some(Err(err)) => {
+                            let _ = head_tx.send(Err(H2SendError::Dropped(format!(
+                                "h2 send capacity failed: {err}"
+                            ))));
+                            return;
+                        }
+                        None => {
+                            let _ = head_tx.send(Err(H2SendError::Dropped(
+                                "h2 send stream closed before request body completed".into(),
+                            )));
+                            return;
+                        }
+                    },
                 };
                 if cap == 0 {
                     continue;
@@ -3626,11 +3656,18 @@ fn send_on_h2(
                 }
             }
         }
-        let Some(resp_res) = race_cancel(&cancel_task, &cancel_token_task, response_fut).await
-        else {
-            send_stream.send_reset(h2::Reason::CANCEL);
-            let _ = head_tx.send(Err(H2SendError::Cancelled));
-            return;
+        let resp_res = match early_response {
+            Some(resp_res) => resp_res,
+            None => {
+                let Some(resp_res) =
+                    race_cancel(&cancel_task, &cancel_token_task, response_fut.as_mut()).await
+                else {
+                    send_stream.send_reset(h2::Reason::CANCEL);
+                    let _ = head_tx.send(Err(H2SendError::Cancelled));
+                    return;
+                };
+                resp_res
+            }
         };
         let response = match resp_res {
             Ok(resp) => resp,

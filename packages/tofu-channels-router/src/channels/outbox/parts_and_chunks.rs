@@ -555,7 +555,7 @@ pub fn attachment_failure_text(record: &Map<String, Value>, thread_title: &str) 
     }
     lines
         .push("可以让 Tofu 重新发送这些文件；发件箱里也能看到这条消息的每个附件状态。".to_string());
-    lines.join("\n")
+    crate::channels::reporting::gate_owner_copy(&lines.join("\n"))
 }
 
 pub(super) fn error_detail_str(result: &Value) -> Option<String> {

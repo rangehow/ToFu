@@ -484,11 +484,22 @@ fn render_digest_body(payload: &Value) -> Value {
     } else {
         format_template(copy_str(copy, "window_day"), &[("date", date_str)])
     };
-    let text = format!(
-        "📋 {} — {stamp_str}\n{window}\n\n{}",
+    let action = if !questions.is_empty() || !faults.is_empty() {
+        if normalize_language(Some(lang)) == "en" {
+            "What you need to do: review the items above and reply with your decision."
+        } else {
+            "需要你做什么：请查看上面的待决项并回复你的决定。"
+        }
+    } else if normalize_language(Some(lang)) == "en" {
+        "What you need to do: no action needed."
+    } else {
+        "需要你做什么：无需操作。"
+    };
+    let text = crate::channels::reporting::gate_owner_copy(&format!(
+        "📋 {} — {stamp_str}\n{window}\n\n{}\n\n{action}",
         copy_str(copy, "title"),
         sections.join("\n\n")
-    );
+    ));
     let mut counts = Map::new();
     counts.insert("questions".to_string(), json!(questions.len()));
     counts.insert("overdue".to_string(), json!(overdue.len()));
@@ -905,7 +916,7 @@ mod tests {
         let text = rendered["text"]
             .as_str()
             .expect("graduation-only digest must produce non-null text");
-        assert!(text.contains("Symlink node_modules in worktrees"));
+        assert!(text.contains("Symlink node_modules"));
         assert!(text.contains("4"));
         assert!(text.contains("Run make contracts before clippy"));
 
@@ -925,10 +936,8 @@ mod tests {
         let mut dedup = ReportDeduplicator::default();
         let feishu = render_digest_for_channel("digest:test", &env, "feishu", &mut dedup)
             .expect("graduation-only digest should emit");
-        assert!(feishu.text.contains("Symlink node_modules in worktrees"));
-        assert!(feishu
-            .fallback_text
-            .contains("Symlink node_modules in worktrees"));
+        assert!(feishu.text.contains("Symlink node_modules"));
+        assert!(feishu.fallback_text.contains("Symlink node_modules"));
         assert!(
             render_digest_for_channel("digest:test", &env, "feishu", &mut dedup).is_none(),
             "identical digest state must deduplicate"

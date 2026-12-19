@@ -2145,6 +2145,65 @@ windows for digest/alert deduplication (violates Standing Principle 5); blind
 resend on `unknown` outbox states (duplicates messages when the remote platform
 accepted the original send).
 
+### C15. Owner Notification Copy Gate, Plain-Language Normalization & Executable Audit (2026-12-20)
+
+**Problem:** Owner IM notifications arrived full of contextless internal codes and
+jargon (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`, `conv-...`, work branches,
+32/40/64-char hex task keys, raw paths, tool names, `Worker`/`assignment`/
+`settlement`/`relay`/`worktree`), so the owner could not tell what happened,
+whether it worked, or what they had to do. The C14 `sanitize_owner_copy` only
+ran inside `ReportEnvelope` constructors and missed raw/deserialized envelopes,
+the legacy digest body, outbox draft notices, attachment failure notices, and
+relay owner-question text; it also only scrubbed UUID/`att_`/`turn_`-style
+tokens and had no audit for residual jargon or missing owner status.
+
+**Decision:**
+- **Single owner-copy gate** (`packages/tofu-channels-router/src/channels/reporting.rs`):
+  `gate_owner_copy` / expanded `sanitize_owner_copy` is the ONE normalization
+  boundary. It runs in every `ReportEnvelope` constructor and again through
+  `ReportEnvelope::sanitized()` at the `render_report`/`render_report_for_channel`
+  publish boundary (so raw or deserialized envelopes are scrubbed before any
+  platform text/card is built), and on the missed owner-bound paths:
+  `router/digest.rs` legacy `render_digest`, `channels/delivery.rs`
+  `draft_notice_text`, `channels/outbox/parts_and_chunks.rs`
+  `attachment_failure_text`, and `router/relay_forwarding.rs`
+  `owner_question_text`.
+- **Expanded scrub rules:** no-separator uppercase codes (`ASGN...`), prefixed
+  codes (`asgn-`, `conv-`, `worker/`, `att-`, `turn-`, `sig-`, `hg_`, `ob...`),
+  UUIDs, standalone 32/40/64-char hex keys, internal `*Id=` assignments,
+  authority boilerplate headers, raw absolute paths (the gate keeps only the
+  trailing paper/project basename), internal tool names, and internal English
+  jargon (`Worker`→后台任务/background task, `assignment`→任务/task,
+  `settlement`→处理结果/result, `relay`→转交/handoff, `worktree`→工作副本/working
+  copy, `Watchdog`→系统巡检/system monitor, `Coordinator`→负责人/lead). Substantive
+  facts (paper titles, figure defects, what changed, what the owner must decide)
+  are always preserved.
+- **Owner notification copy standard:** every owner-bound message in isolation
+  states ① what happened / current progress, ② the result and what it means,
+  ③ what the owner must do (explicit `无需操作` / `No action needed` when none)
+  or the next step. Milestone and digest renderers now emit that explicit
+  action/next-step line; decision and incident cards already carry their reply
+  instruction or owner-action gate. Digest items use user-visible paper/feature/
+  project names, not internal IDs, and no internal item list is dumped raw.
+- **Executable audit:** `owner_copy_lint(text) -> Vec<OwnerCopyIssue>` reports
+  residual `InternalIdentifier`, `InternalBoilerplate`, `RawPath`,
+  `InternalToolName`, `InternalJargon`, and `MissingOwnerStatus`; `has_owner_status_cue`
+  backs the status check. Unit tests in `reporting.rs` and the end-to-end spec in
+  `tests/channels_reporting_and_protocol.rs` assert behavior (not mere string
+  presence): real leak samples (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`,
+  `conv-...`, long hex) are scrubbed or rejected, all four `ReportKind`
+  variants rendered across channels pass the gate even when constructed by
+  deserialization, draft/attachment/legacy-digest paths pass, and an ID-free
+  technical explanation (`Figure 1 的箭头歪了，已改为水平`) is neither rewritten
+  nor falsely flagged.
+
+**Alternatives rejected:** per-callsite regexes (drift and missed paths caused
+the original leak); asking the LLM in a prompt to avoid IDs/jargon
+(non-deterministic, not a mechanism); stripping every hex/path token blindly
+(destroys paper names, figure evidence and substantive conclusions); rejecting
+leaked messages at the transport without normalizing them (drops the owner's
+only real update). See [ROUTER.md](ROUTER.md).
+
 ## Durable state
 
 `ChannelStore(owner)` keeps everything in the `channels.v1` record namespace

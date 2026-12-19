@@ -504,7 +504,8 @@ pub fn draft_notice_text(item_record: &Value, thread_title: &str) -> String {
     lines.push(format!(
         "回复「批准 {code}」发送，或「放弃 {code}」丢弃；也可在 Tofu 设置里该平台的发件箱处理。"
     ));
-    lines.join("\n")
+    // Single owner-copy gate: draft notices go to the owner command chat.
+    crate::channels::reporting::gate_owner_copy(&lines.join("\n"))
 }
 
 /// Structured `ReportEnvelope::DecisionRequest` for a pending outbox draft notice.

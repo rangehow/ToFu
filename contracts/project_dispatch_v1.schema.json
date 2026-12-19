@@ -2981,6 +2981,7 @@
     "request_user_decision",
     "route_to_project",
     "get_router_projects",
+    "get_coordinator_task_boards",
     "list_project_leads",
     "router_instruction_create",
     "router_portfolio",

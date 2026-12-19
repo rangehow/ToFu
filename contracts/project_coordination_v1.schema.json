@@ -1106,9 +1106,10 @@
     "coordinationProjectSummary": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "projectPath", "conversationId", "bindingRevision", "availability", "busy", "activeWorkers", "deskStatuses", "trophies", "latestReport", "progress", "openQuestionsCount", "openQuestions"],
+      "required": ["kind", "coordinatorTitle", "projectPath", "conversationId", "bindingRevision", "availability", "busy", "activeWorkers", "deskStatuses", "trophies", "latestReport", "progress", "openQuestionsCount", "openQuestions"],
       "properties": {
         "kind": {"enum": ["router", "watchdog", "project"]},
+        "coordinatorTitle": {"anyOf": [{"type": "null"}, {"type": "string"}], "description": "Title of the bound Coordinator conversation (router home, watchdog or project), or null when the binding has no readable conversation title."},
         "projectPath": {"type": "string", "minLength": 1, "maxLength": 4096},
         "conversationId": {"type": "string", "maxLength": 256},
         "bindingRevision": {"type": "integer", "minimum": 0},

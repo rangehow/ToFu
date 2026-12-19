@@ -133,6 +133,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "conversation_tail"
         | "get_project_messages"
         | "get_router_projects"
+        | "get_coordinator_task_boards"
         | "router_instruction_list"
         | "channel_threads"
         | "channel_read"
@@ -268,7 +269,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "conversations_snapshot" | "conversation_tail" | "conversation_create"
         | "conversation_intervene" | "conversation_watch"
         | "send_project_message" | "get_project_messages" | "consider_project_message"
-        | "get_router_projects" | "router_project" | "route_to_project" | "router_portfolio"
+        | "get_router_projects" | "get_coordinator_task_boards" | "router_project"
+        | "route_to_project" | "router_portfolio"
         | "router_instruction_create" | "router_instruction_list" | "router_instruction_cancel"
         | "owner_settings" | "update_search_settings" | "router_inspect" | "router_route"
         | "channels_list" | "channel_threads" | "channel_read" | "channel_send" | "channels_send"
@@ -939,6 +941,7 @@ mod tests {
             "router_project",
             "route_to_project",
             "get_router_projects",
+            "get_coordinator_task_boards",
             "channels_list",
             "channel_send",
             "router_inspect",

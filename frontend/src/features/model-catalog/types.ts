@@ -65,6 +65,34 @@ export interface AaScore {
   math: number | null;
   aa_name: string;
   aa_slug: string;
+  /** Reasoning effort of the matched headline row, when AA names one. */
+  effort?: string | null;
+  /** Official AA token pricing (USD per 1M tokens), when published. */
+  pricing?: AaPricing | null;
+  /** AA's cost to run the Intelligence Index for the matched row. */
+  cost_per_task?: number | null;
+  total_cost?: number | null;
+  /** Every scored reasoning-depth row of the same AA model identity. */
+  variants?: AaVariant[];
+}
+
+export interface AaPricing {
+  input?: number | null;
+  output?: number | null;
+  cache_read?: number | null;
+  cache_write?: number | null;
+}
+
+export interface AaVariant {
+  effort: string | null;
+  intelligence: number | null;
+  coding?: number | null;
+  agentic?: number | null;
+  math?: number | null;
+  cost_per_task?: number | null;
+  total_cost?: number | null;
+  aa_name: string;
+  aa_slug: string;
 }
 
 /** Artificial Analysis Performance v3 means for one exactly matched Model. */

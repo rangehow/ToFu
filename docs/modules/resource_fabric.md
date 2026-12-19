@@ -1583,6 +1583,30 @@ create reply went missing, a replay uses the same UUID and runtime name. A
 different Google grant requires a new review. Public receipts omit provider
 tokens and connection URLs. The assigned-runtime receipt authorizes Colab execution under the scope below.
 
+**Background capacity queue.** When Google refuses creation for capacity
+(`FAILED_PRECONDITION` and friends — see `colab::capacity_wait`), the
+allocation settles as `Waiting` instead of `Failed`, in both the direct
+allocate path and the approved-review path. A background grabber sweeps
+every 60 seconds (`GRAB_INTERVAL` in `routes/colab.rs`): each tick first
+checks for an already-assigned matching runtime, then makes one creation
+attempt against the same deterministic runtime name. A retry after a
+completed refusal carries a fresh request UUID (`colab::next_request_id`)
+because Google deduplicates a dead request id; the runtime name remains
+the idempotency guard. The wait has no deadline: it ends when a slot
+opens, the owner cancels (`POST /api/v4/resources/colab/allocations`,
+settling as `Failed` with reason `cancelled`), or the Google grant
+changes (settling as `Failed` with reason `grant_changed`). Terminal
+provider errors still settle as `Failed` immediately — the queue only
+holds capacity/quota refusals. Restarts resume queued waits from their
+persisted records.
+
+**Runtime release.** Each runtime card offers a release action
+(`POST /api/v4/resources/colab/release` with the runtime name) that calls
+Google's `DELETE /v1beta/{name=runtimes/*}?allowMissing=true`. Google is
+the authority: the local allocation records pointing at the runtime are
+dropped only after Google confirms the delete, so a refused release
+leaves the card — and the still-assigned runtime — visible.
+
 ### Colab execution receipts
 
 Ordinary owner conversations with a configured Colab client can invoke

@@ -684,7 +684,8 @@ impl tofu_front_host::routes::colab::ColabTransport for FakeColabTransport {
                 match request.body {
                     tofu_front_host::routes::colab::ColabBody::Empty => json!({ "runtimes": [] }),
                     tofu_front_host::routes::colab::ColabBody::Json(_)
-                    | tofu_front_host::routes::colab::ColabBody::Form(_) => json!({
+                    | tofu_front_host::routes::colab::ColabBody::Form(_)
+                    | tofu_front_host::routes::colab::ColabBody::Delete => json!({
                         "done": true,
                         "response": {
                             "name": "runtimes/gpu-t4-direct",

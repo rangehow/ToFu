@@ -452,7 +452,8 @@ pub fn owner_question_text(question: &Value) -> String {
         "在 Tofu 中该负责人的对话里回答这张问题卡，或直接在这里回复（总负责人会原样转交）。"
             .to_string(),
     );
-    lines.join("\n")
+    // Single owner-copy gate: this text is posted into the owner's command chat.
+    crate::channels::reporting::gate_owner_copy(&lines.join("\n"))
 }
 
 // ── Forwarding pure domain logic ────────────────────────────────────────────

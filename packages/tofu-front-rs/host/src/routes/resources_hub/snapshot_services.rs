@@ -34,9 +34,21 @@ pub(super) fn collect_cloud_services(
                 HubHealthStatus::Unconfigured
             };
             let summary = if colab_state.connected && colab_state.ready_allocations > 0 {
+                if colab_state.waiting_allocations > 0 {
+                    format!(
+                        "Connected · {} ready runtime(s) · {} waiting in background for capacity",
+                        colab_state.ready_allocations, colab_state.waiting_allocations
+                    )
+                } else {
+                    format!(
+                        "Connected · {} ready runtime(s) · Agent can run GPU/Python directly",
+                        colab_state.ready_allocations
+                    )
+                }
+            } else if colab_state.connected && colab_state.waiting_allocations > 0 {
                 format!(
-                    "Connected · {} ready runtime(s) · Agent can run GPU/Python directly",
-                    colab_state.ready_allocations
+                    "Connected · {} request(s) waiting in background for a free slot",
+                    colab_state.waiting_allocations
                 )
             } else if colab_state.connected {
                 "Connected · Ready for 1-click GPU/TPU launch & direct Agent execution".into()
@@ -62,6 +74,8 @@ pub(super) fn collect_cloud_services(
                 "Runtime",
                 if colab_state.ready_allocations > 0 {
                     format!("{} ready", colab_state.ready_allocations)
+                } else if colab_state.waiting_allocations > 0 {
+                    format!("{} waiting", colab_state.waiting_allocations)
                 } else {
                     "GPU / TPU".into()
                 },
@@ -105,6 +119,7 @@ pub(super) fn collect_cloud_services(
                     "pending": colab_state.pending,
                     "transport_available": colab_state.transport_available,
                     "ready_allocations": colab_state.ready_allocations,
+                    "waiting_allocations": colab_state.waiting_allocations,
                 })),
             });
         }

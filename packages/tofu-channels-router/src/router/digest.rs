@@ -8,7 +8,8 @@ use serde_json::{json, Map, Value};
 
 use crate::channels::render::{render_report_for_channel, RenderedMessage};
 use crate::channels::reporting::{
-    sanitize_owner_copy, CostOverview, DigestHealth, DigestItem, ReportDeduplicator, ReportEnvelope,
+    sanitize_owner_copy, CostOverview, DigestHealth, DigestItem, ProgressActivity,
+    ProgressEmission, ReportDeduplicator, ReportEnvelope,
 };
 use crate::error::RpcError;
 use crate::router::digest_messages::{copy_str, messages_for, normalize_language};
@@ -484,11 +485,22 @@ fn render_digest_body(payload: &Value) -> Value {
     } else {
         format_template(copy_str(copy, "window_day"), &[("date", date_str)])
     };
-    let text = format!(
-        "📋 {} — {stamp_str}\n{window}\n\n{}",
+    let action = if !questions.is_empty() || !faults.is_empty() {
+        if normalize_language(Some(lang)) == "en" {
+            "What you need to do: review the items above and reply with your decision."
+        } else {
+            "需要你做什么：请查看上面的待决项并回复你的决定。"
+        }
+    } else if normalize_language(Some(lang)) == "en" {
+        "What you need to do: no action needed."
+    } else {
+        "需要你做什么：无需操作。"
+    };
+    let text = crate::channels::reporting::gate_owner_copy(&format!(
+        "📋 {} — {stamp_str}\n{window}\n\n{}\n\n{action}",
         copy_str(copy, "title"),
         sections.join("\n\n")
-    );
+    ));
     let mut counts = Map::new();
     counts.insert("questions".to_string(), json!(questions.len()));
     counts.insert("overdue".to_string(), json!(overdue.len()));
@@ -831,6 +843,89 @@ pub fn render_digest_for_channel(
     Some(render_report_for_channel(envelope, channel))
 }
 
+/// Build the low-noise owner-readable liveness update ("still in progress"
+/// plus current stage / next step) as a regular [`ReportEnvelope::ProgressDigest`],
+/// so it renders through the same channel renderer and outbox as every other report.
+pub fn build_liveness_progress_envelope(lang: &str, activity: &ProgressActivity) -> ReportEnvelope {
+    let is_en = normalize_language(Some(lang)) == "en";
+    let copy = messages_for(Some(lang));
+    let title = copy_str(copy, "liveness_title").to_owned();
+    let stage = format_template(
+        copy_str(copy, "liveness_stage"),
+        &[("stage", &activity.stage)],
+    );
+    let detail = match activity.next_step.as_deref() {
+        Some(next) if !next.is_empty() => format!(
+            "{stage} · {}",
+            format_template(copy_str(copy, "liveness_next"), &[("next", next)])
+        ),
+        _ => stage,
+    };
+    ReportEnvelope::progress_digest(
+        lang,
+        if is_en {
+            "Global Router"
+        } else {
+            "总负责人"
+        },
+        "",
+        DigestHealth::Healthy,
+        title.clone(),
+        vec![DigestItem {
+            title,
+            detail: Some(detail),
+            project: None,
+        }],
+        vec![],
+        None,
+        vec![],
+    )
+}
+
+/// Owner-facing progress gate for `channel`: emits a rendered message through
+/// the existing channel renderer whenever `dedup` reports a substantive state
+/// change (stage advance / completion / blocker appear or resolve / owner
+/// decision / delivery) or a liveness update once per
+/// [`crate::channels::reporting::PROGRESS_LIVENESS_CONTRACT_MS`] while work is
+/// active with unchanged state. Idle work emits nothing.
+///
+/// Reuses `render_report_for_channel`; callers enqueue the returned message via
+/// the existing channel outbox (`channels.v1`), never a second send path.
+#[allow(clippy::too_many_arguments)]
+pub fn render_progress_for_channel(
+    topic_key: &str,
+    envelope: Option<&ReportEnvelope>,
+    activity: Option<&ProgressActivity>,
+    channel: &str,
+    dedup: &mut ReportDeduplicator,
+    now_ms: i64,
+    lang: &str,
+) -> Option<(RenderedMessage, ProgressEmission)> {
+    match dedup.evaluate_progress(topic_key, envelope, activity, now_ms) {
+        ProgressEmission::Substantive => {
+            let env = match envelope.filter(|e| e.has_substantive_content()) {
+                Some(env) => env.clone(),
+                // State cleared (e.g. blocker resolved): announce it through the
+                // same liveness envelope so the owner sees the update.
+                None => build_liveness_progress_envelope(lang, activity?),
+            };
+            Some((
+                render_report_for_channel(&env, channel),
+                ProgressEmission::Substantive,
+            ))
+        }
+        ProgressEmission::Liveness => {
+            let activity = activity?;
+            let env = build_liveness_progress_envelope(lang, activity);
+            Some((
+                render_report_for_channel(&env, channel),
+                ProgressEmission::Liveness,
+            ))
+        }
+        ProgressEmission::Suppressed => None,
+    }
+}
+
 pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
     match sub_op {
         "project_name" => Ok(json!({ "name": project_name(payload.get("path")) })),
@@ -905,7 +1000,7 @@ mod tests {
         let text = rendered["text"]
             .as_str()
             .expect("graduation-only digest must produce non-null text");
-        assert!(text.contains("Symlink node_modules in worktrees"));
+        assert!(text.contains("Symlink node_modules"));
         assert!(text.contains("4"));
         assert!(text.contains("Run make contracts before clippy"));
 
@@ -925,10 +1020,8 @@ mod tests {
         let mut dedup = ReportDeduplicator::default();
         let feishu = render_digest_for_channel("digest:test", &env, "feishu", &mut dedup)
             .expect("graduation-only digest should emit");
-        assert!(feishu.text.contains("Symlink node_modules in worktrees"));
-        assert!(feishu
-            .fallback_text
-            .contains("Symlink node_modules in worktrees"));
+        assert!(feishu.text.contains("Symlink node_modules"));
+        assert!(feishu.fallback_text.contains("Symlink node_modules"));
         assert!(
             render_digest_for_channel("digest:test", &env, "feishu", &mut dedup).is_none(),
             "identical digest state must deduplicate"

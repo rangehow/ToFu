@@ -16361,6 +16361,27 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/resources/colab/allocations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Cancel a background Colab capacity wait",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/colab.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/resources/colab/config",
       "transport": "http",
@@ -16429,6 +16450,27 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "summary": "Return from Google authorization for Colab",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/colab.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/colab/release",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Release a Google Colab runtime assignment",
       "tags": [
         "capabilities"
       ],

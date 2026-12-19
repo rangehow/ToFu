@@ -2145,6 +2145,105 @@ windows for digest/alert deduplication (violates Standing Principle 5); blind
 resend on `unknown` outbox states (duplicates messages when the remote platform
 accepted the original send).
 
+### C15. Owner Notification Copy Gate, Plain-Language Normalization & Executable Audit (2026-12-20)
+
+**Problem:** Owner IM notifications arrived full of contextless internal codes and
+jargon (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`, `conv-...`, work branches,
+32/40/64-char hex task keys, raw paths, tool names, `Worker`/`assignment`/
+`settlement`/`relay`/`worktree`), so the owner could not tell what happened,
+whether it worked, or what they had to do. The C14 `sanitize_owner_copy` only
+ran inside `ReportEnvelope` constructors and missed raw/deserialized envelopes,
+the legacy digest body, outbox draft notices, attachment failure notices, and
+relay owner-question text; it also only scrubbed UUID/`att_`/`turn_`-style
+tokens and had no audit for residual jargon or missing owner status.
+
+**Decision:**
+- **Single owner-copy gate** (`packages/tofu-channels-router/src/channels/reporting.rs`):
+  `gate_owner_copy` / expanded `sanitize_owner_copy` is the ONE normalization
+  boundary. It runs in every `ReportEnvelope` constructor and again through
+  `ReportEnvelope::sanitized()` at the `render_report`/`render_report_for_channel`
+  publish boundary (so raw or deserialized envelopes are scrubbed before any
+  platform text/card is built), and on the missed owner-bound paths:
+  `router/digest.rs` legacy `render_digest`, `channels/delivery.rs`
+  `draft_notice_text`, `channels/outbox/parts_and_chunks.rs`
+  `attachment_failure_text`, and `router/relay_forwarding.rs`
+  `owner_question_text`.
+- **Expanded scrub rules:** no-separator uppercase codes (`ASGN...`), prefixed
+  codes (`asgn-`, `conv-`, `worker/`, `att-`, `turn-`, `sig-`, `hg_`, `ob...`),
+  UUIDs, standalone 32/40/64-char hex keys, internal `*Id=` assignments,
+  authority boilerplate headers, raw absolute paths (the gate keeps only the
+  trailing paper/project basename), internal tool names, and internal English
+  jargon (`Worker`→后台任务/background task, `assignment`→任务/task,
+  `settlement`→处理结果/result, `relay`→转交/handoff, `worktree`→工作副本/working
+  copy, `Watchdog`→系统巡检/system monitor, `Coordinator`→负责人/lead). Substantive
+  facts (paper titles, figure defects, what changed, what the owner must decide)
+  are always preserved.
+- **Owner notification copy standard:** every owner-bound message in isolation
+  states ① what happened / current progress, ② the result and what it means,
+  ③ what the owner must do (explicit `无需操作` / `No action needed` when none)
+  or the next step. Milestone and digest renderers now emit that explicit
+  action/next-step line; decision and incident cards already carry their reply
+  instruction or owner-action gate. Digest items use user-visible paper/feature/
+  project names, not internal IDs, and no internal item list is dumped raw.
+- **Executable audit:** `owner_copy_lint(text) -> Vec<OwnerCopyIssue>` reports
+  residual `InternalIdentifier`, `InternalBoilerplate`, `RawPath`,
+  `InternalToolName`, `InternalJargon`, and `MissingOwnerStatus`; `has_owner_status_cue`
+  backs the status check. Unit tests in `reporting.rs` and the end-to-end spec in
+  `tests/channels_reporting_and_protocol.rs` assert behavior (not mere string
+  presence): real leak samples (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`,
+  `conv-...`, long hex) are scrubbed or rejected, all four `ReportKind`
+  variants rendered across channels pass the gate even when constructed by
+  deserialization, draft/attachment/legacy-digest paths pass, and an ID-free
+  technical explanation (`Figure 1 的箭头歪了，已改为水平`) is neither rewritten
+  nor falsely flagged.
+
+**Alternatives rejected:** per-callsite regexes (drift and missed paths caused
+the original leak); asking the LLM in a prompt to avoid IDs/jargon
+(non-deterministic, not a mechanism); stripping every hex/path token blindly
+(destroys paper names, figure evidence and substantive conclusions); rejecting
+leaked messages at the transport without normalizing them (drops the owner's
+only real update). See [ROUTER.md](ROUTER.md).
+
+### C15. Owner progress notifications & named liveness contract (2026-12-21)
+
+**Problem:** `ProgressDigest` emission was gated purely by
+`ReportDeduplicator::check_and_record` (exact SHA-256 state fingerprint). While
+work continued with unchanged substantive state (long build/CI/test/review
+stage, no new delivery, blocker, question or fault), every digest tick
+fingerprinted identically and was suppressed — so after 23:06 the owner's IM
+channel received no progress notice for a long stretch even though Tofu was
+actively working. Empty digests (`has_substantive_content() == false`) were also
+dropped silently, so an owner could face total silence instead of a low-noise
+"still in progress" update.
+
+**Decision:** `packages/tofu-channels-router/src/channels/reporting.rs` keeps
+pure state-change deduplication for substantive changes and adds one named
+liveness contract, `PROGRESS_LIVENESS_CONTRACT_MS = 30 * 60 * 1_000`, defined
+once and documented here — a correctness/liveness guarantee (an owner hears
+about active work at least once per contract window), never a tuning knob
+(Standing Principle 5). `ReportDeduplicator::evaluate_progress` returns
+`Substantive` when the state fingerprint changes (stage advance / task
+completion / blocker appearing or resolving / owner decision needed /
+delivery, including a substantive state that cleared to an empty envelope while
+work is active), suppresses identical duplicate events, returns `Liveness` at
+most once per contract window while `ProgressActivity.active` is true, and
+`Suppressed` whenever the work is idle. `router/digest.rs`
+(`build_liveness_progress_envelope`, `render_progress_for_channel`) renders the
+low-noise "仍在进行 / Still in progress + current stage + next step" copy from
+`router/digest_messages.rs` (all 7 locales) as a normal `ProgressDigest`, so it
+reuses the existing per-channel renderer and `channels.v1` outbox — no second
+send path. Behavior specs:
+`packages/tofu-channels-router/tests/progress_liveness_behavior.rs`.
+
+**Alternatives considered:** Adding a separate "liveness" report/outbox origin
+or a second sender (rejected: duplicates the existing renderer/outbox path and
+violates Standing Principle 4); shortening or removing deduplication entirely
+(rejected: identical-state ticks would spam the owner); making the interval a
+configurable cooldown/threshold (rejected: Standing Principle 5 — the constant
+is a named liveness contract, not a tuning hyperparameter); relying only on the
+LLM to remember to send pings (rejected: non-deterministic and already failed
+during continuous work).
+
 ## Durable state
 
 `ChannelStore(owner)` keeps everything in the `channels.v1` record namespace

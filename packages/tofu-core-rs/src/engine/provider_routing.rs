@@ -33,6 +33,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_core_utils::json_store::read_regular_nofollow_bounded;
+use tofu_model_routing::aa_index::{AaDatasetIndex, AA_CACHE_SCHEMA, AA_CACHE_TTL_SECS};
 use tofu_storage_client::{CredentialRedactor, KnownCredentialRedactor, StorageV2Client};
 
 use crate::wire::Protocol;
@@ -57,6 +58,55 @@ const SECRET_KEY_FILE: &str = ".secret_encryption.key";
 const CREDENTIAL_ENVELOPE_FORMAT: &str = "tofu.credential-secret/v1";
 /// `lib/secret_envelope._binding`: record IDs hold 1..=256 characters.
 const MAX_RECORD_ID_CHARS: usize = 256;
+/// Shared AA enrichment cache ceiling written by `tofu-front-host`.
+const AA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+fn now_seconds_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Load the fresh AA enrichment cache for routing evidence. `config_dir` may
+/// be `<data_root>/config` or `<data_root>`; both layouts are accepted and a
+/// missing/stale/malformed cache leaves routing on its existing price-only
+/// ranking (`None`).
+fn load_fresh_aa_snapshot(
+    config_dir: &Path,
+    now_secs: f64,
+) -> Option<(AaDatasetIndex, Vec<Value>, f64)> {
+    let mut roots = vec![config_dir.to_path_buf(), config_dir.join("config")];
+    if let Some(parent) = config_dir.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    for root in roots {
+        let path = root.join("aa_index").join("models.json");
+        let Ok(raw) = read_regular_nofollow_bounded(&path, AA_CACHE_MAX_BYTES) else {
+            continue;
+        };
+        let Ok(Value::Object(cached)) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        if cached.get("schema").and_then(Value::as_i64) != Some(AA_CACHE_SCHEMA) {
+            continue;
+        }
+        let Some(fetched_at) = cached.get("fetched_at").and_then(Value::as_f64) else {
+            continue;
+        };
+        let age = now_secs - fetched_at;
+        if !age.is_finite() || age > AA_CACHE_TTL_SECS {
+            continue;
+        }
+        let Some(rows) = cached.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        let rows = rows.clone();
+        let index = AaDatasetIndex::build(&rows);
+        return Some((index, rows, fetched_at));
+    }
+    None
+}
 
 /// Supported outbound provider wire dialects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -617,6 +667,7 @@ pub struct StorageProviderResolver<S: ModelRoutingStore = Arc<StorageV2Client>> 
     store: S,
     key_source: SecretKeySource,
     oauth_manager: Option<Arc<OAuthTokenManager>>,
+    aa_cache_root: Option<PathBuf>,
 }
 
 impl StorageProviderResolver<Arc<StorageV2Client>> {
@@ -627,6 +678,7 @@ impl StorageProviderResolver<Arc<StorageV2Client>> {
             store: client,
             key_source: SecretKeySource::ConfigDir(config_dir),
             oauth_manager: None,
+            aa_cache_root: None,
         }
     }
 
@@ -647,7 +699,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             store,
             key_source,
             oauth_manager: None,
+            aa_cache_root: None,
         }
+    }
+
+    /// Explicit data root holding the shared `aa_index/models.json` cache.
+    /// When unset, the cache is looked up under the secret config directory
+    /// and its parent (`<data_root>/config` or `<data_root>`).
+    pub fn with_aa_cache_root(mut self, root: PathBuf) -> Self {
+        self.aa_cache_root = Some(root);
+        self
     }
 
     /// Attach a pure-Rust [`OAuthTokenManager`] so `oauth` credentials resolve
@@ -760,6 +821,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("cheap")))
             })
         };
+        let aa_snapshot = self
+            .aa_cache_root
+            .clone()
+            .or_else(|| self.key_source.config_dir())
+            .and_then(|dir| load_fresh_aa_snapshot(&dir, now_seconds_f64()));
         let fresh_aa_score_x100 =
             |offering: &serde_json::Map<String, Value>, creator_id: &str, model_id: &str| -> u64 {
                 let extract = |obj: &serde_json::Map<String, Value>| -> Option<f64> {
@@ -777,15 +843,27 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         .and_then(Value::as_f64)
                         .filter(|v| v.is_finite() && *v > 0.0)
                 };
-                let score = extract(offering).or_else(|| {
-                    models
-                        .iter()
-                        .find(|model| {
-                            model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
-                                && model.get("model_id").and_then(Value::as_str) == Some(model_id)
-                        })
-                        .and_then(|model| extract(model))
+                let model_row = models.iter().find(|model| {
+                    model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                        && model.get("model_id").and_then(Value::as_str) == Some(model_id)
                 });
+                let display_name = model_row
+                    .and_then(|model| model.get("display_name"))
+                    .and_then(Value::as_str);
+                let score = extract(offering)
+                    .or_else(|| model_row.and_then(|model| extract(model)))
+                    .or_else(|| {
+                        aa_snapshot.as_ref().and_then(|(index, rows, fetched_at)| {
+                            index.exact_intelligence(
+                                rows,
+                                *fetched_at,
+                                now_seconds_f64(),
+                                creator_id,
+                                model_id,
+                                display_name,
+                            )
+                        })
+                    });
                 score.map_or(0, |v| (v * 100.0).round() as u64)
             };
         // Sort tuple: (unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
@@ -3882,5 +3960,126 @@ mod tests {
             oversized_source.resolve_key_bytes().is_err(),
             "oversized secret key file must be rejected"
         );
+    }
+
+    #[test]
+    fn aa_snapshot_loader_reads_fresh_exact_evidence_from_config_or_data_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("aa_index")).unwrap();
+        let now = now_seconds_f64();
+        let payload = json!({
+            "schema": AA_CACHE_SCHEMA,
+            "fetched_at": now,
+            "index_version": 5.1,
+            "models": [{
+                "aa_name": "GPT-6.3 Astra (Max)",
+                "aa_slug": "gpt-6-3-astra",
+                "aa_creator": "OpenAI",
+                "intelligence": 64.0
+            }, {
+                "aa_name": "GPT-6.3 Astra (Low)",
+                "aa_slug": "gpt-6-3-astra-low",
+                "aa_creator": "OpenAI",
+                "intelligence": 43.0
+            }]
+        });
+        std::fs::write(
+            dir.path().join("aa_index").join("models.json"),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+
+        for root in [dir.path().to_path_buf(), dir.path().join("config")] {
+            let (index, rows, fetched_at) =
+                load_fresh_aa_snapshot(&root, now).expect("fresh AA snapshot");
+            assert_eq!(
+                index.exact_intelligence(
+                    &rows,
+                    fetched_at,
+                    now,
+                    "openai",
+                    "gpt-6.3-astra",
+                    Some("GPT-6.3 Astra"),
+                ),
+                Some(64.0)
+            );
+            assert_eq!(
+                index.exact_intelligence(&rows, fetched_at, now, "google", "gpt-6.3-astra", None,),
+                None
+            );
+        }
+        assert!(load_fresh_aa_snapshot(dir.path(), now + AA_CACHE_TTL_SECS + 1.0).is_none());
+    }
+
+    #[test]
+    fn cheap_compaction_ranking_uses_fresh_exact_aa_intelligence_for_price_ties() {
+        let key = test_fernet_key();
+        let mut authority = sample_authority_for_dialects(json!([]), true);
+        let doc = authority["document"].as_object_mut().unwrap();
+        for model in doc["models"].as_array_mut().unwrap() {
+            if matches!(model["model_id"].as_str(), Some("gpt-4.1" | "o3")) {
+                model["capabilities"] = json!(["text", "cheap"]);
+            }
+        }
+        for offering in doc["offerings"].as_array_mut().unwrap() {
+            if matches!(
+                offering["offering_id"].as_str(),
+                Some("off-gpt41" | "off-o3")
+            ) {
+                offering["capabilities"] = json!(["text", "cheap"]);
+                offering["actual_pricing"] = json!({
+                    "input": 1.0,
+                    "output": 10.0,
+                    "currency": "USD",
+                    "unit": "per_million_tokens"
+                });
+            }
+        }
+        let ct_openai = seal_secret(
+            "sk-cheap-openai-secret",
+            7,
+            "sec-openai-1",
+            &key,
+            [9u8; 16],
+            100,
+        )
+        .unwrap();
+        let store =
+            MockModelRoutingStore::new(7, Some(authority), vec![("sec-openai-1", ct_openai)]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("aa_index")).unwrap();
+        let now = now_seconds_f64();
+        std::fs::write(
+            dir.path().join("aa_index").join("models.json"),
+            serde_json::to_vec(&json!({
+                "schema": AA_CACHE_SCHEMA,
+                "fetched_at": now,
+                "index_version": 5.1,
+                "models": [
+                    {
+                        "aa_name": "GPT-4.1 (Max)",
+                        "aa_slug": "gpt-4-1",
+                        "aa_creator": "OpenAI",
+                        "intelligence": 60.0
+                    },
+                    {
+                        "aa_name": "o3 (Max)",
+                        "aa_slug": "o3",
+                        "aa_creator": "OpenAI",
+                        "intelligence": 95.0
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key))
+            .with_aa_cache_root(dir.path().to_path_buf());
+        let (model, routes) = resolver
+            .resolve_cheap_compaction_routes_vs_main(7, "", None)
+            .expect("resolve cheap route")
+            .expect("a cheap route");
+        assert_eq!(model, "o3");
+        assert!(!routes.is_empty());
     }
 }

@@ -1688,6 +1688,11 @@ fn build_opening_figure(
         ));
     }
     let (tex, wide) = match spec["kind"].as_str() {
+        Some("concept_hero" | "worked_example" | "hero_example") => {
+            let parsed: figures::WorkedExampleSpec = serde_json::from_value(spec.clone())
+                .map_err(|e| format!("Opening concept hero: {e}"))?;
+            (figures::render_worked_example_tex(&parsed)?, false)
+        }
         Some("paradigm_contrast" | "contrast") => {
             let parsed = serde_json::from_value(spec.clone())
                 .map_err(|e| format!("Opening contrast: {e}"))?;
@@ -1711,7 +1716,11 @@ fn build_opening_figure(
             }
             (figures::render_bar_chart_tex(&chart), true)
         }
-        _ => return Err("Use paradigm_contrast, bar or an explicit text-first opening".into()),
+        _ => {
+            return Err(
+                "Use concept_hero, paradigm_contrast, bar or an explicit text-first opening".into(),
+            )
+        }
     };
     Ok(Some(OpeningFigure {
         tex,
@@ -2564,6 +2573,92 @@ mod tests {
             .err()
             .unwrap()
             .contains("92.7"));
+    }
+
+    fn concrete_hero_plan() -> Value {
+        json!({
+            "figure1_spec": {
+                "kind": "concept_hero",
+                "concrete_example": "A café remaking a spilled oat latte",
+                "stages": [
+                    {"short_label": "Order slip", "role": "input"},
+                    {"short_label": "Steam milk", "role": "process"},
+                    {"short_label": "Pour espresso", "role": "process"},
+                    {"short_label": "Oat latte", "role": "output"}
+                ]
+            },
+            "figure1_caption": "The same order slip rebuilds the oat latte step by step."
+        })
+    }
+
+    #[test]
+    fn opening_concept_hero_requires_a_concrete_example_and_short_role_labels() {
+        let brief = json!({"sources_text": ""});
+        let mut plan = concrete_hero_plan();
+        let figure = opening_figure(&plan, &brief).unwrap().unwrap();
+        assert!(!figure.wide);
+        for expected in [
+            "A café remaking a spilled oat latte",
+            "Order slip",
+            "Steam milk",
+            "Pour espresso",
+            "Oat latte",
+        ] {
+            assert!(
+                figure.tex.contains(expected),
+                "missing {expected}: {}",
+                figure.tex
+            );
+        }
+        assert!(figure.tex.contains("(n0.south) -- (n1.north)"));
+        assert!(linked_opening_errors(&plan, &json!([])).is_empty());
+
+        // Missing concrete example is rejected at the shared outline gate.
+        plan["figure1_spec"]["concrete_example"] = json!("");
+        let errs = linked_opening_errors(&plan, &json!([]));
+        assert!(
+            errs.iter().any(|e| e.contains("concrete_example")),
+            "{errs:?}"
+        );
+        plan["figure1_spec"]["concrete_example"] = json!("A café remaking a spilled oat latte");
+
+        // Metric-number piles are rejected even when the numbers appear in sources.
+        plan["figure1_spec"]["stages"][1]["short_label"] = json!("87.3% / 91.1% / 72.0%");
+        let grounded = json!([{"evidence": "Scores were 87.3% / 91.1% / 72.0%."}]);
+        let errs = linked_opening_errors(&plan, &grounded);
+        assert!(
+            errs.iter().any(|e| e.contains("contains a number")),
+            "{errs:?}"
+        );
+        plan["figure1_spec"]["stages"][1]["short_label"] = json!("Steam milk");
+
+        // Bullet/long-list blobs are rejected instead of overflowing a node.
+        plan["figure1_spec"]["stages"][2]["short_label"] = json!("- Steam milk\n- Pour espresso");
+        let err = opening_figure(&plan, &brief).err().unwrap();
+        assert!(
+            err.contains("multi-line") || err.contains("bullet/list"),
+            "{err}"
+        );
+        plan["figure1_spec"]["stages"][2]["short_label"] = json!("Pour espresso");
+
+        // Roles must follow input -> process* -> output and stage count is 3-6.
+        plan["figure1_spec"]["stages"][1]["role"] = json!("output");
+        let err = opening_figure(&plan, &brief).err().unwrap();
+        assert!(err.contains("role"), "{err}");
+        plan["figure1_spec"]["stages"][1]["role"] = json!("process");
+        plan["figure1_spec"]["stages"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("role");
+        let err = opening_figure(&plan, &brief).err().unwrap();
+        assert!(err.contains("role"), "{err}");
+        plan["figure1_spec"]["stages"][1]["role"] = json!("process");
+        plan["figure1_spec"]["stages"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(2);
+        let err = opening_figure(&plan, &brief).err().unwrap();
+        assert!(err.contains("semantic stages"), "{err}");
     }
 
     #[test]

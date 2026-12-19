@@ -94,6 +94,8 @@ export interface DevicesClient {
   colabInventory?(signal: AbortSignal): Promise<ColabInventory>;
   configureColab?(payload: ColabConfigPayload): Promise<ColabConfigResult>;
   allocateColab?(requirements?: Partial<ColabSpec>): Promise<ColabAllocationResult>;
+  releaseColab?(runtimeName: string): Promise<{ released: string }>;
+  cancelColabWait?(allocationId: string): Promise<{ cancelled: string }>;
   colabStatus?(signal: AbortSignal): Promise<ColabInventory>;
   authorizeColab?(mode: ColabMode, popup: boolean): Promise<{ authorization_url: string; flow_id: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
@@ -242,6 +244,8 @@ export function createDevicesClient(request: Request = transportRequest): Device
       '/api/v4/resources/colab/allocate', 'POST',
       requirements ? { requirements } : {},
     ),
+    releaseColab: runtimeName => send('/api/v4/resources/colab/release', 'POST', { runtime_name: runtimeName }),
+    cancelColabWait: allocationId => send('/api/v4/resources/colab/allocations', 'POST', { allocation_id: allocationId }),
     colabStatus: signal => get('/api/v4/resources/colab/config', signal),
     authorizeColab: (mode, popup) => send('/api/v4/resources/colab/oauth/authorize', 'POST', { mode, popup }),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),

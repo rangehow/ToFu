@@ -4229,16 +4229,22 @@ impl HttpStreamingTransport {
         let mut fallback_tls_stream: Option<PooledTransportStream> = None;
         if target.scheme == HttpScheme::Https && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
         {
-            for _attempt in 0..2 {
+            for attempt in 0..2 {
                 match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                     H2Acquire::Http1Only => break,
                     H2Acquire::Ready { conn_id, send } => {
                         match send_on_h2(send, target, request, trace_id, cancel) {
                             Ok(body) => return Ok(body),
-                            Err(H2SendError::StaleBeforeSend(_))
-                            | Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                            Err(H2SendError::StaleBeforeSend(_)) => {
                                 self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                 continue;
+                            }
+                            Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                return Err(TransportFailure::Dropped(detail));
                             }
                             Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
                             Err(H2SendError::Dropped(detail)) => {
@@ -4263,9 +4269,12 @@ impl HttpStreamingTransport {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                         return Err(TransportFailure::Dropped(detail));
                                     }
-                                    Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                                    Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                        continue;
+                                        if attempt == 0 {
+                                            continue;
+                                        }
+                                        return Err(TransportFailure::Dropped(detail));
                                     }
                                     Err(H2SendError::Cancelled) => {
                                         return Err(TransportFailure::Cancelled);
@@ -4588,7 +4597,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
             if target.scheme == HttpScheme::Https
                 && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
             {
-                for _attempt in 0..2 {
+                for attempt in 0..2 {
                     match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                         H2Acquire::Http1Only => break,
                         H2Acquire::Ready { conn_id, send } => {
@@ -4597,10 +4606,19 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     received(&body);
                                     return Ok(body);
                                 }
-                                Err(H2SendError::StaleBeforeSend(_))
-                                | Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                                Err(H2SendError::StaleBeforeSend(_)) => {
                                     self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                     continue;
+                                }
+                                Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                    if attempt == 0 {
+                                        continue;
+                                    }
+                                    report(Some("network"));
+                                    last_err = Some(TransportFailure::Dropped(detail));
+                                    route_failed_advance = true;
+                                    break;
                                 }
                                 Err(H2SendError::Cancelled) => {
                                     return Err(TransportFailure::Cancelled);
@@ -4637,9 +4655,15 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                             route_failed_advance = true;
                                             break;
                                         }
-                                        Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                                        Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                            continue;
+                                            if attempt == 0 {
+                                                continue;
+                                            }
+                                            report(Some("network"));
+                                            last_err = Some(TransportFailure::Dropped(detail));
+                                            route_failed_advance = true;
+                                            break;
                                         }
                                         Err(H2SendError::Cancelled) => {
                                             return Err(TransportFailure::Cancelled);

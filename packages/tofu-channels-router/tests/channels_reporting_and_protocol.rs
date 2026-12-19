@@ -30,8 +30,9 @@ use tofu_channels_router::channels::render::{
     render_report_for_channel,
 };
 use tofu_channels_router::channels::reporting::{
-    is_idle_heartbeat_or_noise, sanitize_owner_copy, CostOverview, ReportDeduplicator,
-    ReportEnvelope, ReportEvidence, ReportMetric,
+    gate_owner_copy, is_idle_heartbeat_or_noise, owner_copy_lint, sanitize_owner_copy,
+    CostOverview, OwnerCopyIssue, ReportDeduplicator, ReportEnvelope, ReportEvidence,
+    ReportMetric,
 };
 use tofu_channels_router::router::decision_gate::{
     DecisionLifecycleState, DecisionOption, MemoStatus, OptimisticDecisionMemo, PresenterSurface,
@@ -1229,4 +1230,186 @@ rl.on('line', (line) => {{
         !proc_entry_exists(pid),
         "child {pid} must be killed and reaped when dropped on reader thread"
     );
+}
+
+
+#[test]
+fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
+    fn assert_owner_copy_clean(text: &str, label: &str) {
+        let issues = owner_copy_lint(text);
+        assert!(
+            !issues.iter().any(|i| matches!(
+                i,
+                OwnerCopyIssue::InternalIdentifier
+                    | OwnerCopyIssue::InternalBoilerplate
+                    | OwnerCopyIssue::RawPath
+                    | OwnerCopyIssue::InternalToolName
+                    | OwnerCopyIssue::InternalJargon
+            )),
+            "{label} leaked internal copy: {issues:?} in {text:?}"
+        );
+        assert!(
+            !issues.contains(&OwnerCopyIssue::MissingOwnerStatus),
+            "{label} must carry a readable owner status/action: {text:?}"
+        );
+    }
+
+    let leak_hex_32 = "0123456789abcdef0123456789abcdef";
+    let leak_hex_40 = "0123456789abcdef0123456789abcdef01234567";
+    let leak_hex_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let raw_envelopes = vec![
+        json!({
+            "schemaVersion": 1, "language": "zh", "severity": "success", "source": "ToFu",
+            "kind": {
+                "scenario": "milestone_delivery",
+                "title": "交付完成 ASGN9BAB0F3AE",
+                "conclusion": "论文《图注意力》Figure 1 已修复，worker/asgn-7f3c9a21 完成",
+                "metrics": [{"label": "Worker", "value": "3", "delta": "+1"}],
+                "evidence": [{"label": "conv-a1b2c3d4e5", "detail": format!("{leak_hex_40} 通过")}],
+                "nextSteps": []
+            }
+        }),
+        json!({
+            "schemaVersion": 1, "language": "zh", "severity": "action_required", "source": "ToFu",
+            "kind": {
+                "scenario": "decision_request",
+                "title": "是否发布《论文 A》",
+                "problem": "asgn-7f3c9a21 已就绪，请决定是否立即发布",
+                "blocking": true,
+                "recommended": {"code": "1", "label": "立即发布", "rationale": "风险可控"},
+                "alternatives": [],
+                "replyInstruction": "请回复「1」采用推荐方案"
+            }
+        }),
+        json!({
+            "schemaVersion": 1, "language": "zh", "severity": "info", "source": "ToFu",
+            "kind": {
+                "scenario": "progress_digest",
+                "windowLabel": "今日",
+                "health": "healthy",
+                "healthSummary": "进展正常",
+                "progress": [{
+                    "title": "完成论文《图注意力》Figure 1 修复",
+                    "detail": format!("conv-a1b2c3d4e5 在 /repo/ToFu 的 worktree 完成，摘要 {leak_hex_64}"),
+                    "project": "/repo/ToFu"
+                }],
+                "blockers": [],
+                "costOverview": {"totalCost": "$0.42"}
+            }
+        }),
+        json!({
+            "schemaVersion": 1, "language": "zh", "severity": "warning", "source": "系统监控",
+            "kind": {
+                "scenario": "incident_alert",
+                "title": "通道重连失败 ASGN9BAB0F3AE",
+                "impact": "企微连接中断 1 分钟，conv-a1b2c3d4e5 受影响",
+                "selfHealingActions": ["Worker 已自动重连"],
+                "ownerInterventionNeeded": false,
+                "subject": "wecom"
+            }
+        }),
+    ];
+    let forbidden_tokens = [
+        "ASGN9BAB0F3AE",
+        "asgn-7f3c9a21",
+        "worker/asgn-7f3c9a21",
+        "conv-a1b2c3d4e5",
+        leak_hex_40,
+        leak_hex_64,
+        "/repo/ToFu",
+        "worktree",
+        "Worker",
+    ];
+    for raw in &raw_envelopes {
+        // Deserialization bypasses the constructors; the render boundary gate
+        // must still scrub every field before building any platform payload.
+        let env: ReportEnvelope = serde_json::from_value(raw.clone()).expect("valid envelope");
+        for ch in ["wechat", "qq", "wecom", "feishu", "telegram", "github", "webhook"] {
+            let rendered = render_report_for_channel(&env, ch);
+            for text in [rendered.text.as_str(), rendered.fallback_text.as_str()] {
+                for token in forbidden_tokens {
+                    assert!(
+                        !text.contains(token),
+                        "{ch} leaked {token:?} from scenario {}: {text:?}",
+                        env.scenario_name()
+                    );
+                }
+                assert_owner_copy_clean(text, &format!("scenario {} on {ch}", env.scenario_name()));
+            }
+            if let Some(card) = rendered.card_json {
+                let card_str = card.to_string();
+                for token in forbidden_tokens {
+                    assert!(
+                        !card_str.contains(token),
+                        "{ch} card leaked {token:?}: {card_str}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Every scenario carries explicit owner action/next-step wording.
+    let milestone = ReportEnvelope::milestone_delivery(
+        "zh", "ToFu", "论文修复完成", "Figure 1 箭头已改为水平。", vec![], vec![], vec![],
+    );
+    let rendered = render_report_for_channel(&milestone, "wechat");
+    assert!(rendered.text.contains("无需操作"), "{}", rendered.text);
+    assert_owner_copy_clean(&rendered.text, "milestone without next steps");
+
+    // Draft notice, attachment failure notice, and legacy digest all pass the gate.
+    let draft = tofu_channels_router::channels::delivery::draft_notice_text(
+        &json!({
+            "id": "obabcdef123456",
+            "thread": "wecom:uid:abc",
+            "text": format!("您好，Figure 1 已修复（worker/asgn-9c3e1a2b，{leak_hex_32}）"),
+            "attachments": [{"name": "Figure1.pdf"}]
+        }),
+        "产品群",
+    );
+    assert!(draft.contains("回复「批准 ABCDEF」发送"), "{draft}");
+    assert!(draft.contains("Figure 1 已修复"), "{draft}");
+    for token in [&leak_hex_32 as &str, "worker/asgn-9c3e1a2b"] {
+        assert!(!draft.contains(token), "draft leaked {token:?}: {draft}");
+    }
+    assert_owner_copy_clean(&draft, "draft notice");
+
+    let fail_note = tofu_channels_router::channels::outbox::attachment_failure_text(
+        &json!({
+            "thread": "wecom:uid:abc",
+            "attachments": [{"name": "Figure1.pdf", "state": "failed", "error": "not_delivered"}]
+        })
+        .as_object()
+        .unwrap(),
+        "产品群",
+    );
+    assert!(!fail_note.contains("wecom:uid:abc"), "{fail_note}");
+    assert!(fail_note.contains("Figure1.pdf"), "{fail_note}");
+    assert_owner_copy_clean(&fail_note, "attachment failure notice");
+
+    let legacy = tofu_channels_router::router::digest::render_digest(&json!({
+        "language": "zh",
+        "now_ms": 1_760_000_000_000_i64,
+        "stamp": "12-20 09:00",
+        "questions": [{
+            "question": "是否发布论文《图注意力》？",
+            "blocking": true,
+            "createdAt": 1_759_990_000_000_i64,
+            "coordinatorId": "conv-a1b2c3d4e5",
+            "default": "先发布预印本"
+        }],
+        "memory_graduations": [{"id": "mem-1", "summary": "Worker worktree 修复 Figure 1", "recurrence_count": 3}]
+    }));
+    let legacy_text = legacy["text"].as_str().expect("digest text");
+    assert!(legacy_text.contains("需要你做什么"), "{legacy_text}");
+    for token in ["conv-a1b2c3d4e5", "Worker", "worktree"] {
+        assert!(!legacy_text.contains(token), "legacy digest leaked {token:?}: {legacy_text}");
+    }
+    assert_owner_copy_clean(legacy_text, "legacy digest");
+
+    // Real leaks are scrubbed by the single gate; a clean technical note is untouched.
+    let clean = gate_owner_copy("ASGN9BAB0F3AE worker/asgn-1a2b3c4d conv-9f8e7d6c5b 0123456789abcdef0123456789abcdef");
+    for token in ["ASGN9BAB0F3AE", "worker/asgn-1a2b3c4d", "conv-9f8e7d6c5b", "0123456789abcdef0123456789abcdef"] {
+        assert!(!clean.contains(token), "{clean}");
+    }
+    assert_eq!(sanitize_owner_copy("Figure 1 的箭头歪了，已改为水平"), "Figure 1 的箭头歪了，已改为水平");
 }

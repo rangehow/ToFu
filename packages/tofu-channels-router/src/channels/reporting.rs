@@ -241,14 +241,14 @@ impl ReportEnvelope {
                 problem: sanitize_owner_copy(&problem.into()),
                 blocking,
                 recommended: DecisionChoice {
-                    code: recommended.code.trim().to_owned(),
+                    code: sanitize_owner_copy(&recommended.code),
                     label: sanitize_owner_copy(&recommended.label),
                     rationale: sanitize_owner_copy(&recommended.rationale),
                 },
                 alternatives: alternatives
                     .into_iter()
                     .map(|c| DecisionChoice {
-                        code: c.code.trim().to_owned(),
+                        code: sanitize_owner_copy(&c.code),
                         label: sanitize_owner_copy(&c.label),
                         rationale: sanitize_owner_copy(&c.rationale),
                     })
@@ -401,6 +401,151 @@ impl ReportEnvelope {
     pub fn with_timestamp_ms(mut self, ts: i64) -> Self {
         self.timestamp_ms = Some(ts);
         self
+    }
+
+    /// Re-apply the single owner-copy gate to every field of a possibly
+    /// deserialized/raw `ReportEnvelope` at the render boundary.
+    pub fn sanitized(&self) -> Self {
+        let choice = |c: &DecisionChoice| DecisionChoice {
+            code: sanitize_owner_copy(&c.code),
+            label: sanitize_owner_copy(&c.label),
+            rationale: sanitize_owner_copy(&c.rationale),
+        };
+        let item = |i: &DigestItem| DigestItem {
+            title: sanitize_owner_copy(&i.title),
+            detail: i
+                .detail
+                .as_deref()
+                .map(sanitize_owner_copy)
+                .filter(|s| !s.is_empty()),
+            project: i
+                .project
+                .as_deref()
+                .map(sanitize_owner_copy)
+                .filter(|s| !s.is_empty()),
+        };
+        let kind = match &self.kind {
+            ReportKind::MilestoneDelivery {
+                title,
+                conclusion,
+                metrics,
+                evidence,
+                next_steps,
+            } => ReportKind::MilestoneDelivery {
+                title: sanitize_owner_copy(title),
+                conclusion: sanitize_owner_copy(conclusion),
+                metrics: metrics
+                    .iter()
+                    .map(|m| ReportMetric {
+                        label: sanitize_owner_copy(&m.label),
+                        value: sanitize_owner_copy(&m.value),
+                        delta: m
+                            .delta
+                            .as_deref()
+                            .map(sanitize_owner_copy)
+                            .filter(|s| !s.is_empty()),
+                    })
+                    .collect(),
+                evidence: evidence
+                    .iter()
+                    .map(|e| ReportEvidence {
+                        label: sanitize_owner_copy(&e.label),
+                        detail: sanitize_owner_copy(&e.detail),
+                        url: e.url.clone().filter(|u| !u.trim().is_empty()),
+                    })
+                    .collect(),
+                next_steps: next_steps
+                    .iter()
+                    .map(|s| sanitize_owner_copy(s))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            },
+            ReportKind::DecisionRequest {
+                title,
+                problem,
+                blocking,
+                recommended,
+                alternatives,
+                reply_instruction,
+                expires_at_ms,
+            } => ReportKind::DecisionRequest {
+                title: sanitize_owner_copy(title),
+                problem: sanitize_owner_copy(problem),
+                blocking: *blocking,
+                recommended: choice(recommended),
+                alternatives: alternatives.iter().map(choice).collect(),
+                reply_instruction: sanitize_owner_copy(reply_instruction),
+                expires_at_ms: *expires_at_ms,
+            },
+            ReportKind::ProgressDigest {
+                window_label,
+                health,
+                health_summary,
+                progress,
+                blockers,
+                memory_graduations,
+                cost_overview,
+                silent_projects,
+            } => ReportKind::ProgressDigest {
+                window_label: sanitize_owner_copy(window_label),
+                health: *health,
+                health_summary: sanitize_owner_copy(health_summary),
+                progress: progress.iter().map(item).filter(|i| !i.title.is_empty()).collect(),
+                blockers: blockers.iter().map(item).filter(|i| !i.title.is_empty()).collect(),
+                memory_graduations: memory_graduations
+                    .iter()
+                    .map(item)
+                    .filter(|i| !i.title.is_empty())
+                    .collect(),
+                cost_overview: cost_overview.as_ref().map(|c| CostOverview {
+                    total_cost: sanitize_owner_copy(&c.total_cost),
+                    requests: c.requests,
+                    note: c
+                        .note
+                        .as_deref()
+                        .map(sanitize_owner_copy)
+                        .filter(|s| !s.is_empty()),
+                }),
+                silent_projects: silent_projects
+                    .iter()
+                    .map(|s| sanitize_owner_copy(s))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            },
+            ReportKind::IncidentAlert {
+                title,
+                impact,
+                self_healing_actions,
+                owner_intervention_needed,
+                owner_action,
+                subject,
+            } => ReportKind::IncidentAlert {
+                title: sanitize_owner_copy(title),
+                impact: sanitize_owner_copy(impact),
+                self_healing_actions: self_healing_actions
+                    .iter()
+                    .map(|a| sanitize_owner_copy(a))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                owner_intervention_needed: *owner_intervention_needed,
+                owner_action: owner_action
+                    .as_deref()
+                    .map(sanitize_owner_copy)
+                    .filter(|s| !s.is_empty()),
+                subject: subject
+                    .as_deref()
+                    .map(sanitize_owner_copy)
+                    .filter(|s| !s.is_empty()),
+            },
+        };
+        Self {
+            schema_version: self.schema_version,
+            language: self.language.clone(),
+            severity: self.severity,
+            source: sanitize_owner_copy(&self.source),
+            timestamp_ms: self.timestamp_ms,
+            kind,
+        }
     }
 
     pub fn scenario_name(&self) -> &'static str {
@@ -564,13 +709,25 @@ fn internal_kv_re() -> &'static Regex {
     })
 }
 
+/// Internal work/assignment/conversation/branch codes in every spelling:
+/// `ASGN9BAB0F3AE` (no separator uppercase), `asgn-...`, `conv-...`,
+/// `worker/...`, `att_...`, `turn-...`, `hg_...`, `sig-...`, etc.
 fn internal_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b(?:att|attempt|turn|call|asgn|conv|sig|hg|ob|dec|memo)[_-][0-9a-fA-F]{8,64}\b|\bob[0-9a-fA-F]{20,64}\b",
+            r"\b(?:ASGN|CONV|ATT|TURN|CALL|SIG|DEC|MEMO|TASK|JOB|WORK|HG|OB)[0-9A-F]{5,64}\b|\b(?i:asgn|assignment|conv|conversation|att|attempt|turn|call|sig|signal|ob|dec|memo|hg|work|worker|task|job)[0-9a-f]{6,64}\b|\b(?i:asgn|assignment|conv|conversation|att|attempt|turn|call|sig|signal|ob|dec|memo|hg|work|worker|task|job)[_/-][A-Za-z0-9][A-Za-z0-9._-]{2,}\b",
         )
         .expect("valid internal token regex")
+    })
+}
+
+/// Standalone 32/40/64-char hex digests / task keys.
+fn long_hex_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})\b")
+            .expect("valid long hex regex")
     })
 }
 
@@ -578,9 +735,32 @@ fn authority_boilerplate_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\[(?:Project (?:report|question) relay|Project message wake|Watchdog fault signal|Global Router context|Undelivered forward|Restart (?:under the owner.s delegation|outcome)|[^\]]*nonhuman[^\]]*not authority)[^\]]*\]",
+            r"\[(?:Project (?:report|question) relay|Project message wake|Watchdog fault signal|Global Router context|Undelivered forward|Coordinator report relay|Project board terminal notice|Restart (?:under the owner.s delegation|outcome)|[^\]]*nonhuman[^\]]*not authority)[^\]]*\]",
         )
         .expect("valid authority boilerplate regex")
+    })
+}
+
+/// Raw absolute filesystem paths; the gate keeps only the trailing name because
+/// owner copy needs the paper/project name, never the checkout path.
+fn raw_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(^|[\s(\[「【'"：:])((?:/[A-Za-z0-9._-]+){2,}|[A-Za-z]:\\(?:[A-Za-z0-9._-]+\\?)+)"#,
+        )
+        .expect("valid raw path regex")
+    })
+}
+
+/// Internal tool / operation identifiers that must not appear in owner copy.
+fn internal_tool_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:channel_send|channel_read|channel_outbox|channel_configure_thread|route_to_project|watchdog_notify_router|watchdog_message|watchdog_snapshot|watchdog_resolve_signals|get_conversation|conversation_tail|read_files|inspect_image|ask_human|request_user_decision|project_[a-z_]+|router_[a-z_]+|turn_[a-z_]+|conversation_[a-z_]+|outbox_[a-z_]+)\b",
+        )
+        .expect("valid internal tool regex")
     })
 }
 
@@ -589,9 +769,113 @@ fn multi_space_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[ \t]{2,}").expect("valid multi-space regex"))
 }
 
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn jargon_re(term: &str) -> Regex {
+    Regex::new(&format!(r"(?i)\b{}\b", regex::escape(term))).expect("valid jargon regex")
+}
+
+/// Plain-language replacements for internal English jargon. CJK copy gets
+/// Chinese plain words; other copy gets English plain words.
+fn plain_language_copy(text: &str) -> String {
+    let zh = has_cjk(text);
+    let pairs: &[(&str, &str, &str)] = &[
+        ("Workers", "后台任务", "background tasks"),
+        ("Worker", "后台任务", "background task"),
+        ("assignments", "任务", "tasks"),
+        ("assignment", "任务", "task"),
+        ("settlements", "处理结果", "results"),
+        ("settlement", "处理结果", "result"),
+        ("worktrees", "工作副本", "working copies"),
+        ("worktree", "工作副本", "working copy"),
+        ("relay", "转交", "handoff"),
+        ("Watchdog", "系统巡检", "system monitor"),
+        ("Coordinator", "负责人", "lead"),
+    ];
+    let mut out = text.to_owned();
+    for (term, zh_word, en_word) in pairs {
+        let replacement = if zh { zh_word } else { en_word };
+        out = jargon_re(term).replace_all(&out, *replacement).into_owned();
+    }
+    out
+}
+
+/// One residual owner-copy violation reported by [`owner_copy_lint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerCopyIssue {
+    InternalIdentifier,
+    InternalBoilerplate,
+    RawPath,
+    InternalToolName,
+    InternalJargon,
+    MissingOwnerStatus,
+}
+
+/// Executable audit over owner-bound copy: residual internal
+/// identifiers/boilerplate/paths/tool names/jargon and whether the message
+/// carries a readable owner status/result/action cue.
+pub fn owner_copy_lint(text: &str) -> Vec<OwnerCopyIssue> {
+    let mut issues = Vec::new();
+    if internal_kv_re().is_match(text)
+        || uuid_re().is_match(text)
+        || long_hex_re().is_match(text)
+        || internal_token_re().is_match(text)
+    {
+        issues.push(OwnerCopyIssue::InternalIdentifier);
+    }
+    if authority_boilerplate_re().is_match(text) {
+        issues.push(OwnerCopyIssue::InternalBoilerplate);
+    }
+    if raw_path_re().is_match(text) {
+        issues.push(OwnerCopyIssue::RawPath);
+    }
+    if internal_tool_re().is_match(text) {
+        issues.push(OwnerCopyIssue::InternalToolName);
+    }
+    if plain_language_copy(text) != text {
+        issues.push(OwnerCopyIssue::InternalJargon);
+    }
+    if !has_owner_status_cue(text) {
+        issues.push(OwnerCopyIssue::MissingOwnerStatus);
+    }
+    issues
+}
+
+/// Whether copy says what happened / what it means / what the owner must do
+/// (including an explicit "no action needed").
+pub fn has_owner_status_cue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "无需操作", "不需要操作", "不需要你", "请", "回复", "决定", "确认", "批准",
+        "选择", "下一步", "需要你", "待你", "你可以", "可以让", "可随时", "已自动", "已处理",
+        "已修复", "已完成", "已改为", "已合入", "已发送", "已恢复", "已解决", "已交付",
+        "将继续", "no action", "nothing needed", "nothing to do", "please", "reply",
+        "decide", "confirm", "approve", "choose", "next step", "you can", "needs you",
+        "awaiting", "fixed", "completed", "delivered", "resolved", "updated", "will continue",
+    ];
+    CUES.iter().any(|cue| {
+        if cue.is_ascii() {
+            lower.contains(cue)
+        } else {
+            text.contains(cue)
+        }
+    })
+}
+
+fn basename_of_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
 /// Extract clean human text from raw JSON error envelopes, strip internal
-/// boilerplate headers, and scrub raw UUIDs / `attemptId` / `turnId` / `call_...`
-/// internal identifiers so they never leak into owner IM platforms.
+/// boilerplate headers, and scrub raw UUIDs, work/assignment/conversation/branch
+/// codes, long hex keys, paths, tool names and English internal jargon.
 pub fn sanitize_owner_copy(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -601,17 +885,27 @@ pub fn sanitize_owner_copy(raw: &str) -> String {
     let no_headers = authority_boilerplate_re().replace_all(&unwrapped, "");
     let no_kv = internal_kv_re().replace_all(&no_headers, "");
     let no_uuid = uuid_re().replace_all(&no_kv, "");
-    let no_tokens = internal_token_re().replace_all(&no_uuid, "");
+    let no_hex = long_hex_re().replace_all(&no_uuid, "");
+    let no_tokens = internal_token_re().replace_all(&no_hex, "");
+    let no_tool = internal_tool_re().replace_all(&no_tokens, "");
+    let no_path = raw_path_re().replace_all(&no_tool, |caps: &regex::Captures<'_>| {
+        let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let name = basename_of_path(caps.get(2).map(|m| m.as_str()).unwrap_or(""));
+        format!("{lead}{name}")
+    });
 
     let mut cleaned_lines: Vec<String> = Vec::new();
-    for line in no_tokens.lines() {
-        let collapsed = multi_space_re().replace_all(line.trim(), " ");
+    for line in no_path.lines() {
+        let plain = plain_language_copy(line.trim());
+        let collapsed = multi_space_re().replace_all(plain.trim(), " ");
         // Clean dangling empty parens or trailing separators left after scrubbing IDs.
         let tidied = collapsed
             .replace("()", "")
             .replace("（）", "")
             .replace("· ·", "·")
+            .replace("[]", "")
             .replace(", ,", ",")
+            .replace("， ，", "，")
             .trim()
             .trim_matches(|c: char| matches!(c, '·' | ',' | ';'))
             .trim()
@@ -621,6 +915,12 @@ pub fn sanitize_owner_copy(raw: &str) -> String {
         }
     }
     cleaned_lines.join("\n")
+}
+
+/// Single owner-copy gate at publish/render boundaries: normalize any raw text
+/// into owner-readable copy. The gate never drops substantive information.
+pub fn gate_owner_copy(raw: &str) -> String {
+    sanitize_owner_copy(raw)
 }
 
 /// Unwrap raw JSON error strings (`{"error":{"message":...}}`, `{"detail":...}`, etc.)
@@ -735,6 +1035,83 @@ mod tests {
         assert!(cleaned_bp.contains("A1B2C3"));
         assert!(!cleaned_bp.contains("nonhuman notice"));
         assert!(!cleaned_bp.contains("turn_abcdef0123456789"));
+    }
+
+    #[test]
+    fn owner_copy_gate_scrubs_new_internal_code_shapes_and_keeps_substance() {
+        let raw = "任务 ASGN9BAB0F3AE（asgn-7f3c9a21，worker/asgn-7f3c9a21，conv-a1b2c3d4e5）\n\
+                   Worker/assignment 在 worktree /repo/ToFu 完成：摘要 0123456789abcdef0123456789abcdef、\
+                   0123456789abcdef0123456789abcdef01234567、\
+                   channel_send 已修复论文《Attention Is All You Need》的 Figure 1 箭头歪斜，\
+                   已改为水平，请确认是否继续投稿。";
+        let mut issues = owner_copy_lint(raw);
+        for expected in [
+            OwnerCopyIssue::InternalIdentifier,
+            OwnerCopyIssue::RawPath,
+            OwnerCopyIssue::InternalToolName,
+            OwnerCopyIssue::InternalJargon,
+        ] {
+            assert!(issues.contains(&expected), "raw lint must report {expected:?}: {issues:?}");
+        }
+        issues.retain(|i| *i == OwnerCopyIssue::MissingOwnerStatus);
+        assert!(issues.is_empty(), "raw copy still carries a readable owner status: {issues:?}");
+
+        let clean = sanitize_owner_copy(raw);
+        for forbidden in [
+            "ASGN9BAB0F3AE",
+            "asgn-7f3c9a21",
+            "worker/asgn-7f3c9a21",
+            "conv-a1b2c3d4e5",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef01234567",
+            "channel_send",
+            "/repo/ToFu",
+            "Worker",
+            "assignment",
+            "worktree",
+        ] {
+            assert!(!clean.contains(forbidden), "leaked {forbidden:?} in {clean:?}");
+        }
+        assert!(clean.contains("论文《Attention Is All You Need》"), "{clean}");
+        assert!(clean.contains("Figure 1 箭头歪斜"), "{clean}");
+        assert!(clean.contains("已改为水平"), "{clean}");
+        assert!(clean.contains("请确认是否继续投稿"), "{clean}");
+        let residual = owner_copy_lint(&clean);
+        assert!(
+            !residual.iter().any(|i| matches!(
+                i,
+                OwnerCopyIssue::InternalIdentifier
+                    | OwnerCopyIssue::InternalBoilerplate
+                    | OwnerCopyIssue::RawPath
+                    | OwnerCopyIssue::InternalToolName
+                    | OwnerCopyIssue::InternalJargon
+            )),
+            "sanitized copy must lint clean of forbidden patterns: {residual:?} in {clean:?}"
+        );
+        assert!(
+            !residual.contains(&OwnerCopyIssue::MissingOwnerStatus),
+            "action sentence must survive sanitization: {residual:?}"
+        );
+    }
+
+    #[test]
+    fn technical_note_without_ids_is_not_falsely_killed() {
+        let note = "Figure 1 的箭头歪了，已改为水平";
+        assert_eq!(sanitize_owner_copy(note), note);
+        let issues = owner_copy_lint(note);
+        assert!(
+            !issues.iter().any(|i| matches!(
+                i,
+                OwnerCopyIssue::InternalIdentifier
+                    | OwnerCopyIssue::InternalBoilerplate
+                    | OwnerCopyIssue::RawPath
+                    | OwnerCopyIssue::InternalToolName
+                    | OwnerCopyIssue::InternalJargon
+            )),
+            "technical note must not be flagged as an internal leak: {issues:?}"
+        );
+        assert!(!issues.contains(&OwnerCopyIssue::MissingOwnerStatus));
+        assert!(has_owner_status_cue(note));
     }
 
     #[test]

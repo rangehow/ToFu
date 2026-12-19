@@ -53,6 +53,10 @@ pub fn render_report_for_channel(envelope: &ReportEnvelope, channel: &str) -> Re
 
 /// Render a strongly-typed [`ReportEnvelope`] for an explicit [`RenderFormat`].
 pub fn render_report(envelope: &ReportEnvelope, format: RenderFormat) -> RenderedMessage {
+    // Single owner-copy publish gate: even a raw/deserialized envelope is
+    // normalized across every field before any platform payload is built.
+    let gated = envelope.sanitized();
+    let envelope = &gated;
     let fallback_text = render_report_plain(envelope);
     match format {
         RenderFormat::PlainStructured => RenderedMessage {
@@ -372,14 +376,20 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 }
                 sections.push(lines.join("\n"));
             }
-            if !next_steps.is_empty() {
-                let lbl = if zh { "下一步" } else { "Next Steps" };
-                let mut lines = vec![format!("▍{lbl}")];
+            let lbl = if zh { "下一步" } else { "Next Steps" };
+            let mut lines = vec![format!("▍{lbl}")];
+            if next_steps.is_empty() {
+                lines.push(if zh {
+                    "无需操作，交付已完成。".to_owned()
+                } else {
+                    "No action needed — delivered.".to_owned()
+                });
+            } else {
                 for (i, step) in next_steps.iter().enumerate() {
                     lines.push(format!("{}. {}", i + 1, markdown_to_plain_structured(step)));
                 }
-                sections.push(lines.join("\n"));
             }
+            sections.push(lines.join("\n"));
         }
         ReportKind::DecisionRequest {
             problem,
@@ -504,6 +514,19 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 }
                 sections.push(format!("{PLAIN_DIVIDER}\n▍{lbl}：{}", parts.join(" · ")));
             }
+            let act_lbl = if zh { "需要你做什么" } else { "What You Need to Do" };
+            let act = if blockers.is_empty() {
+                if zh {
+                    "无需操作，进展正常。".to_owned()
+                } else {
+                    "No action needed — progress is normal.".to_owned()
+                }
+            } else if zh {
+                "请查看上面的阻塞项并回复你的决定。".to_owned()
+            } else {
+                "Review the blockers above and reply with your decision.".to_owned()
+            };
+            sections.push(format!("{PLAIN_DIVIDER}\n▍{act_lbl}：{act}"));
         }
         ReportKind::IncidentAlert {
             impact,
@@ -639,9 +662,15 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                 }
                 parts.push(lines.join("\n"));
             }
-            if !next_steps.is_empty() {
-                let lbl = if zh { "下一步" } else { "Next Steps" };
-                let mut lines = vec![format!("**{lbl}**")];
+            let lbl = if zh { "下一步" } else { "Next Steps" };
+            let mut lines = vec![format!("**{lbl}**")];
+            if next_steps.is_empty() {
+                lines.push(if zh {
+                    "无需操作，交付已完成。".to_owned()
+                } else {
+                    "No action needed — delivered.".to_owned()
+                });
+            } else {
                 for (i, step) in next_steps.iter().enumerate() {
                     if gfm {
                         lines.push(format!("- [ ] {step}"));
@@ -649,8 +678,8 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                         lines.push(format!("{}. {step}", i + 1));
                     }
                 }
-                parts.push(lines.join("\n"));
             }
+            parts.push(lines.join("\n"));
         }
         ReportKind::DecisionRequest {
             problem,
@@ -764,6 +793,19 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                 }
                 parts.push(format!("---\n**{lbl}**：{}", segs.join(" · ")));
             }
+            let act_lbl = if zh { "需要你做什么" } else { "What You Need to Do" };
+            let act = if blockers.is_empty() {
+                if zh {
+                    "无需操作，进展正常。".to_owned()
+                } else {
+                    "No action needed — progress is normal.".to_owned()
+                }
+            } else if zh {
+                "请查看上面的阻塞项并回复你的决定。".to_owned()
+            } else {
+                "Review the blockers above and reply with your decision.".to_owned()
+            };
+            parts.push(format!("---\n**{act_lbl}**：{act}"));
         }
         ReportKind::IncidentAlert {
             impact,

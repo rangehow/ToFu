@@ -209,7 +209,7 @@ fn resource_exhaustion_splits_by_retry_policy() {
         ),
         (
             "database_resource_exhausted",
-            "database_resource_exhausted",
+            "",
             "bound",
             None,
             false

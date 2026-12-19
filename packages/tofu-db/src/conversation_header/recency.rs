@@ -306,7 +306,8 @@ fn maintain(
     let (_, mut entries) = load_directory(database, transaction)?;
     mutate(&mut entries);
     let live_count = owner_live_count(database, transaction)?;
-    store_directory(database, transaction, live_count, &entries)
+    store_directory(database, transaction, live_count, &entries)?;
+    super::advance_folder_index_backfill(database, transaction)
 }
 
 /// A logical secondary-index update, retained by a prepared transaction and

@@ -115,6 +115,31 @@ describe('frontend-backend wire-contract parity', () => {
     expect(storageNotified).toHaveBeenCalledTimes(1);
   });
 
+  it('does not report a storage outage for a database_timeout or database_busy refusal', async () => {
+    const storageNotified = vi.fn();
+    observeStorageUnavailable(storageNotified);
+
+    for (const storageCode of ['database_timeout', 'database_busy']) {
+      const response = new Response(JSON.stringify({
+        error: {
+          kind: 'storage_unavailable',
+          detail: 'request deadline elapsed',
+          context: 'conversations.list',
+          retryable: true,
+          source: 'tofu-front-host',
+          extensions: { storageCode },
+        },
+      }), { status: 503, headers: { 'content-type': 'application/json' } });
+      await readHttpFailure(response, {
+        method: 'GET',
+        url: '/api/v4/conversations',
+        requestId: 'test-parity-timeout',
+        onFailure: observeHttpFailure,
+      });
+    }
+    expect(storageNotified).not.toHaveBeenCalled();
+  });
+
   it('triggers storageUnavailableObserver on RFC 7807 problem+json storage_unavailable & database_unavailable', async () => {
     const storageNotified = vi.fn();
     observeStorageUnavailable(storageNotified);

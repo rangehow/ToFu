@@ -41,15 +41,20 @@ pub enum TransportError {
     NotDispatched,
     /// The peer violated framing, checksum or session rules.
     Protocol(String),
-    /// Socket I/O failed or timed out.
+    /// Socket I/O failed.
     Io,
+    /// A socket read, write or connect exceeded its own deadline.
+    Timeout,
     /// A local encoding failure before or while building a frame.
     Codec(String),
 }
 
 impl From<io::Error> for TransportError {
-    fn from(_error: io::Error) -> Self {
-        TransportError::Io
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::Timeout,
+            _ => Self::Io,
+        }
     }
 }
 
@@ -199,6 +204,9 @@ impl SessionTransport for Session {
 
 fn read_error(error: io::Error) -> TransportError {
     match error.kind() {
+        // A client socket deadline is a request timeout, not a dead authority:
+        // the connection itself is retired only where the frame is unusable.
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => TransportError::Timeout,
         // A short read after the first byte and every framing/checksum
         // violation leave the parser misaligned.
         io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => {
@@ -213,6 +221,7 @@ fn write_error(error: io::Error) -> TransportError {
         // Frame validation refused a field before any byte was written; the
         // Python wire client raises the same text as a ValueError.
         io::ErrorKind::InvalidInput => TransportError::Codec(format!("ValueError: {error}")),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => TransportError::Timeout,
         _ => TransportError::Io,
     }
 }
@@ -1690,7 +1699,7 @@ mod tests {
 
     #[test]
     fn timeout_and_cancellation_interrupt_wake_blocked_session_deterministically() {
-        // 1. Socket read timeout returns TransportError::Io without hanging.
+        // 1. Socket read timeout returns TransportError::Timeout without hanging.
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let (port_to, peer_to) = spawn_tcp_peer(move |mut stream| {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1713,8 +1722,8 @@ mod tests {
         session.set_timeout(Duration::from_millis(25)).unwrap();
         session.set_timeout(Duration::from_millis(25)).unwrap();
         match session.request_payload_bytes("slow.op", b"{}", None, 1000) {
-            Err(TransportError::Io) => {}
-            other => panic!("expected TransportError::Io on read timeout, got {other:?}"),
+            Err(TransportError::Timeout) => {}
+            other => panic!("expected TransportError::Timeout on read timeout, got {other:?}"),
         }
         done_tx.send(()).unwrap();
         peer_to.join().unwrap();
@@ -1744,8 +1753,10 @@ mod tests {
         .expect("connect");
         let _binding = cancel.bind(session.interrupt_handle().expect("interrupt handle"));
         match session.request_payload_bytes("blocked.op", b"{}", None, 1000) {
-            Err(TransportError::ConnectionClosed | TransportError::Io) => {}
-            other => panic!("expected ConnectionClosed or Io on interrupt, got {other:?}"),
+            Err(
+                TransportError::ConnectionClosed | TransportError::Io | TransportError::Timeout,
+            ) => {}
+            other => panic!("expected ConnectionClosed or I/O on interrupt, got {other:?}"),
         }
         done2_tx.send(()).unwrap();
         peer_int.join().unwrap();

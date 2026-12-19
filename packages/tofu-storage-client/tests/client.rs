@@ -565,7 +565,7 @@ fn health_does_not_replay_a_dispatched_rpc_after_the_peer_closes() {
 }
 
 #[test]
-fn a_wedged_peer_times_out_as_unavailable() {
+fn a_wedged_peer_times_out_as_a_request_timeout() {
     let daemon = FakeDaemon::start(|_, _| Action::Delay(Duration::from_secs(3), json!(1)));
     let mut config = ClientConfig::new("127.0.0.1", daemon.port, SECRET, 7, None);
     config.read_attempts = 1;
@@ -585,9 +585,39 @@ fn a_wedged_peer_times_out_as_unavailable() {
             error.retry_after_ms
         ),
         (
-            "database_unavailable",
-            "storage.v2 authority is unavailable",
-            Some(100)
+            "database_timeout",
+            "storage.v2 request timed out awaiting the authority",
+            Some(25)
+        )
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn mux_timeout_is_a_request_timeout_not_an_authority_outage() {
+    let daemon = FakeDaemon::start(|_, _| Action::Delay(Duration::from_secs(3), json!(1)));
+    let mut config = ClientConfig::new("127.0.0.1", daemon.port, SECRET, 7, None);
+    config.read_attempts = 1;
+    let storage = Arc::new(StorageV2Client::new(config).unwrap());
+    let error = storage
+        .query_async(
+            "conversation.count",
+            None,
+            Some(Duration::from_millis(100)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (
+            error.code.as_str(),
+            error.message.as_str(),
+            error.retry_after_ms
+        ),
+        (
+            "database_timeout",
+            "storage.v2 request timed out awaiting the authority",
+            Some(25)
         )
     );
 }

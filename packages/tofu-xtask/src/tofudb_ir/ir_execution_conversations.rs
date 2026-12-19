@@ -46,6 +46,14 @@ pub(super) fn render_execution_conversations(
             "CONVERSATION_ACTIVITY_CANDIDATE_STATE_NAMESPACE",
             "activityCandidateStateNamespace",
         ),
+        (
+            "CONVERSATION_FOLDER_INDEX_NAMESPACE",
+            "folderIndexNamespace",
+        ),
+        (
+            "CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE",
+            "folderIndexStateNamespace",
+        ),
     ] {
         push_str(lines, name, conversations, key)?;
     }
@@ -62,6 +70,13 @@ pub(super) fn render_execution_conversations(
         "usize",
         conversations,
         "maximumActivityCandidateBackfillSourceBytesPerTransaction",
+    )?;
+    push_int(
+        lines,
+        "MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION",
+        "usize",
+        conversations,
+        "maximumFolderIndexBackfillRowsPerTransaction",
     )?;
     for (name, key) in [
         (

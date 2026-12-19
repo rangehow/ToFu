@@ -638,8 +638,12 @@ pub const CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE: &str =
     "conversation_activity_candidates_v2";
 pub const CONVERSATION_ACTIVITY_CANDIDATE_STATE_NAMESPACE: &str =
     "conversation_activity_candidate_state_v2";
+pub const CONVERSATION_FOLDER_INDEX_NAMESPACE: &str = "conversation_folder_memberships_v1";
+pub const CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE: &str =
+    "conversation_folder_membership_state_v1";
 pub const MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION: usize = 256;
 pub const MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION: usize = 16777216;
+pub const MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION: usize = 64;
 pub const CONVERSATION_EXECUTION_EPOCH_NAMESPACE: &str = "conversation_execution_epochs";
 pub const CONVERSATION_TRASH_METADATA_NAMESPACE: &str = "conversation_trash_metadata";
 pub const CONVERSATION_TRASH_AGE_INDEX_NAMESPACE: &str = "conversation_trash_by_age";

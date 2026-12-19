@@ -357,9 +357,11 @@ fn paper_build_instance() -> String {
 }
 
 fn storage_error_marks_unavailable(error: &RouteStorageError) -> bool {
+    // A per-request deadline or admission-busy refusal proves the authority is
+    // still answering; only transport/protocol availability failures fence it.
     matches!(
         error.code.as_str(),
-        "database_unavailable" | "database_timeout" | "database_busy" | "database_protocol_error"
+        "database_unavailable" | "database_protocol_error"
     )
 }
 
@@ -1958,19 +1960,38 @@ mod storage_health_tests {
     #[tokio::test]
     async fn non_availability_storage_errors_do_not_flap_the_verdict() {
         let store = Arc::new(ScriptedStorage {
-            results: Mutex::new(VecDeque::from([Err(RouteStorageError::new(
-                "database_not_found",
-                "missing",
-                false,
-                None,
-                None,
-            ))])),
+            results: Mutex::new(VecDeque::from([
+                Err(RouteStorageError::new(
+                    "database_not_found",
+                    "missing",
+                    false,
+                    None,
+                    None,
+                )),
+                Err(RouteStorageError::new(
+                    "database_timeout",
+                    "deadline_elapsed",
+                    false,
+                    None,
+                    None,
+                )),
+                Err(RouteStorageError::new(
+                    "database_busy",
+                    "write flow control",
+                    true,
+                    Some(2),
+                    None,
+                )),
+            ])),
         });
         let routes = NativeRoutes::with_store(store);
-        routes.query("test.read", Map::new()).await.unwrap_err();
-        let health = routes.storage_health_snapshot();
-        assert_eq!(health["ready"], true);
-        assert_eq!(health["state"], "ready");
+        for _ in 0..3 {
+            routes.query("test.read", Map::new()).await.unwrap_err();
+            let health = routes.storage_health_snapshot();
+            assert_eq!(health["ready"], true);
+            assert_eq!(health["state"], "ready");
+            assert_eq!(health["unavailable_since"], 0);
+        }
     }
 
     #[tokio::test]

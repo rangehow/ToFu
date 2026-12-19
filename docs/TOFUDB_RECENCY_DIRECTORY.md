@@ -98,17 +98,19 @@ cursor page is resolved by binary search over the directory order; when the
 directory is truncated, every conversation outside it is older than all of its
 entries, so a cursor that some entry follows determines `has_more` exactly. A
 cursor beyond the last entry of a truncated directory, a page extending past the
-window, a folder filter or any gate disagreement uses the stable-catalog
-selection (`STORAGE_TOFUDB.md`, "Stable recency selection"), which since
-2026-11-06 never reads the updated index at any owner size.
+window, a folder filter or any gate disagreement uses the folder-membership or
+stable-catalog selection (`STORAGE_TOFUDB.md`, "Stable recency selection"; see
+"Folder membership index" below), which since 2026-11-06 never reads the
+updated index at any owner size.
 
 Restore now increments the owner count before its header funnel maintains the
 directory. Previously the directory recorded the pre-restore count, so every
 directory read fell back to the legacy plan until the next recency write.
 
-Alternatives rejected: folder-filtered pages need every header to count
-matches, so they keep the legacy plan rather than gaining another index;
-caching rendered pages in the application adds a second invalidation owner.
+Alternatives rejected: folder-filtered pages once needed every header to count
+matches, so they kept the legacy plan rather than gaining another index (see
+"Folder membership index" below); caching rendered pages in the application
+adds a second invalidation owner.
 
 Verification: `catalog_pages_inside_the_directory_window_match_the_legacy_catalog`
 compares every cursor (existing and synthetic, including equal-timestamp ties),
@@ -183,6 +185,46 @@ strictly bounded truncated directories with `limit = 10_000` and
 `gte == oldest` fallback vs `gt == oldest` hit across tied timestamps,
 full-owner and empty `Complete` owners up to 128 rows, non-timestamp filter
 and `IdAscending` fallbacks, and stale directory timestamp fallback.
+
+## Folder membership index (2026-12-19)
+
+Problem: `GET /api/v4/conversations?folderId=…` (the folder view) bypassed both
+the recency directory and the activity candidates and read every live header to
+count folder matches. On a multi-thousand-conversation FUSE owner, audit or
+online-GC I/O made that scan exceed the 5 s request deadline; the socket
+timeout surfaced as `storage.v2 authority is unavailable`, the front host
+stamped `storage.unavailable_since`, and the browser showed the storage outage
+banner while the authority was healthy.
+
+Decision: maintain an additive owner-scoped folder-membership index keyed by
+conversation ID. Each live row encodes an explicit optional `folderId`
+(`TDBFR001` magic, length-prefixed UTF-8, empty = unfiled). The same header
+write funnels maintain it: create/restore write the row, folder-changing
+settings/turn-default merges rewrite it only when the folder actually changed,
+and delete/restore range snapshots retire and restore its exact key. Ordinary
+turn timestamp writes do not touch it. Existing authorities get a bounded lazy
+backfill over the conversation document catalog (64 rows per header write),
+with a resumable cursor and completeness marker; no startup scan, new worker or
+background RPC is added.
+
+Folder catalog pages join this index with the compact activity-candidate index
+in conversation-ID order under one transaction. The owner count, equal key
+streams, candidate key identity and totals must agree; only selected headers
+are hydrated and each must still carry the indexed `folderId`, `id`,
+`created_at` and `updated_at`, otherwise the exact document plan answers. An
+absent or still-building folder index (including an authority rolled back to
+an older binary that did not maintain it) falls back to the document plan.
+
+Alternatives rejected: a folder-filtered header scan keeps latency proportional
+to total owner history; caching rendered folder pages adds a second invalidation
+owner; rekeying a folder-sorted index on every turn adds write amplification
+the compact candidate join avoids.
+
+Verification: `folder_catalog_page_uses_membership_index_and_falls_back_on_disagreement`,
+`folder_index_backfills_lazily_and_tracks_moves_delete_and_restore`, and the
+existing semantic `conversation.list` folder-page differential cover the exact
+projection, stale-row fallback, lazy backfill, folder moves, delete/restore and
+index/build state transitions.
 
 ## Invariants (certification surface)
 

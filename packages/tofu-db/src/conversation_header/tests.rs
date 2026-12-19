@@ -1010,3 +1010,244 @@ fn catalog_page_refuses_only_a_single_oversized_row() {
         "conversation catalog response exceeds 8 MiB"
     );
 }
+
+fn create_foldered_fixture(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    timestamp: u64,
+    folder_id: Option<&str>,
+) {
+    let settings = match folder_id {
+        Some(folder_id) => json!({"folderId": folder_id}),
+        None => json!({}),
+    };
+    create(
+        database,
+        transaction,
+        &CreateRequest {
+            conversation_id: conversation_id.to_owned(),
+            title: format!("Folder fixture {conversation_id}"),
+            settings_json: serde_json::to_vec(&settings).unwrap(),
+            created_at_ms: timestamp,
+            updated_at_ms: timestamp,
+            committed_at_ms: timestamp,
+        },
+    )
+    .unwrap();
+}
+
+fn folder_catalog_request(folder_id: &str, limit: usize) -> CatalogPageRequest {
+    CatalogPageRequest {
+        folder_id: Some(folder_id.to_owned()),
+        before_updated_at_ms: None,
+        before_id: String::new(),
+        limit,
+        settings_keys: None,
+    }
+}
+
+#[test]
+fn folder_catalog_page_uses_membership_index_and_falls_back_on_disagreement() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+    create_foldered_fixture(&database, &mut seed, "a", 100, Some("folder-1"));
+    create_foldered_fixture(&database, &mut seed, "b", 200, Some("folder-2"));
+    create_foldered_fixture(&database, &mut seed, "c", 300, Some("folder-1"));
+    create_foldered_fixture(&database, &mut seed, "d", 150, None);
+    database.commit(seed).unwrap();
+
+    let request = folder_catalog_request("folder-1", 10);
+    let mut indexed = database.begin(7, 11).unwrap();
+    assert!(matches!(
+        folder_index_state(&database, &mut indexed).unwrap(),
+        FolderIndexState::Complete
+    ));
+    let indexed_page = catalog_page(&database, &mut indexed, &request, &mut || false).unwrap();
+    drop(indexed);
+    let mut exact = database.begin(7, 11).unwrap();
+    let exact_page = document_catalog_page(&database, &mut exact, &request, &mut || false).unwrap();
+    assert_eq!(indexed_page, exact_page);
+    let page: Value = serde_json::from_slice(&exact_page).unwrap();
+    assert_eq!(page["total_count"], 2);
+    assert_eq!(page["has_more"], false);
+    let ids: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["metadata"]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["c", "a"]);
+
+    // A stale membership (header moved without maintaining the derived index)
+    // makes the candidate plan fall back to the exact document plan.
+    let mut stale = database.begin(7, 11).unwrap();
+    let (mut header, version) = load_header(&database, &mut stale, "a").unwrap().unwrap();
+    header["settings"]["folderId"] = Value::String("folder-2".to_owned());
+    store_header(&database, &mut stale, "a", header, version, 400).unwrap();
+    database.commit(stale).unwrap();
+    let mut read = database.begin(7, 11).unwrap();
+    let page: Value = serde_json::from_slice(
+        &catalog_page(&database, &mut read, &request, &mut || false).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page["total_count"], 1);
+    let ids: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["metadata"]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["c"]);
+}
+
+#[test]
+fn folder_index_backfills_lazily_and_tracks_moves_delete_and_restore() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+    create_foldered_fixture(&database, &mut seed, "a", 100, Some("folder-1"));
+    create_foldered_fixture(&database, &mut seed, "b", 200, Some("folder-1"));
+    database.commit(seed).unwrap();
+
+    // Simulate an authority predating the additive folder index.
+    let mut strip = database.begin(7, 11).unwrap();
+    database
+        .entity_delete(&mut strip, folder_index_key(7, 11, "a").unwrap())
+        .unwrap();
+    database
+        .entity_delete(&mut strip, folder_index_key(7, 11, "b").unwrap())
+        .unwrap();
+    let folder_state_key = folder_index_state_key(&strip).unwrap();
+    database
+        .entity_delete(&mut strip, folder_state_key)
+        .unwrap();
+    database.commit(strip).unwrap();
+    let request = folder_catalog_request("folder-1", 10);
+    let mut fallback = database.begin(7, 11).unwrap();
+    let fallback_page = catalog_page(&database, &mut fallback, &request, &mut || false).unwrap();
+    let mut exact = database.begin(7, 11).unwrap();
+    assert_eq!(
+        fallback_page,
+        document_catalog_page(&database, &mut exact, &request, &mut || false).unwrap()
+    );
+    drop(fallback);
+    drop(exact);
+
+    // Any header write drives one bounded backfill batch; both rows fit.
+    let mut backfill = database.begin(7, 11).unwrap();
+    update_metadata(
+        &database,
+        &mut backfill,
+        &MetadataUpdateRequest {
+            conversation_id: "a".to_owned(),
+            title: Some("Renamed".to_owned()),
+            expected_title: None,
+            updated_at_ms: None,
+            committed_at_ms: 300,
+        },
+    )
+    .unwrap();
+    database.commit(backfill).unwrap();
+    let mut inspect = database.begin(7, 11).unwrap();
+    assert!(matches!(
+        folder_index_state(&database, &mut inspect).unwrap(),
+        FolderIndexState::Complete
+    ));
+    assert_eq!(
+        decode_folder_membership(
+            &database
+                .entity_get(&mut inspect, &folder_index_key(7, 11, "a").unwrap())
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap(),
+        Some("folder-1".to_owned())
+    );
+    drop(inspect);
+
+    // Moving a conversation updates the index; removing it removes match status.
+    let mut moved = database.begin(7, 11).unwrap();
+    update_settings(
+        &database,
+        &mut moved,
+        &SettingsUpdateRequest {
+            conversation_id: "a".to_owned(),
+            updates_json: br#"{"folderId":"folder-2"}"#.to_vec(),
+            replace: false,
+            expected_settings_json: None,
+            expected_revision: None,
+            committed_at_ms: 400,
+        },
+    )
+    .unwrap();
+    database.commit(moved).unwrap();
+    let mut read = database.begin(7, 11).unwrap();
+    let page_one: Value = serde_json::from_slice(
+        &catalog_page(&database, &mut read, &request, &mut || false).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page_one["total_count"], 1);
+    assert_eq!(
+        page_one["items"][0]["metadata"]["id"],
+        Value::String("b".to_owned())
+    );
+    let page_two: Value = serde_json::from_slice(
+        &catalog_page(
+            &database,
+            &mut read,
+            &folder_catalog_request("folder-2", 10),
+            &mut || false,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page_two["total_count"], 1);
+    assert_eq!(
+        page_two["items"][0]["metadata"]["id"],
+        Value::String("a".to_owned())
+    );
+    drop(read);
+
+    // Delete retires the membership; restore reconstructs it from the header.
+    let mut delete_tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+    delete(
+        &mut database,
+        &mut delete_tx,
+        &DeleteRequest {
+            conversation_id: "b".to_owned(),
+            deleted_at_ms: 500,
+        },
+    )
+    .unwrap();
+    database.commit(delete_tx).unwrap();
+    let mut read = database.begin(7, 11).unwrap();
+    let empty_page: Value = serde_json::from_slice(
+        &catalog_page(&database, &mut read, &request, &mut || false).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty_page["total_count"], 0);
+    drop(read);
+    let mut restore_tx = database.begin(7, 11).unwrap();
+    restore(
+        &mut database,
+        &mut restore_tx,
+        &RestoreRequest {
+            conversation_id: "b".to_owned(),
+            committed_at_ms: 600,
+        },
+    )
+    .unwrap();
+    database.commit(restore_tx).unwrap();
+    let mut read = database.begin(7, 11).unwrap();
+    let restored_page: Value = serde_json::from_slice(
+        &catalog_page(&database, &mut read, &request, &mut || false).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_page["total_count"], 1);
+    assert_eq!(
+        restored_page["items"][0]["metadata"]["id"],
+        Value::String("b".to_owned())
+    );
+}

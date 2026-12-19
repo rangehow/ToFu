@@ -164,7 +164,13 @@ function isStorageUnavailableFailure(
   envelope: ErrorEnvelope | null,
   problem: ApiProblemDetails | null,
 ): boolean {
-  if (envelope?.kind === 'storage_unavailable' || envelope?.storageCode === 'database_unavailable') {
+  // A request deadline or admission-busy refusal is not an authority outage:
+  // the storage service answered, and the banner must not claim recovery.
+  const storageCode = envelope?.storageCode;
+  if (storageCode === 'database_timeout' || storageCode === 'database_busy') {
+    return false;
+  }
+  if (envelope?.kind === 'storage_unavailable' || storageCode === 'database_unavailable') {
     return true;
   }
   const code = problem?.code;

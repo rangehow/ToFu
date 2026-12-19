@@ -435,7 +435,11 @@ Core codes include `database_not_found`, `database_conflict`,
 An unclassified native engine failure is non-retryable `database_internal` with
 a bounded cause. Failures a retry can outlive (authority latch, OS error,
 latched WAL failure, stop/restart, index still opening, no-progress write)
-remain retryable `database_unavailable`. A replayed CAS race
+remain retryable `database_unavailable`. A client socket read/write deadline is
+a per-request `database_timeout` (`storage.v2 request timed out awaiting the
+authority`), never an authority outage; only a real transport/protocol failure
+is `database_unavailable`/`database_protocol_error` and stamps the storage
+availability banner. A replayed CAS race
 (`database_conflict`, `turn_projection_stale`, `turn_in_progress`,
 `turn_lane_advanced`, `turn_superseded_by_human`) is a concurrency verdict, not
 a writer failure; its owner re-reads and replays it.

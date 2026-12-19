@@ -2760,6 +2760,18 @@ pub fn dispatch_conversation_watch_transition(
             continue;
         }
 
+        // Watchdog subscriptions are signal-driven: a routine `completed` transition is not a
+        // fault, so the durable watermark below is still advanced while the Watchdog LLM wake
+        // is skipped (avoids waking the model on every background turn completion).
+        // `failed` / `waiting_for_user` / `stalled` keep waking it.
+        let subscriber_is_watchdog = watch
+            .get("subscriberRole")
+            .and_then(Value::as_str)
+            .is_some_and(|role| {
+                let role = role.to_ascii_lowercase();
+                role == "watchdog" || role == "watch" || role.contains("watchdog")
+            });
+
         // CAS-advance the watch watermark so concurrent producers cannot double-wake.
         let once = watch.get("once").and_then(Value::as_bool).unwrap_or(false);
         if !watch["lastDeliveredStateSigs"].is_object() {
@@ -2787,6 +2799,10 @@ pub fn dispatch_conversation_watch_transition(
         )
         .is_err()
         {
+            continue;
+        }
+
+        if event == WatchEvent::Completed && subscriber_is_watchdog {
             continue;
         }
 

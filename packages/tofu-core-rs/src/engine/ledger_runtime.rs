@@ -601,19 +601,76 @@ fn ledger_seal_episode_command_id(frame: &LedgerFrame, covered: (u64, u64)) -> S
     )
 }
 
-fn ledger_seal_era_command_id(frame: &LedgerFrame, covered: (u64, u64)) -> String {
+fn encode_canonical_value(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Object(map) => encode_canonical_map(out, map),
+        Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                encode_canonical_value(out, item);
+            }
+            out.push(b']');
+        }
+        other => {
+            serde_json::to_writer(out, other).expect("JSON values always encode to a buffer");
+        }
+    }
+}
+
+fn encode_canonical_map(out: &mut Vec<u8>, map: &Map<String, Value>) {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    out.push(b'{');
+    for (index, key) in keys.into_iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key).expect("JSON keys always encode to a buffer");
+        out.push(b':');
+        encode_canonical_value(out, &map[key]);
+    }
+    out.push(b'}');
+}
+
+/// Canonical digest of the exact `seal_era` payload (sorted object keys,
+/// matching the authority's request digest spelling). Retried transports resend
+/// the identical payload and replay the receipt; a regenerated summary, new
+/// `created_at_ms`, or changed expectation gets a fresh command id instead of
+/// tripping `command_id was reused for a different request`.
+fn seal_payload_digest(payload: &Map<String, Value>) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"tofu.ledger.seal_era.payload.v1\0");
+    encode_canonical_map(&mut bytes, payload);
+    let digest = Sha256::digest(&bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+fn ledger_seal_era_command_id(
+    frame: &LedgerFrame,
+    covered: (u64, u64),
+    seal_payload: &Map<String, Value>,
+) -> String {
     let frame_id = frame.frame_id.to_string();
     let start = covered.0.to_string();
     let end = covered.1.to_string();
+    let digest = seal_payload_digest(seal_payload);
     let candidate = format!(
-        "ledger-seal-era:{}:{}:{frame_id}:{start}:{end}",
+        "ledger-seal-era:{}:{}:{frame_id}:{start}:{end}:{digest}",
         frame.owner_user_id, frame.conversation_id
     );
     bounded_receipt_command_id(
         "ledger-seal-era",
         frame.owner_user_id,
         candidate,
-        &[&frame.conversation_id, &frame_id, &start, &end],
+        &[&frame.conversation_id, &frame_id, &start, &end, &digest],
     )
 }
 
@@ -1475,7 +1532,7 @@ fn run_era_job(
     } else {
         seal.insert("fallback_deterministic".to_owned(), json!(true));
     }
-    let command_id = ledger_seal_era_command_id(&job.frame, covered);
+    let command_id = ledger_seal_era_command_id(&job.frame, covered, &seal);
     match storage.seal_era(&seal, &command_id) {
         Ok(reply) => {
             if let (Some(target), Some(era_json)) = (&job.project_memory, &era_payload_for_memory) {
@@ -2592,6 +2649,25 @@ mod tests {
             conversation_id: "conv-1".into(),
             frame_id: 2,
         };
+        let mut era_seal = Map::new();
+        era_seal.insert("expected_prev_era_covered_ep".to_owned(), json!(0));
+        era_seal.insert("covered_episode_range".to_owned(), json!([1, 16]));
+        era_seal.insert("fallback_deterministic".to_owned(), json!(true));
+        let era_id = ledger_seal_era_command_id(&frame, (1, 16), &era_seal);
+        assert!(era_id.starts_with("ledger-seal-era:7:conv-1:2:1:16:"));
+        assert_eq!(era_id.len(), "ledger-seal-era:7:conv-1:2:1:16:".len() + 64);
+        assert_eq!(
+            era_id,
+            ledger_seal_era_command_id(&frame, (1, 16), &era_seal.clone()),
+            "identical era payloads must replay the same command id"
+        );
+        let mut changed_era_seal = era_seal.clone();
+        changed_era_seal.insert("created_at_ms".to_owned(), json!(99));
+        assert_ne!(
+            era_id,
+            ledger_seal_era_command_id(&frame, (1, 16), &changed_era_seal),
+            "changed era payloads must not reuse the receipt"
+        );
         assert_eq!(
             ledger_settle_command_id(&frame, ""),
             "ledger-settle:7:conv-1:2:default"
@@ -2607,10 +2683,6 @@ mod tests {
         assert_eq!(
             ledger_seal_episode_command_id(&frame, (1, 5)),
             "ledger-seal-episode:7:conv-1:2:1:5"
-        );
-        assert_eq!(
-            ledger_seal_era_command_id(&frame, (1, 16)),
-            "ledger-seal-era:7:conv-1:2:1:16"
         );
 
         let long_conv = "c".repeat(220);
@@ -2650,9 +2722,9 @@ mod tests {
                     ledger_seal_episode_command_id(&f2, (1, 5)),
                 ),
                 (
-                    ledger_seal_era_command_id(&f1, (1, 16)),
-                    ledger_seal_era_command_id(&f1, (1, 16)),
-                    ledger_seal_era_command_id(&f2, (1, 16)),
+                    ledger_seal_era_command_id(&f1, (1, 16), &era_seal),
+                    ledger_seal_era_command_id(&f1, (1, 16), &era_seal),
+                    ledger_seal_era_command_id(&f2, (1, 16), &era_seal),
                 ),
             ] {
                 assert_eq!(a, b, "{bad:?}");
@@ -2681,7 +2753,7 @@ mod tests {
         };
         assert_ne!(
             ledger_seal_episode_command_id(&long_frame, (1, 5)),
-            ledger_seal_era_command_id(&long_frame, (1, 5))
+            ledger_seal_era_command_id(&long_frame, (1, 5), &era_seal)
         );
         assert_ne!(
             ledger_seal_episode_command_id(&long_frame, (1, 5)),
@@ -2710,6 +2782,110 @@ mod tests {
         assert_ne!(
             ledger_settle_command_id(&shift_a, "y"),
             ledger_settle_command_id(&shift_b, "x:y")
+        );
+    }
+
+    #[test]
+    fn ledger_seal_era_command_id_changes_with_era_payload() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingEraStorage {
+            calls: Mutex<Vec<(String, Map<String, Value>)>>,
+        }
+        impl CompactionStorage for RecordingEraStorage {
+            fn load_slice(&self, payload: &Map<String, Value>) -> Result<Value, StorageError> {
+                assert_eq!(
+                    payload.get("kind").and_then(Value::as_str),
+                    Some("era_episodes")
+                );
+                Ok(json!({
+                    "episodes": [{
+                        "episode_id": 1,
+                        "covered_seq_range": [1, 4],
+                        "objective_narrative": "Episode narrative",
+                        "pinned_decisions": ["Keep CAS"],
+                        "touched_files_and_symbols": ["src/a.rs"],
+                        "unresolved_threads": [],
+                        "anchor_terms": ["cas"]
+                    }]
+                }))
+            }
+            fn seal_episode(
+                &self,
+                _payload: &Map<String, Value>,
+                _command_id: &str,
+            ) -> Result<Value, StorageError> {
+                unreachable!("era job must not call seal_episode")
+            }
+            fn seal_era(
+                &self,
+                payload: &Map<String, Value>,
+                command_id: &str,
+            ) -> Result<Value, StorageError> {
+                let mut calls = self.calls.lock().unwrap();
+                let era_id = calls.len() + 1;
+                calls.push((command_id.to_owned(), payload.clone()));
+                Ok(json!({"era_id": era_id}))
+            }
+        }
+
+        struct VaryingEraSummarizer {
+            next: AtomicUsize,
+        }
+        impl CompactionSummarizer for VaryingEraSummarizer {
+            fn summarize_episode(&self, _prompt: &str, _covered: (u64, u64)) -> Option<Value> {
+                None
+            }
+            fn summarize_era(&self, _prompt: &str, covered: (u64, u64)) -> Option<Value> {
+                let attempt = self.next.fetch_add(1, Ordering::SeqCst);
+                Some(json!({
+                    "schema_version": EXPECTED_ERA_SCHEMA,
+                    "covered_episode_start": covered.0,
+                    "covered_episode_end": covered.1,
+                    "macro_summary": format!("Era summary attempt {attempt}"),
+                    "global_milestones": [],
+                    "anchor_terms": ["era"]
+                }))
+            }
+        }
+
+        let storage = RecordingEraStorage {
+            calls: Mutex::new(Vec::new()),
+        };
+        let summarizer: Arc<dyn CompactionSummarizer> = Arc::new(VaryingEraSummarizer {
+            next: AtomicUsize::new(0),
+        });
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-era".into(),
+            frame_id: 0,
+        };
+        let job = CompactionJob {
+            frame,
+            ticket: json!({
+                "episode_range": [1, 1],
+                "expected_prev_era_covered_ep": 0,
+            }),
+            is_era: true,
+            config: LedgerStorageConfig::default(),
+            summarizer: Arc::clone(&summarizer),
+            events: None,
+            project_memory: None,
+        };
+        let closed = AtomicBool::new(false);
+        let cancel = CancelToken::new();
+        run_era_job(&storage, summarizer.as_ref(), None, &job, &closed, &cancel).unwrap();
+        run_era_job(&storage, summarizer.as_ref(), None, &job, &closed, &cancel).unwrap();
+
+        let calls = storage.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(
+            calls[0].1["era_payload"]["macro_summary"],
+            calls[1].1["era_payload"]["macro_summary"]
+        );
+        assert_ne!(
+            calls[0].0, calls[1].0,
+            "a changed era payload must get a fresh seal_era command id instead of reusing the receipt"
         );
     }
 }

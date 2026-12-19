@@ -455,6 +455,312 @@ pub fn summarize_wait_diagnostics(
     diag
 }
 
+/// Read-time board revival assessment used by Coordinator settlement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardRevivalAssessment {
+    pub ready_to_dispatch: usize,
+    pub orphaned_dispatch: usize,
+    pub dangling_decision: usize,
+    pub recheckable_external_wait: usize,
+    pub unverified_in_progress: usize,
+    pub ready_task_keys: Vec<String>,
+    pub orphaned_task_keys: Vec<String>,
+    pub dangling_decision_task_keys: Vec<String>,
+    pub recheckable_external_wait_task_keys: Vec<String>,
+    pub unverified_in_progress_task_keys: Vec<String>,
+}
+
+impl BoardRevivalAssessment {
+    pub fn actionable_count(&self) -> usize {
+        self.ready_to_dispatch
+            + self.orphaned_dispatch
+            + self.dangling_decision
+            + self.recheckable_external_wait
+            + self.unverified_in_progress
+    }
+
+    pub fn needs_revival(&self) -> bool {
+        self.actionable_count() > 0
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "needsRevival": self.needs_revival(),
+            "actionable": self.actionable_count(),
+            "readyToDispatch": self.ready_to_dispatch,
+            "orphanedDispatch": self.orphaned_dispatch,
+            "danglingDecision": self.dangling_decision,
+            "recheckableExternalWait": self.recheckable_external_wait,
+            "unverifiedInProgress": self.unverified_in_progress,
+            "readyTaskKeys": self.ready_task_keys,
+            "orphanedTaskKeys": self.orphaned_task_keys,
+            "danglingDecisionTaskKeys": self.dangling_decision_task_keys,
+            "recheckableExternalWaitTaskKeys": self.recheckable_external_wait_task_keys,
+            "unverifiedInProgressTaskKeys": self.unverified_in_progress_task_keys,
+        })
+    }
+}
+
+/// Build the `progressEvidence` rows for one board snapshot. Pure helper shared
+/// by settlement revival and tests; output order matches `board.tasks`.
+pub fn build_board_evidence_rows(
+    board: &Value,
+    task_keys: &[String],
+    live_assignment_ids: &HashSet<String>,
+    active_question_ids: &HashSet<String>,
+) -> Vec<Value> {
+    let tasks = board
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut rows = Vec::with_capacity(tasks.len());
+    for (idx, task) in tasks.iter().enumerate() {
+        let status = task
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        let mut row = Map::new();
+        row.insert(
+            "taskKey".to_owned(),
+            Value::String(task_keys.get(idx).cloned().unwrap_or_default()),
+        );
+        row.insert("status".to_owned(), Value::String(status.to_owned()));
+        if status == "pending" {
+            let wk = classify_pending_wait_kind(
+                task,
+                Some(active_question_ids),
+                Some(live_assignment_ids),
+                None,
+                None,
+            );
+            let (phase, live, failure_reason) = match wk {
+                PendingWaitKind::ReadyToDispatch => ("ready_to_dispatch", false, None),
+                PendingWaitKind::ActiveDispatch => ("active", true, None),
+                PendingWaitKind::OrphanedDispatch => ("orphaned", false, Some("no_live_worker")),
+                PendingWaitKind::DanglingDecision => (
+                    "dangling_decision",
+                    false,
+                    Some("question_not_found_or_resolved"),
+                ),
+                PendingWaitKind::TerminalLimit => ("limit", false, None),
+                PendingWaitKind::OwnerDecision
+                | PendingWaitKind::ExternalResource
+                | PendingWaitKind::Dependency => ("waiting", false, None),
+                PendingWaitKind::Unclassified => ("idle", false, None),
+            };
+            row.insert("phase".to_owned(), Value::String(phase.to_owned()));
+            row.insert("waitKind".to_owned(), Value::String(wk.as_str().to_owned()));
+            row.insert("live".to_owned(), Value::Bool(live));
+            if let Some(reason) = failure_reason {
+                row.insert("failureReason".to_owned(), Value::String(reason.to_owned()));
+            }
+            if let Some(blocker) = task.get("blocker").and_then(Value::as_object) {
+                match blocker.get("kind").and_then(Value::as_str) {
+                    Some("needs_owner_decision") => {
+                        if let Some(qid) = blocker
+                            .get("questionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            row.insert("questionId".to_owned(), Value::String(qid.to_owned()));
+                        }
+                    }
+                    Some("active_dispatch") => {
+                        if let Some(aid) = blocker
+                            .get("assignmentId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            row.insert("assignmentId".to_owned(), Value::String(aid.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if status == "in_progress" {
+            let blocker = task.get("blocker").and_then(Value::as_object);
+            let active_aid = blocker
+                .filter(|b| b.get("kind").and_then(Value::as_str) == Some("active_dispatch"))
+                .and_then(|b| b.get("assignmentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(aid) = active_aid {
+                row.insert("assignmentId".to_owned(), Value::String(aid.to_owned()));
+                if live_assignment_ids.contains(aid) {
+                    row.insert("phase".to_owned(), Value::String("active".to_owned()));
+                    row.insert("live".to_owned(), Value::Bool(true));
+                } else {
+                    row.insert("phase".to_owned(), Value::String("orphaned".to_owned()));
+                    row.insert(
+                        "waitKind".to_owned(),
+                        Value::String("orphaned_dispatch".to_owned()),
+                    );
+                    row.insert("live".to_owned(), Value::Bool(false));
+                    row.insert(
+                        "failureReason".to_owned(),
+                        Value::String("no_live_worker".to_owned()),
+                    );
+                }
+            } else {
+                let phase = crate::continuation::phase_for_unlinked_with_questions(
+                    task,
+                    Some(active_question_ids),
+                );
+                row.insert("phase".to_owned(), Value::String(phase.to_owned()));
+                row.insert("live".to_owned(), Value::Bool(false));
+                if phase == "dangling_decision" {
+                    row.insert(
+                        "failureReason".to_owned(),
+                        Value::String("question_not_found_or_resolved".to_owned()),
+                    );
+                }
+            }
+        } else {
+            row.insert("phase".to_owned(), Value::String(status.to_owned()));
+            row.insert("live".to_owned(), Value::Bool(false));
+        }
+        rows.push(Value::Object(row));
+    }
+    rows
+}
+
+fn push_assessment_key(bucket: &mut Vec<String>, key: &str) {
+    if !key.is_empty() && !bucket.iter().any(|existing| existing == key) {
+        bucket.push(key.to_owned());
+    }
+}
+
+/// Pure board revival classifier shared by both settlement owners.
+pub fn board_revival_assessment(
+    board: &Value,
+    live_assignments: &HashSet<String>,
+    evidence_rows: &[Value],
+) -> BoardRevivalAssessment {
+    let mut out = BoardRevivalAssessment::default();
+    if !live_assignments.is_empty() {
+        return out;
+    }
+    let Some(tasks) = board.get("tasks").and_then(Value::as_array) else {
+        return out;
+    };
+    for (idx, task) in tasks.iter().enumerate() {
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        if !matches!(status, "pending" | "in_progress") {
+            continue;
+        }
+        let ev = evidence_rows.get(idx).filter(|row| {
+            row.get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == status)
+        });
+        let key = ev
+            .and_then(|row| row.get("taskKey"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let phase = ev.and_then(|row| row.get("phase")).and_then(Value::as_str);
+        let wait_kind = ev
+            .and_then(|row| row.get("waitKind"))
+            .and_then(Value::as_str);
+        if status == "in_progress" {
+            let blocker = task.get("blocker").and_then(Value::as_object);
+            let active_aid = blocker
+                .filter(|b| b.get("kind").and_then(Value::as_str) == Some("active_dispatch"))
+                .and_then(|b| b.get("assignmentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let orphaned_active = active_aid.is_some_and(|aid| !live_assignments.contains(aid));
+            let derived_phase = phase.unwrap_or_else(|| {
+                if orphaned_active {
+                    "orphaned"
+                } else if active_aid.is_some() {
+                    "active"
+                } else {
+                    crate::continuation::phase_for_unlinked(task)
+                }
+            });
+            if derived_phase == "unverified" {
+                out.unverified_in_progress += 1;
+                push_assessment_key(&mut out.unverified_in_progress_task_keys, key);
+            } else if matches!(derived_phase, "orphaned" | "ended" | "delivered")
+                || wait_kind == Some("orphaned_dispatch")
+            {
+                out.orphaned_dispatch += 1;
+                push_assessment_key(&mut out.orphaned_task_keys, key);
+            } else if derived_phase == "ready_to_dispatch" {
+                out.ready_to_dispatch += 1;
+                push_assessment_key(&mut out.ready_task_keys, key);
+            }
+            continue;
+        }
+        let category = if let Some(kind) = wait_kind {
+            match kind {
+                "ready_to_dispatch" => Some("ready"),
+                "orphaned_dispatch" => Some("orphaned"),
+                "dangling_decision" => Some("dangling"),
+                "external_resource" => Some("external"),
+                _ => None,
+            }
+        } else if let Some(phase) = phase {
+            match phase {
+                "ready_to_dispatch" => Some("ready"),
+                "orphaned" => Some("orphaned"),
+                "dangling_decision" => Some("dangling"),
+                _ => None,
+            }
+        } else {
+            let blocker = task.get("blocker").and_then(Value::as_object);
+            match blocker
+                .and_then(|b| b.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "active_dispatch" => Some("orphaned"),
+                "needs_external_resource" if task_is_actionable_external_wait(task) => {
+                    Some("external")
+                }
+                "needs_owner_decision" => Some("dangling"),
+                "next_action" => Some("ready"),
+                _ => None,
+            }
+        };
+        match category {
+            Some("ready") => {
+                out.ready_to_dispatch += 1;
+                push_assessment_key(&mut out.ready_task_keys, key);
+            }
+            Some("orphaned") => {
+                out.orphaned_dispatch += 1;
+                push_assessment_key(&mut out.orphaned_task_keys, key);
+            }
+            Some("dangling") => {
+                out.dangling_decision += 1;
+                push_assessment_key(&mut out.dangling_decision_task_keys, key);
+            }
+            Some("external") => {
+                out.recheckable_external_wait += 1;
+                push_assessment_key(&mut out.recheckable_external_wait_task_keys, key);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Predicate form of [`board_revival_assessment`]: true when no live
+/// assignment exists and the board has at least one actionable row.
+pub fn board_needs_revival(
+    board: &Value,
+    live_assignments: &HashSet<String>,
+    evidence_rows: &[Value],
+) -> bool {
+    board_revival_assessment(board, live_assignments, evidence_rows).needs_revival()
+}
+
 pub fn task_is_idle(
     task: &Value,
     running_assignment_ids: &HashSet<String>,
@@ -2284,5 +2590,100 @@ mod tests {
         assert_eq!(diag.external_resource, 1);
         assert_eq!(diag.owner_decision, 1);
         assert_eq!(diag.actionable_revive_count(), 1);
+    }
+
+    #[test]
+    fn board_needs_revival_true_for_ready_dangling_external_and_orphaned_rows() {
+        let board = json!({
+            "revision": 4,
+            "tasks": [
+                {"title": "Ready task", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "run the test suite"}},
+                {"title": "Dangling decision", "status": "pending",
+                 "blocker": {"kind": "needs_owner_decision", "questionId": "q-gone", "question": "Which?"}},
+                {"title": "External wait", "status": "pending",
+                 "blocker": {"kind": "needs_external_resource", "resource": "GPU",
+                             "check": "nvidia-smi", "ownerAction": "wait"}},
+                {"title": "Orphaned dispatch", "status": "pending",
+                 "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-dead"}}
+            ]
+        });
+        let keys: Vec<String> = ["k-ready", "k-dangling", "k-external", "k-orphaned"]
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect();
+        let live = HashSet::new();
+        let questions = HashSet::new();
+        let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
+        let assessment = board_revival_assessment(&board, &live, &rows);
+        assert!(assessment.needs_revival());
+        assert_eq!(assessment.ready_to_dispatch, 1);
+        assert_eq!(assessment.dangling_decision, 1);
+        assert_eq!(assessment.recheckable_external_wait, 1);
+        assert_eq!(assessment.orphaned_dispatch, 1);
+        assert_eq!(assessment.ready_task_keys, vec!["k-ready".to_owned()]);
+        assert_eq!(
+            assessment.dangling_decision_task_keys,
+            vec!["k-dangling".to_owned()]
+        );
+        assert_eq!(
+            assessment.recheckable_external_wait_task_keys,
+            vec!["k-external".to_owned()]
+        );
+        assert_eq!(assessment.orphaned_task_keys, vec!["k-orphaned".to_owned()]);
+        assert!(board_needs_revival(&board, &live, &rows));
+    }
+
+    #[test]
+    fn board_needs_revival_true_for_unverified_in_progress_and_false_when_live() {
+        let board = json!({
+            "revision": 5,
+            "tasks": [
+                {"title": "Bare in progress", "status": "in_progress"}
+            ]
+        });
+        let keys = vec!["k-unverified".to_owned()];
+        let live = HashSet::new();
+        let questions = HashSet::new();
+        let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
+        assert_eq!(rows[0]["phase"], json!("unverified"));
+        let assessment = board_revival_assessment(&board, &live, &rows);
+        assert_eq!(assessment.unverified_in_progress, 1);
+        assert_eq!(
+            assessment.unverified_in_progress_task_keys,
+            vec!["k-unverified".to_owned()]
+        );
+        assert!(board_needs_revival(&board, &live, &rows));
+
+        // Any live assignment suppresses revival: the Worker settlement wake owns the turn.
+        let running: HashSet<String> = HashSet::from(["asgn-live".to_owned()]);
+        assert!(!board_needs_revival(&board, &running, &rows));
+    }
+
+    #[test]
+    fn board_needs_revival_false_for_clean_or_non_actionable_board() {
+        let board = json!({
+            "revision": 6,
+            "tasks": [
+                {"title": "Done", "status": "completed"},
+                {"title": "Cancelled", "status": "cancelled", "reason": "superseded"},
+                {"title": "Waiting on owner", "status": "pending",
+                 "blocker": {"kind": "needs_owner_decision", "questionId": "q-live", "question": "Pick one"}},
+                {"title": "Terminal limit", "status": "pending",
+                 "blocker": {"kind": "needs_external_resource", "resource": "H100",
+                             "check": "nvidia-smi", "unavailable": true, "limit": "no GPU"}}
+            ]
+        });
+        let keys: Vec<String> = ["k-done", "k-cancel", "k-owner", "k-limit"]
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect();
+        let live = HashSet::new();
+        let questions: HashSet<String> = HashSet::from(["q-live".to_owned()]);
+        let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
+        let assessment = board_revival_assessment(&board, &live, &rows);
+        assert_eq!(assessment.actionable_count(), 0);
+        assert!(!assessment.needs_revival());
+        assert!(!board_needs_revival(&board, &live, &rows));
     }
 }

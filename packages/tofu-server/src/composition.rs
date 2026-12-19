@@ -655,6 +655,21 @@ pub fn compose_with_resident(
                             detail,
                         );
                     }
+                    // 3. Coordinator board revival parity with `tofu-engine serve`.
+                    if report.terminal_committed {
+                        let project_hint = task
+                            .context
+                            .get("projectPath")
+                            .or_else(|| task.context.get("workspace"))
+                            .and_then(serde_json::Value::as_str);
+                        let _ = tofu_core_rs::engine::tools::coordination_runtime::maybe_revive_coordinator_board(
+                            client,
+                            task.identity.owner_user_id,
+                            &task.identity.conversation_id,
+                            project_hint,
+                            Some(settle_data_dir.as_path()),
+                        );
+                    }
                 }
                 let (
                     Some(routes),

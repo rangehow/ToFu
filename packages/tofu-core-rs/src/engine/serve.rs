@@ -84,7 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tofu_storage_client::{Cancellation, StorageBackend, StorageCapabilities, StorageV2Client};
+use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
 
 mod adapters;
 mod bootstrap_turn;
@@ -94,6 +94,7 @@ pub(crate) mod resource_context;
 mod restart_forensics;
 mod self_image;
 mod signals_and_leases;
+mod storage_capabilities;
 
 use adapters::{
     HeartbeatGuard, ResidentApprovalGate, ResidentDurableStore, ResidentStreamingProvider,
@@ -117,6 +118,7 @@ use signals_and_leases::{
 };
 #[cfg(unix)]
 use signals_and_leases::{LeaseFdGuard, ManagerFdWatcher};
+use storage_capabilities::{StorageCapabilityAuthority, StorageCapabilitySnapshot};
 
 /// Minimal scalar fields required by `execute_job::settle_panicked_job` so
 /// worker threads never clone the full claimed job JSON payload up front.
@@ -957,29 +959,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
-    let storage_caps = authority.backend.capabilities();
-    let storage_health = if storage_caps.supports_health_probe {
-        authority.client.health(None)
-    } else {
-        Value::Null
-    };
-    let research_harvest_available =
-        storage_caps.has_owner_scoped_capability(&storage_health, "ownerScopedWorkerClaims");
-    let native_swarm = storage_caps.has_owner_scoped_capability(
-        &storage_health,
-        tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY,
-    );
-    let automation_execution =
-        storage_caps.has_owner_scoped_capability(&storage_health, automation::CAPABILITY);
-    let trading_replay = if research_harvest_available {
-        trading_replay::Runner::discover(&config.storage_config)
-    } else {
-        None
-    };
-    let kinds =
-        advertised_durable_job_kinds(storage_caps, &storage_health, trading_replay.is_some());
-    let kinds = kinds.as_slice();
-    handler.bind_durable_job_kinds(kinds);
+    let storage_capabilities = Arc::new(StorageCapabilityAuthority::from_client(Arc::clone(
+        &authority.client,
+    )));
+    let trading_replay = trading_replay::Runner::discover(&config.storage_config);
+    let trading_replay_discovered = trading_replay.is_some();
+    let kinds_authority = Arc::clone(&storage_capabilities);
+    let durable_job_kinds_source: Arc<dyn Fn() -> Vec<&'static str> + Send + Sync> =
+        Arc::new(move || {
+            let snapshot = kinds_authority.snapshot();
+            snapshot.durable_job_kinds(trading_replay_discovered && snapshot.research_harvest)
+        });
+    handler.bind_durable_job_kinds_source(Arc::clone(&durable_job_kinds_source));
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
@@ -1383,23 +1374,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         owner_user_id: authority.owner_user_id,
         data_root: config.data_root.clone(),
         provider_base_url: config.provider_base_url.clone(),
-        research_harvest_available,
-        native_swarm,
-        automation_execution,
+        storage_capabilities: Arc::clone(&storage_capabilities),
         trading_replay,
-        coordinator_report_available: storage_health
-            [tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY]
-            == 1,
-        coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY]
-            == 1,
-        coordinator_deadline_available: storage_health
-            [tofu_contracts::coordinator_deadline::CAPABILITY]
-            == 1,
-        coordinator_report_files_available: storage_health
-            [tofu_contracts::coordinator_report::FILES_CAPABILITY]
-            == 1,
-        device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
-        device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
         swarms: Arc::clone(&handler.swarms),
@@ -1441,7 +1417,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         Arc::clone(&shutdown),
         Arc::clone(&registry),
     );
-    if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1
+    if storage_capabilities
+        .snapshot()
+        .coordinator_deadline_recovery
         && !shutdown.load(Ordering::SeqCst)
     {
         coordinator_deadline_recovery::recover(&ctx.client, ctx.owner_user_id, &ctx.data_root);
@@ -1513,6 +1491,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let mut suppressed_claim_horizon_err: Option<(String, String, u64)> = None;
     while !shutdown.load(Ordering::SeqCst) {
         watch_wake.reset_sleep_flag();
+        let kinds = durable_job_kinds_source();
         // Opportunistically reap finished worker threads.
         let mut still_running = Vec::with_capacity(worker_threads.len());
         for handle in worker_threads.drain(..) {
@@ -1528,7 +1507,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let ready_to_claim = if speculative_claim {
             true
         } else {
-            match claim_horizon(&authority.client, kinds) {
+            match claim_horizon(&authority.client, &kinds) {
                 Ok(Some(0)) => {
                     if let Some((code, _, suppressed)) = suppressed_claim_horizon_err.take() {
                         if suppressed > 0 {
@@ -1670,7 +1649,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         match claim_next_worker_job(
             &authority.client,
             &worker_id,
-            kinds,
+            &kinds,
             now_unix_ms(),
             WORKER_LEASE_MS,
             &cmd_id,
@@ -2384,78 +2363,14 @@ pub fn load_turn_history_messages(
 /// Derive the durable worker job kinds advertised by `tofu-engine serve` from
 /// declarative [`StorageCapabilities`] and the authority's probed `health()`
 /// payload — uniform across TofuDB, SQLite, and PostgreSQL.
+#[cfg(test)]
 fn advertised_durable_job_kinds(
-    storage_caps: StorageCapabilities,
+    storage_caps: tofu_storage_client::StorageCapabilities,
     storage_health: &Value,
     trading_replay_available: bool,
 ) -> Vec<&'static str> {
-    let can_execute_roles = storage_caps
-        .has_owner_scoped_capability(storage_health, "ownerScopedOrchestrationRoleExecution");
-    let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
-    if trading_replay_available {
-        kinds.push(tofu_storage_client::trading_replay_job::kind());
-    }
-    let native_swarm = storage_caps.has_owner_scoped_capability(
-        storage_health,
-        tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY,
-    );
-    if native_swarm {
-        kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
-    }
-    let automation_execution =
-        storage_caps.has_owner_scoped_capability(storage_health, automation::CAPABILITY);
-    if automation_execution {
-        kinds.extend([
-            automation::CLOCK_KIND,
-            automation::EVENT_KIND,
-            automation::RUN_KIND,
-        ]);
-    }
-    let research_harvest_available =
-        storage_caps.has_owner_scoped_capability(storage_health, "ownerScopedWorkerClaims");
-    if research_harvest_available {
-        kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
-        kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
-        kinds.push(tofu_contracts::research_survey_map::JOB_KIND);
-        kinds.push(tofu_contracts::research_survey_map::MAP_BATCH_JOB);
-        kinds.push(tofu_contracts::research_survey_map::REDUCE_JOB);
-        kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
-        kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
-        kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
-        kinds.push(tofu_contracts::research_discovery_birth::SEARCH_JOB);
-        kinds.push(tofu_contracts::research_document::JOB_KIND);
-        kinds.push(tofu_contracts::research_ideate::JOB_KIND);
-    }
-    if storage_caps.has_owner_scoped_capability(storage_health, "ownerScopedProjectIntegration") {
-        kinds.push(tofu_contracts::integration_execution::JOB_KIND);
-    }
-    if storage_caps.has_owner_scoped_capability(storage_health, "ownerScopedAssignmentPublication")
-    {
-        kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
-    }
-    if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
-        kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
-    }
-    if storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1 {
-        kinds.push(tofu_contracts::coordinator_deadline::JOB_KIND);
-    }
-    if can_execute_roles {
-        kinds.push(orchestration_text_role::KIND);
-    }
-    if can_execute_chains {
-        kinds.push(orchestration_text_role::CHAIN_KIND);
-        if storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
-            kinds.push(orchestration_text_role::FIRST_EDGE_KIND);
-        }
-        if storage_health["ownerScopedOrchestrationChecklistRole"] == 1 {
-            kinds.push(orchestration_text_role::CHECKLIST_KIND);
-        }
-        if storage_health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1 {
-            kinds.push(orchestration_text_role::FIRST_EDGE_CHECKLIST_KIND);
-        }
-    }
-    kinds
+    StorageCapabilitySnapshot::resolve(storage_caps, storage_health)
+        .durable_job_kinds(trading_replay_available)
 }
 
 fn quota_exhausted_observer_with<F>(persist: F) -> QuotaExhaustedObserver

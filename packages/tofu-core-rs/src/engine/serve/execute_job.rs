@@ -1170,6 +1170,9 @@ fn execute_conversation_attempt(
         return;
     }
 
+    // Resolve owner-scoped authority gates once for this Turn; an unavailable
+    // or not-ready boot probe refreshes on demand (no engine restart).
+    let storage_capabilities = ctx.storage_capabilities();
     // Commit durable worker entry before any model/tool effect.
     let worker_process = current_worker_process();
     let started = match start_attempt_with_project_grant(
@@ -1180,7 +1183,7 @@ fn execute_conversation_attempt(
         &claim,
         worker_process,
         attempt["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] == true,
-        ctx.automation_execution,
+        storage_capabilities.automation_execution,
         &format!("start:{attempt_id}:{}", claim.fencing_token),
     ) {
         Ok(res) => res,
@@ -1802,9 +1805,10 @@ fn execute_conversation_attempt(
     let routing_tenant =
         build_lookup_from_config(ctx.owner_user_id, &attempt_config, &model).tenant_id;
     let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
-    let need_coordinator_resolve =
-        ctx.coordinator_report_available && standard_turn_tools_allowed && !attended_checkpoint;
-    let need_device_wait_check = ctx.device_wait_available
+    let need_coordinator_resolve = storage_capabilities.coordinator_report
+        && standard_turn_tools_allowed
+        && !attended_checkpoint;
+    let need_device_wait_check = storage_capabilities.device_wait
         && !attended_checkpoint
         && !restricted_project
         && is_live_main_turn;
@@ -1929,8 +1933,8 @@ fn execute_conversation_attempt(
         match resolved {
             Ok(scope) => Some(super::super::tools::coordinator_report::Binding {
                 accepts_files: false,
-                accepts_board_updates: ctx.coordinator_board_available,
-                accepts_board_deadlines: ctx.coordinator_deadline_available,
+                accepts_board_updates: storage_capabilities.coordinator_board,
+                accepts_board_deadlines: storage_capabilities.coordinator_deadline,
                 scope,
                 turn_id: turn_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -1947,7 +1951,7 @@ fn execute_conversation_attempt(
     } else {
         coordinator_binding_refusal = Some(format!(
             "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: {}",
-            if !ctx.coordinator_report_available {
+            if !storage_capabilities.coordinator_report {
                 "the storage authority does not report the owner-scoped Coordinator report capability"
             } else if attended_checkpoint {
                 "an attended Continue/checkpoint Turn never owns the Coordinator board"
@@ -2216,7 +2220,7 @@ fn execute_conversation_attempt(
     }
     if let Some(binding) = coordinator_report.as_mut() {
         binding.accepts_files =
-            ctx.coordinator_report_files_available && response_publication.is_some();
+            storage_capabilities.coordinator_report_files && response_publication.is_some();
         if let Some(specs) = attempt_config
             .entry("tools")
             .or_insert_with(|| json!([]))
@@ -2258,7 +2262,7 @@ fn execute_conversation_attempt(
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
             specs.retain(|tool| tool["function"]["name"] != "produce_research");
-            if ctx.research_harvest_available {
+            if storage_capabilities.research_harvest {
                 specs.push(super::super::tools::research_discovery::specification());
                 specs.push(super::super::tools::research_workspace::specification());
                 specs.push(super::super::tools::research_document::specification());
@@ -2984,7 +2988,7 @@ fn execute_conversation_attempt(
     }
     if desktop.wait {
         tools = tools.with_device_wait(super::super::tools::device_wait::Binding {
-            allow_selector: ctx.device_wait_selector_available,
+            allow_selector: storage_capabilities.device_wait_selector,
             attempt: attempt_id.to_owned(),
             turn: turn_id.to_owned(),
             worker_claim: claim.to_json(),
@@ -3003,7 +3007,7 @@ fn execute_conversation_attempt(
     let colab_execution_available = colab_host.is_some();
     if resource_tools_allowed {
         tools = tools.with_resource_tools();
-        if ctx.research_harvest_available {
+        if storage_capabilities.research_harvest {
             tools = tools.with_research_discovery(&model);
         }
         if let Some(host) = colab_host {
@@ -6775,16 +6779,14 @@ pub(super) mod settlement_and_queue_tests {
             owner_user_id: owner,
             data_root: data_root.clone(),
             provider_base_url: None,
-            research_harvest_available: false,
-            native_swarm: false,
-            automation_execution: false,
-            coordinator_report_available: true,
+            storage_capabilities: Arc::new(StorageCapabilityAuthority::fixed(
+                tofu_storage_client::StorageBackend::Sqlite.capabilities(),
+                json!({
+                    "ready": true,
+                    tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY: 1,
+                }),
+            )),
             trading_replay: None,
-            coordinator_board_available: false,
-            coordinator_deadline_available: false,
-            coordinator_report_files_available: false,
-            device_wait_available: false,
-            device_wait_selector_available: false,
             worker_id: "serve-test-worker".into(),
             registry: ActiveTurnRegistry::new(),
             swarms: super::super::super::resident::SwarmSessionRegistry::new(),

@@ -465,7 +465,38 @@ impl RestartTriggerDecision {
             "deadline-unobserved" => "planned_restart_engine_unobserved",
             "unobserved" => "engine_unobservable_restart_proceeded",
             "not-waited" => "planned_restart_without_waiting",
+            // A deadline that fires while the engine still reports live attempts
+            // is an explicit override, never the generic planned restart: the
+            // drain force-settles work that was still running, and the record
+            // names that fact next to the count.
+            "deadline" if self.in_flight_at_release.is_some_and(|count| count > 0) => {
+                "live_attempts_force_settled"
+            }
             _ => "planned_restart",
+        }
+    }
+
+    /// Why a restart that is not a quiet clearance still proceeds, in one
+    /// explicit machine-readable word.
+    ///
+    /// A restart must never proceed on the strength of an observation it did
+    /// not make (or attempts it could not settle) without saying so: the
+    /// blocking door records this in the result and in `lastRestart.triggerQuiesce`,
+    /// and the deferred door's audit line already carries the same record.
+    pub fn proceed_reason(&self) -> &'static str {
+        match self.outcome.as_str() {
+            "quiet" | "quiet-now" => "quiescence-observed",
+            "not-serving" => "no-serving-worker",
+            "engine-not-ready" => "engine-record-not-serving",
+            "disabled" => "hold-disabled",
+            "deadline" if self.in_flight_at_release.is_some_and(|count| count > 0) => {
+                "deadline-live-attempts-force-settled"
+            }
+            "deadline" => "deadline-observed",
+            "deadline-unobserved" => "deadline-attempt-count-unobserved",
+            "unobserved" => "engine-attempt-count-unobserved",
+            "not-waited" => "wait-deliberately-skipped",
+            _ => "unspecified",
         }
     }
 
@@ -521,6 +552,7 @@ impl RestartTriggerDecision {
             "engineRecordState": self.engine_record_at_release.map(EngineRecordState::as_str),
             "probes": self.probes,
             "settlement": self.settlement(),
+            "proceedReason": self.proceed_reason(),
         });
         // The ceiling and the callers' patience are the *blocking* door's facts.
         // Printing them on a deferred record that spent 3600 s would be a
@@ -598,6 +630,6 @@ impl RestartTriggerDecision {
                 RestartTriggerDoor::Deferred => "none".to_owned(),
             },
             self.settlement()
-        )
+        ) + &format!(" proceedReason={}", self.proceed_reason())
     }
 }

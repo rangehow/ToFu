@@ -465,11 +465,43 @@ fn assert_backup_receipt(payload: &Value, backup_dir: &Path) {
 fn assert_online_backup_metric_fields(section: &Value) {
     assert!(section["epochs_completed"].is_u64());
     assert!(section["epochs_failed"].is_u64());
+    assert!(section["epochs_paused"].is_u64());
+    assert!(section["epochs_interrupted"].is_u64());
     assert!(section["epoch_in_progress"].is_boolean());
-    for optional in ["last_success_unix_ms", "last_error", "last_report"] {
+    assert!(section.get("last_outcome").is_some());
+    assert!(section["resuming_interrupted_epoch"].is_boolean());
+    for optional in [
+        "last_success_unix_ms",
+        "last_error",
+        "last_report",
+        "last_failure_unix_ms",
+        "last_interruption_unix_ms",
+    ] {
         assert!(
             section.get(optional).is_some(),
             "onlineBackup.{optional} must be present (null before the first epoch)"
+        );
+    }
+}
+
+/// The health component carries the typed last-epoch outcome and its recency
+/// beside driver liveness.
+fn assert_online_backup_health_component(section: &Value, outcome: Value) {
+    assert_eq!(section["configured"], json!(true));
+    assert_eq!(section["healthy"], json!(true));
+    assert_eq!(section["lastOutcome"], outcome);
+    assert_eq!(section["epochInProgress"], json!(false));
+    assert_eq!(section["epochsFailed"], json!(0));
+    assert_eq!(section["epochsInterrupted"], json!(0));
+    assert_eq!(section["resumingInterruptedEpoch"], json!(false));
+    for field in [
+        "lastSuccessUnixMs",
+        "lastFailureUnixMs",
+        "lastInterruptionUnixMs",
+    ] {
+        assert!(
+            section.get(field).is_some(),
+            "onlineBackup.{field} must be present (null before observed)"
         );
     }
 }
@@ -670,10 +702,7 @@ fn system_backup_publishes_a_complete_restorable_snapshot() {
     assert_eq!(health["contract"], json!("tofu-db.system-health.v1"));
     assert_eq!(health["backend"], json!("tofudb"));
     assert_eq!(health["ready"], json!(true));
-    assert_eq!(
-        health["components"]["onlineBackup"],
-        json!({"configured": true, "healthy": true})
-    );
+    assert_online_backup_health_component(&health["components"]["onlineBackup"], Value::Null);
 
     // Metrics endpoint: the onlineBackup section is present with the full
     // epoch counter set from boot.
@@ -718,10 +747,9 @@ fn system_backup_publishes_a_complete_restorable_snapshot() {
     // Health still reports a configured, healthy driver after real work.
     let health = client.control_json("system.health");
     assert_eq!(health["ready"], json!(true));
-    assert_eq!(
-        health["components"]["onlineBackup"],
-        json!({"configured": true, "healthy": true})
-    );
+    let online_backup = &health["components"]["onlineBackup"];
+    assert_online_backup_health_component(online_backup, json!("published"));
+    assert!(online_backup["lastSuccessUnixMs"].is_u64());
 
     daemon.stop_gracefully();
 

@@ -186,7 +186,8 @@ async function loadFolderMembers(id) {
   try {
     const env = typeof Api !== 'undefined' && Api.conversations && Api.conversations.listByFolder
       ? await Api.conversations.listByFolder(id) : null;
-    const rows = env && Array.isArray(env.items) ? env.items : [];
+    const rows = env && Array.isArray(env.items)
+      ? env.items.map(row => ({ ...row, busy: row?.busy === true })) : [];
     if (typeof mergeConversationCatalogRows === 'function') {
       mergeConversationCatalogRows(rows);
     }

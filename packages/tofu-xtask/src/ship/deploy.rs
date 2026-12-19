@@ -515,6 +515,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         )?;
         prune_old_releases(root);
         let _ = prune_stale_frontend_assets(root);
+        enqueue_green_spine_sweep_request(root, &head_at_start);
         emit_ship_verdict(
             json_output,
             true,
@@ -618,6 +619,55 @@ pub(super) struct InPlaceShipContext<'a> {
     pub(super) verify_cmds: &'a [String],
     pub(super) json_output: bool,
     pub(super) total_started: Instant,
+}
+
+/// Queue one automatic Green Spine regression sweep for `revision` after a
+/// successful `ship` verification.
+///
+/// `tofu-xtask` is a leaf crate and cannot depend on `tofu-project`, so the
+/// request is published as the revision-named marker
+/// `<git-common-dir>/tofu-green-spine/requests/<revision>`. The integration
+/// driver (`tofu-server`) ingests markers into the durable per-revision sweep
+/// ledger, which makes the trigger idempotent across both processes.
+pub(super) fn enqueue_green_spine_sweep_request(root: &Path, revision: &str) {
+    let revision = revision.trim().to_ascii_lowercase();
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return;
+    }
+    let Ok(common) = git_common_dir(root) else {
+        return;
+    };
+    let requests = common.join("tofu-green-spine").join("requests");
+    if fs::create_dir_all(&requests).is_err() {
+        return;
+    }
+    let _ = fs::write(requests.join(revision), b"");
+}
+
+fn git_common_dir(root: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .map_err(|error| format!("git rev-parse --git-common-dir: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-parse --git-common-dir failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if raw.is_empty() {
+        return Err("git rev-parse --git-common-dir returned an empty path".to_owned());
+    }
+    let path = PathBuf::from(&raw);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -840,6 +890,9 @@ pub(super) fn execute_in_place_ship_with(
         total_ms,
         receipt_path,
     );
+    if ok {
+        enqueue_green_spine_sweep_request(ctx.root, ctx.revision);
+    }
     Ok(Some(InPlaceShipOutcome {
         ok,
         status,

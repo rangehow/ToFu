@@ -661,6 +661,32 @@ created on first use, and an unmanaged folder is the state before adoption. The
 landing queue is the only store whose loss would drop work, which is why it
 never falls back without first trying the last known good document.
 
+### Automatic Green Spine regression sweeps
+
+An accepted landing and a successful `tofu-xtask ship` verification both queue
+one automatic Green Spine regression sweep for the exact landed revision. The
+ledger is durable and idempotent per full commit revision: a second request for
+the same revision (from either trigger, in either process) returns the existing
+receipt and never schedules a second check command run.
+
+- `packages/tofu-project/src/git_landing_publication.rs` queues the `land`
+  trigger after `publish_verified`/`recover_verified` returns an accepted
+  (`status: "landed"`) outcome with a commit.
+- `packages/tofu-xtask/src/ship/deploy.rs` is a leaf crate that cannot depend on
+  `tofu-project`, so after a verified `ship` it writes the revision-named marker
+  `<git-common-dir>/tofu-green-spine/requests/<revision>`. `tofu-server`'s
+  integration thread consumes markers into the same ledger.
+- `packages/tofu-project/src/green_spine.rs` owns the ledger
+  (`<git-common-dir>/tofu-green-spine/sweeps.json`, protected by `sweeps.lock`
+  and written through `state_file::write_document`). `IntegrationService`
+  drains pending receipts on its dedicated `tofu-green-spine` thread, claims
+  each revision (`pending -> running`) under the lock, runs the configured check
+  command through `verify_and_bisect_green_spine_with`, records
+  `passed`/`failed` with the report, and emits one
+  `integration.green_spine.sweep.passed` or
+  `integration.green_spine.regression` log record. Without a configured check
+  command nothing is queued or run.
+
 ### Lanes
 
 The native replacement for a lane is an ordinary Git worktree on fast local

@@ -5844,7 +5844,6 @@ pub(super) fn sanitize_queued_turn_config(config: &mut Map<String, Value>, is_hu
     if !is_human {
         config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
         config.remove("_conversationExecutionIdentity");
-        config.remove(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION);
         config.remove(tofu_contracts::working_facts_records::ATTEMPT_SCOPE);
     } else if let Some(identity) = config
         .get_mut("_conversationExecutionIdentity")
@@ -6024,11 +6023,20 @@ pub(super) fn drain_next_queued_turn(
             }
         }
     }
+    if !next_config.contains_key(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION) {
+        if let Some(val) =
+            settled_config.get(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION)
+        {
+            next_config.insert(
+                tofu_contracts::router_report_notice::ATTEMPT_DESTINATION.to_owned(),
+                val.clone(),
+            );
+        }
+    }
     if is_human {
         for key in [
             "_conversationExecutionIdentity",
             tofu_contracts::coordinator_report::ATTEMPT_SCOPE,
-            tofu_contracts::router_report_notice::ATTEMPT_DESTINATION,
             tofu_contracts::working_facts_records::ATTEMPT_SCOPE,
         ] {
             if !next_config.contains_key(key) {

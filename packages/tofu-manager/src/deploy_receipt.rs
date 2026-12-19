@@ -734,6 +734,48 @@ impl ReleaseTrust {
                 self.manager_clause(),
                 self.serving_clause(),
             ),
+            // A receipt in `restarting` is an in-flight transition, not an
+            // abandoned publish: reading it as `LIVE BUT UNVERIFIED` while the
+            // restart that wrote it is still running (and the smoke gate that
+            // follows it has not even started) is the false alarm the manager
+            // warning emitted on every deploy.
+            Trust::Unverified if self.state() == STATE_RESTARTING => format!(
+                "release {} is RESTARTING ({}): deploy {} recorded state '{}' at {}, \
+                 finishedAt={}, smoke={}{}{} — the restart is in flight and not verified yet; \
+                 confirm after the smoke gate, or recover a killed deploy with reverify",
+                self.short_slot(),
+                self.reason,
+                if self.deploy_id().is_empty() {
+                    "?".to_owned()
+                } else {
+                    self.deploy_id()
+                },
+                if self.state().is_empty() {
+                    "none".to_owned()
+                } else {
+                    self.state()
+                },
+                if self.receipt.str_of("updatedAt").is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    self.receipt.str_of("updatedAt").to_owned()
+                },
+                if self.receipt.str_of("finishedAt").is_empty() {
+                    "none".to_owned()
+                } else {
+                    self.receipt.str_of("finishedAt").to_owned()
+                },
+                match self.receipt.get("smoke") {
+                    Some(Value::Object(_)) => json!({
+                        "ran": self.receipt.obj_of("smoke").truthy("ran"),
+                        "ok": self.receipt.obj_of("smoke").truthy("ok"),
+                    })
+                    .to_string(),
+                    _ => "not-recorded".to_owned(),
+                },
+                self.manager_clause(),
+                self.serving_clause(),
+            ),
             Trust::Unverified => format!(
                 "release {} is LIVE BUT UNVERIFIED ({}): deploy {} last recorded state '{}' at {}, \
                  finishedAt={}, smoke={}{}{} — treat it as an unconfirmed publish, not a verified deploy",
@@ -797,6 +839,20 @@ impl ReleaseTrust {
     /// including the dev-host case, which is the one it was serving while it
     /// said nothing.
     pub fn warning(&self) -> Option<String> {
+        if self.trust == Trust::Unverified && self.state() == STATE_RESTARTING {
+            // The deploy wrote `restarting` before asking the manager to
+            // replace the worker; at the moment the new worker spawns the
+            // smoke gate has not run yet. Say the restart is in flight — never
+            // `LIVE BUT UNVERIFIED`, which is the word for an abandoned
+            // publish — and still name the recovery path for a killed deploy.
+            return Some(format!(
+                "{}; the restart is still in progress{}",
+                self.summary(),
+                self.recovery()
+                    .map(|recovery| format!("; {recovery}"))
+                    .unwrap_or_default()
+            ));
+        }
         matches!(self.trust, Trust::Unverified | Trust::DevHost).then(|| {
             format!(
                 "{}; continuing on the live binary, but the deploy is not confirmed{}",
@@ -1408,6 +1464,15 @@ mod tests {
         assert_eq!(trust.trust, Trust::Unverified);
         assert_eq!(trust.reason, "state-restarting");
         assert_eq!(shell_verdict(&root).1, "state-restarting");
+        let summary = trust.summary();
+        let warning = trust.warning().unwrap_or_default();
+        assert!(summary.contains("RESTARTING"), "{summary}");
+        assert!(!summary.contains("LIVE BUT UNVERIFIED"), "{summary}");
+        assert!(!warning.contains("LIVE BUT UNVERIFIED"), "{warning}");
+        assert!(
+            warning.contains("restart is in flight"),
+            "a restarting receipt must name itself in flight, not unverified: {warning}"
+        );
         let history = trust.status_projection()["history"].clone();
         assert_eq!(
             history.as_array().map(Vec::len).unwrap_or(0),
@@ -1417,6 +1482,79 @@ mod tests {
         assert_eq!(history[0]["state"], json!(STATE_STARTED));
         assert_eq!(history[1]["state"], json!(STATE_PUBLISHED));
         assert_eq!(history[2]["state"], json!(STATE_RESTARTING));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restarting_receipt_is_in_progress_and_a_finished_deploy_transitions_to_verified() {
+        let root = scratch("restart-transitions");
+        let published = publish_without_verification(&root);
+        let release = root.join("data/releases").join(
+            published
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        let release = release.to_string_lossy().into_owned();
+        let script_path = script("deploy_receipt.sh").to_string_lossy().into_owned();
+        bash_ok(&[
+            script_path.clone(),
+            "stage".into(),
+            "--release-dir".into(),
+            release.clone(),
+            "--state".into(),
+            STATE_RESTARTING.into(),
+            "--detail".into(),
+            "POST /restart issued".into(),
+        ]);
+        let in_flight = evaluate(&root);
+        assert_eq!(in_flight.state(), STATE_RESTARTING);
+        assert!(in_flight.summary().contains("RESTARTING"));
+        assert!(!in_flight.summary().contains("LIVE BUT UNVERIFIED"));
+        assert!(!in_flight
+            .warning()
+            .unwrap_or_default()
+            .contains("LIVE BUT UNVERIFIED"));
+
+        // The supervisor accepted the restart; the receipt is still not a
+        // verified deploy until the smoke gate and confirm run.
+        let slot_name = published
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        bash_ok(&[
+            script_path,
+            "restarted".into(),
+            "--release-dir".into(),
+            release,
+            "--live-digest".into(),
+            slot_name,
+        ]);
+        let restarted = evaluate(&root);
+        assert_eq!(restarted.state(), "restarted");
+        assert_eq!(restarted.trust, Trust::Unverified);
+        assert!(restarted.summary().contains("UNVERIFIED"));
+
+        bash_ok(&[
+            script("deploy_receipt.sh").to_string_lossy().into_owned(),
+            "confirm".into(),
+            "--release-dir".into(),
+            published.to_string_lossy().into_owned(),
+            "--live-digest".into(),
+            published
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ]);
+        let verified = evaluate(&root);
+        assert_eq!(
+            verified.trust,
+            Trust::Verified,
+            "reason: {}",
+            verified.reason
+        );
+        assert_eq!(verified.state(), STATE_VERIFIED);
+        assert!(verified.summary().contains("VERIFIED"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1561,6 +1699,10 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
         assert_eq!(projection["trusted"], json!(false));
         assert_eq!(projection["smoke"]["ok"], json!(false));
         assert!(projection["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("RESTARTING"));
+        assert!(!projection["summary"]
             .as_str()
             .unwrap_or_default()
             .contains("LIVE BUT UNVERIFIED"));

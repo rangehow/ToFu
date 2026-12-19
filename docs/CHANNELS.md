@@ -2204,6 +2204,46 @@ the original leak); asking the LLM in a prompt to avoid IDs/jargon
 leaked messages at the transport without normalizing them (drops the owner's
 only real update). See [ROUTER.md](ROUTER.md).
 
+### C15. Owner progress notifications & named liveness contract (2026-12-21)
+
+**Problem:** `ProgressDigest` emission was gated purely by
+`ReportDeduplicator::check_and_record` (exact SHA-256 state fingerprint). While
+work continued with unchanged substantive state (long build/CI/test/review
+stage, no new delivery, blocker, question or fault), every digest tick
+fingerprinted identically and was suppressed — so after 23:06 the owner's IM
+channel received no progress notice for a long stretch even though Tofu was
+actively working. Empty digests (`has_substantive_content() == false`) were also
+dropped silently, so an owner could face total silence instead of a low-noise
+"still in progress" update.
+
+**Decision:** `packages/tofu-channels-router/src/channels/reporting.rs` keeps
+pure state-change deduplication for substantive changes and adds one named
+liveness contract, `PROGRESS_LIVENESS_CONTRACT_MS = 30 * 60 * 1_000`, defined
+once and documented here — a correctness/liveness guarantee (an owner hears
+about active work at least once per contract window), never a tuning knob
+(Standing Principle 5). `ReportDeduplicator::evaluate_progress` returns
+`Substantive` when the state fingerprint changes (stage advance / task
+completion / blocker appearing or resolving / owner decision needed /
+delivery, including a substantive state that cleared to an empty envelope while
+work is active), suppresses identical duplicate events, returns `Liveness` at
+most once per contract window while `ProgressActivity.active` is true, and
+`Suppressed` whenever the work is idle. `router/digest.rs`
+(`build_liveness_progress_envelope`, `render_progress_for_channel`) renders the
+low-noise "仍在进行 / Still in progress + current stage + next step" copy from
+`router/digest_messages.rs` (all 7 locales) as a normal `ProgressDigest`, so it
+reuses the existing per-channel renderer and `channels.v1` outbox — no second
+send path. Behavior specs:
+`packages/tofu-channels-router/tests/progress_liveness_behavior.rs`.
+
+**Alternatives considered:** Adding a separate "liveness" report/outbox origin
+or a second sender (rejected: duplicates the existing renderer/outbox path and
+violates Standing Principle 4); shortening or removing deduplication entirely
+(rejected: identical-state ticks would spam the owner); making the interval a
+configurable cooldown/threshold (rejected: Standing Principle 5 — the constant
+is a named liveness contract, not a tuning hyperparameter); relying only on the
+LLM to remember to send pings (rejected: non-deterministic and already failed
+during continuous work).
+
 ## Durable state
 
 `ChannelStore(owner)` keeps everything in the `channels.v1` record namespace

@@ -11,6 +11,7 @@ const PAPER_BUILDS: Owner = owner!("routes/paper/builds", "routes/paper_builds_e
 const TASKS: Owner = owner!("routes/tasks", "routes/tasks/archive_and_trace");
 const PAPER_PIPELINE_PODCAST: Owner = owner!("routes/paper_pipeline/podcast");
 const PAPER_PROJECT_OVERVIEW: Owner = owner!("routes/paper/project_overview", "routes/paper");
+const PAPER_SUBMISSION_LEDGER: Owner = owner!("routes/paper/submission_ledger", "routes/paper");
 const TRANSLATE_WITH_PAPER_NOTES_REVIEW: Owner =
     owner!("routes/translate", "routes/paper/notes_review");
 const RESEARCH: Owner = owner!("routes/research", "routes/research/workspace_read");
@@ -277,6 +278,16 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/projects/{project_id}/paper-submission-override")
         .describe(&["paper", "project"], "Record or clear a manuscript user submission override (force submit) while preserving the honest gate verdict")
         .handler(PAPER_PROJECT_OVERVIEW, "paper_submission_override"),
+    v4("POST", "/api/v4/projects/<project_id>/paper-submission-ledger", Require(&["agents:paper"]))
+        .operation("api_v4_project_paper_submission_ledger_post")
+        .openapi_path("/api/v4/projects/{project_id}/paper-submission-ledger")
+        .describe(&["paper", "project"], "Record an owner-scoped paper submission ledger fact (venue, authors, prior/concurrent submission, source, time) with honest null for unknown fields")
+        .handler(PAPER_SUBMISSION_LEDGER, "handle_paper_submission_ledger"),
+    v4("GET", "/api/v4/projects/<project_id>/paper-submission-ledger", Require(&["agents:paper"]))
+        .operation("api_v4_project_paper_submission_ledger_get")
+        .openapi_path("/api/v4/projects/{project_id}/paper-submission-ledger")
+        .describe(&["paper", "project"], "Read the owner-scoped paper submission ledger for a project with honest null for unknown fields")
+        .handler(PAPER_SUBMISSION_LEDGER, "handle_paper_submission_ledger"),
     v4("POST", "/api/v4/paper/proposals/accept", Require(&["tasks"]))
         .operation("api_v1_paper_builds_v4_accept_paper_edit_proposal_10_post")
         .describe(&["paper"], "Accept selected hunks of an owned paper edit proposal (journaled writes)")

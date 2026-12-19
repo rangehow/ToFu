@@ -4609,7 +4609,34 @@ fn execute_conversation_attempt(
         Some(conversation_id),
     );
     if !conversation_id.is_empty() && !ctx.shutdown.load(Ordering::SeqCst) {
-        drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+        let drained = drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+        if !matches!(
+            drained,
+            QueueDrainOutcome::Dispatched | QueueDrainOutcome::LaneBusy
+        ) {
+            let project_hint = attempt_config
+                .get("projectPath")
+                .or_else(|| attempt_config.get("workspace"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned);
+            let outcome = super::super::tools::coordination_runtime::maybe_revive_coordinator_board(
+                &ctx.client,
+                ctx.owner_user_id,
+                conversation_id,
+                project_hint.as_deref(),
+                Some(ctx.data_root.as_path()),
+            );
+            if matches!(
+                outcome,
+                super::super::tools::coordination_runtime::CoordinatorBoardRevivalOutcome::Enqueued { .. }
+            ) {
+                if let Some(hook) = &ctx.wake_hook {
+                    hook();
+                }
+            }
+        }
     }
 }
 

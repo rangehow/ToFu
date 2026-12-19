@@ -1112,6 +1112,7 @@ pub(in crate::engine) fn canonical_nonhuman_origin(text: &str, queue_kind: &str)
     let initiator = if trimmed.starts_with("[Worker Settlement Notice") {
         "brain"
     } else if trimmed.starts_with("[Watchdog Stalled-Lead Resume]")
+        || trimmed.starts_with("[Coordinator board revival]")
         || trimmed.starts_with("[Watchdog Scheduled Recheck]")
         || trimmed.starts_with("Scheduled Watchdog review:")
         || trimmed.starts_with("[Coordinator commitment due]")
@@ -5586,6 +5587,529 @@ pub(crate) fn board_hygiene_wake_notice(
     };
 
     tofu_turn_lifecycle::continuation::board_hygiene_notice(board, orphaned_count)
+}
+
+/// Durable per-`(conversation_id, board_revision)` record for Coordinator
+/// settlement revival: proves one typed continuation was enqueued and, when the
+/// same revision settles again unchanged, carries the typed stalled-board signal.
+pub const BOARD_REVIVAL_NAMESPACE: &str = "project.coordinator.board_revival.v1";
+pub const BOARD_REVIVAL_KIND: &str = "coordinator_board_revival";
+pub const BOARD_STALLED_SIGNAL_KIND: &str = "coordinator_board_stalled";
+
+/// Outcome of the settlement board-revival pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoordinatorBoardRevivalOutcome {
+    NoAction,
+    Enqueued {
+        board_revision: u64,
+        actionable: usize,
+        command_id: String,
+    },
+    StalledSignal {
+        board_revision: u64,
+        actionable: usize,
+        signal_key: String,
+    },
+}
+
+impl CoordinatorBoardRevivalOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoAction => "no_action",
+            Self::Enqueued { .. } => "revival_enqueued",
+            Self::StalledSignal { .. } => "stalled_board_signal",
+        }
+    }
+}
+
+fn json_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+fn active_question_ids_for_coordinator(
+    client: &StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if owner == 0 || coordinator_id.is_empty() {
+        return ids;
+    }
+    let prefix = format!("{owner}:");
+    let Ok(rows) = record_list_all(client, owner, QUESTIONS_NAMESPACE, Some(&prefix)) else {
+        return ids;
+    };
+    for row in rows {
+        let val = &row["value"];
+        if val
+            .get("owner")
+            .and_then(Value::as_i64)
+            .is_some_and(|row_owner| row_owner != owner as i64)
+        {
+            continue;
+        }
+        let cid = val
+            .get("coordinatorId")
+            .or_else(|| val.get("conversationId"))
+            .or_else(|| val.get("conv_id"))
+            .and_then(Value::as_str);
+        if cid != Some(coordinator_id) {
+            continue;
+        }
+        if json_truthy(val.get("answeredAt"))
+            || json_truthy(val.get("withdrawnAt"))
+            || json_truthy(val.get("defaultAcceptedAt"))
+            || val
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !matches!(s, "open" | "pending"))
+        {
+            continue;
+        }
+        if let Some(qid) = val
+            .get("guidanceId")
+            .or_else(|| val.get("questionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ids.insert(qid.to_owned());
+        }
+    }
+    ids
+}
+
+fn live_assignment_ids_for_project(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    coordinator_id: &str,
+    live_tasks: &HashSet<String>,
+    live_convs: &HashSet<String>,
+) -> HashSet<String> {
+    let mut live = HashSet::new();
+    let norm = normalize_project_path(project_path);
+    let Ok(rows) = list_owned_assignments(client, owner) else {
+        return live;
+    };
+    for (_, doc, _) in rows {
+        let row_proj = doc
+            .get("project_path")
+            .or_else(|| doc.get("projectPath"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .unwrap_or_default();
+        let parent = doc
+            .get("parent_conversation_id")
+            .or_else(|| doc.get("parentConversationId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if row_proj != norm && parent != coordinator_id {
+            continue;
+        }
+        let Some(aid) = doc
+            .get("assignment_id")
+            .or_else(|| doc.get("assignmentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let task_id = doc
+            .get("task_id")
+            .or_else(|| doc.get("taskId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let attempt_id = doc
+            .get("attempt_id")
+            .or_else(|| doc.get("attemptId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let worker_conv = doc
+            .get("worker_conversation_id")
+            .or_else(|| doc.get("workerConversationId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let attempt_task = format!("conversation-attempt:{attempt_id}");
+        let has_live_job = (!task_id.is_empty() && live_tasks.contains(task_id))
+            || (!attempt_id.is_empty() && live_tasks.contains(&attempt_task))
+            || (!worker_conv.is_empty() && live_convs.contains(worker_conv));
+        if has_live_job {
+            live.insert(aid.to_owned());
+        }
+    }
+    live
+}
+
+fn render_board_revival_prompt(
+    project_path: &str,
+    board_revision: u64,
+    board_updated_at: u64,
+    assessment: &tofu_turn_lifecycle::progress::BoardRevivalAssessment,
+    task_keys: &[String],
+    board: &Value,
+) -> String {
+    let title_for = |key: &str| -> String {
+        task_keys
+            .iter()
+            .position(|k| k == key)
+            .and_then(|idx| {
+                board
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .and_then(|t| t.get(idx))
+            })
+            .and_then(|task| task.get("title").and_then(Value::as_str))
+            .map(|title| title.chars().take(160).collect())
+            .unwrap_or_else(|| key.to_owned())
+    };
+    let mut lines = vec![
+        "[Coordinator board revival]".to_owned(),
+        format!("Project: {project_path}"),
+        format!(
+            "Board revision: {board_revision} (updatedAt {board_updated_at}); no live Worker or Turn is running.",
+        ),
+        format!(
+            "The board still has {} actionable row(s) that need Coordinator action:",
+            assessment.actionable_count()
+        ),
+    ];
+    let mut add = |heading: &str, keys: &[String]| {
+        if keys.is_empty() {
+            return;
+        }
+        lines.push(format!("{heading}:"));
+        for key in keys {
+            lines.push(format!("- {} ({})", title_for(key), key));
+        }
+    };
+    add("Ready to dispatch", &assessment.ready_task_keys);
+    add("Orphaned dispatch", &assessment.orphaned_task_keys);
+    add("Dangling decision", &assessment.dangling_decision_task_keys);
+    add(
+        "Actionable external wait (recheck)",
+        &assessment.recheckable_external_wait_task_keys,
+    );
+    add(
+        "Unverified in_progress (no linked live Worker)",
+        &assessment.unverified_in_progress_task_keys,
+    );
+    lines.push(String::new());
+    lines.push(
+        "Take concrete action now and update the task board (`update_task_progress`): dispatch independent ready work in parallel with `delegate_project_work` passing `board_task_keys`, resume or replace orphaned dispatches, link a live Worker or close/cancel unverified in_progress rows, run read-only readiness probes for external waits, and open a real ask_human card or unblock dangling decisions. If nothing can proceed, record a verified blocker. Leaving the board unchanged will emit a stalled-board signal instead of re-waking this conversation.".to_owned(),
+    );
+    lines.join("\n")
+}
+
+/// Settlement-time Coordinator board revival shared by `tofu-engine serve` and
+/// embedded `tofu-server` settlement observers.
+///
+/// Evaluates the bound Coordinator's board only when no live Worker, active
+/// Coordinator Turn, or queued Turn exists. When actionable rows remain, it
+/// enqueues exactly one typed continuation keyed by `(conversation_id,
+/// board_revision)`; settling again with the same unchanged revision never
+/// re-wakes and instead records a typed stalled-board signal.
+pub fn maybe_revive_coordinator_board(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    project_path_hint: Option<&str>,
+    data_root: Option<&Path>,
+) -> CoordinatorBoardRevivalOutcome {
+    if owner == 0 || conversation_id.trim().is_empty() {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    let conv_id = conversation_id.trim();
+    let mut project_path = project_path_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if project_path.is_none() {
+        if let Ok(doc) = read_conversation_doc(client, owner, conv_id, false) {
+            project_path = doc
+                .get("settings")
+                .or_else(|| doc.pointer("/metadata/settings"))
+                .and_then(|s| s.get("projectPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    let Some(raw_project) = project_path else {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    };
+    let mut project_path = normalize_project_path(&raw_project);
+    if project_path.is_empty() {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    if let Some(root) = data_root {
+        let norm = normalize_project_path(&project_path);
+        if norm == router_home_path(root, owner) || norm == watchdog_home_path(root, owner) {
+            return CoordinatorBoardRevivalOutcome::NoAction;
+        }
+    }
+    let binding_row = match record_get(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &project_path),
+    ) {
+        Ok(row) => row,
+        Err(_) => return CoordinatorBoardRevivalOutcome::NoAction,
+    };
+    let binding = &binding_row["value"];
+    if binding
+        .get("availability")
+        .and_then(Value::as_str)
+        .unwrap_or("available")
+        != "available"
+    {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    if binding.get("conversationId").and_then(Value::as_str) != Some(conv_id) {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    let binding_revision = binding_row
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if binding_revision == 0 {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    if let Some(declared) = binding
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .map(normalize_project_path)
+        .filter(|p| !p.is_empty())
+    {
+        project_path = declared;
+    }
+    let active_jobs = match list_active_conversation_jobs(client, owner, None) {
+        Ok(jobs) => jobs,
+        Err(_) => return CoordinatorBoardRevivalOutcome::NoAction,
+    };
+    let mut live_tasks: HashSet<String> = HashSet::new();
+    let mut live_convs: HashSet<String> = HashSet::new();
+    for job in &active_jobs {
+        if let Some(tid) = job_task_id(job) {
+            live_tasks.insert(tid.to_owned());
+        }
+        if let Some(cid) = job_conversation_id(job) {
+            live_convs.insert(cid.to_owned());
+        }
+    }
+    if live_convs.contains(conv_id) {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    match has_queued_turn_or_skip(client, owner, conv_id) {
+        Ok(false) => {}
+        _ => return CoordinatorBoardRevivalOutcome::NoAction,
+    }
+
+    let head_key = tofu_turn_lifecycle::progress::head_key(owner as i64, &project_path);
+    let head_row = match record_get(
+        client,
+        owner,
+        tofu_contracts::coordinator_board::namespace(),
+        &head_key,
+    ) {
+        Ok(row) => row,
+        Err(_) => return CoordinatorBoardRevivalOutcome::NoAction,
+    };
+    let head = &head_row["value"];
+    if !head.is_object() {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    let Some(scope) = head.get("scope").filter(|v| v.is_object()) else {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    };
+    let scope_ok = scope.get("owner").and_then(Value::as_i64) == Some(owner as i64)
+        && scope
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .as_deref()
+            == Some(project_path.as_str())
+        && scope.get("coordinatorId").and_then(Value::as_str) == Some(conv_id)
+        && scope.get("bindingRevision").and_then(Value::as_u64) == Some(binding_revision);
+    if !scope_ok {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    let Some(board) = head.get("board").filter(|v| v.is_object()) else {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    };
+    let Some(tasks) = board.get("tasks").and_then(Value::as_array) else {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    };
+    let board_revision = board.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    if board_revision == 0 {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    let task_keys: Vec<String> = match head
+        .get("taskKeys")
+        .and_then(Value::as_array)
+        .filter(|arr| arr.len() == tasks.len())
+    {
+        Some(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        None => tofu_turn_lifecycle::task_history::plan_transition_in_memory(
+            &Value::Null,
+            &[],
+            board,
+            &Map::new(),
+            false,
+        ),
+    };
+    if task_keys.len() != tasks.len() {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+
+    let live_ids = live_assignment_ids_for_project(
+        client,
+        owner,
+        &project_path,
+        conv_id,
+        &live_tasks,
+        &live_convs,
+    );
+    let active_question_ids = active_question_ids_for_coordinator(client, owner, conv_id);
+    let evidence_rows = tofu_turn_lifecycle::progress::build_board_evidence_rows(
+        board,
+        &task_keys,
+        &live_ids,
+        &active_question_ids,
+    );
+    if !tofu_turn_lifecycle::progress::board_needs_revival(board, &live_ids, &evidence_rows) {
+        return CoordinatorBoardRevivalOutcome::NoAction;
+    }
+    let assessment =
+        tofu_turn_lifecycle::progress::board_revival_assessment(board, &live_ids, &evidence_rows);
+    let board_updated_at = board.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+    let record_key = format!("{owner}:{conv_id}:{board_revision}");
+    let existing = record_get(client, owner, BOARD_REVIVAL_NAMESPACE, &record_key)
+        .ok()
+        .filter(|row| row["value"].is_object());
+    let mut base_record = json!({
+        "kind": BOARD_REVIVAL_KIND,
+        "owner": owner,
+        "projectPath": project_path,
+        "coordinatorId": conv_id,
+        "bindingRevision": binding_revision,
+        "boardRevision": board_revision,
+        "boardUpdatedAt": board_updated_at,
+        "actionable": assessment.actionable_count(),
+        "assessment": assessment.to_json(),
+    });
+    if existing.is_some() {
+        // Same `(conversation_id, board_revision)` already received its one
+        // typed continuation. Emit a typed stalled-board signal, never re-wake.
+        base_record["outcome"] = json!("stalled_board");
+        base_record["signalKind"] = json!(BOARD_STALLED_SIGNAL_KIND);
+        base_record["status"] = json!("stalled");
+        let _ = record_put(
+            client,
+            owner,
+            BOARD_REVIVAL_NAMESPACE,
+            &record_key,
+            base_record,
+            None,
+            &format!("board-revival-stalled:{conv_id}:{board_revision}"),
+        );
+        return CoordinatorBoardRevivalOutcome::StalledSignal {
+            board_revision,
+            actionable: assessment.actionable_count(),
+            signal_key: record_key,
+        };
+    }
+
+    let prompt = render_board_revival_prompt(
+        &project_path,
+        board_revision,
+        board_updated_at,
+        &assessment,
+        &task_keys,
+        board,
+    );
+    let model = resolve_conversation_model(client, owner, conv_id, None, data_root)
+        .unwrap_or_else(|| "default".to_owned());
+    let conv_doc = read_conversation_doc(client, owner, conv_id, false).ok();
+    let mut config = build_wake_execution_config(
+        client,
+        owner,
+        &model,
+        "project_coordinator_l1",
+        &project_path,
+        conv_doc.as_ref(),
+        data_root,
+    );
+    config.insert("dagCoordinatorWake".into(), json!(true));
+    let rev_text = board_revision.to_string();
+    let command_id = bounded_receipt_command_id(
+        "board-revival",
+        owner,
+        format!("board-revival:{conv_id}:{board_revision}"),
+        &[conv_id, rev_text.as_str()],
+    );
+    let mut projection = Map::new();
+    projection.insert("role".into(), json!("user"));
+    projection.insert("content".into(), json!(prompt));
+    // Deterministic timestamp keeps the storage command id replay-identical.
+    projection.insert("timestamp".into(), Value::from(board_updated_at));
+    projection.insert("_msgId".into(), json!(command_id));
+    projection.insert("origin".into(), canonical_nonhuman_origin(&prompt, ""));
+    match enqueue_live_turn(
+        client,
+        owner,
+        conv_id,
+        &prompt,
+        "virtual_user",
+        config,
+        None,
+        Some(Value::Object(projection)),
+        false,
+        true,
+        &command_id,
+    ) {
+        Ok(_) => {}
+        Err(err) if is_command_id_reused_error(&err) => {}
+        Err(err) => {
+            if !is_turn_in_progress_error(&err) {
+                eprintln!(
+                    "maybe_revive_coordinator_board: enqueue failed conv={conv_id} rev={board_revision}: {err}"
+                );
+            }
+            return CoordinatorBoardRevivalOutcome::NoAction;
+        }
+    }
+    base_record["outcome"] = json!("revival_enqueued");
+    base_record["commandId"] = json!(command_id);
+    base_record["status"] = json!("enqueued");
+    let _ = record_put(
+        client,
+        owner,
+        BOARD_REVIVAL_NAMESPACE,
+        &record_key,
+        base_record,
+        None,
+        &format!("board-revival-enqueued:{conv_id}:{board_revision}"),
+    );
+    CoordinatorBoardRevivalOutcome::Enqueued {
+        board_revision,
+        actionable: assessment.actionable_count(),
+        command_id,
+    }
 }
 
 fn infer_model_family(model_id: &str) -> Option<String> {
@@ -11583,8 +12107,8 @@ mod supply_and_liveness_tests {
     use super::{
         binding_key, enqueue_live_turn, find_assignment, infer_worker_work_class,
         merge_enqueued_assignment_doc, normalize_project_path, now_unix_ms,
-        reconcile_orphaned_delegated_workers, record_delegated_worker_restart_handoff, record_put,
-        release_dependent_assignments, router_home_path, select_native_supply_models,
+        reconcile_orphaned_delegated_workers, record_delegated_worker_restart_handoff, record_get,
+        record_put, release_dependent_assignments, router_home_path, select_native_supply_models,
         settle_delegated_worker_attempt, tool_cancel_project_work,
         tool_dispatch_project_assignment, tool_get_conversation, tool_request_user_decision,
         tool_send_project_message, worker_assignment_key, worker_restart_handoff_command_id,
@@ -15405,6 +15929,216 @@ mod supply_and_liveness_tests {
             "second deliverable",
             "rd2",
         );
+    }
+
+    #[test]
+    fn coordinator_board_revival_wakes_once_then_emits_stalled_signal_without_rewake() {
+        use crate::engine::tools::coordination_runtime::{
+            maybe_revive_coordinator_board, CoordinatorBoardRevivalOutcome, BOARD_REVIVAL_NAMESPACE,
+        };
+        let db = IsolatedDb::start("board-revival");
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("storage client");
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let data_root = ScratchDir::new("board-revival-data");
+        let proj = data_root.0.join("repo");
+        std::fs::create_dir_all(&proj).expect("mkdir project");
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(&client, "coord-revive", &proj_str, "project_coordinator_l1");
+        let binding = record_put(
+            &client,
+            OWNER_ID,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(OWNER_ID, &proj_str),
+            json!({
+                "owner": OWNER_ID,
+                "user_id": OWNER_ID,
+                "projectPath": proj_str,
+                "conversationId": "coord-revive",
+                "lifecycleState": "active",
+                "availability": "available",
+            }),
+            None,
+            "bind-revival",
+        )
+        .expect("bind coordinator");
+        let binding_rev = binding["version"].as_u64().expect("binding version");
+        let head_key = tofu_turn_lifecycle::progress::head_key(OWNER_ID as i64, &proj_str);
+        record_put(
+            &client,
+            OWNER_ID,
+            tofu_contracts::coordinator_board::namespace(),
+            &head_key,
+            json!({
+                "scope": {
+                    "owner": OWNER_ID,
+                    "projectPath": proj_str,
+                    "coordinatorId": "coord-revive",
+                    "bindingRevision": binding_rev,
+                },
+                "board": {
+                    "revision": 1,
+                    "updatedAt": 1000,
+                    "summary": "One ready task",
+                    "tasks": [{
+                        "title": "Run the verification suite",
+                        "status": "pending",
+                        "blocker": {"kind": "next_action", "action": "run tests"},
+                    }],
+                },
+                "taskKeys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                "historyDelta": [],
+            }),
+            None,
+            "seed-revival-board",
+        )
+        .expect("seed board");
+
+        // 1. Actionable board + no live Worker/Turn -> exactly one typed continuation.
+        let first = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-revive",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        match first {
+            CoordinatorBoardRevivalOutcome::Enqueued {
+                board_revision,
+                actionable,
+                ..
+            } => {
+                assert_eq!(board_revision, 1);
+                assert_eq!(actionable, 1);
+            }
+            other => panic!("expected one revival wake, got {other:?}"),
+        }
+        let turns_after_wake = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "coord-revive", "user_id": OWNER_ID, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.list after wake");
+        let turns = turns_after_wake.as_array().expect("turn array");
+        let reply = turns
+            .iter()
+            .rev()
+            .find(|t| t["kind"] == json!("reply"))
+            .expect("revival turn");
+        let turn_id = reply["turnId"].as_str().expect("turn id").to_owned();
+        let attempt_id = reply["currentAttemptId"]
+            .as_str()
+            .expect("attempt id")
+            .to_owned();
+        let revival_record = record_get(
+            &client,
+            OWNER_ID,
+            BOARD_REVIVAL_NAMESPACE,
+            &format!("{OWNER_ID}:coord-revive:1"),
+        )
+        .expect("revival record");
+        assert_eq!(
+            revival_record["value"]["outcome"],
+            json!("revival_enqueued")
+        );
+        assert_eq!(revival_record["value"]["boardRevision"], json!(1));
+
+        // 2. Complete that Coordinator turn without changing the board (same revision
+        // 1). The next terminal settlement must NOT enqueue a second continuation;
+        // it records the typed stalled-board signal instead.
+        complete_enqueued_worker_turn(
+            &client,
+            "coord-revive",
+            &turn_id,
+            &attempt_id,
+            "no board change",
+            "rev-wake",
+        );
+        let second = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-revive",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        assert_eq!(
+            second,
+            CoordinatorBoardRevivalOutcome::StalledSignal {
+                board_revision: 1,
+                actionable: 1,
+                signal_key: format!("{OWNER_ID}:coord-revive:1"),
+            }
+        );
+        let turns_after_signal = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "coord-revive", "user_id": OWNER_ID, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.list after signal");
+        assert_eq!(
+            turns_after_signal.as_array().map(Vec::len),
+            Some(turns.len()),
+            "unchanged board revision must not enqueue a duplicate wake"
+        );
+        let stalled_record = record_get(
+            &client,
+            OWNER_ID,
+            BOARD_REVIVAL_NAMESPACE,
+            &format!("{OWNER_ID}:coord-revive:1"),
+        )
+        .expect("stalled record");
+        assert_eq!(stalled_record["value"]["outcome"], json!("stalled_board"));
+        assert_eq!(stalled_record["value"]["status"], json!("stalled"));
+
+        // 3. A clean/unchanged non-actionable board never wakes.
+        record_put(
+            &client,
+            OWNER_ID,
+            tofu_contracts::coordinator_board::namespace(),
+            &head_key,
+            json!({
+                "scope": {
+                    "owner": OWNER_ID,
+                    "projectPath": proj_str,
+                    "coordinatorId": "coord-revive",
+                    "bindingRevision": binding_rev,
+                },
+                "board": {
+                    "revision": 2,
+                    "updatedAt": 2000,
+                    "summary": "Clean",
+                    "tasks": [{
+                        "title": "Run the verification suite",
+                        "status": "completed",
+                    }],
+                },
+                "taskKeys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                "historyDelta": [],
+            }),
+            None,
+            "clean-revival-board",
+        )
+        .expect("seed clean board");
+        let clean = maybe_revive_coordinator_board(
+            &client,
+            OWNER_ID,
+            "coord-revive",
+            Some(&proj_str),
+            Some(&data_root.0),
+        );
+        assert_eq!(clean, CoordinatorBoardRevivalOutcome::NoAction);
     }
 }
 

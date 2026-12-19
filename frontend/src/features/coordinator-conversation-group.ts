@@ -67,6 +67,7 @@ function isPermanentReadError(error: unknown): boolean {
 
 export function createCoordinatorConversationGroup(ports: CoordinatorConversationGroupPorts) {
   let coordinatorId = '', expanded = false, loaded = false, failed = false, loading = false, disposed = false;
+  let reloadRequested = false;
   let permanentFailure = false, failureCount = 0, nextRetryAt = 0;
   let membership = '';
   let flight: AbortController | null = null;
@@ -101,9 +102,14 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   const body = document.createElement('div'); body.className = 'coordinator-conversations-body'; body.hidden = true;
   root.append(button, body);
 
-  function members() {
-    return ports.rows().filter(row => row._coordinatorSource === coordinatorId)
-      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  /** Running children stay at the top: a running Worker's timestamp stops
+   * advancing while its Turn streams, so recency alone buried it. */
+  function rankedMembers() {
+    const members = ports.rows().filter(row => row._coordinatorSource === coordinatorId);
+    const running = new Set(members.filter(row => ports.isRunning?.(row)).map(row => row.id));
+    members.sort((a, b) => Number(running.has(b.id)) - Number(running.has(a.id))
+      || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    return { rows: members, running: running.size };
   }
   /* The inventory only adds members the local catalog lacks, so only a member
    * joining or leaving invalidates it; edits to known members are already local. */
@@ -203,12 +209,11 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   /* Every streamed event of any conversation can reach here through the
    * sidebar render: write only what changed, and only for rendered rows. */
   function paint() {
-    const rows = members();
+    const { rows, running } = rankedMembers();
     // The count is always the rows the group lists: an empty or still-loading inventory shows nothing.
     setStableHidden(root, !coordinatorId || rows.length === 0);
     if (root.hidden) { setStableHidden(body, true); stopWindow(); return; }
     setStableText(count, String(rows.length));
-    const running = rows.filter(row => ports.isRunning?.(row)).length;
     // Background work already counts as running (isRunning); a second tally crowded the label.
     setStableText(live, running ? t('projectCoordination.running', { n: running }) : '');
     setStableAttribute(button, 'aria-expanded', String(expanded));
@@ -260,25 +265,27 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     nextRetryAt = 0;
   }
   async function load() {
-    if (loading || loaded || permanentFailure || disposed || !coordinatorId) return;
+    if (loading || permanentFailure || disposed || !coordinatorId) return;
+    if (loaded && !reloadRequested) return;
+    reloadRequested = false;
     loading = true;
     failed = false;
     const controller = new AbortController(); flight = controller;
     try {
       let cursor: string | undefined, coverage: 'page' | 'complete' = 'complete';
-      const seenCursors = new Set<string>(), seenConversations = new Set<string>();
+      const seenCursors = new Set<string>();
       for (;;) {
         const page = await ports.readPage(cursor, controller.signal);
         if (disposed || controller.signal.aborted) return;
         ports.adoptCoordinator?.(coordinatorId);
         ports.adoptPage?.(page);
         coverage = page.coverage;
-        const before = seenConversations.size;
-        for (const item of page.conversations) seenConversations.add(item.conversationId);
         const next = page.nextCursor ?? undefined;
-        // A repeated cursor or a page with no unseen conversation would page
-        // forever; stop and keep the coverage the server reported.
-        const stalled = !!next && (seenCursors.has(next) || seenConversations.size === before);
+        // A repeated cursor would page forever; stop and keep the coverage
+        // the server reported. An empty page with a fresh cursor is not a
+        // stall: the endpoint filters by project across all owner pages, so a
+        // page holding only other conversations precedes later members.
+        const stalled = !!next && seenCursors.has(next);
         if (!next || stalled) break;
         seenCursors.add(next);
         cursor = next;
@@ -305,7 +312,15 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       }
       console.warn('[CoordinatorConversations] inventory read failed', error);
       paint();
-    } finally { loading = false; if (flight === controller) flight = null; }
+    } finally {
+      loading = false;
+      if (flight === controller) flight = null;
+      if (reloadRequested && !disposed) {
+        reloadRequested = false;
+        loaded = false;
+        void load();
+      }
+    }
   }
   button.addEventListener('click', () => {
     expanded = !expanded;
@@ -332,6 +347,7 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       if (id !== coordinatorId) {
         coordinatorId = id; expanded = ports.readExpanded(id) === true;
         loaded = false; resetFailureState(); flight?.abort(); resetRows();
+        if (loading) reloadRequested = true;
       }
       paint();
       if (!failed) void load();
@@ -340,16 +356,20 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       return Boolean(coordinatorId && ports.rows().some(row => row.id === id && row._coordinatorSource === coordinatorId));
     },
     refresh: paint,
-    /** Retries a failed inventory read with backoff; `update` already painted this refresh. */
+    /** Retries a failed inventory read with backoff; `update` already painted this refresh.
+     * `force` also refreshes an already-loaded inventory, e.g. after a reconnect
+     * or a Coordinator dispatch invalidation, so a new Worker appears at once. */
     revalidate(options?: { force?: boolean }) {
-      if (!failed) return;
       if (options?.force) {
         permanentFailure = false;
         failureCount = 0;
         nextRetryAt = 0;
+        loaded = false;
+        if (loading) { reloadRequested = true; return; }
         void load();
         return;
       }
+      if (!failed) return;
       if (permanentFailure || Date.now() < nextRetryAt) return;
       void load();
     },

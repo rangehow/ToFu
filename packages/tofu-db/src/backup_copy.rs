@@ -617,6 +617,28 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
         Ok((true, in_flight))
     }
 
+    /// Shutdown hook: a stop can end the copy between a block's rename and
+    /// its shard barrier, leaving names visible but not yet durable. Sync
+    /// every shard holding one so the blocks this copy finished survive the
+    /// restart and the next epoch reuses them as present subgraphs. Best
+    /// effort: nothing published above them relies on their presence yet,
+    /// and the next open's destination policy syncs every shard again before
+    /// trusting presence.
+    fn checkpoint_unbarriered(&self) {
+        for (shard, ids) in self.unbarriered.iter().enumerate() {
+            let pending = !ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if pending {
+                let _ = self
+                    .copy
+                    .destination
+                    .sync_copy_shard(BlockId([shard as u8; 32]));
+            }
+        }
+    }
+
     /// Makes every rename finished so far in `shards` durable: requests all
     /// first, so threaded shards sync in parallel, then waits for each.
     fn make_durable<'s, 'e>(
@@ -1225,6 +1247,9 @@ pub(crate) fn copy_graph<G: CopyGraph>(
             Ok(())
         })()
     };
+    if copy.stop.load(Ordering::Acquire) {
+        shared.checkpoint_unbarriered();
+    }
     result?;
     let peak_open_nodes = shared.lock().metrics.peak_open_nodes;
     let metrics = shared.metrics(peak_open_nodes);

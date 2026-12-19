@@ -1627,6 +1627,39 @@ fn publish_verified(
     mode: PublicationMode<'_>,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    let repo_root = top.clone();
+    let outcome = publish_verified_inner(top, index, branch, mode, env)?;
+    note_landed_green_spine_sweep(Path::new(&repo_root), &outcome);
+    Ok(outcome)
+}
+
+/// An accepted landing queues the idempotent post-land Green Spine regression
+/// sweep for the exact merged commit (no duplicate per revision).
+fn note_landed_green_spine_sweep(repo_root: &Path, outcome: &Value) {
+    if outcome.get("status").and_then(Value::as_str) != Some("landed") {
+        return;
+    }
+    let Some(commit) = outcome
+        .get("commit")
+        .and_then(Value::as_str)
+        .filter(|commit| !commit.is_empty())
+    else {
+        return;
+    };
+    let _ = crate::green_spine::enqueue_green_spine_sweep(
+        repo_root,
+        commit,
+        crate::green_spine::GreenSpineSweepTrigger::Land,
+    );
+}
+
+fn publish_verified_inner(
+    top: String,
+    index: PathBuf,
+    branch: &str,
+    mode: PublicationMode<'_>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
     let record_path = pending_path(&index);
     // A record that names `aborted-before-mutation` describes an attempt that
     // changed nothing, so it does not block this landing: the locked decision
@@ -2108,6 +2141,17 @@ fn recover_with_pin(
 }
 
 fn recover_verified(
+    top: String,
+    index: PathBuf,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let repo_root = top.clone();
+    let outcome = recover_verified_inner(top, index, env)?;
+    note_landed_green_spine_sweep(Path::new(&repo_root), &outcome);
+    Ok(outcome)
+}
+
+fn recover_verified_inner(
     top: String,
     index: PathBuf,
     env: &HashMap<String, String>,
@@ -3365,6 +3409,12 @@ mod tests {
             ),
         )
         .unwrap();
+        fs::create_dir_all(top.join(".tofu")).unwrap();
+        fs::write(
+            top.join(".tofu/green-spine.json"),
+            br#"{"checkCommand":"true"}"#,
+        )
+        .unwrap();
         git(top, &["add", "-A"]);
         git(top, &["commit", "-qm", "base with the landing source"]);
         git(top, &["switch", "-c", "topic"]);
@@ -3417,6 +3467,49 @@ mod tests {
         .unwrap();
         assert_eq!(receipt["status"], json!("landed"), "{receipt}");
         assert_eq!(git(root, &["show", "main:one.txt"]), "topic");
+    }
+
+    #[test]
+    fn accepted_land_enqueues_the_green_spine_regression_sweep_once_per_commit() {
+        use crate::green_spine::{
+            green_spine_sweep_receipt, green_spine_sweep_receipts, GreenSpineSweepEnqueue,
+            GreenSpineSweepStatus, GreenSpineSweepTrigger,
+        };
+
+        let directory = checkout_with_landing_source();
+        let root = directory.path();
+        let env = HashMap::new();
+        let receipt = publish_with_pin(
+            root,
+            "topic",
+            PublicationMode::Publish,
+            &env,
+            &SourcePin::running(),
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], json!("landed"), "{receipt}");
+        let landed_commit = receipt["commit"].as_str().expect("landed commit");
+
+        let sweep = green_spine_sweep_receipt(root, landed_commit)
+            .expect("accepted land must enqueue a Green Spine sweep receipt");
+        assert_eq!(sweep.revision, landed_commit);
+        assert_eq!(sweep.trigger, GreenSpineSweepTrigger::Land);
+        assert_eq!(sweep.status, GreenSpineSweepStatus::Pending);
+        assert_eq!(green_spine_sweep_receipts(root).len(), 1);
+
+        // The same merged commit, re-reported by the publisher, is a duplicate
+        // request and creates no second receipt.
+        let duplicate = crate::green_spine::enqueue_green_spine_sweep(
+            root,
+            landed_commit,
+            GreenSpineSweepTrigger::Land,
+        )
+        .unwrap();
+        assert!(
+            matches!(duplicate, GreenSpineSweepEnqueue::Duplicate(_)),
+            "{duplicate:?}"
+        );
+        assert_eq!(green_spine_sweep_receipts(root).len(), 1);
     }
 
     #[test]

@@ -124,11 +124,23 @@ prefixed `... INFO [tofu-engine]`.
 
 | Event | Emitter | Fields |
 |---|---|---|
-| `worker.deferred` | `packages/tofu-core-rs/src/engine/serve/execute_job.rs` (Turn still `running`, worker job deferred) | `owner`, `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`, `target_state` (`suspended`), `wake_queued=no` |
-| `worker.settled` | `packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs` (settlement/orphan classification) | same field set: `owner`, `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`, `target_state` (mapped status), `wake_queued=yes\|no` |
+| `worker.deferred` | `packages/tofu-core-rs/src/engine/serve/execute_job.rs` (Turn still `running`, worker job deferred) | `owner`, `assignment_id`, `attempt_id`, `conversation_id`, `turn_id`, `task_id`, `target_state` (`suspended`), `wake_queued=no`, `reason=none`, `error_detail=none`, `cancellation=none` |
+| `worker.settled` | `packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs` (settlement/orphan classification) | same correlation fields, `target_state` (mapped status), `wake_queued=yes\|no`, plus structured `reason`, `error_detail`, `cancellation` |
 
 Both are built from `WorkerSettlementTrace`/`worker_settlement_trace`, so a
 deferred attempt joins its settlement by the same ids.
+
+- `reason` is the settlement's structured code: `completed` for completion,
+  the closed-set cancellation cause (for example `coordinator_cancel`,
+  `planned_restart`, `superseded`, `user_stop`, `budget`) for cancellation,
+  else the structured `error_detail` code (for example `quota_exhausted`,
+  `restarted`, `orphaned_no_live_worker`, `storage_unavailable`) and finally
+  the mapped target state.
+- `error_detail` and `cancellation` are identifier tokens or closed-set causes
+  taken from `ParentWakeContext`; a free-form provider error or caller
+  cancellation note is never copied into the trace (`none` in the line and
+  `null` in `WorkerSettlementTrace::record()`), so the trace line cannot leak
+  prose or split into forged records.
 
 `engine.turn_control` is emitted by control frames
 (`packages/tofu-core-rs/src/engine/resident/control_server.rs`) and engine

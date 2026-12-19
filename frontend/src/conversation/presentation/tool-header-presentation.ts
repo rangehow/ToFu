@@ -109,6 +109,23 @@ function queryText(roundValue: unknown): string {
       && query !== `Read skill resource: ${relative.slice(0, 100)}`) return query;
     return `Read ${skill}: ${relative.slice(0, 100)}`;
   }
+  if (name === 'search_tools' && (!query || query === 'Search tools')) {
+    let args = round.toolArgs;
+    if (typeof args === 'string') {
+      if (args.length > TOOL_HEADER_PRESENTATION_LIMITS.argumentsUnits) return query;
+      try { args = JSON.parse(args) as unknown; } catch { return query; }
+    }
+    const fields = record(args);
+    const describe = text(fields.describe).trim();
+    const names = Array.isArray(fields.names)
+      ? fields.names.map((entry) => text(entry).trim()).filter(Boolean).join(', ')
+      : '';
+    const target = describe || names || text(fields.query).trim();
+    if (target) return `Search tools: ${target.slice(0, 80)}`;
+    const namespace = text(fields.namespace).trim();
+    if (namespace) return `Search tools: ${namespace}`;
+    return query;
+  }
   const prefix = batchPrefix(name);
   if (!prefix || query.length > TOOL_HEADER_PRESENTATION_LIMITS.normalizationUnits
     || !/ \(\d+ (?:edits|insertions)\)(?: — |$)/.test(query)) return query;

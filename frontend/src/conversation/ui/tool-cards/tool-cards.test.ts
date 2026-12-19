@@ -567,6 +567,58 @@ describe('task titles of assignments this page never delegated', () => {
   });
 });
 
+/* Live Worker rows carry `title` and `worker_conversation_id`; the page never delegated them. */
+describe('Worker rows from the live assignment payload', () => {
+  const rows = [
+    { assignment_id: 'asgn-live-1', worker_conversation_id: 'worker-live-1', title: 'Audit the progress panel', status: 'running' },
+    { assignment_id: 'asgn-live-2', worker_conversation_id: 'worker-live-2', title: 'Fix the MSRV lock', status: 'completed' },
+    { assignment_id: 'asgn-live-3', worker_conversation_id: 'worker-live-3', status: 'completed' },
+  ];
+
+  it('names each get_project_workers row by its title without a catalog lookup', () => {
+    const titled = rows.slice(0, 2);
+    const live = { ...first('get_project_workers'), toolContent: JSON.stringify({ count: titled.length, workers: titled }) };
+    const lookup = vi.fn(async () => '');
+    const cards = presentation('zh', {}, { assignmentConversation: lookup });
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.querySelector('.ptool-coord-title')!.textContent).toBe('查看项目工作者');
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('2 个工作者');
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('Fix the MSRV lock');
+    expect(host.textContent).not.toContain('未命名任务');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('names polled Worker rows by their title and learns their conversations', () => {
+    const live = { ...first('poll'), toolContent: JSON.stringify({ wait: 'pending_input', workers: rows }) };
+    const cards = presentation('zh', { 'worker-live-3': 'Catalog title for the third worker' });
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('Fix the MSRV lock');
+    expect(host.textContent).not.toContain('未命名任务');
+    // A row without its own title still learns its conversation for later receipts.
+    expect(cards.headerText({
+      toolName: 'review_project_work', status: 'done', roundNum: 2, results: [],
+      toolArgs: JSON.stringify({ assignment_id: 'asgn-live-3', decision: 'accept' }),
+      toolContent: JSON.stringify({ assignment_id: 'asgn-live-3', conversation_id: 'worker-live-3',
+        decision: 'accept', delivery: { status: 'delivered' }, canonical_delivery: true }),
+    })).toContain('Catalog title for the third worker');
+  });
+
+  it('learns the title of a flat get_project_assignment result', () => {
+    const live = { ...first('get_project_assignment'), toolArgs: JSON.stringify({ assignment_id: 'asgn-live-1' }),
+      toolContent: JSON.stringify({ assignment_id: 'asgn-live-1', worker_conversation_id: 'worker-live-1',
+        title: 'Audit the progress panel', status: 'completed' }) };
+    const cards = presentation('zh');
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('Audit the progress panel');
+    expect(host.textContent).not.toContain('未命名任务');
+  });
+});
+
 describe('free text follows the conversation translation setting', () => {
   const round = first('review_project_work');
   const reviewArgs = args(round);

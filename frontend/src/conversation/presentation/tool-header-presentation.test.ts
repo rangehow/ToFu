@@ -66,6 +66,21 @@ describe('skill resource headers', () => {
       toolName: 'search_skills', status: 'done', toolTokens: 8800,
     }, { badge: '🔎 3 matches' })).toContain('🔎 3 matches');
   });
+  it('recovers the searched name for a describe-only search_tools row', () => {
+    expect(header.queryText({
+      toolName: 'search_tools', query: 'Search tools',
+      toolArgs: JSON.stringify({ describe: 'project_memory', detail: 'compact' }),
+    })).toBe('Search tools: project_memory');
+    expect(header.queryText({
+      toolName: 'search_tools', query: 'Search tools',
+      toolArgs: JSON.stringify({ names: ['update_task_progress', 'rule_board'] }),
+    })).toBe('Search tools: update_task_progress, rule_board');
+    expect(header.queryText({
+      toolName: 'search_tools', query: 'Search tools: "git"',
+      toolArgs: JSON.stringify({ query: 'git' }),
+    })).toBe('Search tools: "git"');
+  });
+
   it('recovers the skill and relative resource path from a historical row', () => {
     const args = {
       skill_id: 'skillhub', resource: 'skill://skillhub/references/search-and-discover.md',

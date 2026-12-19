@@ -138,6 +138,21 @@ function rememberConversation(context: ToolPresenterContext, assignmentId: strin
   if (assignmentId && conversationId) context.work.remember(assignmentId, { conversationId });
 }
 
+/** Worker rows carry `worker_conversation_id`; older snapshots used `conversation_id`. */
+function workerConversationId(value: unknown): string {
+  const row = record(value);
+  return text(row.worker_conversation_id) || text(row.conversation_id);
+}
+
+/** Any assignment row names the task itself, even when this page never rendered its delegation. */
+function rememberAssignmentRow(context: ToolPresenterContext, assignmentId: string, value: unknown): void {
+  if (!assignmentId) return;
+  const row = record(value);
+  const title = text(row.title);
+  const conversationId = workerConversationId(row);
+  if (title || conversationId) context.work.remember(assignmentId, { title, conversationId });
+}
+
 /** Identifiers, revisions and commits: technical details, shown in debug mode only. */
 const TECHNICAL_KEY = /(?:^|_)(?:id|ids|sha|revision|key)$|(?:Id|Ids|Sha|Revision|Key)$/;
 
@@ -163,7 +178,7 @@ function rememberDelegation(view: ToolView, context: ToolPresenterContext): void
   context.work.remember(assignmentId, {
     title: text(view.args.title),
     acceptance: strings(view.args.acceptance),
-    conversationId: text(result.conversation_id),
+    conversationId: workerConversationId(result),
   });
 }
 
@@ -189,14 +204,14 @@ const delegate: ToolPresenter = {
       fieldHtml(t('toolCard.field.startStatus'), status ? chipHtml(status) : ''),
       fieldHtml(t('toolCard.field.reworkOf'), escape(reworkTitle)),
       fieldHtml(t('toolCard.field.dependsOn'), dependencies.map(escape).join('<br>')),
-      openConversationHtml(text(result.conversation_id), t('toolCard.delegate.openWorker')),
+      openConversationHtml(workerConversationId(result), t('toolCard.delegate.openWorker')),
       sectionHtml(t('toolCard.delegate.acceptance'), listHtml(acceptance)),
       markdownSection(context, t('toolCard.delegate.brief'), text(view.args.brief)),
     ].join('');
   },
   debug: (view, { t }) => [
     [t('toolCard.debug.assignment'), text(view.result?.assignment_id)],
-    [t('toolCard.debug.conversation'), text(view.result?.conversation_id)],
+    [t('toolCard.debug.conversation'), workerConversationId(view.result)],
     [t('toolCard.debug.idempotencyKey'), text(view.args.idempotency_key)],
   ],
 };
@@ -336,7 +351,7 @@ function mergeChip(view: ToolView, context: ToolPresenterContext): ToolChip | nu
 }
 
 function rememberReview(view: ToolView, context: ToolPresenterContext): void {
-  rememberConversation(context, reviewAssignment(view), text(view.result?.conversation_id));
+  rememberAssignmentRow(context, reviewAssignment(view), view.result);
 }
 
 const review: ToolPresenter = {
@@ -419,16 +434,17 @@ function pendingWorkers(view: ToolView): {
     unchanged: take(view.result.unchanged), held: take(view.result.held) };
 }
 
-/** Every Worker row names its conversation; learned from the collapsed row, before any card opens. */
+/** Every Worker row names the task and its conversation; learned from the collapsed row, before any card opens. */
 function rememberWorkers(view: ToolView, context: ToolPresenterContext): void {
   for (const worker of polledWorkers(view)) {
-    rememberConversation(context, text(worker.assignment_id), text(worker.conversation_id));
+    rememberAssignmentRow(context, text(worker.assignment_id), worker);
   }
 }
 
 function workerTitle(worker: UnknownRecord, context: ToolPresenterContext): string {
-  rememberConversation(context, text(worker.assignment_id), text(worker.conversation_id));
-  return context.work.taskTitle(text(worker.assignment_id), text(worker.conversation_id));
+  const assignmentId = text(worker.assignment_id);
+  rememberAssignmentRow(context, assignmentId, worker);
+  return context.work.taskTitle(assignmentId, workerConversationId(worker));
 }
 
 const pollWorkers: ToolPresenter = {
@@ -535,17 +551,26 @@ const pollWorkers: ToolPresenter = {
 
 /* ── get_project_assignment ───────────────────────────────────────── */
 
+function rememberAssignmentRead(view: ToolView, context: ToolPresenterContext): string {
+  const value = view.result ?? {};
+  const assignmentId = text(view.args.assignment_id) || text(value.assignment_id);
+  rememberAssignmentRow(context, assignmentId, value);
+  const request = record(value.request);
+  rememberConversation(context, assignmentId, text(request.recipientId) || workerConversationId(value));
+  const acceptance = strings(request.acceptance);
+  if (acceptance.length) context.work.remember(assignmentId, { acceptance });
+  return assignmentId;
+}
+
 const assignmentRead: ToolPresenter = {
   title: (_view, { t }) => t('toolCard.assignment.title'),
-  summary: (view, context) => ({ text: context.work.taskTitle(text(view.args.assignment_id)) }),
+  summary: (view, context) => ({ text: context.work.taskTitle(rememberAssignmentRead(view, context)) }),
   body(view, context) {
     const { t } = context;
-    const assignmentId = text(view.args.assignment_id);
+    const assignmentId = rememberAssignmentRead(view, context);
     const value = view.result ?? {};
     const request = record(value.request);
-    rememberConversation(context, assignmentId, text(request.recipientId));
     const acceptance = strings(request.acceptance);
-    if (acceptance.length) context.work.remember(assignmentId, { acceptance });
     const execution = record(value.execution);
     const status = labelled(EXECUTION_STATUS, text(execution.status), t);
     const review = record(value.review);
@@ -562,7 +587,7 @@ const assignmentRead: ToolPresenter = {
       markdownSection(context, t('toolCard.delegate.brief'), text(request.brief)),
     ].join('');
   },
-  debug: (view, { t }) => [[t('toolCard.debug.assignment'), text(view.args.assignment_id)]],
+  debug: (view, { t }) => [[t('toolCard.debug.assignment'), text(view.args.assignment_id) || text(view.result?.assignment_id)]],
 };
 
 /* ── report_to_user ───────────────────────────────────────────────── */
@@ -604,7 +629,8 @@ const finish: ToolPresenter = {
 };
 
 function rememberCancel(view: ToolView, context: ToolPresenterContext): void {
-  rememberConversation(context, text(view.args.assignment_id), text(view.result?.conversation_id));
+  const assignmentId = text(view.args.assignment_id) || text(view.result?.assignment_id);
+  rememberAssignmentRow(context, assignmentId, view.result);
 }
 
 const cancel: ToolPresenter = {
@@ -752,9 +778,11 @@ function titledOnly(key: PlainKey, summary?: (view: ToolView, context: ToolPrese
   };
 }
 
-const assignmentSummary = (view: ToolView, context: ToolPresenterContext): ToolSummary => ({
-  text: context.work.taskTitle(text(view.args.assignment_id)),
-});
+const assignmentSummary = (view: ToolView, context: ToolPresenterContext): ToolSummary => {
+  const assignmentId = text(view.args.assignment_id) || text(view.result?.assignment_id);
+  rememberAssignmentRow(context, assignmentId, view.result);
+  return { text: context.work.taskTitle(assignmentId) };
+};
 
 export const COORDINATION_TOOL_PRESENTERS: Readonly<Record<string, ToolPresenter>> = Object.freeze({
   delegate_project_work: delegate,

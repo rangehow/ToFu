@@ -906,3 +906,27 @@ it('does not paint a pre-frame snapshot after a later frame, and replaces it wit
     expect(document.querySelector('#presenceStrip .coordinator-progress-summary')?.textContent).toContain('NEW frame evidence');
   } finally { window.dispatchEvent(new Event('pagehide')); push.close(); }
 });
+
+it('names the owning coordinator from one shared summary read per push frame', async () => {
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const base = { bindingRevision: 1, availability: 'available', busy: false, activeWorkers: 0, deskStatuses: [],
+    trophies: [], latestReport: null, progress: null, openQuestionsCount: 0, openQuestions: [] };
+  const summary = {
+    router: { ...base, kind: 'router', projectPath: '/router', conversationId: 'router', coordinatorTitle: '总舵手' },
+    watchdog: null,
+    projects: [{ ...base, kind: 'project', projectPath: '/project', conversationId: 'leader', bindingRevision: 4, coordinatorTitle: 'ToFu 负责人' }],
+  };
+  const reads = { ...coordinatorReads(), coordinationSummary: vi.fn(async () => summary) };
+  const push = await mountCoordinatorProject(reads);
+  try {
+    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress-owner')?.textContent).toBe('ToFu 负责人'));
+    expect(document.querySelector('#projectCoordinatorEntry .coordination-leader-label')?.textContent).toBe('ToFu 负责人');
+    // Canvas and sidebar surfaces joined one owner-wide summary read.
+    expect(reads.coordinationSummary).toHaveBeenCalledTimes(1);
+    push.deliver();
+    await nextTask();
+    await vi.waitFor(() => expect(reads.coordinationSummary).toHaveBeenCalledTimes(2));
+    await nextTask();
+    expect(reads.coordinationSummary).toHaveBeenCalledTimes(2);
+  } finally { window.dispatchEvent(new Event('pagehide')); push.close(); info.mockRestore(); }
+});

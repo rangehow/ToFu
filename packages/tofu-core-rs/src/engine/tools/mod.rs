@@ -3435,6 +3435,7 @@ impl ProductionToolPort {
                 | "get_project_messages"
                 | "consider_project_message"
                 | "get_router_projects"
+                | "get_coordinator_task_boards"
                 | "router_inspect"
                 | "router_project"
                 | "route_to_project"
@@ -3570,6 +3571,7 @@ impl ProductionToolPort {
                         "get_project_messages" => coordination_runtime::tool_get_project_messages(&cc, args),
                         "consider_project_message" => coordination_runtime::tool_consider_project_message(&cc, args),
                         "get_router_projects" | "router_inspect" => router_channel_watchdog::tool_get_router_projects(&cc, args),
+                        "get_coordinator_task_boards" => router_channel_watchdog::tool_get_coordinator_task_boards(&cc, args),
                         "router_project" => router_channel_watchdog::tool_router_project(&cc, args),
                         "route_to_project" | "router_route" => router_channel_watchdog::tool_route_to_project(&cc, args),
                         "router_portfolio" => router_channel_watchdog::tool_router_portfolio(&cc, args),

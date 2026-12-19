@@ -567,6 +567,140 @@ describe('task titles of assignments this page never delegated', () => {
   });
 });
 
+/* Live Worker rows carry `title` and `worker_conversation_id`; the page never delegated them. */
+describe('Worker rows from the live assignment payload', () => {
+  const rows = [
+    { assignment_id: 'asgn-live-1', worker_conversation_id: 'worker-live-1', title: 'Audit the progress panel', status: 'running' },
+    { assignment_id: 'asgn-live-2', worker_conversation_id: 'worker-live-2', title: 'Fix the MSRV lock', status: 'completed' },
+    { assignment_id: 'asgn-live-3', worker_conversation_id: 'worker-live-3', status: 'completed' },
+  ];
+
+  it('names each get_project_workers row by its title without a catalog lookup', () => {
+    const titled = rows.slice(0, 2);
+    const live = { ...first('get_project_workers'), toolContent: JSON.stringify({ count: titled.length, workers: titled }) };
+    const lookup = vi.fn(async () => '');
+    const cards = presentation('zh', {}, { assignmentConversation: lookup });
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.querySelector('.ptool-coord-title')!.textContent).toBe('查看项目工作者');
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('2 个工作者');
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('Fix the MSRV lock');
+    expect(host.textContent).not.toContain('未命名任务');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('names polled Worker rows by their title and learns their conversations', () => {
+    const live = { ...first('poll'), toolContent: JSON.stringify({ wait: 'pending_input', workers: rows }) };
+    const cards = presentation('zh', { 'worker-live-3': 'Catalog title for the third worker' });
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('Fix the MSRV lock');
+    expect(host.textContent).not.toContain('未命名任务');
+    // A row without its own title still learns its conversation for later receipts.
+    expect(cards.headerText({
+      toolName: 'review_project_work', status: 'done', roundNum: 2, results: [],
+      toolArgs: JSON.stringify({ assignment_id: 'asgn-live-3', decision: 'accept' }),
+      toolContent: JSON.stringify({ assignment_id: 'asgn-live-3', conversation_id: 'worker-live-3',
+        decision: 'accept', delivery: { status: 'delivered' }, canonical_delivery: true }),
+    })).toContain('Catalog title for the third worker');
+  });
+
+  it('learns the title of a flat get_project_assignment result', () => {
+    const live = { ...first('get_project_assignment'), toolArgs: JSON.stringify({ assignment_id: 'asgn-live-1' }),
+      toolContent: JSON.stringify({ assignment_id: 'asgn-live-1', worker_conversation_id: 'worker-live-1',
+        title: 'Audit the progress panel', status: 'completed' }) };
+    const cards = presentation('zh');
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('Audit the progress panel');
+    expect(host.textContent).not.toContain('未命名任务');
+  });
+});
+
+/* The current tool schemas use `objective`/`acceptance_criteria` and flat assignment records. */
+describe('live Coordinator tool argument and result shapes', () => {
+  const liveDelegate = (): Round => ({
+    toolName: 'delegate_project_work', status: 'done', roundNum: 5,
+    toolArgs: JSON.stringify({
+      title: 'Audit the progress panel',
+      objective: 'Read the progress panel and report its data sources.',
+      acceptance_criteria: '1) List every data source with file:line 2) Name the owner of each label',
+      idempotency_key: 'opt-live-1',
+    }),
+    toolContent: JSON.stringify({
+      status: 'running', assignment_id: 'asgn-live-delegate', worker_conversation_id: 'worker-live-delegate',
+    }),
+  });
+
+  const liveAssignment = (): Round => ({
+    toolName: 'get_project_assignment', status: 'done', roundNum: 21,
+    toolArgs: JSON.stringify({ assignment_id: 'asgn-live-read' }),
+    toolContent: JSON.stringify({
+      assignment_id: 'asgn-live-read',
+      worker_conversation_id: 'worker-live-read',
+      title: 'Audit the progress panel',
+      status: 'completed',
+      objective: 'Read the progress panel and report its data sources.',
+      acceptance_criteria: '1) List every data source with file:line 2) Name the owner of each label',
+      review_status: 'accepted',
+      review_feedback: 'Both checks have evidence.',
+      final_answer: 'The panel reads from two endpoints.',
+    }),
+  });
+
+  it('renders the delegate objective, numbered acceptance criteria and Worker conversation', () => {
+    const host = render(liveDelegate(), 'zh');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).toContain('List every data source with file:line');
+    expect(host.textContent).toContain('Name the owner of each label');
+    expect(host.querySelector('[data-tool-open-conversation]')!.getAttribute('data-tool-open-conversation'))
+      .toBe('worker-live-delegate');
+  });
+
+  it('renders the flat assignment record: status, verdict, checks, brief, review note and final answer', () => {
+    const host = render(liveAssignment(), 'zh');
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('已完成');
+    expect(host.textContent).toContain('采纳');
+    expect(host.textContent).toContain('List every data source with file:line');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).toContain('Both checks have evidence.');
+    expect(host.textContent).toContain('The panel reads from two endpoints.');
+  });
+
+  it('renders review_project_work(action="inspect") as an assignment read, not a pending review', () => {
+    const host = render({
+      ...liveAssignment(),
+      toolName: 'review_project_work',
+      toolArgs: JSON.stringify({ assignment_id: 'asgn-live-read', action: 'inspect' }),
+    }, 'zh');
+    expect(host.textContent).toContain('查看任务详情');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).not.toContain('负责人正在逐项对照验收标准检查工作者的结果');
+  });
+
+  it('shows the delegated acceptance criterion in a later review check', () => {
+    const cards = presentation('zh');
+    cards.headerText(liveDelegate());
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml({
+      toolName: 'review_project_work', status: 'done', roundNum: 6,
+      toolArgs: JSON.stringify({
+        assignment_id: 'asgn-live-delegate', decision: 'accept',
+        acceptance_results: [{ check: 2, verdict: 'met', evidence: 'The label owner is named.' }],
+      }),
+      toolContent: JSON.stringify({
+        assignment_id: 'asgn-live-delegate', decision: 'accept',
+        acceptance_counts: { met: 1, unmet: 0, unknown: 0 },
+        delivery: { status: 'delivered' }, canonical_delivery: true,
+      }),
+    }, chrome);
+    expect(host.textContent).toContain('Name the owner of each label');
+  });
+});
+
 describe('free text follows the conversation translation setting', () => {
   const round = first('review_project_work');
   const reviewArgs = args(round);

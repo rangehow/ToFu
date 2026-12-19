@@ -326,10 +326,130 @@ function renderVerticalCardHtml(
      </div>`;
 }
 
+type ToolCatalogNoteKind =
+  | 'already_visible'
+  | 'already_disclosed'
+  | 'missing'
+  | 'ambiguous'
+  | 'unknown_namespace'
+  | 'notice';
+
+type ToolCatalogNote = Readonly<{
+  kind: ToolCatalogNoteKind;
+  tools: readonly string[];
+  namespaces: readonly string[];
+  detail: string;
+}>;
+
+function stringList(value: unknown, limit: number): readonly string[] {
+  return Array.isArray(value)
+    ? value.slice(0, limit)
+      .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+      .filter(Boolean)
+    : [];
+}
+
+/**
+ * The model-facing search result explains an empty or partial page: a tool
+ * already visible in the round, tools disclosed earlier, names the catalog
+ * does not hold, an unknown namespace, or a plain notice. Read those facts
+ * instead of showing "no matching tools" for a tool that is right there.
+ */
+function toolCatalogNotes(round: UnknownRecord): readonly ToolCatalogNote[] {
+  const content = stringField(round, 'toolContent');
+  if (!content || content.length > 65_536) return [];
+  let payload: UnknownRecord;
+  try {
+    payload = record(JSON.parse(content));
+  } catch {
+    return [];
+  }
+  const limit = TOOL_SEARCH_PRESENTATION_LIMITS.toolCatalogCards;
+  const notes: ToolCatalogNote[] = [];
+  const alreadyVisible = stringField(payload, 'already_visible').trim();
+  if (alreadyVisible) {
+    notes.push({
+      kind: 'already_visible', tools: [alreadyVisible], namespaces: [], detail: '',
+    });
+  }
+  const disclosed = stringList(payload.already_disclosed_matches, limit);
+  if (disclosed.length) {
+    notes.push({
+      kind: 'already_disclosed', tools: [...new Set(disclosed)], namespaces: [], detail: '',
+    });
+  }
+  const missing = [
+    stringField(payload, 'missing_name').trim(),
+    ...stringList(payload.missing_names, limit),
+  ].filter(Boolean);
+  if (missing.length) {
+    notes.push({
+      kind: 'missing', tools: [...new Set(missing)], namespaces: [], detail: '',
+    });
+  }
+  const ambiguous = Array.isArray(payload.ambiguous_names)
+    ? payload.ambiguous_names.slice(0, limit)
+      .map((entry) => stringField(entry, 'requested') || stringField(entry, 'name'))
+      .filter(Boolean)
+    : [];
+  if (ambiguous.length) {
+    notes.push({
+      kind: 'ambiguous', tools: [...new Set(ambiguous)], namespaces: [], detail: '',
+    });
+  }
+  const namespace = stringField(payload, 'namespace').trim();
+  const namespaces = stringList(payload.available_namespaces, limit);
+  if (namespace && namespaces.length) {
+    notes.push({
+      kind: 'unknown_namespace', tools: [namespace], namespaces, detail: '',
+    });
+  }
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const toolNames = Array.isArray(payload.tool_names) ? payload.tool_names : [];
+  const availability = Array.isArray(payload.capability_availability)
+    ? payload.capability_availability : [];
+  const notice = stringField(payload, 'notice').trim();
+  if (!notes.length && items.length === 0 && toolNames.length === 0
+    && availability.length === 0 && notice) {
+    notes.push({ kind: 'notice', tools: [], namespaces: [], detail: notice });
+  }
+  return notes;
+}
+
 export function createToolSearchPresentation(
   dependencies: ToolSearchPresentationDependencies,
 ): ToolSearchPresentation {
   const { translate, iconHtml } = dependencies;
+
+  function renderToolCatalogNoteHtml(note: ToolCatalogNote): string {
+    const names = note.tools.join(', ');
+    let text = '';
+    switch (note.kind) {
+      case 'already_visible':
+        text = translate('toolSearch.alreadyVisible', { tool: names });
+        break;
+      case 'already_disclosed':
+        text = translate('toolSearch.alreadyDisclosed', { tools: names });
+        break;
+      case 'missing':
+        text = translate('toolSearch.missing', { tools: names });
+        break;
+      case 'ambiguous':
+        text = translate('toolSearch.ambiguous', { names });
+        break;
+      case 'unknown_namespace':
+        text = translate('toolSearch.unknownNamespace', {
+          namespace: note.tools[0] || '', namespaces: note.namespaces.join(', '),
+        });
+        break;
+      case 'notice':
+        text = note.detail.slice(0, 1000);
+        break;
+    }
+    return `<div class="ptool-tool-search-empty" data-tool-search-note="${
+      note.kind
+    }">${escapeHtmlText(text)}</div>`;
+  }
 
   function renderToolCatalogHtml(
     round: UnknownRecord,
@@ -351,10 +471,6 @@ export function createToolSearchPresentation(
     const total = Number.isFinite(totalCandidate)
       ? totalCandidate
       : matches.length;
-    const foundText = translate('toolSearch.found', {
-      total,
-      shown: visibleMatches.length,
-    });
     const moreTextHtml = round.toolSearchNextCursor
       ? `<span class="ptool-tool-search-more">${
         escapeHtmlText(translate('toolSearch.more'))
@@ -382,6 +498,11 @@ export function createToolSearchPresentation(
         escapeHtmlText(recovery.slice(0, 2000))
       }</div></div>`;
     }).join('');
+    const notes = toolCatalogNotes(round);
+    const notesHtml = notes.map(renderToolCatalogNoteHtml).join('');
+    const foundText = matches.length > 0 || availabilityHtml.length > 0 || notes.length === 0
+      ? translate('toolSearch.found', { total, shown: visibleMatches.length })
+      : '';
     let cardsHtml = '';
     if (matches.length) {
       cardsHtml = visibleMatches.map((item) => {
@@ -440,7 +561,7 @@ export function createToolSearchPresentation(
         ${descriptionHtml}${argumentsHtml}
       </div>`;
       }).join('');
-    } else if (!availabilityHtml) {
+    } else if (!availabilityHtml && !notesHtml) {
       cardsHtml = `<div class="ptool-tool-search-empty">${
         escapeHtmlText(translate('toolSearch.none'))
       }</div>`;
@@ -464,10 +585,14 @@ export function createToolSearchPresentation(
     <div class="ptool-line ptool-tool-search-header">
       <span class="ptool-icon">${header.iconHtml}</span>
       <span class="ptool-text">${header.queryHtml}</span>
-      <span class="ptool-tool-search-count">${escapeHtmlText(foundText)}</span>
+      ${foundText ? `<span class="ptool-tool-search-count">${
+        escapeHtmlText(foundText)
+      }</span>` : ''}
       ${failOpenTextHtml}${moreTextHtml}${header.rightControlsHtml}
     </div>
-    <div class="ptool-tool-search-results">${availabilityHtml}${cardsHtml}</div>
+    <div class="ptool-tool-search-results">${
+      availabilityHtml
+    }${cardsHtml}${notesHtml}</div>
   </div>`;
   }
 

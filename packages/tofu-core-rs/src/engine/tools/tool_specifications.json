@@ -2001,6 +2001,19 @@
       }
     }
   },
+  "get_coordinator_task_boards": {
+    "type": "function",
+    "function": {
+      "name": "get_coordinator_task_boards",
+      "description": "Read every Coordinator's task board (the Global Router's own, the Watchdog and each Project Router) with attribution: open tasks only, open owner questions, and a top-level attention list pinning needs_owner_decision and needs_external_resource items first. Passive read-only facts. Read this before answering the owner about task progress, parked tasks or what you need from them; tasks on your own board are yours.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
   "get_project_assignment": {
     "type": "function",
     "function": {

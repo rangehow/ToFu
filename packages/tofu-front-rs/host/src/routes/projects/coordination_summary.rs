@@ -119,9 +119,14 @@ struct PendingTrophy {
     brief_preview: String,
 }
 
-fn build_unavailable_summary(kind: &'static str, binding: &router::CoordinationBinding) -> Value {
+fn build_unavailable_summary(
+    kind: &'static str,
+    binding: &router::CoordinationBinding,
+    coordinator_title: Option<String>,
+) -> Value {
     json!({
         "kind": kind,
+        "coordinatorTitle": coordinator_title,
         "projectPath": binding.project_path,
         "conversationId": binding.conversation_id,
         "bindingRevision": binding.revision,
@@ -499,7 +504,13 @@ pub(super) async fn handle_coordination_summary(
         per_binding_trophies.push(trophies);
     }
 
-    // 7. Single pipelined `conversation.get` batch for seated worker/trophy titles only.
+    // 7. Single pipelined `conversation.get` batch for coordinator, seated
+    //    worker and trophy conversation titles.
+    for binding in available_bindings.iter().chain(unavailable_bindings.iter()) {
+        if !binding.conversation_id.is_empty() {
+            title_conv_ids.insert(binding.conversation_id.clone());
+        }
+    }
     let mut conv_titles: HashMap<String, String> = HashMap::new();
     if !title_conv_ids.is_empty() {
         let ids: Vec<String> = title_conv_ids.into_iter().collect();
@@ -541,6 +552,10 @@ pub(super) async fn handle_coordination_summary(
         } else {
             "project"
         };
+        let coordinator_title = conv_titles
+            .get(&binding.conversation_id)
+            .cloned()
+            .filter(|s| !s.is_empty());
 
         let desk_json: Vec<Value> = desks
             .into_iter()
@@ -823,6 +838,7 @@ pub(super) async fn handle_coordination_summary(
 
         let summary = json!({
             "kind": kind,
+            "coordinatorTitle": coordinator_title,
             "projectPath": binding.project_path,
             "conversationId": binding.conversation_id,
             "bindingRevision": binding.revision,
@@ -853,7 +869,11 @@ pub(super) async fn handle_coordination_summary(
         } else {
             "project"
         };
-        let summary = build_unavailable_summary(kind, &binding);
+        let coordinator_title = conv_titles
+            .get(&binding.conversation_id)
+            .cloned()
+            .filter(|s| !s.is_empty());
+        let summary = build_unavailable_summary(kind, &binding, coordinator_title);
         match kind {
             "router" => {
                 if router_summary.is_null() {
@@ -1298,7 +1318,12 @@ mod tests {
         let data = &body["data"];
 
         assert_eq!(data["router"]["conversationId"], "coord-router-1");
+        assert_eq!(data["router"]["coordinatorTitle"], "Lead coord-router-1");
         assert_eq!(data["watchdog"]["conversationId"], "coord-watchdog-1");
+        assert_eq!(
+            data["watchdog"]["coordinatorTitle"],
+            "Lead coord-watchdog-1"
+        );
         let projects = data["projects"].as_array().expect("projects array");
         assert_eq!(projects.len(), 9);
         assert!(
@@ -1310,6 +1335,7 @@ mod tests {
 
         let p1 = &projects[0];
         assert_eq!(p1["projectPath"], "/workspace/proj-01");
+        assert_eq!(p1["coordinatorTitle"], "Lead coord-proj-01");
         assert_eq!(p1["activeWorkers"], 1);
         assert_eq!(p1["deskStatuses"][0]["conversationId"], "worker-alpha");
         assert_eq!(p1["deskStatuses"][0]["title"], "[ENG] Build batch endpoint");
@@ -1350,6 +1376,81 @@ mod tests {
         assert_eq!(projects2[0]["projectPath"], "/workspace/owner2-secret");
         assert_eq!(projects2[0]["openQuestionsCount"], 1);
         assert_eq!(projects2[0]["openQuestions"][0]["guidanceId"], "g-secret");
+    }
+
+    #[tokio::test]
+    async fn summary_reports_coordinator_title_and_null_when_unavailable_or_unbound() {
+        let mut store = SummaryTestStore::empty();
+        let routes_probe = NativeRoutes::with_store(Arc::new(SummaryTestStore::empty()));
+        let owner1_router = router::router_home_location(&routes_probe, 1);
+        let titled_proj = "/workspace/titled-proj";
+        let missing_proj = "/workspace/missing-proj";
+        let unbound_proj = "/workspace/unbound-proj";
+
+        // Router home with a readable conversation title.
+        store.bindings.push(json!({
+            "key": format!("1:{}", sha256_hex(owner1_router.as_bytes())),
+            "version": 1,
+            "value": { "user_id": 1, "projectPath": owner1_router, "conversationId": "coord-router" }
+        }));
+        store.convs.insert(
+            "coord-router".to_owned(),
+            json!({ "metadata": { "id": "coord-router", "title": "Global Router Home", "settings": { "projectPath": owner1_router } } }),
+        );
+        // A project with a title.
+        store.bindings.push(json!({
+            "key": format!("1:{}", sha256_hex(titled_proj.as_bytes())),
+            "version": 2,
+            "value": { "user_id": 1, "projectPath": titled_proj, "conversationId": "coord-titled" }
+        }));
+        store.convs.insert(
+            "coord-titled".to_owned(),
+            json!({ "metadata": { "id": "coord-titled", "title": "Feishu Tasks Lead", "settings": { "projectPath": titled_proj } } }),
+        );
+        // A project whose conversation document is missing (unavailable, title null).
+        store.bindings.push(json!({
+            "key": format!("1:{}", sha256_hex(missing_proj.as_bytes())),
+            "version": 3,
+            "value": { "user_id": 1, "projectPath": missing_proj, "conversationId": "coord-missing" }
+        }));
+        // A project with an empty conversation id (unbound, title null).
+        store.bindings.push(json!({
+            "key": format!("1:{}", sha256_hex(unbound_proj.as_bytes())),
+            "version": 1,
+            "value": { "user_id": 1, "projectPath": unbound_proj, "conversationId": "" }
+        }));
+
+        let routes = NativeRoutes::with_store(Arc::new(store));
+        let headers = HeaderMap::new();
+        let owner1 = auth_for(1, &["conversations"]);
+        let resp = handle_coordination_summary(
+            &routes,
+            &Method::GET,
+            "/api/v4/project/coordination/summary",
+            &headers,
+            Some(&owner1),
+            "req-titles",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_body_json(resp).await;
+        let data = &body["data"];
+        assert_eq!(data["router"]["coordinatorTitle"], "Global Router Home");
+        let projects = data["projects"].as_array().expect("projects");
+        let by_path = |p: &str| {
+            projects
+                .iter()
+                .find(|row| row["projectPath"] == p)
+                .unwrap_or_else(|| panic!("missing project {p}"))
+        };
+        assert_eq!(
+            by_path(titled_proj)["coordinatorTitle"],
+            "Feishu Tasks Lead"
+        );
+        assert!(by_path(missing_proj)["coordinatorTitle"].is_null());
+        assert_eq!(by_path(missing_proj)["availability"], "unavailable");
+        assert!(by_path(unbound_proj)["coordinatorTitle"].is_null());
+        assert_eq!(by_path(unbound_proj)["availability"], "unbound");
     }
 
     #[tokio::test]

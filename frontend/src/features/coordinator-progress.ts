@@ -921,7 +921,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       overview.classList.add('coordinator-progress-overview-entry');
       overview.dataset.coordinationFocus = 'overview';
       overview.setAttribute('aria-haspopup', 'dialog');
-      // The header is a <summary>: opening the overview must not also fold the card.
+      // The header is a summary element: opening the overview must not also fold the card.
       overview.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); });
       headNodes.push(overview);
     }

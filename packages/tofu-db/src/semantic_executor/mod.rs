@@ -285,7 +285,47 @@ fn execute_compiled_ir_inner(
     notices: &mut Vec<crate::authority::ConversationCommitNotice>,
 ) -> Result<crate::transaction_ir::IrResponse, SemanticExecutionError> {
     let operation = admitted.operation.name;
-    let mut response = crate::transaction_ir::execute_transaction_ir_with_json_proof(
+    let mut effective_ir = None;
+    let mut response = match execute_compiled_ir_once(database, ir, deadline_budget, notices) {
+        Ok(response) => response,
+        Err(error) if matches!(error, SemanticExecutionError::TurnProjectionStale) => {
+            let Some(rebased) = rebase_stale_turn_event_ir(database, ir) else {
+                return Err(error);
+            };
+            let response = execute_compiled_ir_once(database, &rebased, deadline_budget, notices)?;
+            effective_ir = Some(rebased);
+            response
+        }
+        Err(error) => return Err(error),
+    };
+    if admitted.operation.name.starts_with("desktop.egress_agent.") {
+        validate_desktop_response(&response)
+            .map_err(|error| error.with_operation_context(operation))?;
+    } else if response.json_proven() {
+        crate::request_profile::work(crate::request_profile::Work::JsonResponseProofReuse, 1);
+        crate::request_profile::work(
+            crate::request_profile::Work::JsonResponseProofBytes,
+            response.len() as u64,
+        );
+    } else {
+        let _validate = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_SEMANTIC_RESPONSE_VALIDATE,
+        );
+        crate::response_json::validate(&response)
+            .map_err(|_| integrity_failure("transaction response is not valid JSON"))?;
+    }
+    response.certify_snapshot_stable(effective_ir.as_ref().unwrap_or(ir));
+    Ok(response)
+}
+
+fn execute_compiled_ir_once(
+    database: &mut AuthorityDatabase,
+    ir: &TransactionIr,
+    deadline_budget: Duration,
+    notices: &mut Vec<crate::authority::ConversationCommitNotice>,
+) -> Result<crate::transaction_ir::IrResponse, SemanticExecutionError> {
+    let operation = ir.operation.as_str();
+    crate::transaction_ir::execute_transaction_ir_with_json_proof(
         database,
         ir,
         notices,
@@ -303,25 +343,108 @@ fn execute_compiled_ir_inner(
         }
     })
     .map_err(map_storage_error)
-    .map_err(|error| error.with_operation_context(operation))?;
-    if admitted.operation.name.starts_with("desktop.egress_agent.") {
-        validate_desktop_response(&response)
-            .map_err(|error| error.with_operation_context(operation))?;
-    } else if response.json_proven() {
-        crate::request_profile::work(crate::request_profile::Work::JsonResponseProofReuse, 1);
-        crate::request_profile::work(
-            crate::request_profile::Work::JsonResponseProofBytes,
-            response.len() as u64,
-        );
-    } else {
-        let _validate = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_SEMANTIC_RESPONSE_VALIDATE,
-        );
-        crate::response_json::validate(&response)
-            .map_err(|_| integrity_failure("transaction response is not valid JSON"))?;
+    .map_err(|error| error.with_operation_context(operation))
+}
+
+/// Rebase one stale `turn.event.record`/batch projection patch onto the live
+/// Turn revision. Only contiguous +1 patches for the Turn's current live
+/// attempt are eligible; any other stale shape still surfaces its conflict.
+fn rebase_stale_turn_event_ir(
+    database: &AuthorityDatabase,
+    ir: &TransactionIr,
+) -> Option<TransactionIr> {
+    if !matches!(
+        ir.operation.as_str(),
+        "turn.event.record" | "turn.event.record_batch"
+    ) {
+        return None;
     }
-    response.certify_snapshot_stable(ir);
-    Ok(response)
+    let mut attempt_id: Option<&str> = None;
+    let mut first_base: Option<u64> = None;
+    let mut count = 0_u64;
+    for step in &ir.steps {
+        let TransactionIrStep::TurnEventRecord { request, .. } = step else {
+            return None;
+        };
+        if let Some(existing) = attempt_id {
+            if existing != request.attempt_id {
+                return None;
+            }
+        } else {
+            attempt_id = Some(&request.attempt_id);
+        }
+        let patch = request.projection_patch.as_ref()?;
+        let base = patch.get("baseRevision")?.as_u64()?;
+        let target = patch.get("targetRevision")?.as_u64()?;
+        let expected_base = match first_base {
+            Some(first) => first.checked_add(count)?,
+            None => {
+                first_base = Some(base);
+                base
+            }
+        };
+        if base != expected_base || target != base.checked_add(1)? {
+            return None;
+        }
+        count = count.checked_add(1)?;
+    }
+    let attempt_id = attempt_id?;
+    let first_base = first_base?;
+    let mut transaction = database
+        .begin_with_identity_claim_scopes(ir.tenant_id, ir.owner_user_id)
+        .ok()?;
+    let mut has_task_event = false;
+    for step in &ir.steps {
+        let TransactionIrStep::TurnEventRecord { request, .. } = step else {
+            return None;
+        };
+        for item in request
+            .preceding_task_events
+            .iter()
+            .chain(request.task_event.iter())
+        {
+            has_task_event = true;
+            if crate::indexed_stream::sequence_exists(
+                database,
+                &mut transaction,
+                &item.task_id,
+                item.application_sequence,
+            )
+            .ok()?
+            {
+                return None;
+            }
+        }
+    }
+    drop(transaction);
+    if !has_task_event {
+        return None;
+    }
+    let live_revision = crate::turn::live_turn_projection_revision(
+        database,
+        ir.tenant_id,
+        ir.owner_user_id,
+        attempt_id,
+    )
+    .ok()
+    .flatten()?;
+    if live_revision <= first_base {
+        return None;
+    }
+    let mut rebased = ir.clone();
+    for (index, step) in rebased.steps.iter_mut().enumerate() {
+        let TransactionIrStep::TurnEventRecord { request, .. } = step else {
+            return None;
+        };
+        let patch = request.projection_patch.as_mut()?;
+        let base = live_revision.checked_add(index as u64)?;
+        patch.insert("baseRevision".to_owned(), Value::from(base));
+        patch.insert(
+            "targetRevision".to_owned(),
+            Value::from(base.checked_add(1)?),
+        );
+    }
+    Some(rebased)
 }
 
 fn compile_admitted_transaction(

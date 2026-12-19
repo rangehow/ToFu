@@ -113,8 +113,8 @@ pub(crate) use attempts::{
     attempt_dispatchable_list, attempt_exists_for_task_in_conversation, attempt_get,
     attempt_get_with_config, attempt_has_entered, attempt_start_with_automation,
     current_attempt_bound_to_task, current_main_attempt_config, desktop_wait_attempt_config,
-    perception_observation_is_valid, perception_record, resume_plan_read, timing_trace_get,
-    timing_trace_list,
+    live_turn_projection_revision, perception_observation_is_valid, perception_record,
+    resume_plan_read, timing_trace_get, timing_trace_list,
 };
 use attempts::{
     attempt_later_turns, attempt_resume_anchor, attempt_resume_projection, attempt_source,

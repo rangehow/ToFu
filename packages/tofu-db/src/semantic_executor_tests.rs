@@ -162,6 +162,126 @@
     }
 
     #[test]
+    fn stale_turn_event_patch_rebases_once_for_live_attempt() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let created = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "stale-rebase",
+                    "user_id": 11,
+                    "command_id": "stale-rebase-pair",
+                    "input_projection": {"content": "question"},
+                    "config": {},
+                    "conversation_defaults": {"allowCreate": true, "title": "Stale", "settings": {}}
+                }),
+                Some("stale-rebase-pair"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        let attempt_id = created["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        execute(
+            &mut database,
+            &request(
+                "turn.attempt.bind",
+                11,
+                json!({"attempt_id": attempt_id, "task_id": "stale-task", "user_id": 11}),
+                Some("stale-rebase-bind"),
+            ),
+            1_010,
+        )
+        .unwrap();
+        let turn = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                11,
+                json!({
+                    "conversation_id": "stale-rebase",
+                    "turn_id": created["turn"]["turnId"],
+                    "user_id": 11
+                }),
+                None,
+            ),
+            1_020,
+        )
+        .unwrap();
+        let base = turn["projectionRevision"].as_u64().unwrap();
+        let event = |sequence: u64, base: u64, command: &str, operations: Value| {
+            request(
+                "turn.event.record",
+                11,
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": 11,
+                    "task_id": "stale-task",
+                    "event_type": "projection_updated",
+                    "event_payload": {"phase": "calling", "updateKind": "tool_start"},
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": base,
+                        "targetRevision": base + 1,
+                        "operations": operations
+                    },
+                    "task_event": {
+                        "task_id": "stale-task",
+                        "sequence": sequence,
+                        "event": {"type": "tool_start", "roundNum": sequence}
+                    },
+                    "now": 1_300 + sequence
+                }),
+                Some(command),
+            )
+        };
+        let first = execute(
+            &mut database,
+            &event(
+                1,
+                base,
+                "stale-event-first",
+                json!([{"op": "set", "path": ["content"], "value": "base"}]),
+            ),
+            1_301,
+        )
+        .unwrap();
+        assert_eq!(first["projection_revision"], base + 1);
+
+        let second = event(
+            2,
+            base,
+            "stale-event-second",
+            json!([{"op": "append_text", "path": ["content"], "value": "!"}]),
+        );
+        let rebased = execute(&mut database, &second, 1_302).unwrap();
+        assert_eq!(rebased["applied"], true);
+        assert_eq!(rebased["projection_revision"], base + 2);
+        assert_eq!(
+            execute(&mut database, &second, 1_304).unwrap_err(),
+            SemanticExecutionError::TurnProjectionStale
+        );
+        let turn = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                11,
+                json!({
+                    "conversation_id": "stale-rebase",
+                    "turn_id": created["turn"]["turnId"],
+                    "user_id": 11
+                }),
+                None,
+            ),
+            1_303,
+        )
+        .unwrap();
+        assert_eq!(turn["projection"]["content"], "base!");
+    }
+
+    #[test]
     fn large_agent_checkpoint_uses_blob_budget_and_compact_outbox() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

@@ -792,6 +792,71 @@ fn conversation_settings(doc: &Value) -> Option<&Map<String, Value>> {
         .and_then(Value::as_object)
 }
 
+fn conversation_doc_id(doc: &Value) -> Option<&str> {
+    doc.pointer("/metadata/id")
+        .or_else(|| doc.get("id"))
+        .or_else(|| doc.get("convId"))
+        .or_else(|| doc.get("conversationId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// Resolve the Global Router relay destination for a Coordinator wake from the
+/// live `project.coordination.binding.v1` record of the owner's router home.
+/// Mirrors the front door's `coordinator_report_destination`: the router home
+/// and Watchdog never relay to themselves, and an unavailable/rebound binding
+/// yields no destination (the storage authority still resolves authoritatively).
+fn wake_router_report_destination(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    target_doc: Option<&Value>,
+    data_root: Option<&Path>,
+) -> Option<tofu_contracts::coordinator_report::ReportScope> {
+    let root = data_root?;
+    let home = router_home_path(root, owner);
+    let watchdog = watchdog_home_path(root, owner);
+    let source_norm = normalize_project_path(project_path);
+    if owner == 0 || source_norm.is_empty() || source_norm == home || source_norm == watchdog {
+        return None;
+    }
+    let row = record_get(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &home),
+    )
+    .ok()?;
+    let version = row.get("version").and_then(Value::as_u64).filter(|v| *v > 0)?;
+    let binding = row.get("value")?;
+    let router_conv = binding
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    if target_doc
+        .and_then(conversation_doc_id)
+        .is_some_and(|target| target == router_conv)
+    {
+        return None;
+    }
+    let destination = tofu_contracts::coordinator_report::ReportScope {
+        owner,
+        project_path: home,
+        coordinator_id: router_conv.to_owned(),
+        binding_revision: version,
+    };
+    if !destination.matches_binding(binding, version) {
+        return None;
+    }
+    let router_doc = read_conversation_doc(client, owner, router_conv, false).ok()?;
+    let settings = router_doc
+        .get("settings")
+        .or_else(|| router_doc.pointer("/metadata/settings"))?;
+    destination
+        .matches_conversation_settings(settings)
+        .then_some(destination)
+}
+
 fn is_non_empty_setting(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -890,6 +955,14 @@ fn build_wake_execution_config(
             if let Some(rev) = binding_row.get("version").and_then(Value::as_u64) {
                 wake_cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
+        }
+        if let Some(destination) = wake_router_report_destination(
+            client, owner, project_path, target_doc, data_root,
+        ) {
+            wake_cfg.insert(
+                tofu_contracts::router_report_notice::ATTEMPT_DESTINATION.into(),
+                json!(destination),
+            );
         }
     }
     wake_cfg
@@ -12693,11 +12766,22 @@ mod supply_and_liveness_tests {
             &data_root.0,
             None,
         );
+        let parent_wake_cfg = latest_attempt_config(&client, "lead-a");
         assert_pins(
             "parent_wake",
-            &latest_attempt_config(&client, "lead-a"),
+            &parent_wake_cfg,
             "project_coordinator_l1",
             rev_a,
+        );
+        assert_eq!(
+            parent_wake_cfg[tofu_contracts::router_report_notice::ATTEMPT_DESTINATION],
+            json!({
+                "owner": OWNER_ID,
+                "projectPath": router_home,
+                "coordinatorId": "global-router",
+                "bindingRevision": rev_router,
+            }),
+            "Worker-Settlement wake must carry the resolved Router relay destination"
         );
 
         // 2. Cross-lead wake via `tool_send_project_message`.
@@ -12738,11 +12822,22 @@ mod supply_and_liveness_tests {
             ),
             "send_project_message failed: {run:?}"
         );
+        let cross_lead_cfg = latest_attempt_config(&client, "lead-b");
         assert_pins(
             "cross_lead_wake",
-            &latest_attempt_config(&client, "lead-b"),
+            &cross_lead_cfg,
             "project_coordinator_l1",
             rev_b,
+        );
+        assert_eq!(
+            cross_lead_cfg[tofu_contracts::router_report_notice::ATTEMPT_DESTINATION],
+            json!({
+                "owner": OWNER_ID,
+                "projectPath": router_home,
+                "coordinatorId": "global-router",
+                "bindingRevision": rev_router,
+            }),
+            "cross-lead wake must carry the resolved Router relay destination"
         );
 
         // 3. Relay-question Global Router wake via `tool_request_user_decision`.
@@ -12772,11 +12867,18 @@ mod supply_and_liveness_tests {
             ),
             "request_user_decision failed: {run_q:?}"
         );
+        let relay_question_cfg = latest_attempt_config(&client, "global-router");
         assert_pins(
             "relay_question_wake",
-            &latest_attempt_config(&client, "global-router"),
+            &relay_question_cfg,
             "global_router_l0",
             rev_router,
+        );
+        assert!(
+            relay_question_cfg
+                .get(tofu_contracts::router_report_notice::ATTEMPT_DESTINATION)
+                .is_none(),
+            "the Global Router never relays to itself: {relay_question_cfg}"
         );
 
         // 4. Empty/null routing pins are omitted cleanly.

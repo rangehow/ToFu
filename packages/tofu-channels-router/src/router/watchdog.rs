@@ -340,34 +340,83 @@ fn build_turn_failure(payload: &Value) -> Value {
 
 /// Mirror of `tofu_turn_lifecycle::progress::blocker_requires_owner_reply`
 /// (this crate does not depend on tofu-turn-lifecycle): a `needs_external_resource`
-/// whose check/ownerAction is the owner's own reply/choice in this conversation
-/// is an owner decision, never an autonomously recheckable external wait.
+/// whose text names the owner's own act — an answer/choice/confirmation in
+/// this conversation, an explicit owner-only marker, or an owner account step
+/// (activate/register/bind/sign in) — is an owner decision, never an
+/// autonomously recheckable external wait.
 fn blocker_requires_owner_reply(blocker: &Map<String, Value>) -> bool {
-    fn text_names_owner_reply(text: &str) -> bool {
+    fn text_requires_owner_action(text: &str) -> bool {
         let lower = text.to_lowercase();
         let in_conversation = [
             "本对话",
             "此对话",
             "这个对话",
+            "对话里",
+            "对话中",
             "this conversation",
             "in this chat",
             "in chat",
+            "in the conversation",
         ]
         .iter()
         .any(|needle| lower.contains(needle));
         let reply_words = [
-            "答复", "回答", "回复", "选择", "决定", "reply", "answer", "choice", "decide",
+            "答复", "回答", "回复", "选择", "决定", "确认", "告诉", "批准", "选", "贴回", "reply",
+            "answer", "choice", "choose", "decide", "confirm", "tell me", "approve",
         ];
-        let owner_words = ["owner", "负责人", "用户", "user", "you"];
+        let owner_words = ["owner", "负责人", "用户", "user", "you", "你", "您"];
+        let owner_only_markers = [
+            "本人",
+            "亲自",
+            "owner-only",
+            "owner only",
+            "only the owner",
+            "only owner",
+            "owner must",
+            "owner needs",
+            "owner has to",
+            "owner 自己",
+            "需 owner",
+            "需要 owner",
+            "由 owner",
+            "owner 手动",
+        ];
+        let account_actions = [
+            "激活",
+            "activate",
+            "activation",
+            "注册",
+            "register",
+            "sign up",
+            "登录",
+            "login",
+            "log in",
+            "sign in",
+            "绑定",
+            "bind",
+        ];
         let has_reply = reply_words.iter().any(|needle| lower.contains(needle));
         let has_owner = owner_words.iter().any(|needle| lower.contains(needle));
-        (in_conversation && has_reply) || (has_owner && has_reply)
+        let owner_only = owner_only_markers
+            .iter()
+            .any(|needle| lower.contains(needle));
+        let owner_account_step =
+            has_owner && account_actions.iter().any(|needle| lower.contains(needle));
+        (in_conversation && has_reply)
+            || (has_owner && has_reply)
+            || owner_only
+            || owner_account_step
     }
-    ["check", "ownerAction"].iter().any(|field| {
+    if blocker.get("requiresOwner") == Some(&Value::Bool(true))
+        || blocker.get("ownerOnly") == Some(&Value::Bool(true))
+    {
+        return true;
+    }
+    ["resource", "check", "ownerAction"].iter().any(|field| {
         blocker
             .get(*field)
             .and_then(Value::as_str)
-            .is_some_and(text_names_owner_reply)
+            .is_some_and(text_requires_owner_action)
     })
 }
 

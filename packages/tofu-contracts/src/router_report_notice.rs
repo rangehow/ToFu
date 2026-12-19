@@ -133,6 +133,23 @@ impl Reservation {
         reservation.valid(source.owner).then_some(reservation)
     }
 
+    /// Build a reservation from an already-resolved destination scope (the
+    /// storage authority resolves the owner's Router binding itself instead of
+    /// trusting an optional attempt-config key).
+    pub fn from_destination(
+        source: &ReportScope,
+        report_turn_id: &str,
+        destination: ReportScope,
+    ) -> Option<Self> {
+        let reservation = Self {
+            contract: JOB_CONTRACT.into(),
+            source: source.clone(),
+            destination,
+            report_turn_id: report_turn_id.into(),
+        };
+        reservation.valid(source.owner).then_some(reservation)
+    }
+
     pub fn valid(&self, owner: u64) -> bool {
         self.contract == JOB_CONTRACT
             && owner > 0
@@ -192,6 +209,45 @@ impl Reservation {
             "initiator":"peer","sourceConversationId":self.source.coordinator_id,
         }}))
     }
+}
+
+/// Whether `project_path` is the owner's conventional router-home location
+/// (`<data root>/router/<owner>`), the same path convention the front door's
+/// `router_home_location` and queue hydration use.
+pub fn is_router_home_path(project_path: &str, owner: u64) -> bool {
+    if owner == 0 {
+        return false;
+    }
+    let path = project_path.trim().trim_end_matches('/');
+    path.ends_with(&format!("/router/{owner}"))
+}
+
+/// Whether a bound conversation's settings explicitly name the Global Router.
+pub fn settings_mark_global_router(settings: &Value) -> bool {
+    settings.get("_globalRouter").and_then(Value::as_bool) == Some(true)
+        || settings
+            .get("sessionRole")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|role| role.eq_ignore_ascii_case("global_router_l0"))
+}
+
+/// Whether a Router binding value or its bound conversation settings identify
+/// the owner's Global Router binding. The path convention keeps pre-marker
+/// bindings (and storage-level fixtures) resolvable without a host data path.
+pub fn is_global_router_binding(
+    binding: &Value,
+    settings: Option<&Value>,
+    project_path: &str,
+    owner: u64,
+) -> bool {
+    binding
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|role| role.eq_ignore_ascii_case("global_router_l0"))
+        || settings.is_some_and(settings_mark_global_router)
+        || is_router_home_path(project_path, owner)
 }
 
 /// A clipped peer preview references the already stored notice, without

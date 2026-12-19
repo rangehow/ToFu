@@ -9,6 +9,7 @@ use tofu_db::coordinator_report::{
     self, Publication, ReportRequest, ReportScope, WorkerClaim, ATTEMPT_SCOPE,
     PUBLICATION_CAPABILITY, PUBLISH_OPERATION,
 };
+use tofu_db::router_report_notice::{Reservation, JOB_KIND};
 use tofu_storage_client::{StorageObserver, StorageV2Client};
 
 const CONVERSATION: &str = "coordinator-report-authority";
@@ -72,6 +73,209 @@ fn tofudb_coordinator_report_publishes_exact_turn_head_and_retry() {
     let reopened = serve_native_authority_for_owner(&root, 1, false);
     let (_, client) = connect(&root, &reopened);
     evidence.verify_after_restart(&client);
+}
+
+#[test]
+fn sqlite_report_resolves_router_destination_from_binding_without_config_key() {
+    let root = scratch("sqlite-report-router-binding");
+    let sql = Sidecar::start(&root);
+    let client = sql_connection(&root, &sql);
+    verify_router_binding_resolution(&client, |op, body, id| sql.seed(op, body, id), Value::Null);
+}
+
+#[test]
+fn tofudb_report_resolves_router_destination_from_binding_without_config_key() {
+    let root = scratch("tofudb-report-router-binding");
+    let authority = start_native_authority(&root, false);
+    let (_, client) = connect(&root, &authority);
+    verify_router_binding_resolution(
+        &client,
+        |op, body, id| {
+            client
+                .command(op, body.as_object(), Some(id), None)
+                .unwrap()
+        },
+        json!("1"),
+    );
+}
+
+fn verify_router_binding_resolution(
+    client: &StorageV2Client,
+    seed: impl Fn(&str, Value, &str) -> Value,
+    tenant_id: Value,
+) {
+    let source_conv = "relay-source";
+    let router_conv = "relay-router";
+    let source_path = "/project/relay-source";
+    let router_path = "/relay-root/router/1";
+    let scope = ReportScope {
+        owner: 1,
+        project_path: source_path.into(),
+        coordinator_id: source_conv.into(),
+        binding_revision: 1,
+    };
+    let router_scope = ReportScope {
+        owner: 1,
+        project_path: router_path.into(),
+        coordinator_id: router_conv.into(),
+        binding_revision: 1,
+    };
+    for (conv, path, settings) in [
+        (
+            source_conv,
+            source_path,
+            json!({"projectPath": source_path}),
+        ),
+        (
+            router_conv,
+            router_path,
+            json!({"projectPath": router_path, "_globalRouter": true, "sessionRole": "global_router_l0"}),
+        ),
+    ] {
+        seed(
+            "conversation.create",
+            json!({"conv_id": conv, "user_id": 1, "settings": settings}),
+            &format!("{conv}-create"),
+        );
+        seed(
+            "record.put",
+            json!({
+                "namespace": BINDINGS,
+                "key": format!("1:{}", digest(path)),
+                "expected_version": 0,
+                "user_id": 1,
+                "value": {"user_id": 1, "projectPath": path, "conversationId": conv},
+            }),
+            &format!("{conv}-binding"),
+        );
+    }
+    let principal = json!({
+        "kind": "user",
+        "subject_id": "relay-binding-owner",
+        "owner_user_id": 1,
+        "tenant_id": tenant_id,
+        "scopes": [],
+    });
+    let pair = seed(
+        "turn.create_pair",
+        json!({
+            "conversation_id": source_conv,
+            "user_id": 1,
+            "command_id": "relay-binding-pair",
+            "input_projection": {"content": "Publish a report."},
+            "dispatch_mode": "conversation_executor",
+            "dispatch_worker": true,
+            "dispatch_principal": principal,
+            "config": {
+                "model": "fixture",
+                ATTEMPT_SCOPE: scope,
+                "_conversationExecutionIdentity": {"version": 1, "attended": true, "principal": principal},
+            },
+        }),
+        "relay-binding-pair",
+    );
+    let attempt = &pair["attempt"];
+    let report = Publication {
+        scope,
+        request: ReportRequest {
+            kind: "progress".into(),
+            title: "Relay without config key".into(),
+            message: "Authoritative binding resolution".into(),
+            idempotency_key: "binding-resolution".into(),
+        },
+        turn_id: pair["turn"]["turnId"].as_str().unwrap().to_owned(),
+        attempt_id: attempt["attemptId"].as_str().unwrap().to_owned(),
+        task_id: attempt["taskId"].as_str().unwrap().to_owned(),
+        worker_claim: WorkerClaim {
+            worker_id: "relay-binding-worker".into(),
+            fencing_token: 1,
+        },
+        files: Vec::new(),
+    };
+    let job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id": 1,
+            "task_kinds": ["conversation-attempt"],
+            "worker_id": report.worker_claim.worker_id,
+            "lease_ms": 60000,
+            "now_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        }),
+        "relay-binding-claim",
+    );
+    seed(
+        "turn.attempt.start",
+        json!({
+            "user_id": 1,
+            "attempt_id": report.attempt_id,
+            "task_id": report.task_id,
+            "worker_claim": report.worker_claim,
+        }),
+        "relay-binding-start",
+    );
+    let published = report_command(client, &report).unwrap();
+    let report_turn_id = report.report_turn_id(digest);
+    assert_eq!(published["turnId"], report_turn_id);
+    let expected = Reservation::from_destination(&report.scope, &report_turn_id, router_scope)
+        .unwrap()
+        .task_id(digest);
+    let notice_job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id": 1,
+            "task_kinds": [JOB_KIND],
+            "worker_id": "relay-binding-router-worker",
+            "lease_ms": 60000,
+            "now_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        }),
+        "relay-binding-notice-claim",
+    );
+    assert_eq!(notice_job["taskId"], expected, "{notice_job}");
+    assert_eq!(notice_job["taskKind"], JOB_KIND, "{notice_job}");
+    assert_eq!(job["taskId"], report.task_id);
+
+    // A bound Router binding that cannot produce a valid destination is an
+    // observable typed refusal instead of a silent drop.
+    seed(
+        "conversation.settings.update",
+        json!({
+            "conv_id": router_conv,
+            "user_id": 1,
+            "updates": {"projectPath": router_path, "_globalRouter": true, "archived": true},
+        }),
+        "relay-router-archive",
+    );
+    let mut unavailable = report.clone();
+    unavailable.request.idempotency_key = "binding-unavailable".into();
+    assert_eq!(
+        report_command(client, &unavailable).unwrap_err().code,
+        "database_conflict",
+    );
+    // A malformed Router binding (missing destination conversation) is also a
+    // typed integrity refusal.
+    seed(
+        "record.put",
+        json!({
+            "namespace": BINDINGS,
+            "key": format!("1:{}", digest(router_path)),
+            "expected_version": 1,
+            "user_id": 1,
+            "value": {"user_id": 1, "projectPath": router_path},
+        }),
+        "relay-router-missing-conversation",
+    );
+    let mut missing = report.clone();
+    missing.request.idempotency_key = "binding-missing-destination".into();
+    assert_eq!(
+        report_command(client, &missing).unwrap_err().code,
+        "database_integrity",
+    );
 }
 
 fn read_head(client: &StorageV2Client) -> Value {

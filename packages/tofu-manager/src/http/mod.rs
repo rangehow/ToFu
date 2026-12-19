@@ -378,20 +378,60 @@ impl Server {
                 ))
             }
             "/restart" => {
+                let source = source("http");
+                // One restart owns the publish/re-exec/restart state machine at a
+                // time. A concurrent request answers 409 carrying the ACTIVE
+                // restart's identity instead of starting another hold or
+                // refusing with prose only.
+                if let Some(active) = manager.active_restart() {
+                    let restart_id = active
+                        .get("restartId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    return (
+                        409,
+                        json!({
+                            "ok": false,
+                            "busy": true,
+                            "message": format!(
+                                "A worker restart is already in progress (restartId={restart_id}); wait for it to finish before retrying."
+                            ),
+                            "activeRestartId": restart_id,
+                            "lastRestart": active,
+                        }),
+                    );
+                }
+                let expected_sha = body.get("expectedBinarySha256").and_then(Value::as_str);
+                // A pinned-bytes mismatch (or a malformed digest) is decided
+                // BEFORE the quiescence hold: waiting out the hold and then
+                // refusing at preparation discards 120 s of the caller's
+                // patience and records a deadline drain that never happened.
+                if let Some(expected) = expected_sha {
+                    if let Err(error) = manager.precheck_pinned_restart(expected) {
+                        let stage = if crate::certification::is_sha256(expected) {
+                            "server preparation"
+                        } else {
+                            "validation"
+                        };
+                        return status_of(manager.refuse_restart_precheck(&source, stage, &error));
+                    }
+                }
                 // The trigger holds while live attempts are registered: a
                 // landing-driven deploy must not silently discard a working
                 // Turn. Bounded, and never a reason to skip the restart.
-                let source = source("http");
                 let gate = Self::hold_restart_for_live_attempts(&manager, &source);
-                let mut result = manager.restart_with_expected(
+                let gate_json = gate.to_json();
+                let mut result = manager.restart_with_expected_and_quiesce(
                     body.get("serverArgs").filter(|v| !v.is_null()),
                     body.get("serverEnv").filter(|v| !v.is_null()),
                     &source,
                     None,
                     body.get("engineOverride").filter(|v| !v.is_null()),
-                    body.get("expectedBinarySha256").and_then(Value::as_str),
+                    expected_sha,
+                    Some(gate_json.clone()),
                 );
-                result.insert("triggerQuiesce".into(), gate.to_json());
+                result.insert("triggerQuiesce".into(), gate_json);
                 status_of(result)
             }
             _ => status_of(manager.stop(&source("http"))),
@@ -471,7 +511,15 @@ impl Server {
                     true
                 };
                 if proceed {
-                    let result = manager.restart(None, None, &source, requested_at, None);
+                    let result = manager.restart_with_expected_and_quiesce(
+                        None,
+                        None,
+                        &source,
+                        requested_at,
+                        None,
+                        None,
+                        Some(decision.to_json()),
+                    );
                     let total = requested_at.map(|r| format!(" totalSinceRequest={:.1}s", now() - r)).unwrap_or_default();
                     if result.truthy("ok") {
                         slog!(

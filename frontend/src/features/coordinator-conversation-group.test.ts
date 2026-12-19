@@ -407,6 +407,55 @@ it('refreshes a loaded inventory when a later Worker changes the catalog', async
   f.group.destroy();
 });
 
+it('refreshes a loaded inventory on a forced revalidation so a newly dispatched Worker appears at once', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const rows: CoordinatorConversationRow[] = [];
+  const readPage = vi.fn()
+    .mockResolvedValueOnce({
+      conversations: [{ conversationId: 'worker-first', title: 'First', turnCount: 1,
+        coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
+      nextCursor: null, coverage: 'complete' as const,
+    })
+    .mockResolvedValue({
+      conversations: [
+        { conversationId: 'worker-first', title: 'First', turnCount: 1,
+          coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 },
+        { conversationId: 'worker-just-dispatched', title: 'Just dispatched', turnCount: 1,
+          coordinatorId: 'coordinator-1', folderId: null, createdAt: 3, updatedAt: 3 },
+      ],
+      nextCursor: null, coverage: 'complete' as const,
+    });
+  const group = createCoordinatorConversationGroup({
+    host, rows: () => rows, readPage,
+    adoptPage: page => {
+      for (const item of page.conversations) {
+        if (!rows.some(row => row.id === item.conversationId)) rows.push({
+          id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+          updatedAt: item.updatedAt,
+        });
+      }
+    },
+    open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    readExpanded: () => null, writeExpanded: vi.fn(),
+  });
+  group.update('coordinator-1');
+  await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-first']));
+  expect(readPage).toHaveBeenCalledTimes(1);
+  // A dispatch invalidates the already-loaded inventory; no local catalog row exists yet.
+  group.revalidate({ force: true });
+  await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-first', 'worker-just-dispatched']));
+  expect(readPage).toHaveBeenCalledTimes(2);
+  // A forced revalidation already in flight coalesces into one trailing read.
+  group.revalidate({ force: true });
+  group.revalidate({ force: true });
+  group.revalidate({ force: true });
+  await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(4));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(readPage).toHaveBeenCalledTimes(4);
+  group.destroy();
+});
+
 it('remembers each coordinator independently and keeps the group beneath its own entry', async () => {
   const f = fixture();
   const readExpanded = vi.fn((id: string) => id === 'coordinator-1');
@@ -464,6 +513,40 @@ it('shows only the running tally and keeps background tags on the rows', async (
   expect(host.querySelectorAll('.conv-status-background')).toHaveLength(0);
   group.destroy();
 });
+
+it('pins running children above newer idle rows and counts every runner', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const rows: CoordinatorConversationRow[] = [
+    { id: 'worker-newest-idle', title: 'Newest idle', _coordinatorSource: 'coordinator-1', updatedAt: 300 },
+    { id: 'worker-busy-old', title: 'Long running', _coordinatorSource: 'coordinator-1', updatedAt: 100 },
+    { id: 'worker-middle', title: 'Middle', _coordinatorSource: 'coordinator-1', updatedAt: 200 },
+    { id: 'worker-busy-other', title: 'Other running', _coordinatorSource: 'coordinator-1', updatedAt: 50 },
+    { id: 'ordinary', title: 'Not a child', updatedAt: 400 },
+  ];
+  const running = new Set(['worker-busy-old', 'worker-busy-other']);
+  const group = createCoordinatorConversationGroup({
+    host, rows: () => rows,
+    readPage: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' as const }),
+    open: vi.fn(), renderRow: row => `<div class="conv-item" data-conv-id="${row.id}">${row.id}</div>`,
+    activeConversationId: () => '', isRunning: row => running.has(row.id),
+    readExpanded: () => true, writeExpanded: vi.fn(),
+  });
+  const rendered = () => [...host.querySelectorAll<HTMLElement>('.conv-item')].map(row => row.dataset.convId);
+  group.update('coordinator-1');
+  await vi.waitFor(() => expect(rendered()).toHaveLength(4));
+  // A long-running Worker's timestamp stops advancing while its Turn streams;
+  // it stays above newer idle rows instead of sinking below the page window.
+  expect(rendered()).toEqual(['worker-busy-old', 'worker-busy-other', 'worker-newest-idle', 'worker-middle']);
+  expect(host.querySelector('.coordinator-conversations-count')?.textContent).toBe('4');
+  expect(host.querySelector('.coordinator-conversations-live')?.textContent).toBe('projectCoordination.running:2');
+  running.add('worker-newest-idle');
+  group.refresh();
+  expect(rendered()).toEqual(['worker-newest-idle', 'worker-busy-old', 'worker-busy-other', 'worker-middle']);
+  expect(host.querySelector('.coordinator-conversations-live')?.textContent).toBe('projectCoordination.running:3');
+  group.destroy();
+});
+
 it('renders a bounded page of a large inventory and pages as the body scrolls', async () => {
   const host = document.createElement('div');
   document.body.replaceChildren(host);
@@ -709,13 +792,24 @@ it('clears permanent and backoff suppression when revalidate is called with forc
         conversations: [{ conversationId: 'worker-recovered', title: 'Recovered', turnCount: 1,
           coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
         nextCursor: null, coverage: 'complete' as const,
+      })
+      .mockResolvedValue({
+        conversations: [
+          { conversationId: 'worker-recovered', title: 'Recovered', turnCount: 1,
+            coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 },
+          { conversationId: 'worker-after-force', title: 'Dispatched later', turnCount: 1,
+            coordinatorId: 'coordinator-1', folderId: null, createdAt: 3, updatedAt: 3 },
+        ],
+        nextCursor: null, coverage: 'complete' as const,
       });
     const groupA = createCoordinatorConversationGroup({
       host: hostA, rows: () => rowsA, readPage: readPageA,
       adoptPage: page => {
-        for (const item of page.conversations) rowsA.push({
-          id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
-        });
+        for (const item of page.conversations) {
+          if (!rowsA.some(row => row.id === item.conversationId)) rowsA.push({
+            id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+          });
+        }
       },
       open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
       readExpanded: () => null, writeExpanded: vi.fn(),
@@ -738,9 +832,12 @@ it('clears permanent and backoff suppression when revalidate is called with forc
     groupA.revalidate({ force: true });
     await vi.waitFor(() => expect(rowsA.map(row => row.id)).toEqual(['worker-recovered']));
     expect(readPageA).toHaveBeenCalledTimes(3);
+    // A forced revalidation refreshes the loaded inventory, so a Worker
+    // dispatched after the last read joins the group immediately.
     groupA.revalidate({ force: true });
-    await Promise.resolve();
-    expect(readPageA).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(rowsA.map(row => row.id))
+      .toEqual(['worker-recovered', 'worker-after-force']));
+    expect(readPageA).toHaveBeenCalledTimes(4);
     groupA.destroy();
 
     // Transient backoff suppression cleared immediately by force: true.
@@ -973,5 +1070,41 @@ it('stops paging when the server repeats a cursor and reports coverage', async (
   await new Promise(resolve => setTimeout(resolve, 10));
   expect(readPage.mock.calls.length).toBeLessThanOrEqual(2);
   expect(host.querySelector<HTMLElement>('.coordinator-conversations')?.dataset.coverage).toBe('page');
+  group.destroy();
+});
+
+it('continues paging past an empty project page while the cursor advances', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const rows: CoordinatorConversationRow[] = [];
+  const readPage = vi.fn(async (cursor?: string): Promise<CoordinatorConversationPage> => {
+    if (cursor === undefined) {
+      return { conversations: [{ conversationId: 'worker-page-1', title: 'Page 1', turnCount: 1,
+        coordinatorId: 'coordinator-1', folderId: null }], nextCursor: 'cursor-2', coverage: 'page' };
+    }
+    if (cursor === 'cursor-2') {
+      // The endpoint filters by project inside each owner page, so a page
+      // holding only other conversations legitimately has no members.
+      return { conversations: [], nextCursor: 'cursor-3', coverage: 'page' };
+    }
+    return { conversations: [{ conversationId: 'worker-page-3', title: 'Page 3', turnCount: 1,
+      coordinatorId: 'coordinator-1', folderId: null }], nextCursor: null, coverage: 'complete' };
+  });
+  const group = createCoordinatorConversationGroup({
+    host, rows: () => rows, readPage,
+    adoptPage: page => {
+      for (const item of page.conversations) {
+        if (!rows.some(row => row.id === item.conversationId)) rows.push({
+          id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+        });
+      }
+    },
+    open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    readExpanded: () => null, writeExpanded: vi.fn(),
+  });
+  group.update('coordinator-1');
+  await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-page-1', 'worker-page-3']));
+  expect(readPage).toHaveBeenCalledTimes(3);
+  expect(host.querySelector<HTMLElement>('.coordinator-conversations')?.dataset.coverage).toBe('complete');
   group.destroy();
 });

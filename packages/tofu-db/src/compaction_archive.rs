@@ -707,11 +707,24 @@ fn create_contents(
         &request.conversation_id,
         &request.archive_scope,
     )?;
-    let count = decode_count(database.entity_get(transaction, &count_key)?)?;
+    let mut count = decode_count(database.entity_get(transaction, &count_key)?)?;
+    let mut rotated = false;
     if count >= MAX_COMPACTION_ARCHIVES_PER_CONVERSATION as u64 {
-        return Err(crate::resource_exhaustion::capacity_quota(
-            "compaction archive collection is full",
-        ));
+        let keep = MAX_COMPACTION_ARCHIVES_PER_CONVERSATION - 1;
+        let pruned = prune_rows(
+            database,
+            transaction,
+            &request.conversation_id,
+            &request.archive_scope,
+            keep,
+        )?;
+        if pruned == 0 {
+            return Err(crate::resource_exhaustion::capacity_quota(
+                "compaction archive collection is full",
+            ));
+        }
+        rotated = true;
+        count = count.saturating_sub(pruned as u64);
     }
     let core = json!({
         "archive_id": request.archive_id,
@@ -786,7 +799,7 @@ fn create_contents(
         ),
     )?;
     database.entity_put(transaction, count_key, (count + 1).to_le_bytes().to_vec())?;
-    if request.trigger != "checkpoint" {
+    if rotated || request.trigger != "checkpoint" {
         crate::search_dirty::mark(
             database,
             transaction,
@@ -1499,15 +1512,13 @@ pub(crate) fn delete_conversation_all_scopes(
         .map_err(|_| invalid_data("archive deletion response cannot be encoded"))
 }
 
-pub(crate) fn prune(
+fn prune_rows(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
     archive_scope: &str,
     keep: usize,
-) -> io::Result<Vec<u8>> {
-    crate::conversation_header::require_active(database, transaction, conversation_id)?;
-    require_archive_scope(database, transaction, archive_scope, conversation_id)?;
+) -> io::Result<usize> {
     let rows = scan_index(database, transaction, conversation_id, archive_scope)?;
     let stale = rows.len().saturating_sub(keep);
     for (index_key, value) in rows.into_iter().take(stale) {
@@ -1520,7 +1531,23 @@ pub(crate) fn prune(
             &archive_id_from_index(&value)?,
         )?;
     }
-    let count_key = count_key(transaction, conversation_id, archive_scope)?;
+    if stale > 0 {
+        let count_key = count_key(transaction, conversation_id, archive_scope)?;
+        database.entity_put(transaction, count_key, (keep as u64).to_le_bytes().to_vec())?;
+    }
+    Ok(stale)
+}
+
+pub(crate) fn prune(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    archive_scope: &str,
+    keep: usize,
+) -> io::Result<Vec<u8>> {
+    crate::conversation_header::require_active(database, transaction, conversation_id)?;
+    require_archive_scope(database, transaction, archive_scope, conversation_id)?;
+    let stale = prune_rows(database, transaction, conversation_id, archive_scope, keep)?;
     if stale > 0 {
         crate::search_dirty::mark(
             database,
@@ -1528,7 +1555,6 @@ pub(crate) fn prune(
             crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
             conversation_id,
         )?;
-        database.entity_put(transaction, count_key, (keep as u64).to_le_bytes().to_vec())?;
     }
     serde_json::to_vec(&json!({"deleted": stale}))
         .map_err(|_| invalid_data("archive prune response cannot be encoded"))
@@ -1727,3 +1753,7 @@ pub(crate) fn clone_conversation_archives(
     }
     Ok(rows.len())
 }
+
+#[cfg(test)]
+#[path = "compaction_archive_tests.rs"]
+mod tests;

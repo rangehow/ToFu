@@ -178,10 +178,18 @@ fn resource_exhaustion_splits_by_retry_policy() {
     assert_eq!(
         (
             error.code.as_str(),
+            error.wire_code.as_str(),
+            error.message.as_str(),
             error.retry_after_ms,
             error.is_transient()
         ),
-        ("database_unavailable", Some(500), true)
+        (
+            "database_unavailable",
+            "database_resource_exhausted",
+            "quota",
+            Some(500),
+            true
+        )
     );
     assert_eq!(shed.seen().len(), 3);
 
@@ -194,10 +202,12 @@ fn resource_exhaustion_splits_by_retry_policy() {
     assert_eq!(
         (
             error.code.as_str(),
+            error.wire_code.as_str(),
+            error.message.as_str(),
             error.retry_after_ms,
             error.is_transient()
         ),
-        ("database_resource_exhausted", None, false)
+        ("database_resource_exhausted", "", "bound", None, false)
     );
     assert_eq!(bound.seen().len(), 1);
 }

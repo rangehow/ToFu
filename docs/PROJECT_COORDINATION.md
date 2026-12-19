@@ -486,29 +486,26 @@ classification).
   authoritative liveness with zero magic thresholds); adding per-project fan-out caps (violates
   Standing Principle 3, `ResourceClass::Unlimited`).
 
-### Deferred (`suspended`) worker jobs are not live execution (2026-12-18)
+### Deferred (`suspended`) worker jobs are live, queue-owned execution (2026-12-19)
 
 - **Problem:** A delegated worker attempt that returns `terminal_committed=false`
   (`execute_job.rs`) leaves its Turn `running` in storage and parks its worker job via
   `worker_job.defer` (`status: "suspended"`, queued at a future `available_at_ms`).
-  `reconcile_orphaned_delegated_workers` treated every `worker_job.active.list` row —
-  including `suspended` — as live execution, so an assignment whose deferred job kept
-  bouncing in takeover retirement stayed `running` with no settlement, no
-  `parent_notified_status`, and no parent wake. Live `logs/server-console.log` showed 22
-  `deferring worker job` lines across 2026-12-13..18; several corresponding attempts were
-  only later retired as `interrupted`, and some assignments settled days after their
-  deferral.
-- **Decision:** `reconcile_orphaned_delegated_workers` ignores `status == "suspended"`
-  jobs when building its live task/conversation sets (`job_is_deferred_suspension`).
-  `running` (claimed executor) and `queued` (fresh dispatch awaiting its first claim)
-  rows still prove live or pending execution. A suspended job therefore falls through to
-  the existing deterministic settlement path (`turn.attempt.get` classification +
-  `settle_delegated_worker_attempt`), which stamps `parent_notified_status` and enqueues
-  the idempotent parent wake; repeating the sweep duplicates nothing. No new timers or
-  thresholds.
-- **Alternatives rejected:** Treating a suspended job as live until a timeout (violates
-  Standing Principle 5); adding a second reconciliation loop instead of reusing the
-  assignment settlement owner.
+  `worker_job.claim_next` claims both `queued` and `suspended` rows once due, so a
+  suspended job is waiting queue-owned execution that will be reclaimed and resumed.
+  Treating `suspended` as no live execution let `reconcile_orphaned_delegated_workers`
+  settle the assignment as `failed`/`orphaned_no_live_worker` and wake the coordinator
+  while the deferred job could still resume.
+- **Decision:** Every row in `worker_job.active.list` — `queued` (fresh dispatch awaiting
+  its first claim), `running` (claimed executor), and `suspended` (deferred job awaiting
+  its next claim) — names live work for its task and conversation. Reconciliation
+  settles an assignment only when no queued, running, or suspended job remains and no
+  active turn holds the worker; this supersedes the 2026-12-18 choice to ignore
+  `suspended` rows.
+- **Alternatives rejected:** Treating a suspended job as dead (spurious `failed`
+  settlement and duplicate wake for work still in the queue); adding a timeout to guess
+  whether a deferred job will resume (violates Standing Principle 5); adding a second
+  reconciliation loop instead of reusing the assignment settlement owner.
 
 ### Office facts & real-time sync consistency (2026-12-15)
 
@@ -540,6 +537,12 @@ classification).
 - **Problem:** A live root-project Coordinator row declared `needs_external_resource` with `check: "owner 在本对话的答复"` and `ownerAction` asking the owner to choose `--pad fixed` vs `--pad-width N`. Because `classify_pending_wait_kind` treated every non-`unavailable` external-resource row as `external_resource` (revivable), the periodic Watchdog review listed it as `1 recheckable_external_wait` every 30 minutes and woke the lead into read-only no-op probes; no autonomous recheck could ever satisfy a wait whose only closing condition is the owner's reply.
 - **Decision:** The wait is an owner decision by contract: `needs_owner_decision` with a live `ask_human` `questionId` and plain-language `question` is the only correct blocker, never `needs_external_resource`. `packages/tofu-turn-lifecycle/src/progress.rs` now classifies a `needs_external_resource` whose `check`/`ownerAction` requires the owner's reply in this conversation as `owner_decision` (not revivable), so `task_is_actionable_external_wait`, `progressWaitDiagnostics.externalResource`/`actionableReviveCount`, `recheckableWaitTaskKeys`, `inspect_board_revival_attention`, and the Watchdog brief (`packages/tofu-front-rs/host/src/project_dispatch_service.rs`) stop listing it and no longer wake the lead; `packages/tofu-channels-router/src/router/watchdog.rs` applies the same exclusion when reading raw board blockers. A genuinely recheckable external wait (e.g. `check: "nvidia-smi free > 40GB"`) remains `external_resource` and revivable. Contract descriptions in `contracts/project_coordination_v1.schema.json` state the rule explicitly.
 - **Alternatives considered:** Rejecting the mislabeled blocker only at write time (rejected as insufficient: the existing persisted row would still loop Watchdog every review, and the read-time classifier must stay the single source of truth); adding a recheck counter, TTL, or backoff for external waits (rejected: violates Standing Principle 5).
+
+### Deterministic Coordinator board revival on terminal settlement (2026-12-19)
+
+- **Problem:** An idle Coordinator was never deterministically revived from its own board. `tofu-engine serve` and embedded `tofu-server` settlement only emitted watch transitions / worker notices and drained queued turns; the periodic Watchdog review could therefore be the only path to a board with `ready_to_dispatch`, orphaned dispatches, dangling decisions, recheckable external waits, or bare unverified `in_progress` rows.
+- **Decision:** Added pure `tofu_turn_lifecycle::progress::board_needs_revival(board, live_assignments, evidence_rows)` (with `board_revival_assessment` counts/keys and `build_board_evidence_rows`) and called the shared `maybe_revive_coordinator_board` from both settlement owners (`execute_job.rs` after terminal settlement/drain and `tofu-server/src/composition.rs` `observe_settlements`). When no live Worker, active Coordinator Turn, or queued Turn exists and the board has an actionable row, it enqueues one typed `[Coordinator board revival]` continuation keyed by `(conversation_id, board_revision)` with deterministic command/projection identity. Any live assignment suppresses revival because the Worker settlement wake owns the turn. Re-settling with the same unchanged board revision never re-wakes and instead records a typed `coordinator_board_stalled` signal in durable `project.coordinator.board_revival.v1` (`BOARD_REVIVAL_NAMESPACE`); owner decisions, dependencies, active dispatches, terminal limits, finished boards, the Router home, and the Watchdog home never revive.
+- **Alternatives rejected:** Waking Watchdog/Coordinator on a timer (violates Standing Principle 5 and duplicates scheduler wakes); re-enqueueing with a fresh command id on every settlement (duplicate wakes); mutating the board head to store dedupe state (the board write authority belongs to `update_task_progress`, and settlement must remain read-only on the board).
 
 ### Dispatched Workers visible under their originator and accurate running count (2026-12-19)
 

@@ -313,6 +313,31 @@ fn run_pack_adoption_driver_with_blocks(
     }
 }
 
+/// Parks on the active WAL barrier off the authority mutex until the WAL is
+/// covered while authority is held, so the `rotation.prepare` hold never waits
+/// on an fsync. Bytes appended while reacquiring the authority lock restart
+/// the off-lock wait; a barrier failure returns the guard so the preparation
+/// observes and handles the latch itself.
+fn await_rotation_handover_wal_covered<'a>(
+    database: &'a Mutex<AuthorityDatabase>,
+    mut guard: crate::authority_admission::NotifyingAuthorityGuard<'a>,
+) -> Option<crate::authority_admission::NotifyingAuthorityGuard<'a>> {
+    loop {
+        let Some((barrier, target_len)) = guard.rotation_handover_unsynced_wal() else {
+            return Some(guard);
+        };
+        drop(guard);
+        let waited = barrier.wait_synced(
+            target_len,
+            std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
+        );
+        guard = crate::authority_admission::lock_authority_notifying(database).ok()?;
+        if waited.is_err() {
+            return Some(guard);
+        }
+    }
+}
+
 /// Dedicated rotation-checkpoint driver. At multi-writer rates the WAL
 /// rotation threshold is reached every few seconds, and the synchronous
 /// checkpoint writes the unprepared history tail (~58 MiB) inside the
@@ -367,27 +392,19 @@ pub(crate) fn run_rotation_driver(
                 let waiting_after_prestage = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_ROTATION_PREPARE_WAIT,
                 );
-                let mut guard =
-                    match crate::authority_admission::lock_authority_notifying(&database) {
-                        Ok(guard) => guard,
-                        Err(_) => return,
-                    };
+                let guard = match crate::authority_admission::lock_authority_notifying(&database) {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
                 drop(waiting_after_prestage);
-                // If foreground writers appended new WAL bytes while
-                // `prestage_rotation_handover` was creating the successor file,
-                // drop the authority lock and wait for that WAL fsync off-lock
-                // so `rotation.prepare` enters with an already-synced WAL.
-                if let Some((barrier, target_len)) = guard.rotation_handover_unsynced_wal() {
-                    drop(guard);
-                    let _ = barrier.wait_synced(
-                        target_len,
-                        std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
-                    );
-                    guard = match crate::authority_admission::lock_authority_notifying(&database) {
-                        Ok(guard) => guard,
-                        Err(_) => return,
-                    };
-                }
+                // Foreground writers can append new WAL bytes while this
+                // driver waits to reacquire the authority lock, so the
+                // off-lock wait repeats until the WAL is covered at the
+                // moment authority is held: `rotation.prepare` never blocks
+                // on an fsync while holding the global writer lock.
+                let Some(mut guard) = await_rotation_handover_wal_covered(&database, guard) else {
+                    return;
+                };
                 let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
                 let taken = guard.take_prepared_rotation_with_prestaged(prestaged);
                 let busy = guard.rotation_work_pending();
@@ -2139,5 +2156,81 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+    /// A rotation driver that waits off-lock for the WAL barrier must recheck
+    /// after reacquiring authority: bytes appended while it was parked (or
+    /// while it waited to reacquire) otherwise land inside `rotation.prepare`
+    /// as an in-hold fsync wait, stalling every foreground writer and
+    /// producing `authority_hold rotation.prepare ... wal_barrier_wait` with
+    /// `deadline_elapsed` bursts behind it.
+    #[test]
+    fn rotation_handover_wal_wait_restarts_after_new_bytes_arrive_during_reacquire() {
+        use crate::entity::EntityKey;
+        use crate::vfs::{DeterministicVfs, Vfs};
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let dyn_vfs: Arc<dyn Vfs> = vfs.clone();
+        let mut database =
+            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), dyn_vfs).unwrap();
+        let barrier = crate::wal::WalBarrier::default();
+        database.attach_wal_barrier(&barrier).unwrap();
+        let database = Arc::new(Mutex::new(database));
+        let commit = |database: &Mutex<AuthorityDatabase>, label: &str| {
+            let mut guard = crate::authority_admission::lock_authority_notifying(database).unwrap();
+            let mut transaction = guard.begin(7, 11).unwrap();
+            guard
+                .entity_put(
+                    &mut transaction,
+                    EntityKey::new(7, 11, "records", label.as_bytes()).unwrap(),
+                    label.as_bytes().to_vec(),
+                )
+                .unwrap();
+            guard.commit(transaction).unwrap();
+        };
+        commit(&database, "first");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (covered_tx, covered_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let database = Arc::clone(&database);
+            std::thread::spawn(move || {
+                let guard =
+                    crate::authority_admission::lock_authority_notifying(&database).unwrap();
+                started_tx.send(()).unwrap();
+                let covered = await_rotation_handover_wal_covered(&database, guard)
+                    .is_some_and(|guard| guard.rotation_handover_unsynced_wal().is_none());
+                let _ = covered_tx.send(covered);
+            })
+        };
+        // The waiter holds authority once this fires; taking it back below
+        // waits until the waiter observed the pending WAL and dropped it.
+        started_rx.recv().unwrap();
+        {
+            let mut guard =
+                crate::authority_admission::lock_authority_notifying(&database).unwrap();
+            // Release the waiter's first witness, then append more WAL bytes
+            // while still holding authority so the reacquire finds them.
+            barrier.sync_for_test(vfs.as_ref()).unwrap();
+            let mut transaction = guard.begin(7, 11).unwrap();
+            guard
+                .entity_put(
+                    &mut transaction,
+                    EntityKey::new(7, 11, "records", b"late".as_slice()).unwrap(),
+                    b"late".to_vec(),
+                )
+                .unwrap();
+            guard.commit(transaction).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            covered_rx.try_recv().is_err(),
+            "waiter returned while newly appended WAL bytes were unsynced"
+        );
+        barrier.sync_for_test(vfs.as_ref()).unwrap();
+        let covered = covered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("waiter must finish after the barrier covers the late bytes");
+        waiter.join().unwrap();
+        assert!(covered, "waiter must return only with no unsynced WAL");
     }
 }

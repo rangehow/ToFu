@@ -1674,8 +1674,9 @@ fn small_frame_reservations_exceed_retired_count_quota_and_release_all_bytes() {
 fn resource_exhaustion_retry_flag_follows_its_contract_reason() {
     // A deterministic per-request bound (domain_resource_bound) arrives
     // non-retryable and names itself: replaying the identical request
-    // re-reads the same bytes to be refused again. Transient shedding
-    // stays retryable and keeps echoing the code.
+    // re-reads the same bytes to be refused again. Transient shedding stays
+    // retryable and names its fixed construction-site reason so diagnostics
+    // distinguish it without logging payloads.
     let request = request(
         "conversation.get",
         11,
@@ -1694,7 +1695,7 @@ fn resource_exhaustion_retry_flag_follows_its_contract_reason() {
                 crate::resource_exhaustion::capacity_quota("swarm session capacity reached"),
             ),
             true,
-            "database_resource_exhausted",
+            "swarm session capacity reached",
         ),
     ] {
         let response = error_response(

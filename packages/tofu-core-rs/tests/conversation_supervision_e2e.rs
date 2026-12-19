@@ -998,3 +998,95 @@ fn conversation_tail_returns_recent_turns_for_oversized_turn_history() {
         .starts_with("LATEST-TAIL-MARKER"));
     assert_eq!(tail["total_turns"], json!(turn_count));
 }
+
+#[test]
+fn watchdog_completed_watch_transition_is_suppressed_but_failed_still_wakes() {
+    let db = IsolatedTofuDb::start("watchdog-completed", 1);
+    let client = db.client_for(1);
+    let ws = db.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let registry = ActiveTurnRegistry::new();
+    let gates = PendingHumanGateRegistry::new();
+
+    create_conv(&client, 1, "conv-wd", "Watchdog Home");
+    create_conv(&client, 1, "conv-target", "Background Worker");
+
+    let port_wd =
+        ProductionToolPort::new(ws.clone(), 1, "task-wd", Some(Arc::clone(&registry)), None)
+            .with_storage(Arc::clone(&client), "conv-wd")
+            .with_data_root(db.root.clone())
+            .with_human_gates(Arc::clone(&gates))
+            .with_session_role(SessionRole::Watchdog);
+
+    let (ok_w, watch_res) = call_tool_json(
+        &port_wd,
+        "c-watch",
+        "conversation_watch",
+        json!({
+            "action": "subscribe",
+            "conv_ids": ["conv-target"],
+            "events": ["waiting_for_user", "failed", "completed"],
+            "once": false
+        }),
+    );
+    assert!(ok_w, "watchdog subscribe failed: {watch_res}");
+
+    let wd_turns = |client: &StorageV2Client| -> Vec<Value> {
+        client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "conv-wd", "user_id": 1, "include_projection": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let has_watch_wake = |turns: &[Value], event: &str| {
+        let needle = format!("[Conversation Watch Event: {event}]");
+        turns.iter().any(|t| {
+            t.pointer("/projection/content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains(&needle))
+        })
+    };
+
+    // A routine `completed` transition must not wake the Watchdog LLM.
+    let woken_completed = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Completed,
+        Some("turn-1"),
+        Some("attempt-1"),
+        json!({"summary": "background worker finished"}),
+        Some(&db.root),
+    );
+    assert_eq!(woken_completed, 0, "completed must not wake Watchdog");
+    let turns_after_completed = wd_turns(&client);
+    assert!(
+        !has_watch_wake(&turns_after_completed, "completed"),
+        "Watchdog must not get a completed wake turn: {turns_after_completed:?}"
+    );
+
+    // `failed` remains an actionable fault signal and still wakes the Watchdog.
+    let woken_failed = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Failed,
+        Some("turn-2"),
+        Some("attempt-2"),
+        json!({"error": "provider failed"}),
+        Some(&db.root),
+    );
+    assert_eq!(woken_failed, 1, "failed must still wake Watchdog");
+    let turns_after_failed = wd_turns(&client);
+    assert!(
+        has_watch_wake(&turns_after_failed, "failed"),
+        "Watchdog wake turn missing after failed transition: {turns_after_failed:?}"
+    );
+}

@@ -59,8 +59,8 @@ own messages in this conversation are requests to you. \
 On every wake, read `watchdog_snapshot` and one batch `conversations_snapshot(active_only=true)` \
 first (plus `pd_dag_watchdog_sweep` / `topology_board` when DAG nodes stall) — never N+1 poll \
 conversations one-by-one. Arm `conversation_watch(action=\"subscribe\", conv_ids=[\"*\"])` for \
-zero-polling event-driven wakeups on `waiting_for_user`, `stalled`, `failed`, or `completed` \
-transitions instead of repeated blind timer polls. \
+zero-polling event-driven wakeups on `waiting_for_user`, `stalled`, or `failed` (fault and \
+user-attention) transitions instead of repeated blind timer polls. \
 Infrastructure faults (provider/API errors, rate limits, network, storage, recovery failures, a \
 disconnected channel, a failed or unknown outbox send): for an intermittent fault arm \
 `watchdog_schedule_recheck` and keep re-checking until it has recovered; for one that needs the \

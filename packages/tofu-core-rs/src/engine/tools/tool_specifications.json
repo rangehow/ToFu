@@ -1596,7 +1596,7 @@
     "type": "function",
     "function": {
       "name": "finish_project_request",
-      "description": "Record final Coordinator outcome (complete, blocked, or cancelled). outcome=\"complete\" is refused unless the Coordinator task board's tasks are all completed with verification evidence (or an explicit verified-free reason).",
+      "description": "Record final Coordinator outcome (complete, blocked, or cancelled). outcome=\"complete\" is refused unless the Coordinator task board's tasks are all completed with verification evidence (or an explicit verified-free reason), and completed assignments with acceptance checks have recorded verdict evidence. A non-blank override_reason is the explicit, recorded owner override.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1616,6 +1616,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "override_reason": {
+            "type": "string",
+            "description": "Explicit, reviewable owner override: when non-blank, outcome=\"complete\" is recorded with the remaining board/acceptance gaps in the outcome record instead of refusing. Do not use silently."
           }
         },
         "required": [
@@ -4474,7 +4478,7 @@
     "type": "function",
     "function": {
       "name": "review_project_work",
-      "description": "Inspect, rework, reject, or accept (and optionally merge/land) a Worker's worktree changes. When the assignment has acceptance checks, action=\"accept\" requires acceptance_results judging every check exactly once with evidence (met/unmet/unknown); accept is refused while any check is unmet or lacks a verdict. With land=true the result carries `landed`: true only when the Worker branch actually contributed commits to the project checkout (verified with git merge-base --is-ancestor, with `landed_sha`/`branch_tip`/`base`); a branch with no commits beyond base returns ok=true with landed=false and a `reason` saying nothing was landed.",
+      "description": "Inspect, rework, reject, or accept (and optionally merge/land) a Worker's worktree changes. action=\"accept\" requires non-empty worktree diff/commit evidence, non-empty `evidence` (verification/test result), or an explicit `no_change_reason`; when the assignment has acceptance checks it also requires acceptance_results judging every check exactly once with evidence (met/unmet/unknown), refused while any check is unmet or lacks a verdict. With land=true the result carries `landed`: true only when the Worker branch actually contributed commits to the project checkout (verified with git merge-base --is-ancestor, with `landed_sha`/`branch_tip`/`base`); a branch with no commits beyond base returns ok=true with landed=false and a `reason` saying nothing was landed.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4495,6 +4499,14 @@
           },
           "land": {
             "type": "boolean"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Non-empty verification/test result or inspected evidence supporting action=\"accept\" when no worktree diff/commit exists. Recorded on the assignment."
+          },
+          "no_change_reason": {
+            "type": "string",
+            "description": "Explicit, recorded reason this assignment intentionally made no changes (for example a read-only audit). Required for action=\"accept\" when there is no diff and no separate evidence."
           },
           "acceptance_results": {
             "type": "array",

@@ -7226,17 +7226,13 @@ fn parse_acceptance_results(args: &Value) -> Result<Vec<Value>, String> {
             .get("check")
             .and_then(Value::as_i64)
             .filter(|n| *n >= 1)
-            .ok_or_else(|| {
-                format!("acceptance_results[{idx}].check must be an integer >= 1")
-            })?;
+            .ok_or_else(|| format!("acceptance_results[{idx}].check must be an integer >= 1"))?;
         let verdict = obj
             .get("verdict")
             .and_then(Value::as_str)
             .filter(|v| matches!(*v, "met" | "unmet" | "unknown"))
             .ok_or_else(|| {
-                format!(
-                    "acceptance_results[{idx}].verdict must be one of met, unmet, unknown"
-                )
+                format!("acceptance_results[{idx}].verdict must be one of met, unmet, unknown")
             })?;
         let evidence = obj
             .get("evidence")
@@ -7260,17 +7256,99 @@ fn parse_acceptance_results(args: &Value) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<(), ToolRun> {
+fn finish_board_gaps(tasks: &[Value]) -> (Vec<Value>, Vec<Value>) {
+    let mut missing_evidence = Vec::new();
+    let mut incomplete_tasks = Vec::new();
+    for task in tasks {
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        if status != "completed" {
+            incomplete_tasks.push(json!({"title": title, "status": status}));
+            continue;
+        }
+        if !tofu_turn_lifecycle::progress::task_completion_evidence_valid(task) {
+            missing_evidence.push(json!({
+                "title": title,
+                "detail": "completed row has no evidence (changed files, commit SHA, verification/test result, or `verified-free: <reason>`)",
+            }));
+        }
+    }
+    (missing_evidence, incomplete_tasks)
+}
+
+/// Completed assignments carrying acceptance checks need recorded verdicts with
+/// non-empty evidence for every check before the request can finish complete.
+fn acceptance_evidence_gaps(
+    assignments: &[(String, Value, Option<u64>)],
+    coordinator_id: &str,
+) -> Vec<Value> {
+    let mut gaps = Vec::new();
+    for (_, doc, _) in assignments {
+        if doc.get("parent_conversation_id").and_then(Value::as_str) != Some(coordinator_id)
+            || doc.get("status").and_then(Value::as_str) != Some("completed")
+        {
+            continue;
+        }
+        let checks = assignment_acceptance_checks(doc);
+        if checks.is_empty() {
+            continue;
+        }
+        let results = doc
+            .get("acceptance_results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let missing: Vec<i64> = (1..=checks.len())
+            .filter(|idx| {
+                !results.iter().any(|item| {
+                    item.get("check").and_then(Value::as_i64) == Some(*idx as i64)
+                        && item
+                            .get("verdict")
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| matches!(v, "met" | "unknown"))
+                        && item
+                            .get("evidence")
+                            .and_then(Value::as_str)
+                            .is_some_and(|e| !e.trim().is_empty())
+                })
+            })
+            .map(|idx| idx as i64)
+            .collect();
+        if !missing.is_empty() {
+            gaps.push(json!({
+                "assignment_id": doc.get("assignment_id").and_then(Value::as_str).unwrap_or(""),
+                "title": doc.get("title").and_then(Value::as_str).unwrap_or(""),
+                "missing_checks": missing,
+            }));
+        }
+    }
+    gaps
+}
+
+fn joined_row_names(items: &[Value], key: &str) -> String {
+    items
+        .iter()
+        .filter_map(|item| item.get(key).and_then(Value::as_str))
+        .filter(|name| !name.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Gate for `finish_project_request(outcome="complete")`: every owned board row
+/// must be completed with evidence, and completed assignments with acceptance
+/// checks must have verdict evidence. A non-blank `override_reason` records an
+/// explicit, reviewable owner override instead of bypassing silently.
+fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<Option<Value>, ToolRun> {
     let outcome = args
         .get("outcome")
         .and_then(Value::as_str)
         .unwrap_or("complete");
     if outcome != "complete" {
-        return Ok(());
+        return Ok(None);
     }
     let project_path = effective_project_path(cc, args);
     if project_path.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let quoted = serde_json::to_string(&project_path).unwrap_or_else(|_| project_path.clone());
     let head_key = format!(
@@ -7302,57 +7380,217 @@ fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<(), T
     let owns_board = scope["owner"] == json!(cc.storage.owner_user_id)
         && scope["projectPath"] == json!(project_path)
         && scope["coordinatorId"] == json!(cc.storage.conversation_id);
-    if !owns_board {
-        return Ok(());
-    }
-    let Some(tasks) = head["board"]["tasks"].as_array() else {
-        return Ok(());
-    };
-    let mut missing_evidence: Vec<Value> = Vec::new();
-    let mut incomplete_tasks: Vec<Value> = Vec::new();
-    for task in tasks {
-        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
-        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-        if status != "completed" {
-            incomplete_tasks.push(json!({"title": title, "status": status}));
-            continue;
-        }
-        if !tofu_turn_lifecycle::progress::task_completion_evidence_valid(task) {
-            missing_evidence.push(json!({
-                "title": title,
-                "detail": "completed row has no evidence (changed files, commit SHA, verification/test result, or `verified-free: <reason>`)",
-            }));
-        }
-    }
-    if missing_evidence.is_empty() && incomplete_tasks.is_empty() {
-        return Ok(());
-    }
-    let detail = if !missing_evidence.is_empty() {
-        format!(
-            "Cannot finish the project request as complete: {} completed task(s) carry no verification evidence. Add evidence with update_task_progress before finishing.",
-            missing_evidence.len()
-        )
+    let tasks = if owns_board {
+        head["board"]["tasks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
     } else {
-        format!(
-            "Cannot finish the project request as complete: {} task(s) are not completed. Complete or cancel the board before finishing.",
-            incomplete_tasks.len()
-        )
+        Vec::new()
+    };
+    let (missing_evidence, incomplete_tasks) = finish_board_gaps(&tasks);
+    let assignments = match list_owned_assignments(cc.storage.client, cc.storage.owner_user_id) {
+        Ok(rows) => rows,
+        Err(err) => {
+            return Err(ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "completion_evidence_unverifiable",
+                    "detail": format!("Could not read worker assignments before completing: {err}"),
+                })
+                .to_string(),
+                is_error: true,
+            });
+        }
+    };
+    let missing_acceptance = acceptance_evidence_gaps(&assignments, &cc.storage.conversation_id);
+    if missing_evidence.is_empty() && incomplete_tasks.is_empty() && missing_acceptance.is_empty() {
+        return Ok(None);
+    }
+    let override_reason = args
+        .get("override_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    let gaps = json!({
+        "reason": override_reason,
+        "missing_evidence": missing_evidence,
+        "incomplete_tasks": incomplete_tasks,
+        "missing_acceptance": missing_acceptance,
+    });
+    if override_reason.is_some() {
+        return Ok(Some(gaps));
+    }
+    let mut details = Vec::new();
+    if !missing_evidence.is_empty() {
+        details.push(format!(
+            "{} completed task(s) carry no verification evidence: {}",
+            missing_evidence.len(),
+            joined_row_names(&missing_evidence, "title")
+        ));
+    }
+    if !incomplete_tasks.is_empty() {
+        details.push(format!(
+            "{} task(s) are not completed: {}",
+            incomplete_tasks.len(),
+            joined_row_names(&incomplete_tasks, "title")
+        ));
+    }
+    if !missing_acceptance.is_empty() {
+        details.push(format!(
+            "{} completed assignment(s) have missing acceptance evidence: {} ({})",
+            missing_acceptance.len(),
+            joined_row_names(&missing_acceptance, "title"),
+            joined_row_names(&missing_acceptance, "assignment_id")
+        ));
+    }
+    let error_code = if !missing_evidence.is_empty() {
+        "completion_evidence_missing"
+    } else if !missing_acceptance.is_empty() {
+        "acceptance_evidence_missing"
+    } else {
+        "tasks_not_completed"
     };
     Err(ToolRun::Finished {
         output: json!({
             "ok": false,
-            "error": if !missing_evidence.is_empty() {
-                "completion_evidence_missing"
-            } else {
-                "tasks_not_completed"
-            },
-            "detail": detail,
+            "error": error_code,
+            "detail": format!(
+                "Cannot finish the project request as complete: {}. Add evidence/acceptance results or record an explicit `override_reason`.",
+                details.join("; ")
+            ),
             "missing_evidence": missing_evidence,
             "incomplete_tasks": incomplete_tasks,
+            "missing_acceptance": missing_acceptance,
         })
         .to_string(),
         is_error: true,
     })
+}
+
+fn accept_diff_evidence(doc: &Value, workspace_str: &str, dirty_files: &[String]) -> Option<Value> {
+    if !dirty_files.is_empty() {
+        return Some(json!({
+            "kind": "worktree_diff",
+            "dirty_file_count": dirty_files.len(),
+            "detail": format!("{} uncommitted changed file(s): {}", dirty_files.len(), dirty_files.join(", ")),
+        }));
+    }
+    if let Some(stat) = doc
+        .get("diff_stat")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|stat| !stat.is_empty())
+    {
+        return Some(json!({"kind": "settled_diff_stat", "detail": stat}));
+    }
+    let project_path = doc
+        .get("project_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let base = doc
+        .get("base_commit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty());
+    let branch = doc
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty());
+    if let (Some(project_path), Some(base)) = (project_path, base) {
+        let target = branch.unwrap_or("HEAD");
+        if let Ok(stat) = git_output(
+            Path::new(project_path),
+            &["diff", "--stat", &format!("{base}..{target}")],
+        ) {
+            let stat = stat.trim();
+            if !stat.is_empty() {
+                return Some(json!({
+                    "kind": "commit_diff",
+                    "base": base,
+                    "target": target,
+                    "detail": stat,
+                }));
+            }
+        }
+    }
+    if let (true, Some(base)) = (!workspace_str.trim().is_empty(), base) {
+        if let Ok(stat) = git_output(
+            Path::new(workspace_str),
+            &["diff", "--stat", &format!("{base}..HEAD")],
+        ) {
+            let stat = stat.trim();
+            if !stat.is_empty() {
+                return Some(json!({
+                    "kind": "workspace_commit_diff",
+                    "base": base,
+                    "detail": stat,
+                }));
+            }
+        }
+    }
+    let head_commit = doc
+        .get("head_commit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty());
+    if let (Some(head), Some(base)) = (head_commit, base) {
+        if head != base {
+            return Some(json!({
+                "kind": "head_commit",
+                "head_commit": head,
+                "base": base,
+                "detail": format!("worker commit {head} differs from base {base}"),
+            }));
+        }
+    }
+    None
+}
+
+fn review_accept_evidence(
+    doc: &Value,
+    workspace_str: &str,
+    dirty_files: &[String],
+    landed_sha: Option<&str>,
+    reviewer_evidence: Option<&str>,
+    no_change_reason: Option<&str>,
+) -> Option<Value> {
+    if let Some(evidence) = accept_diff_evidence(doc, workspace_str, dirty_files) {
+        return Some(evidence);
+    }
+    if let Some(sha) = landed_sha.filter(|sha| !sha.trim().is_empty()) {
+        return Some(json!({
+            "kind": "landed_commit",
+            "detail": format!("landed commit {sha}"),
+        }));
+    }
+    if let Some(evidence) = reviewer_evidence {
+        return Some(json!({"kind": "reviewer_evidence", "detail": evidence}));
+    }
+    if let Some(reason) = no_change_reason {
+        return Some(json!({"kind": "no_change", "detail": reason}));
+    }
+    None
+}
+
+fn review_accept_evidence_missing(assignment_id: &str, doc: &Value, dirty: &[String]) -> ToolRun {
+    ToolRun::Finished {
+        output: json!({
+            "ok": false,
+            "error": "accept_evidence_missing",
+            "detail": format!(
+                "Refusing to accept {assignment_id}: no worktree diff/commit evidence was found. Supply non-empty `evidence` (verification/test result) or record `no_change_reason` for an intentional no-change assignment."
+            ),
+            "assignment_id": assignment_id,
+            "dirty_files": dirty,
+            "branch": doc.get("branch").cloned().unwrap_or(Value::Null),
+            "base": doc.get("base_commit").cloned().unwrap_or(Value::Null),
+        })
+        .to_string(),
+        is_error: true,
+    }
 }
 
 pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
@@ -7380,6 +7618,16 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
         .or_else(|| args.get("note"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let reviewer_evidence = args
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let no_change_reason = args
+        .get("no_change_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     let land = args.get("land").and_then(Value::as_bool).unwrap_or(false);
 
     let (key, mut doc, version) =
@@ -7499,6 +7747,7 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             } else {
                 Vec::new()
             };
+            let pre_land_evidence = accept_diff_evidence(&doc, &workspace_str, &dirty_in_worktree);
             if land {
                 let targets = match land_targets(&doc) {
                     Ok(targets) => targets,
@@ -7605,6 +7854,19 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     }
                 }
             }
+            let review_evidence = pre_land_evidence.or_else(|| {
+                review_accept_evidence(
+                    &doc,
+                    &workspace_str,
+                    &dirty_in_worktree,
+                    landed_sha.as_deref(),
+                    reviewer_evidence,
+                    no_change_reason,
+                )
+            });
+            let Some(review_evidence) = review_evidence else {
+                return review_accept_evidence_missing(&assignment_id, &doc, &dirty_in_worktree);
+            };
             let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
             let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
             let doc_acceptance_results = judged_acceptance.clone();
@@ -7612,9 +7874,18 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             doc["review_feedback"] = json!(feedback);
             doc["landed"] = json!(landed);
             doc["landed_sha"] = json!(landed_sha);
+            doc["review_evidence"] = review_evidence.clone();
+            if let Some(evidence) = reviewer_evidence {
+                doc["review_verification"] = json!(evidence);
+            }
+            if let Some(reason) = no_change_reason {
+                doc["review_no_change_reason"] = json!(reason);
+            }
             doc["acceptance_results"] = json!(judged_acceptance);
-            doc["acceptance_counts"] =
-                tofu_project::dispatch_core::acc_counts(acceptance_checks.len(), &judged_acceptance);
+            doc["acceptance_counts"] = tofu_project::dispatch_core::acc_counts(
+                acceptance_checks.len(),
+                &judged_acceptance,
+            );
             doc["updated_at"] = json!(now_iso());
             if let Err(err) = record_put(
                 cc.storage.client,
@@ -7672,6 +7943,9 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     "land_note": land_note,
                     "dirty_worktree_files": dirty_in_worktree.len(),
                     "worktree_cleanup": worktree_cleanup,
+                    "review_evidence": review_evidence,
+                    "review_verification": reviewer_evidence,
+                    "review_no_change_reason": no_change_reason,
                     "acceptance_results": judged_acceptance,
                     "acceptance_counts": tofu_project::dispatch_core::acc_counts(
                         acceptance_checks.len(),
@@ -7693,9 +7967,10 @@ pub(super) fn tool_finish_project_request(cc: &CoordinationContext<'_>, args: &V
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
-    if let Err(refusal) = finish_board_gate(cc, args) {
-        return refusal;
-    }
+    let board_override = match finish_board_gate(cc, args) {
+        Ok(override_record) => override_record,
+        Err(refusal) => return refusal,
+    };
     let outcome = args
         .get("outcome")
         .and_then(Value::as_str)
@@ -7713,6 +7988,7 @@ pub(super) fn tool_finish_project_request(cc: &CoordinationContext<'_>, args: &V
         "outcome": outcome,
         "summary": summary,
         "assignment_ids": args.get("assignment_ids").cloned().unwrap_or_else(|| json!([])),
+        "override": board_override,
         "finished_at": now_iso(),
     });
     match record_put(
@@ -15645,6 +15921,245 @@ mod supply_and_liveness_tests {
             fence2,
             "second deliverable",
             "rd2",
+        );
+    }
+    #[test]
+    fn completion_gate_refuses_unverified_rows_and_review_accept_without_evidence() {
+        let db = IsolatedDb::start("completion-gate");
+        let proxy = FaultProxy::start(db.port);
+        let client = Arc::new(proxy.client());
+        let data_root = ScratchDir::new("completion-gate-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        let coord = "coord-completion-gate";
+        create_conv(&client, coord, &proj_str, "project_coordinator_l1");
+        create_conv(
+            &client,
+            "worker-completion-gate",
+            &proj_str,
+            "task_worker_l2",
+        );
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: coord,
+            task_id: "task-completion-gate",
+            turn_id: "turn-completion-gate",
+            call_id: "call-completion-gate",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+
+        // Board: one open row and one completed row without evidence.
+        let quoted = serde_json::to_string(&proj_str).unwrap();
+        let head_key = format!("{}:{}", OWNER_ID, super::sha256_hex(quoted.as_bytes()));
+        let ns = tofu_contracts::coordinator_board::namespace();
+        let first = record_put(
+            &client,
+            OWNER_ID,
+            ns,
+            &head_key,
+            json!({
+                "scope": {
+                    "owner": OWNER_ID,
+                    "projectPath": proj_str,
+                    "coordinatorId": coord,
+                    "bindingRevision": 1
+                },
+                "board": {
+                    "summary": "Completion gate test",
+                    "tasks": [
+                        {"title": "Open row", "status": "in_progress", "progress": "working"},
+                        {"title": "Completed without proof", "status": "completed"}
+                    ]
+                }
+            }),
+            None,
+            "seed-completion-gate-board",
+        )
+        .expect("seed board");
+        let crate::engine::types::ToolRun::Finished { output, is_error } =
+            super::tool_finish_project_request(
+                &cc,
+                &json!({"outcome": "complete", "summary": "done"}),
+            )
+        else {
+            panic!("expected finished tool output");
+        };
+        assert!(
+            is_error,
+            "unverified board finish must be refused: {output}"
+        );
+        let refusal: Value = serde_json::from_str(&output).expect("refusal json");
+        assert_eq!(
+            refusal["error"],
+            json!("completion_evidence_missing"),
+            "{refusal}"
+        );
+        assert!(
+            refusal["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Open row")
+                && refusal["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Completed without proof"),
+            "typed refusal must name the offending rows: {refusal}"
+        );
+        assert_eq!(refusal["incomplete_tasks"][0]["title"], json!("Open row"));
+        assert_eq!(
+            refusal["missing_evidence"][0]["title"],
+            json!("Completed without proof")
+        );
+
+        // An explicit owner override finishes, and records the bypassed gaps for review.
+        let crate::engine::types::ToolRun::Finished { output, is_error } =
+            super::tool_finish_project_request(
+                &cc,
+                &json!({
+                    "outcome": "complete",
+                    "summary": "done with explicit override",
+                    "override_reason": "owner accepted remaining documentation risk in writing"
+                }),
+            )
+        else {
+            panic!("expected finished tool output");
+        };
+        assert!(
+            !is_error,
+            "explicit override must record instead of refusing: {output}"
+        );
+        let overridden: Value = serde_json::from_str(&output).expect("override finish json");
+        assert_eq!(overridden["ok"], json!(true), "{overridden}");
+        assert_eq!(
+            overridden["record"]["override"]["reason"],
+            json!("owner accepted remaining documentation risk in writing"),
+            "{overridden}"
+        );
+        assert_eq!(
+            overridden["record"]["override"]["incomplete_tasks"][0]["title"],
+            json!("Open row"),
+            "{overridden}"
+        );
+
+        // Valid evidence on every completed row passes with no override.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let version = first["version"].as_u64();
+        record_put(
+            &client,
+            OWNER_ID,
+            ns,
+            &head_key,
+            json!({
+                "scope": {
+                    "owner": OWNER_ID,
+                    "projectPath": proj_str,
+                    "coordinatorId": coord,
+                    "bindingRevision": 1
+                },
+                "board": {
+                    "summary": "Completion gate test",
+                    "tasks": [
+                        {"title": "Open row", "status": "completed", "evidence": "src/lib.rs + cargo test --lib passed"},
+                        {"title": "Completed without proof", "status": "completed", "reason": "verified-free: documentation-only report"}
+                    ]
+                }
+            }),
+            version,
+            "seed-completion-gate-board-valid",
+        )
+        .expect("update board with valid evidence");
+        let crate::engine::types::ToolRun::Finished { output, is_error } =
+            super::tool_finish_project_request(
+                &cc,
+                &json!({"outcome": "complete", "summary": "done"}),
+            )
+        else {
+            panic!("expected finished tool output");
+        };
+        assert!(!is_error, "valid evidence must pass finish: {output}");
+        let ok: Value = serde_json::from_str(&output).expect("finish json");
+        assert_eq!(ok["ok"], json!(true), "{ok}");
+        assert_eq!(ok["record"]["override"], Value::Null, "{ok}");
+
+        // Review accept without diff/evidence/no-change is refused.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-no-evidence"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-no-evidence",
+                "parent_conversation_id": coord,
+                "worker_conversation_id": "worker-completion-gate",
+                "project_path": proj_str,
+                "workspace": "",
+                "branch": "worker/asgn-no-evidence",
+                "base_commit": "0000000000000000000000000000000000000000",
+                "title": "No evidence",
+                "status": "completed"
+            }),
+        );
+        let crate::engine::types::ToolRun::Finished { output, is_error } =
+            super::tool_review_project_work(
+                &cc,
+                &json!({"assignment_id": "asgn-no-evidence", "action": "accept"}),
+            )
+        else {
+            panic!("expected finished tool output");
+        };
+        assert!(
+            is_error,
+            "accept without evidence must be refused: {output}"
+        );
+        let refusal: Value = serde_json::from_str(&output).expect("review refusal json");
+        assert_eq!(
+            refusal["error"],
+            json!("accept_evidence_missing"),
+            "{refusal}"
+        );
+
+        // Recorded no-change reason passes and is stored for review.
+        let crate::engine::types::ToolRun::Finished { output, is_error } =
+            super::tool_review_project_work(
+                &cc,
+                &json!({
+                    "assignment_id": "asgn-no-evidence",
+                    "action": "accept",
+                    "no_change_reason": "read-only audit; no source changes required"
+                }),
+            )
+        else {
+            panic!("expected finished tool output");
+        };
+        assert!(!is_error, "recorded no-change must pass accept: {output}");
+        let accepted: Value = serde_json::from_str(&output).expect("review accept json");
+        assert_eq!(
+            accepted["review_evidence"]["kind"],
+            json!("no_change"),
+            "{accepted}"
+        );
+        let doc = find_assignment(&client, OWNER_ID, "asgn-no-evidence")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc["review_status"], json!("accepted"), "{doc}");
+        assert_eq!(doc["review_evidence"]["kind"], json!("no_change"), "{doc}");
+        assert_eq!(
+            doc["review_no_change_reason"],
+            json!("read-only audit; no source changes required"),
+            "{doc}"
         );
     }
 }

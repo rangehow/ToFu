@@ -1549,22 +1549,32 @@ async fn renew_with_options<'a>(
         let reply = transport
             .send(owner as u64, client.refresh(&tokens.refresh), None)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| {
+                crate::routes::oauth_flow::log_refresh_failure("colab", "transport_error");
+                unavailable()
+            })?;
         if reply.status == StatusCode::BAD_REQUEST && reply.body["error"] == "invalid_grant" {
+            crate::routes::oauth_flow::log_refresh_failure("colab", "invalid_grant");
             return Err(AccessError::Reconnect);
         }
         if !reply.status.is_success() {
             if let Some(code) = reply.body["error"].as_str() {
+                crate::routes::oauth_flow::log_refresh_failure("colab", code);
                 return Err(AccessError::OAuth(
                     oauth::google_error(code),
                     client.redirect_uri().into(),
                 ));
             }
+            crate::routes::oauth_flow::log_refresh_failure(
+                "colab",
+                &format!("http_{}", reply.status.as_u16()),
+            );
             return Err(unavailable());
         }
         tokens = Tokens::from_google(reply.body, false)
             .and_then(|incoming| apply_tokens(incoming, Some(tokens.refresh)))
             .map_err(|detail| {
+                crate::routes::oauth_flow::log_refresh_failure("colab", "refresh_payload_rejected");
                 AccessError::Provider(StatusCode::BAD_GATEWAY, "colab_grant_invalid", detail)
             })?;
         grant.update(routes, owner, &tokens).map_err(|detail| {

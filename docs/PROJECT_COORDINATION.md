@@ -577,6 +577,10 @@ classification).
 - A publication hold names its cause and never silently drops user work.
 - A project action that is destructive, irreversible or externally visible is
   owner-gated.
+- A project read retired by a newer read epoch (project frame, reconnect,
+  progress observation or mutation) is a supersession, not an API failure: the
+  live browser demand re-reads in the current epoch, and the coordination
+  surface never paints the retirement abort as a project-workspace error.
 
 ## Verification
 

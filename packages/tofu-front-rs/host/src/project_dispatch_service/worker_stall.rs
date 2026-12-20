@@ -462,7 +462,7 @@ async fn release_pending_steers(
             "config": Value::Object(Map::new()),
             "created_at_ms": now_ms,
         });
-        let enqueue_cmd = format!("steer-requeue-enqueue:{}", &digest[..32]);
+        let enqueue_cmd = unique_command_id(&format!("steer-requeue-enqueue:{}", &digest[..32]));
         if routes
             .command(
                 "queue.enqueue",
@@ -500,7 +500,45 @@ fn stale_worker_wake_brief(finding: &StalledWorkerFinding, attribution: &str) ->
 /// cancellation of `attempt_id` (structured `cancel_actor`/`cancel_note` or the
 /// encoded `cancel_reason`). The engine settles `status` asynchronously, so the
 /// marker is what keeps a no-op abort from re-aborting and re-waking every tick.
+/// True when a reap claim exists but its abort was never confirmed. Such a
+/// marker is retried on the next sweep instead of being treated as a completed
+/// reap (covers abort failure, failed claim revert, and a crash after claim).
+fn assignment_abort_retry_pending(assignment: &Value, attempt_id: &str) -> bool {
+    let parsed = assignment
+        .get("cancel_reason")
+        .and_then(Value::as_str)
+        .and_then(cancel_cause::parse);
+    let reaper_actor = assignment
+        .pointer("/cancel_actor/tool")
+        .and_then(Value::as_str)
+        .is_some_and(|tool| tool == REAPER_TOOL)
+        || parsed
+            .as_ref()
+            .is_some_and(|record| record.actor.tool == REAPER_TOOL);
+    if !reaper_actor {
+        return false;
+    }
+    let note = assignment
+        .get("cancel_note")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| parsed.map(|record| record.note));
+    let Some(note) = note else {
+        return false;
+    };
+    let attempt_token = format!("attempt={attempt_id}");
+    if !note.split(';').any(|part| part.trim() == attempt_token) {
+        return false;
+    }
+    [REAP_ABORT_PENDING_KEY, REAP_ABORT_FAILED_KEY]
+        .iter()
+        .any(|key| assignment.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
 fn assignment_already_reaped(assignment: &Value, attempt_id: &str) -> bool {
+    if assignment_abort_retry_pending(assignment, attempt_id) {
+        return false;
+    }
     let parsed = assignment
         .get("cancel_reason")
         .and_then(Value::as_str)
@@ -566,6 +604,42 @@ async fn append_coordinator_wake_audit(
 }
 
 const PENDING_COORDINATOR_WAKE_NAMESPACE: &str = "project.coordinator_wake.pending.v1";
+/// Assignment marker states written by the reaper's cancel-claim CAS.
+///
+/// A claim is durable before `abort_worker` runs. `pending` means the abort
+/// has not been acknowledged yet (crash or failed rollback); it must remain
+/// retryable on the next sweep even though the engine may have settled the
+/// attempt. `failed` records that `abort_worker` failed and the claim could
+/// not be reverted; the next sweep retries the abort instead of skipping the
+/// attempt forever. A confirmed reap removes both keys.
+const REAP_ABORT_PENDING_KEY: &str = "stalled_reap_abort_pending";
+const REAP_ABORT_FAILED_KEY: &str = "stalled_reap_abort_failed";
+
+fn unique_command_id(prefix: &str) -> String {
+    let nonce = crate::routes::random_hex(8).unwrap_or_else(|_| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "{:x}-{:x}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    });
+    format!("{prefix}:{nonce}")
+}
+
+/// True when storage refused a command id because its stored receipt named a
+/// different request. Unlike a version CAS conflict this is never a
+/// concurrency skip: every mutating attempt below uses a fresh command id.
+fn is_command_id_reuse(error: &DispatchError) -> bool {
+    error.message().contains("command_id was reused")
+}
+
+/// True only for a real optimistic-version CAS conflict. Command-id reuse is
+/// explicitly excluded so it propagates instead of being swallowed as a race.
+fn is_version_conflict(error: &DispatchError) -> bool {
+    error.is_conflict() && !is_command_id_reuse(error)
+}
 
 #[derive(Debug, Clone)]
 struct PendingCoordinatorWake {
@@ -744,7 +818,9 @@ async fn enqueue_pending_coordinator_wake(
                     pending_wake_payload(wake_key, project_path, target_conv_id, brief, reason),
                 ),
             ]),
-            Some(format!("coordinator-wake-pending:{wake_key}")),
+            Some(unique_command_id(&format!(
+                "coordinator-wake-pending:{wake_key}"
+            ))),
         )
         .await?;
     durable_put_version(&result)
@@ -780,7 +856,10 @@ async fn claim_pending_coordinator_wake(
                 ),
                 ("expected_version".to_owned(), json!(item.version)),
             ]),
-            Some(format!("coordinator-wake-claim:{}", item.key)),
+            Some(unique_command_id(&format!(
+                "coordinator-wake-claim:{}:{}",
+                item.key, item.version
+            ))),
         )
         .await?;
     durable_put_version(&result)
@@ -809,7 +888,9 @@ async fn delete_pending_coordinator_wake(
         .command(
             "record.delete",
             payload,
-            Some(format!("coordinator-wake-delivered:{wake_key}")),
+            Some(unique_command_id(&format!(
+                "coordinator-wake-delivered:{wake_key}:{expected_version}"
+            ))),
         )
         .await
     {
@@ -836,7 +917,7 @@ async fn drain_pending_coordinator_wakes(
         // delivers this wake; a concurrent sweeper skips the row.
         let claimed_version = match claim_pending_coordinator_wake(routes, user_id, &item).await {
             Ok(version) => version,
-            Err(error) if error.is_conflict() => continue,
+            Err(error) if is_version_conflict(&error) => continue,
             Err(error) => return Err(error),
         };
         let wake_port = Arc::clone(port);
@@ -1081,6 +1162,11 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                 .unwrap_or_default();
             obj.insert("updated_at".into(), json!(iso));
             obj.insert("updated_at_ms".into(), json!(now_ms));
+            // The abort has not been acknowledged yet: a crash, abort failure
+            // or failed rollback leaves this claim retryable instead of looking
+            // like a finished reap on the next sweep.
+            obj.insert(REAP_ABORT_PENDING_KEY.into(), json!(true));
+            obj.remove(REAP_ABORT_FAILED_KEY);
         }
         let marker_version = match routes
             .command(
@@ -1089,20 +1175,20 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                     ("namespace".to_owned(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
                     ("user_id".to_owned(), json!(user_id)),
                     ("key".to_owned(), json!(assignment_key)),
-                    ("value".to_owned(), updated),
+                    ("value".to_owned(), updated.clone()),
                     ("expected_version".to_owned(), json!(assignment_version)),
                 ]),
-                Some(format!(
+                Some(unique_command_id(&format!(
                     "stalled-worker-cancel:{}:{}",
                     finding.assignment_id, finding.attempt_id
-                )),
+                ))),
             )
             .await
         {
             Ok(result) => durable_put_version(&result)?,
             Err(error) => {
                 let error = DispatchError::from(error);
-                if error.is_conflict() {
+                if is_version_conflict(&error) {
                     // Another writer advanced this assignment (a concurrent sweep
                     // already claimed the reap): skip it without touching the
                     // worker, its queue or the lead.
@@ -1141,7 +1227,7 @@ pub(crate) async fn sweep_stalled_worker_attempts(
             );
             // Release the claim so the next sweep retries the cancellation: the
             // worker is still running and must not stay marked reaped.
-            if let Err(revert) = routes
+            match routes
                 .command(
                     "record.put",
                     Map::from_iter([
@@ -1151,16 +1237,61 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                         ("value".to_owned(), assignment.clone()),
                         ("expected_version".to_owned(), json!(marker_version)),
                     ]),
-                    Some(format!(
+                    Some(unique_command_id(&format!(
                         "stalled-worker-cancel-revert:{}:{}",
                         finding.assignment_id, finding.attempt_id
-                    )),
+                    ))),
                 )
                 .await
             {
-                return Err(DispatchError::from(revert));
+                Ok(_) => continue,
+                Err(revert_error) => {
+                    let revert_error = DispatchError::from(revert_error);
+                    eprintln!(
+                        "tofu-front-host: stalled worker cancel revert failed assignment={} attempt={}: {}",
+                        finding.assignment_id,
+                        finding.attempt_id,
+                        revert_error.message()
+                    );
+                    // Reverting failed, so the assignment still carries the
+                    // claim marker. Rewrite it as an explicitly failed abort so
+                    // the next sweep retries the abort (the pending key keeps
+                    // `assignment_already_reaped` false) instead of skipping the
+                    // attempt forever.
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert(REAP_ABORT_FAILED_KEY.into(), json!(true));
+                    }
+                    match routes
+                        .command(
+                            "record.put",
+                            Map::from_iter([
+                                ("namespace".to_owned(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
+                                ("user_id".to_owned(), json!(user_id)),
+                                ("key".to_owned(), json!(assignment_key)),
+                                ("value".to_owned(), updated.clone()),
+                                ("expected_version".to_owned(), json!(marker_version)),
+                            ]),
+                            Some(unique_command_id(&format!(
+                                "stalled-worker-cancel-failed:{}:{}",
+                                finding.assignment_id, finding.attempt_id
+                            ))),
+                        )
+                        .await
+                    {
+                        Ok(_) => return Err(revert_error),
+                        Err(marker_error) => {
+                            let marker_error = DispatchError::from(marker_error);
+                            eprintln!(
+                                "tofu-front-host: stalled worker cancel failed-marker write failed assignment={} attempt={}: {}",
+                                finding.assignment_id,
+                                finding.attempt_id,
+                                marker_error.message()
+                            );
+                            return Err(marker_error);
+                        }
+                    }
+                }
             }
-            continue;
         }
         let wake_key = format!(
             "stalled-worker-attempt:{}:{}",
@@ -1170,7 +1301,7 @@ pub(crate) async fn sweep_stalled_worker_attempts(
         // Persist the pending wake BEFORE waking the lead: a crash or a storage
         // fault between here and the wake leaves a durable retry record for the
         // next sweep instead of a lost coordinator notification.
-        let pending_version = enqueue_pending_coordinator_wake(
+        let pending_wake_version = enqueue_pending_coordinator_wake(
             routes,
             user_id,
             &wake_key,
@@ -1180,6 +1311,44 @@ pub(crate) async fn sweep_stalled_worker_attempts(
             "stalled_worker_attempt",
         )
         .await?;
+        // Abort acknowledged and the retry record is durable: confirm the reap
+        // so this attempt is not evaluated again. If the confirm CAS fails the
+        // marker stays pending (retryable) and nothing has been woken or
+        // steered yet.
+        let mut confirmed = updated.clone();
+        if let Some(obj) = confirmed.as_object_mut() {
+            obj.remove(REAP_ABORT_PENDING_KEY);
+            obj.remove(REAP_ABORT_FAILED_KEY);
+        }
+        match routes
+            .command(
+                "record.put",
+                Map::from_iter([
+                    ("namespace".to_owned(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
+                    ("user_id".to_owned(), json!(user_id)),
+                    ("key".to_owned(), json!(assignment_key)),
+                    ("value".to_owned(), confirmed),
+                    ("expected_version".to_owned(), json!(marker_version)),
+                ]),
+                Some(unique_command_id(&format!(
+                    "stalled-worker-cancel-confirm:{}:{}",
+                    finding.assignment_id, finding.attempt_id
+                ))),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(error) => {
+                let error = DispatchError::from(error);
+                eprintln!(
+                    "tofu-front-host: stalled worker cancel confirm failed assignment={} attempt={}: {}",
+                    finding.assignment_id,
+                    finding.attempt_id,
+                    error.message()
+                );
+                return Err(error);
+            }
+        }
         let released = release_pending_steers(
             routes,
             user_id,
@@ -1225,7 +1394,7 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                 .await;
                 // Clear the retry record only after a delivered wake, fenced on
                 // the persisted version; a delete failure keeps it pending.
-                delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_version)
+                delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_wake_version)
                     .await?;
             }
             Err(error) => {
@@ -1267,6 +1436,15 @@ mod tests {
         turns: Mutex<BTreeMap<String, Value>>,
         jobs: Mutex<Vec<Value>>,
         commands: Mutex<Vec<(String, Map<String, Value>, Option<String>)>>,
+        /// Production command-receipt dedup: command_id -> (operation, request
+        /// digest, response). Same id + same request replays; same id with a
+        /// different request fails with `database_conflict` COMMAND_ID_REUSED.
+        receipts: Mutex<BTreeMap<String, (String, String, Value)>>,
+        /// One-shot barrier concurrent sweeps wait on before their cancel-claim
+        /// `record.put` executes, forcing both to race the same listed version.
+        marker_put_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+        /// One-shot fault for the abort-failure revert write.
+        revert_put_fault: Mutex<Option<RouteStorageError>>,
         /// One-shot fault injection: `(namespace filter, error)`. `None` applies
         /// to the next `record.put` on any namespace.
         record_put_fault: Mutex<Option<(Option<String>, RouteStorageError)>>,
@@ -1286,6 +1464,9 @@ mod tests {
                 turns: Mutex::new(BTreeMap::new()),
                 jobs: Mutex::new(Vec::new()),
                 commands: Mutex::new(Vec::new()),
+                receipts: Mutex::new(BTreeMap::new()),
+                marker_put_barrier: Mutex::new(None),
+                revert_put_fault: Mutex::new(None),
                 record_put_fault: Mutex::new(None),
                 record_delete_fault: Mutex::new(None),
                 record_list_fault: Mutex::new(None),
@@ -1299,6 +1480,14 @@ mod tests {
 
         fn fail_next_record_put_in(&self, namespace: &str, error: RouteStorageError) {
             *self.record_put_fault.lock().unwrap() = Some((Some(namespace.to_owned()), error));
+        }
+
+        fn arm_marker_put_barrier(&self, barrier: std::sync::Arc<std::sync::Barrier>) {
+            *self.marker_put_barrier.lock().unwrap() = Some(barrier);
+        }
+
+        fn fail_next_assignment_revert(&self, error: RouteStorageError) {
+            *self.revert_put_fault.lock().unwrap() = Some(error);
         }
 
         fn fail_next_record_delete(&self, error: RouteStorageError) {
@@ -1394,8 +1583,61 @@ mod tests {
                 payload.clone(),
                 command_id.map(str::to_owned),
             ));
+            let payload_digest = serde_json::to_string(payload).unwrap_or_default();
+            if let Some(command_id) = command_id {
+                let receipts = self.receipts.lock().unwrap();
+                if let Some((stored_op, stored_digest, response)) = receipts.get(command_id) {
+                    if stored_op == operation && stored_digest == &payload_digest {
+                        return Ok(response.clone());
+                    }
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "command_id was reused for a different request",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let result = self.execute_command(operation, payload);
+            if let (Ok(response), Some(command_id)) = (&result, command_id) {
+                self.receipts.lock().unwrap().insert(
+                    command_id.to_owned(),
+                    (operation.to_owned(), payload_digest, response.clone()),
+                );
+            }
+            result
+        }
+    }
+
+    impl TestStore {
+        fn execute_command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
             if operation == "record.put" {
                 let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                let key = payload["key"].as_str().unwrap_or("").to_owned();
+                if ns == WORKER_ASSIGNMENT_NAMESPACE
+                    && payload
+                        .get("value")
+                        .is_some_and(|value| value.get("cancel_reason").is_none())
+                {
+                    if let Some(error) = self.revert_put_fault.lock().unwrap().take() {
+                        return Err(error);
+                    }
+                }
+                if payload["value"]
+                    .get(REAP_ABORT_PENDING_KEY)
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    let barrier = self.marker_put_barrier.lock().unwrap().clone();
+                    if let Some(barrier) = barrier {
+                        barrier.wait();
+                    }
+                }
                 {
                     let mut fault = self.record_put_fault.lock().unwrap();
                     let armed = fault
@@ -1406,14 +1648,13 @@ mod tests {
                         return Err(error);
                     }
                 }
-                let key = payload["key"].as_str().unwrap_or("").to_owned();
                 let expected = payload.get("expected_version").and_then(Value::as_u64);
                 let mut recs = self.records.lock().unwrap();
                 let actual = recs.get(&(ns.clone(), key.clone())).map_or(0, |(v, _)| *v);
                 if expected.is_some_and(|expected| expected != actual) {
                     return Err(RouteStorageError::new(
                         "database_conflict",
-                        format!("record.put stale version: expected {expected:?}, actual {actual}"),
+                        "Storage record version conflict",
                         false,
                         None,
                         None,
@@ -1442,14 +1683,12 @@ mod tests {
                     Some(_) => {
                         return Err(RouteStorageError::new(
                             "database_conflict",
-                            "record.delete stale version",
+                            "Storage record version conflict",
                             false,
                             None,
                             None,
                         ));
                     }
-                    // The authority answers an absent delete as success
-                    // (`{"deleted": false}`), never as an error.
                     None => return Ok(json!({"deleted": false})),
                 }
             }
@@ -2150,6 +2389,15 @@ mod tests {
             port.wakes.lock().unwrap().is_empty(),
             "the lead must not be woken before the pending record is durable"
         );
+        assert!(
+            store
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(op, _, _)| op != "queue.enqueue"),
+            "no steer is released before the pending wake is durable"
+        );
         assert!(store.pending_wakes().is_empty());
     }
 
@@ -2340,5 +2588,286 @@ mod tests {
             "the delivered wake is the pending wakeKey"
         );
         assert!(store.pending_wakes().is_empty());
+    }
+    struct FlakyAbortPort {
+        aborts: Mutex<Vec<String>>,
+        wakes: Mutex<Vec<(String, String)>>,
+        fail_abort_calls: Mutex<usize>,
+    }
+
+    impl FlakyAbortPort {
+        fn new(fail_abort_calls: usize) -> Self {
+            Self {
+                aborts: Mutex::new(Vec::new()),
+                wakes: Mutex::new(Vec::new()),
+                fail_abort_calls: Mutex::new(fail_abort_calls),
+            }
+        }
+    }
+
+    impl DispatchEffectPort for FlakyAbortPort {
+        fn abort_worker(
+            &self,
+            _owner: i64,
+            _project: &str,
+            cmd: &AbortWorkerCommand,
+        ) -> Result<(), String> {
+            self.aborts.lock().unwrap().push(cmd.node_id.clone());
+            let mut remaining = self.fail_abort_calls.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err("abort worker rpc unavailable".to_owned());
+            }
+            Ok(())
+        }
+
+        fn wake_coordinator(
+            &self,
+            _owner: i64,
+            _project: &str,
+            conversation: &str,
+            key: &str,
+            _brief: &str,
+        ) -> Result<CoordinatorWakeOutcome, String> {
+            self.wakes
+                .lock()
+                .unwrap()
+                .push((conversation.to_owned(), key.to_owned()));
+            Ok(CoordinatorWakeOutcome::Dispatched)
+        }
+
+        fn spawn_worker(
+            &self,
+            _owner: i64,
+            _project: &str,
+            _cmd: &tofu_project::dag_pump::SpawnWorkerCommand,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn pending_steer() -> Value {
+        json!([{
+            "blockId": "injection:user-steer:s-1",
+            "deliveryState": "pending",
+            "text": "use pnpm",
+            "author": {"actor": "virtual_user", "text": "use pnpm"}
+        }])
+    }
+
+    #[tokio::test]
+    async fn receipt_faithful_drain_retry_after_wake_failure_is_delivered() {
+        let store = Arc::new(TestStore::new());
+        let wake_key = "stalled-worker-attempt:asgn-stale-1:att-1";
+        store.records.lock().unwrap().insert(
+            (PENDING_COORDINATOR_WAKE_NAMESPACE.into(), wake_key.into()),
+            (
+                1,
+                pending_wake_payload(
+                    wake_key,
+                    "/work/demo",
+                    "ld-1",
+                    "[Stalled Worker Attempt Cancelled]",
+                    "stalled_worker_attempt",
+                ),
+            ),
+        );
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(FlakyWakePort::new(1));
+        let first = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+            .await
+            .expect("first drain sweep");
+        assert_eq!(first, 0);
+        assert!(port.wakes.lock().unwrap().is_empty());
+        assert_eq!(store.pending_wakes().len(), 1);
+        let second = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
+            .await
+            .expect("retry sweep must deliver the pending wake");
+        assert_eq!(second, 0);
+        let wakes = port.wakes.lock().unwrap();
+        assert_eq!(wakes.len(), 1, "pending wake delivered once on retry");
+        assert_eq!(wakes[0].2, wake_key);
+        drop(wakes);
+        assert!(store.pending_wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_pending_claim_same_version_only_one_wins() {
+        let store = Arc::new(TestStore::new());
+        let wake_key = "stalled-worker-attempt:asgn-stale-1:att-1";
+        store.records.lock().unwrap().insert(
+            (PENDING_COORDINATOR_WAKE_NAMESPACE.into(), wake_key.into()),
+            (
+                1,
+                pending_wake_payload(
+                    wake_key,
+                    "/work/demo",
+                    "ld-1",
+                    "[Stalled Worker Attempt Cancelled]",
+                    "stalled_worker_attempt",
+                ),
+            ),
+        );
+        let routes = NativeRoutes::with_store(store.clone());
+        let item = PendingCoordinatorWake {
+            key: wake_key.to_owned(),
+            version: 1,
+            project_path: "/work/demo".to_owned(),
+            target_conv_id: "ld-1".to_owned(),
+            brief: "[Stalled Worker Attempt Cancelled]".to_owned(),
+            reason: "stalled_worker_attempt".to_owned(),
+        };
+        let first = claim_pending_coordinator_wake(&routes, 9, &item).await;
+        let second = claim_pending_coordinator_wake(&routes, 9, &item).await;
+        assert_eq!(first.expect("first claim wins"), 2);
+        let error = second.expect_err("second claim must observe a real version conflict");
+        assert!(
+            is_version_conflict(&error),
+            "expected version conflict, got {}",
+            error.message()
+        );
+        assert!(!is_command_id_reuse(&error), "{}", error.message());
+    }
+
+    #[tokio::test]
+    async fn receipt_faithful_abort_failure_retry_reaborts_and_wakes() {
+        let store = Arc::new(TestStore::new());
+        seed(
+            &store,
+            NOW_MS - TWO_H40,
+            NOW_MS - 257 * 60_000,
+            json!([{"toolName": "run_command", "status": "searching"}]),
+            pending_steer(),
+        );
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(FlakyAbortPort::new(1));
+        let first = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+            .await
+            .expect("a reverted failed abort is not a storage fault");
+        assert_eq!(first, 0);
+        assert_eq!(port.aborts.lock().unwrap().len(), 1);
+        assert!(port.wakes.lock().unwrap().is_empty());
+        assert!(
+            store
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(op, _, _)| op != "queue.enqueue"),
+            "failed abort must not release steers or wake"
+        );
+        assert!(store.pending_wakes().is_empty());
+        let second = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
+            .await
+            .expect("next sweep must retry the abort");
+        assert_eq!(second, 1, "retry sweep completes the reap and wakes");
+        assert_eq!(port.aborts.lock().unwrap().len(), 2);
+        assert_eq!(port.wakes.lock().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(op, _, _)| op == "queue.enqueue")
+                .count(),
+            1
+        );
+        assert!(store.pending_wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn revert_failure_marker_residue_retries_abort_on_next_sweep() {
+        let store = Arc::new(TestStore::new());
+        seed(
+            &store,
+            NOW_MS - TWO_H40,
+            NOW_MS - 257 * 60_000,
+            json!([{"toolName": "run_command", "status": "searching"}]),
+            pending_steer(),
+        );
+        store.fail_next_assignment_revert(RouteStorageError::new(
+            "database_unavailable",
+            "revert lane unavailable",
+            true,
+            None,
+            None,
+        ));
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(FlakyAbortPort::new(1));
+        let error = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+            .await
+            .expect_err("failed revert must surface");
+        assert!(
+            error.message().contains("revert lane unavailable"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(port.aborts.lock().unwrap().len(), 1);
+        assert!(port.wakes.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(op, _, _)| op == "queue.enqueue")
+                .count(),
+            0,
+            "failed abort must not steer early"
+        );
+        let marker = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&(WORKER_ASSIGNMENT_NAMESPACE.into(), "9:asgn-stale-1".into()))
+            .cloned()
+            .unwrap()
+            .1;
+        assert_eq!(marker[REAP_ABORT_PENDING_KEY], json!(true));
+        assert_eq!(marker[REAP_ABORT_FAILED_KEY], json!(true));
+        let second = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
+            .await
+            .expect("residual marker must be retried, not skipped");
+        assert_eq!(second, 1);
+        assert_eq!(port.aborts.lock().unwrap().len(), 2);
+        assert_eq!(port.wakes.lock().unwrap().len(), 1);
+        assert!(store.pending_wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_sweeps_same_time_same_payload_real_version_conflict() {
+        let store = seeded_stalled_store();
+        store.arm_marker_put_barrier(std::sync::Arc::new(std::sync::Barrier::new(2)));
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(RecordingPort::new());
+        let (first, second) = tokio::join!(
+            sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS),
+            sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS),
+        );
+        let first = first.expect("first concurrent sweep");
+        let second = second.expect("second concurrent sweep");
+        assert_eq!(first + second, 1, "exactly one sweep wins the marker CAS");
+        assert_eq!(port.aborts.lock().unwrap().len(), 1);
+        assert_eq!(port.wakes.lock().unwrap().len(), 1);
+        let marker_ids: Vec<String> = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, payload, _)| {
+                op == "record.put"
+                    && payload["namespace"] == WORKER_ASSIGNMENT_NAMESPACE
+                    && payload["value"].get(REAP_ABORT_PENDING_KEY) == Some(&json!(true))
+            })
+            .filter_map(|(_, _, id)| id.clone())
+            .collect();
+        assert_eq!(marker_ids.len(), 2);
+        let unique: std::collections::BTreeSet<_> = marker_ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            2,
+            "each CAS attempt carries a unique command id"
+        );
     }
 }

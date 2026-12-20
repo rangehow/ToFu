@@ -18,6 +18,8 @@ import {
   describeCompactionReason,
   describeCompactionStatus,
   describeCompactionStrategy,
+  isSyntheticCompactionArchiveId,
+  isUnmeasuredCompactionCountKind,
 } from '../../../features/compaction-snapshot-summary';
 
 interface CompactionAccounting {
@@ -50,9 +52,11 @@ export function buildCompactionTokenFlow(
   accounting: CompactionAccounting,
   ports: ClassicConversationRendererPorts,
 ): HTMLElement | null {
+  if (isUnmeasuredCompactionCountKind(accounting.tokenCountKind)) return null;
   const before = finiteCompactionCount(accounting.tokensBefore);
   if (before == null) return null;
   const after = finiteCompactionCount(accounting.tokensAfter);
+  if (before === 0 && (after == null || after === 0)) return null;
   const estimated = accounting.tokenCountKind !== 'exact';
   const explicitReduction = finiteCompactionCount(accounting.reductionPercent);
   const reduction = explicitReduction == null
@@ -202,7 +206,7 @@ export function renderCompactionBlock(
   );
   body.appendChild(markdown);
 
-  if (value.archiveId) {
+  if (value.archiveId && !isSyntheticCompactionArchiveId(value.archiveId)) {
     const actions = document.createElement('div');
     actions.className = 'compact-card-actions';
     const view = document.createElement('button');

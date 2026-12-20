@@ -787,6 +787,8 @@ Compaction archive inspection is owner-scoped; metadata stays cheap and the draw
 | Schedule a working-view compaction (protected conversation, or any conversation whose task is running) | `POST /api/v4/conversations/{id}/compact` | `{ok, scheduled:true, alreadyScheduled, requestId, requestedAt, protection, appliesAt}`; `protection` is `coordinator`, `project` or null (busy ordinary conversation); `appliesAt` is `next_model_call` (a running reply was woken) or `next_reply` |
 | Cancel a scheduled working-view compaction | `DELETE /api/v4/conversations/{id}/compact/scheduled/{requestId}` | `{ok, cancelled, applying}`; `cancelled` is false when that request is no longer pending |
 
+Synthetic compaction ids (the unified `ledger-synthetic:` prefix, legacy `ledger-sync:`/`ledger-overflow:`, and failure bridges `summary-failed:`/`summary-declined:`/`summary-aborted:`/`summary-cancelled:`/`summary-rejected:`/`failed:`) are event correlation keys only: they are never returned by the archive listing and do not resolve through the archive endpoints above; normalization and UI filter them out of snapshot actions. Their `snapshotKind` is `none` and unmeasured zero counts use `tokenCountKind: synthetic_zero` (not `estimated`).
+
 The native download uses the same owner-scoped archive read as inspection. The
 pre-compaction download includes saved messages even with
 `includeMessages=false`. The post-compaction download reads the saved

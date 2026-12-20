@@ -133,25 +133,25 @@ mod tests {
             .emit(
                 "compaction",
                 json!({
-                    "archiveId": "ledger-sync:conv:group-1",
+                    "archiveId": "ledger-synthetic:conv:sync:group-1",
                     "convId": "conv-1",
                     "trigger": "reactive",
                     "roundNum": 0,
                     "tokensBefore": 0,
                     "tokensAfter": 0,
-                    "tokenCountKind": "estimated",
+                    "tokenCountKind": "synthetic_zero",
                     "msgsBefore": 0,
                     "msgsAfter": 0,
                     "model": "test-model",
                     "taskModel": "test-model",
                     "reason": "ledger_sync_fallback",
-                    "snapshotKind": "pre_compaction_transcript",
+                    "snapshotKind": "none",
                     "ts": 1,
                 }),
             )
             .unwrap();
         assert_eq!(event["type"], "compaction");
-        assert_eq!(event["archiveId"], "ledger-sync:conv:group-1");
+        assert_eq!(event["archiveId"], "ledger-synthetic:conv:sync:group-1");
         assert_eq!(event["convId"], "conv-1");
     }
 
@@ -162,26 +162,27 @@ mod tests {
             .emit(
                 "compaction_done",
                 json!({
-                    "archiveId": "ledger-sync:conv:group-1",
+                    "archiveId": "ledger-synthetic:conv:sync:group-1",
                     "convId": "conv-1",
                     "trigger": "reactive",
                     "tokensBefore": 0,
                     "tokensAfter": 0,
-                    "tokenCountKind": "estimated",
+                    "tokenCountKind": "synthetic_zero",
                     "msgsBefore": 0,
                     "msgsAfter": 0,
                     "reductionPct": 0.0,
                     "roundNum": 0,
                     "receipt": {
                         "format": "tofu.compaction-receipt/v1",
-                        "status": "completed"
+                        "status": "fallback",
+                        "tokenCountKind": "synthetic_zero"
                     },
                     "taskModel": "test-model",
                 }),
             )
             .unwrap();
         assert_eq!(event["type"], "compaction_done");
-        assert_eq!(event["archiveId"], "ledger-sync:conv:group-1");
+        assert_eq!(event["archiveId"], "ledger-synthetic:conv:sync:group-1");
     }
 
     #[test]
@@ -196,12 +197,12 @@ mod tests {
                     "roundNum": 0,
                     "tokensBefore": 0,
                     "tokensAfter": 0,
-                    "tokenCountKind": "estimated",
+                    "tokenCountKind": "synthetic_zero",
                     "msgsBefore": 0,
                     "msgsAfter": 0,
                     "model": "test-model",
                     "reason": "ledger_sync_fallback",
-                    "snapshotKind": "pre_compaction_transcript",
+                    "snapshotKind": "none",
                     "ts": 1
                 }),
             )

@@ -44,7 +44,7 @@ use super::context::{
 };
 use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
-use super::events::Emitter;
+use super::events::{Emitter, EventRefused};
 use super::fallback::{
     auto_retry_turn, http_error_kind, FailureKind, FallbackDecision, FallbackState,
     FALLBACK_REASON_CHAR_LIMIT,
@@ -82,6 +82,10 @@ use super::types::{
     Role, ToolCall, ToolRun,
 };
 use crate::pyjson::{dumps_spaced, py_prefix};
+use tofu_contracts::compaction_archive::{
+    LEDGER_SYNTHETIC_ARCHIVE_PREFIX, LEDGER_SYNTHETIC_RECEIPT_STATUS,
+    LEDGER_SYNTHETIC_SNAPSHOT_KIND, LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+};
 
 /// `turn_retry._AUTO_TURN_RETRY_MAX` is the default of the per-task
 /// `autoTurnRetryMax` config; the session takes the resolved value.
@@ -1424,77 +1428,21 @@ impl Loop<'_> {
         if tickets.sync_fallback_episodes > 0 || tickets.sync_fallback_eras > 0 {
             self.ports.tools.on_context_compacted();
             let conv_id = frame.conversation_id.clone();
-            let archive_id = format!("ledger-sync:{}:{}", conv_id, group_token);
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let model = self.fallback.model_for_request(false).to_owned();
-            let reason = "ledger_sync_fallback".to_string();
-            // Sync-fallback sealing is ledger-internal; token/msg counts are not
-            // measured on this path, so we report zeros honestly.
-            let tokens_before: i64 = 0;
-            let tokens_after: i64 = 0;
-            let msgs_before: i64 = 0;
-            let msgs_after: i64 = 0;
-            self.emit(
-                "compaction",
-                json!({
-                    "archiveId": archive_id.clone(),
-                    "convId": conv_id.clone(),
-                    "trigger": "reactive",
-                    "roundNum": 0_i64,
-                    "tokensBefore": tokens_before,
-                    "tokensAfter": tokens_after,
-                    "tokenCountKind": "estimated",
-                    "msgsBefore": msgs_before,
-                    "msgsAfter": msgs_after,
-                    "model": model.clone(),
-                    "taskModel": model.clone(),
-                    "reason": reason,
-                    "snapshotKind": "pre_compaction_transcript",
-                    "ts": ts,
-                    "conversationId": conv_id.clone(),
-                    "origin": "ledger_sync_fallback",
-                    "episodesSealed": tickets.sync_fallback_episodes,
-                    "erasSealed": tickets.sync_fallback_eras,
-                }),
+            let (compaction, compaction_done) = ledger_sync_fallback_compaction_fields(
+                &conv_id,
+                group_token,
+                &model,
+                tickets.sync_fallback_episodes,
+                tickets.sync_fallback_eras,
+                ts,
             );
-            let receipt = json!({
-                "format": "tofu.compaction-receipt/v1",
-                "trigger": "reactive",
-                "status": "completed",
-                "strategy": "ledger_sync_fallback",
-                "implementation": "native",
-                "mode": "ledger_sync_fallback",
-                "model": model.clone(),
-                "summaryGenerated": false,
-                "tokensBefore": tokens_before,
-                "tokensAfter": tokens_after,
-                "msgsBefore": msgs_before,
-                "msgsAfter": msgs_after,
-            });
-            self.emit(
-                "compaction_done",
-                json!({
-                    "archiveId": archive_id,
-                    "convId": conv_id.clone(),
-                    "trigger": "reactive",
-                    "tokensBefore": tokens_before,
-                    "tokensAfter": tokens_after,
-                    "tokenCountKind": "estimated",
-                    "msgsBefore": msgs_before,
-                    "msgsAfter": msgs_after,
-                    "reductionPct": 0.0_f64,
-                    "roundNum": 0_i64,
-                    "receipt": receipt,
-                    "taskModel": model,
-                    "conversationId": conv_id,
-                    "origin": "ledger_sync_fallback",
-                    "episodesSealed": tickets.sync_fallback_episodes,
-                    "erasSealed": tickets.sync_fallback_eras,
-                }),
-            );
+            self.emit("compaction", compaction);
+            self.emit("compaction_done", compaction_done);
         }
         self.reconcile_cached_request_view(messages, &tickets);
         Ok(())
@@ -2559,75 +2507,23 @@ impl Loop<'_> {
                         self.ledger_last_msg_is_l0 = false;
                         self.ports.tools.on_context_compacted();
                         let conv_id = frame.conversation_id.clone();
-                        let archive_id = format!(
-                            "ledger-overflow:{}:{}:{}",
-                            conv_id, round, self.config.attempt_id
-                        );
                         let ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
-                        let reason = "context_overflow_ledger".to_string();
-                        self.emit(
-                            "compaction",
-                            json!({
-                                "archiveId": archive_id.clone(),
-                                "convId": conv_id.clone(),
-                                "trigger": "reactive",
-                                "roundNum": round as i64,
-                                "tokensBefore": tokens_before as i64,
-                                "tokensAfter": tokens_after as i64,
-                                "tokenCountKind": "estimated",
-                                "msgsBefore": msgs_before,
-                                "msgsAfter": msgs_after,
-                                "model": model,
-                                "taskModel": model,
-                                "reason": reason,
-                                "snapshotKind": "pre_compaction_transcript",
-                                "ts": ts,
-                                "conversationId": conv_id.clone(),
-                                "origin": "context_overflow_ledger",
-                            }),
+                        let (compaction, compaction_done) = ledger_overflow_compaction_fields(
+                            &conv_id,
+                            round,
+                            &self.config.attempt_id,
+                            model,
+                            tokens_before as i64,
+                            tokens_after as i64,
+                            msgs_before,
+                            msgs_after,
+                            ts,
                         );
-                        let reduction_pct = if tokens_before > 0 {
-                            ((tokens_before as f64 - tokens_after as f64) / tokens_before as f64)
-                                * 100.0
-                        } else {
-                            0.0_f64
-                        };
-                        let receipt = json!({
-                            "format": "tofu.compaction-receipt/v1",
-                            "trigger": "reactive",
-                            "status": "completed",
-                            "strategy": "context_overflow_ledger",
-                            "implementation": "native",
-                            "mode": "context_overflow_ledger",
-                            "model": model,
-                            "summaryGenerated": false,
-                            "tokensBefore": tokens_before as i64,
-                            "tokensAfter": tokens_after as i64,
-                            "msgsBefore": msgs_before,
-                            "msgsAfter": msgs_after,
-                        });
-                        self.emit(
-                            "compaction_done",
-                            json!({
-                                "archiveId": archive_id,
-                                "convId": conv_id.clone(),
-                                "trigger": "reactive",
-                                "tokensBefore": tokens_before as i64,
-                                "tokensAfter": tokens_after as i64,
-                                "tokenCountKind": "estimated",
-                                "msgsBefore": msgs_before,
-                                "msgsAfter": msgs_after,
-                                "reductionPct": reduction_pct,
-                                "roundNum": round as i64,
-                                "receipt": receipt,
-                                "taskModel": model,
-                                "conversationId": conv_id,
-                                "origin": "context_overflow_ledger",
-                            }),
-                        );
+                        self.emit("compaction", compaction);
+                        self.emit("compaction_done", compaction_done);
                         self.flush_events();
                         return OverflowHeal::Shrank;
                     }
@@ -4449,12 +4345,7 @@ impl Loop<'_> {
         let event = match self.emitter.emit(event_type, fields) {
             Ok(event) => event,
             Err(refused) => {
-                use std::io::Write;
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(
-                    stderr,
-                    "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
-                );
+                report_skipped_event(event_type, &refused);
                 return;
             }
         };
@@ -5691,12 +5582,7 @@ impl StreamingDeltaShared {
                         admitted
                     }
                     Err(refused) => {
-                        use std::io::Write;
-                        let mut stderr = std::io::stderr().lock();
-                        let _ = writeln!(
-                            stderr,
-                            "tofu-core-rs session: skipped non-contract event type=\"delta\": {refused:?}"
-                        );
+                        report_skipped_event("delta", &refused);
                         continue;
                     }
                 }
@@ -5726,6 +5612,167 @@ impl StreamingDeltaShared {
             }
         }
     }
+}
+
+/// Report a refused non-contract event without panicking when stderr is
+/// closed or a broken pipe (e.g. EPIPE on a detached supervisor).
+fn skipped_event_warning(
+    writer: &mut impl std::io::Write,
+    event_type: &str,
+    refused: &EventRefused,
+) {
+    let _ = writeln!(
+        writer,
+        "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
+    );
+}
+
+fn report_skipped_event(event_type: &str, refused: &EventRefused) {
+    let mut stderr = std::io::stderr().lock();
+    skipped_event_warning(&mut stderr, event_type, refused);
+}
+
+/// Contract-valid `compaction` + `compaction_done` fields for the synchronous
+/// ledger sync-fallback seal. This is a ledger-internal marker, not a persisted
+/// archive: the id is synthetic, `snapshotKind` is `none`, and all counts are
+/// unmeasured zero placeholders (`tokenCountKind: synthetic_zero`).
+pub(crate) fn ledger_sync_fallback_compaction_fields(
+    conv_id: &str,
+    group_token: &str,
+    model: &str,
+    episodes_sealed: usize,
+    eras_sealed: usize,
+    ts: i64,
+) -> (Value, Value) {
+    let archive_id = format!("{LEDGER_SYNTHETIC_ARCHIVE_PREFIX}{conv_id}:sync:{group_token}");
+    let receipt = json!({
+        "format": "tofu.compaction-receipt/v1",
+        "trigger": "reactive",
+        "status": LEDGER_SYNTHETIC_RECEIPT_STATUS,
+        "strategy": "ledger_sync_fallback",
+        "implementation": "native",
+        "mode": "ledger_sync_fallback",
+        "model": model,
+        "summaryGenerated": false,
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+    });
+    let compaction = json!({
+        "archiveId": archive_id.clone(),
+        "convId": conv_id,
+        "trigger": "reactive",
+        "roundNum": 0_i64,
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+        "model": model,
+        "taskModel": model,
+        "reason": "ledger_sync_fallback",
+        "snapshotKind": LEDGER_SYNTHETIC_SNAPSHOT_KIND,
+        "ts": ts,
+        "conversationId": conv_id,
+        "origin": "ledger_sync_fallback",
+        "episodesSealed": episodes_sealed,
+        "erasSealed": eras_sealed,
+    });
+    let compaction_done = json!({
+        "archiveId": archive_id,
+        "convId": conv_id,
+        "trigger": "reactive",
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+        "reductionPct": 0.0_f64,
+        "roundNum": 0_i64,
+        "receipt": receipt,
+        "taskModel": model,
+        "conversationId": conv_id,
+        "origin": "ledger_sync_fallback",
+        "episodesSealed": episodes_sealed,
+        "erasSealed": eras_sealed,
+    });
+    (compaction, compaction_done)
+}
+
+/// Contract-valid `compaction` + `compaction_done` fields for reactive
+/// overflow-ledger healing. The counts are measured estimates of the compiled
+/// working view, but the event has no persisted archive snapshot: its id is
+/// synthetic and `snapshotKind` is `none`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ledger_overflow_compaction_fields(
+    conv_id: &str,
+    round: u32,
+    attempt_id: &str,
+    model: &str,
+    tokens_before: i64,
+    tokens_after: i64,
+    msgs_before: i64,
+    msgs_after: i64,
+    ts: i64,
+) -> (Value, Value) {
+    let archive_id =
+        format!("{LEDGER_SYNTHETIC_ARCHIVE_PREFIX}{conv_id}:overflow:{round}:{attempt_id}");
+    let reduction_pct = if tokens_before > 0 {
+        ((tokens_before as f64 - tokens_after as f64) / tokens_before as f64) * 100.0
+    } else {
+        0.0_f64
+    };
+    let receipt = json!({
+        "format": "tofu.compaction-receipt/v1",
+        "trigger": "reactive",
+        "status": "completed",
+        "strategy": "context_overflow_ledger",
+        "implementation": "native",
+        "mode": "context_overflow_ledger",
+        "model": model,
+        "summaryGenerated": false,
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+    });
+    let compaction = json!({
+        "archiveId": archive_id.clone(),
+        "convId": conv_id,
+        "trigger": "reactive",
+        "roundNum": i64::from(round),
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "tokenCountKind": "estimated",
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+        "model": model,
+        "taskModel": model,
+        "reason": "context_overflow_ledger",
+        "snapshotKind": LEDGER_SYNTHETIC_SNAPSHOT_KIND,
+        "ts": ts,
+        "conversationId": conv_id,
+        "origin": "context_overflow_ledger",
+    });
+    let compaction_done = json!({
+        "archiveId": archive_id,
+        "convId": conv_id,
+        "trigger": "reactive",
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "tokenCountKind": "estimated",
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+        "reductionPct": reduction_pct,
+        "roundNum": i64::from(round),
+        "receipt": receipt,
+        "taskModel": model,
+        "conversationId": conv_id,
+        "origin": "context_overflow_ledger",
+    });
+    (compaction, compaction_done)
 }
 
 fn take_utf8_prefix(source: &mut String, max_bytes: usize) -> String {
@@ -10383,3 +10430,6 @@ mod session_shape_guard_tests {
         assert!(error.message.contains("emitter ownership"));
     }
 }
+
+#[cfg(test)]
+mod ledger_compaction_event_tests;

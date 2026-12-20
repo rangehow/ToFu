@@ -605,6 +605,8 @@ describe('actionable failed-summary diagnostics', () => {
   it.each([
     'summary-failed:legacy:3', 'summary-declined:legacy:3', 'summary-aborted:legacy:3',
     'summary-cancelled:legacy:3', 'summary-rejected:legacy:3', 'failed:3', '  summary-failed:legacy:3  ',
+    'ledger-synthetic:conv:sync:attempt:1', 'ledger-synthetic:conv:overflow:2:attempt',
+    'ledger-sync:conv:attempt:1', 'ledger-overflow:conv:2:attempt',
   ])('never turns the synthetic bridge %s into a snapshot action', archiveId => {
     const { dom, node, entry } = render({ status: 'failed', archiveId, detail: 'summary_empty' });
     try {
@@ -631,6 +633,27 @@ describe('actionable failed-summary diagnostics', () => {
       update({ durationMs: 4100 });
       expect(dom.window.document.activeElement).toBe(node.querySelector('.activity-event__compaction-open'));
       expect(node.querySelector<HTMLDetailsElement>('details')!.open).toBe(true);
+    } finally { dom.window.close(); }
+  });
+});
+
+
+describe('ledger-internal synthetic compaction markers', () => {
+  it.each([
+    'ledger-synthetic:conv:sync:attempt:1',
+    'ledger-synthetic:conv:overflow:2:attempt',
+    'ledger-sync:conv:attempt:1',
+    'ledger-overflow:conv:2:attempt',
+  ])('hides both the snapshot action and unmeasured zero token flow for %s', archiveId => {
+    const { dom, node } = render({
+      status: 'succeeded', severity: 'info', archiveId,
+      tokensBefore: 0, tokensAfter: 0, reductionPercent: 0,
+      tokenCountKind: 'synthetic_zero',
+    });
+    try {
+      expect(node.querySelector('[data-conversation-action="open-compaction"]')).toBeNull();
+      expect(node.querySelector('.compaction-token-flow')).toBeNull();
+      expect(node.textContent).not.toContain('0% less');
     } finally { dom.window.close(); }
   });
 });

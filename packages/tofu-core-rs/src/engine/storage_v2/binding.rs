@@ -337,55 +337,62 @@ fn turn_owner_evidence_matches(turn: &Value, owner_user_id: u64) -> bool {
         })
 }
 
-fn human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Option<Value> {
-    let records = reply_turn
-        .pointer("/projection/_userSteerInjects")
-        .and_then(Value::as_array)?;
-    for record in records.iter().rev() {
-        let Some(rec) = record.as_object() else {
-            continue;
-        };
-        let Some(command_id) = rec
-            .get("commandId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if rec.get("blockId").and_then(Value::as_str)
-            != Some(format!("injection:user-steer:{command_id}").as_str())
-        {
-            continue;
-        }
-        // A `pending` steer is committed onto the active reply and will be
-        // injected at its next boundary; `delivered` was already consumed by a
-        // provider round. `queued` missed the Turn and belongs to the next one.
-        if !matches!(
-            rec.get("deliveryState").and_then(Value::as_str),
-            Some("pending" | "delivered")
-        ) {
-            continue;
-        }
-        let Some(author) = rec.get("author").and_then(Value::as_object) else {
-            continue;
-        };
-        if !author
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty())
-        {
-            continue;
-        }
-        if !turn_owner_evidence_matches(&Value::Object(author.clone()), owner_user_id) {
-            continue;
-        }
-        let author_turn = steer_author_turn(author);
-        if check_require_human_turn(&author_turn, false).is_ok() {
-            return Some(json!({"steerId": command_id}));
-        }
+/// Validate one committed `_userSteerInjects` record as an active human steer:
+/// pending (committed onto the live reply, injected at its next boundary) or
+/// delivered (consumed by a provider round). `queued` missed this Turn and
+/// belongs to the next one. Returns `(commandId, authored text)` only when the
+/// owner evidence matches and the author is a genuine human Turn.
+pub(crate) fn human_steer_record(record: &Value, owner_user_id: u64) -> Option<(String, String)> {
+    let rec = record.as_object()?;
+    let command_id = rec
+        .get("commandId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if rec.get("blockId").and_then(Value::as_str)
+        != Some(format!("injection:user-steer:{command_id}").as_str())
+    {
+        return None;
     }
-    None
+    if !matches!(
+        rec.get("deliveryState").and_then(Value::as_str),
+        Some("pending" | "delivered")
+    ) {
+        return None;
+    }
+    let author = rec.get("author").and_then(Value::as_object)?;
+    let text = author
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())?;
+    if !turn_owner_evidence_matches(&Value::Object(author.clone()), owner_user_id) {
+        return None;
+    }
+    let author_turn = steer_author_turn(author);
+    check_require_human_turn(&author_turn, false).ok()?;
+    Some((command_id.to_owned(), text.to_owned()))
+}
+
+/// Every active (pending or delivered) human steer committed to `reply_turn`,
+/// in commit order. Used to resolve a live owner steer deterministically and to
+/// name active steer ids when a stale `source_turn_id` excerpt does not match.
+pub(crate) fn active_human_steers(reply_turn: &Value, owner_user_id: u64) -> Vec<(String, String)> {
+    reply_turn
+        .pointer("/projection/_userSteerInjects")
+        .and_then(Value::as_array)
+        .map(|records| {
+            records
+                .iter()
+                .filter_map(|record| human_steer_record(record, owner_user_id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn human_steer_source(reply_turn: &Value, owner_user_id: u64) -> Option<Value> {
+    active_human_steers(reply_turn, owner_user_id)
+        .pop()
+        .map(|(command_id, _)| json!({"steerId": command_id}))
 }
 
 /// Pin a settled source snapshot via `turn.resume.plan.read`.

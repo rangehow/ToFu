@@ -63,6 +63,9 @@ export function turnLayoutZone(block: ConversationBlockViewModel): TurnLayoutZon
   if ((block.kind === 'tool' || block.kind === 'program') && hasAcceptedWorkUnit(block.round)) {
     return 'trail';
   }
+  // An owner's mid-reply steer is the owner speaking, not process evidence:
+  // it reads in the transcript flow immediately, never inside the tool panel.
+  if (block.kind === 'injections' && block.channel === 'user-steer') return 'content';
   if (block.kind === 'activity-event' && block.terminalError) return 'trail';
   return ZONE_BY_KIND[block.kind];
 }

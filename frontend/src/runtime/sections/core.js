@@ -440,12 +440,14 @@ function _rehydrateInjectRows(msg, base) {
   for (const s of steer) {
     if (s.deliveryState === 'queued') continue; // now owns a queued human Turn
     const rnd = s.round || 0;
-    if (_has(r => r._userSteerInject && r._steerKey === "steer:" + rnd)) continue;
+    const steerKey = String(s.commandId || s.blockId || ("steer:" + rnd));
+    if (_has(r => r._userSteerInject && r._steerKey === steerKey)) continue;
+    const steerOrdinal = out.filter(r => r && r._userSteerInject).length;
     _spliceInjectRow(out, {
-      roundNum: _INJECT_ROUND_BASE.steer + rnd,
+      roundNum: _INJECT_ROUND_BASE.steer + rnd * 1000 + steerOrdinal,
       status: "done",
       _userSteerInject: true,
-      _steerKey: "steer:" + rnd,
+      _steerKey: steerKey,
       steerRound: rnd,
       steerCount: s.count || 0,
       steerPreviews: Array.isArray(s.previews) ? s.previews : [],

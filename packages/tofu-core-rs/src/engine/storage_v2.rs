@@ -14,6 +14,10 @@
 
 mod binding;
 mod headless;
+pub(crate) use binding::{
+    active_human_steers, commit_human_guidance_answer, human_steer_record,
+    start_attempt_with_project_grant,
+};
 pub use binding::{
     claim_horizon, claim_next_worker_job, complete_worker_job, coordination_owner_source,
     create_successor_attempt, dispatch_attempt_worker, heartbeat_worker_job,
@@ -23,7 +27,6 @@ pub use binding::{
     PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
     WorkerClaim,
 };
-pub(crate) use binding::{commit_human_guidance_answer, start_attempt_with_project_grant};
 pub use headless::{
     is_scoped_headless_tool_task_id, owns_sqlite_headless_tool_record,
     owns_tofudb_headless_tool_record, paid_headless_round_id, HeadlessTaskStore,

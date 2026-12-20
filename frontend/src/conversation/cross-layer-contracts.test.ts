@@ -35,6 +35,24 @@ describe('cross-layer steer image previews', () => {
     expect(html).toContain('12KB');
   });
 
+  it('renders an owner steer row visibly with its text, never inside a folded details chip', () => {
+    const pres = createToolInjectionPresentation({
+      translate: t,
+      renderMarkdown: (s) => `<p>${s}</p>`,
+      iconHtml: () => '',
+      resolveConversationTitle: () => '',
+      resolveMediaUrl: (url) => url,
+    });
+    const html = pres.renderInjectionHtml({
+      _userSteerInject: true,
+      steerCount: 1,
+      steerPreviews: [{ text: '你们要配合把图修好' }],
+    });
+    expect(html).toContain('sw-steer-row');
+    expect(html).toContain('你们要配合把图修好');
+    expect(html).not.toContain('<details');
+  });
+
   it('renders Rust-projected inbox injectionPayload directly without client XML regexes', () => {
     const pres = createToolInjectionPresentation({
       translate: t,

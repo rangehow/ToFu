@@ -59,6 +59,23 @@ describe('grouped turn layout', () => {
       .toEqual(['think-0', TOOL_PANEL_BLOCK_ID, 'narrate-0', 'answer']);
   });
 
+  it('keeps a live owner steer in the transcript flow even while the tool panel is closed', () => {
+    const layout = groupedTurnLayout(reply('running', {
+      _userSteerInjects: [{
+        blockId: 'injection:user-steer:tmp_steer_1',
+        commandId: 'tmp_steer_1',
+        count: 1,
+        deliveryState: 'pending',
+        previews: [{ text: '你们要配合' }],
+        author: { actor: 'human', text: '你们要配合' },
+      }],
+    }))!;
+    expect(layout.content.some(block => block.kind === 'injections' && block.channel === 'user-steer'))
+      .toBe(true);
+    expect(layout.process.some(block => block.kind === 'injections')).toBe(false);
+    expect(ids(groupedTurnEntries(layout, false))).toContain('injection:user-steer:tmp_steer_1');
+  });
+
   it('keeps chronology inside the panel so a failure sits below the call it followed', () => {
     const layout = groupedTurnLayout(reply('completed'))!;
     expect(ids(groupedTurnEntries(layout, true))).toEqual([

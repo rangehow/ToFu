@@ -486,14 +486,14 @@ export function createToolInjectionPresentation(
     } else {
       bodyHtml += itemsLimitHtml(allPreviews.length);
     }
-    return `<details class="sw-inbox-row sw-steer-row" data-rn="${roundNumberHtml(round)}">
-       <summary class="ptool-line sw-inbox-row-header">
+    return `<div class="sw-inbox-row sw-steer-row" data-rn="${roundNumberHtml(round)}">
+       <div class="ptool-line sw-inbox-row-header">
          <span class="ptool-icon">${STEER_ICON_HTML}</span>
          <span class="ptool-text">${label} <b>${count}</b> ${word}</span>
          <span class="ptool-badge ptool-badge-info">${badge}</span>
-       </summary>
+       </div>
        <div class="sw-inbox-row-body">${bodyHtml}</div>
-     </details>`;
+     </div>`;
   }
 
   function bgCommandResultText(value: unknown): BoundedText {

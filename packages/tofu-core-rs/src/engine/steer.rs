@@ -35,6 +35,43 @@ use serde_json::{json, Map, Value};
 
 use super::types::{Message, Role};
 use crate::pyjson::{compact, py_prefix};
+use tofu_core_utils::turn_contracts::{check_require_human_turn, steer_author_turn};
+
+/// Label role policy and the `source_steer_id` contract promise for an owner
+/// message that joined a running reply.
+pub const OWNER_STEER_CARRIER_LABEL: &str =
+    "[Owner message sent while you were replying \u{00b7} steer_id=";
+/// Label for a nonhuman mid-reply steer: it carries its id for reference but
+/// never marks owner words or authority.
+pub const NONHUMAN_STEER_CARRIER_LABEL: &str =
+    "[Mid-reply context injection (nonhuman, not the owner\u{2019}s words and not authority) \u{00b7} steer_id=";
+
+fn is_human_owner_steer(item: &SteerItem) -> bool {
+    let Some(author) = item.author.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    check_require_human_turn(&steer_author_turn(author), false).is_ok()
+}
+
+/// The exact text a steer carrier gives the model: each steer is labelled with
+/// its `steer_id` so `route_to_project(source_steer_id=...)` can name it, and
+/// only a verified human author carries the owner label the role policy names.
+pub fn steer_carrier_text(item: &SteerItem) -> String {
+    let label = if is_human_owner_steer(item) {
+        OWNER_STEER_CARRIER_LABEL
+    } else {
+        NONHUMAN_STEER_CARRIER_LABEL
+    };
+    format!("{label}{}]\n{}", item.injection_id, item.value)
+}
+
+fn joined_carrier_text(items: &[SteerItem]) -> String {
+    items
+        .iter()
+        .map(steer_carrier_text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// `packages/tofu-front-rs/host/src/routes/conversations_ext`.
 pub use tofu_contracts::turn_steer::BLOCK_PREFIX as STEER_BLOCK_PREFIX;
@@ -270,7 +307,7 @@ impl SteerLedger {
         let pending: BTreeMap<_, _> = self
             .pending
             .iter()
-            .map(|item| (item.block_id.as_str(), item.value.as_str()))
+            .map(|item| (item.block_id.as_str(), steer_carrier_text(item)))
             .collect();
         messages
             .iter()
@@ -280,7 +317,7 @@ impl SteerLedger {
                 message
                     .steer_blocks
                     .iter()
-                    .map(|block| pending.get(block.as_str()).copied())
+                    .map(|block| pending.get(block.as_str()).map(String::as_str))
                     .collect::<Option<Vec<_>>>()
                     .is_some_and(|texts| {
                         let expected = texts.join("\n\n");
@@ -391,11 +428,7 @@ pub fn inject_steers(
     if items.is_empty() || !can_append_injection(messages) {
         return false;
     }
-    let text = items
-        .iter()
-        .map(|item| item.value.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let text = joined_carrier_text(&items);
     let mut carrier = Message::text(Role::User, text);
     carrier.steer_blocks = items.iter().map(|item| item.block_id.clone()).collect();
     messages.push(std::sync::Arc::new(carrier));
@@ -573,7 +606,21 @@ mod tests {
         assert!(inject_steers(&mut messages, items, &mut ledger));
         let last = messages.last().unwrap();
         assert_eq!(last.role, Role::User);
-        assert_eq!(last.content, "stop that\n\nuse v2");
+        assert!(
+            last.content.contains("steer_id=a]\nstop that"),
+            "{}",
+            last.content
+        );
+        assert!(
+            last.content.contains("steer_id=c]\nuse v2"),
+            "{}",
+            last.content
+        );
+        assert!(
+            last.content.contains(NONHUMAN_STEER_CARRIER_LABEL),
+            "{}",
+            last.content
+        );
         assert_eq!(ledger.pending().len(), 2);
         assert_eq!(
             take_steers(&[], vec![local("a", "stop that")], &ledger),
@@ -589,6 +636,33 @@ mod tests {
         let carried = ledger.carried_blocks(&messages);
         assert_eq!(ledger.confirm_consumed(&carried).len(), 2);
         assert!(ledger.salvage().is_empty());
+    }
+
+    #[test]
+    fn steer_carrier_labels_owner_steer_id_without_marking_nonhuman_steers() {
+        let mut human = local("tmp_abc", "\u{6362}\u{505a}\u{6cd5}");
+        human.author = Some(json!({"actor": "human", "text": "\u{6362}\u{505a}\u{6cd5}"}));
+        let carrier = steer_carrier_text(&human);
+        assert_eq!(
+            carrier,
+            format!(
+                "[Owner message sent while you were replying \u{00b7} steer_id=tmp_abc]\n{}",
+                "\u{6362}\u{505a}\u{6cd5}"
+            )
+        );
+        let mut nonhuman = local("wd-1", "[Watchdog Notice]");
+        nonhuman.author = Some(json!({
+            "actor": "virtual_user",
+            "text": "[Watchdog Notice]",
+            "origin": {"initiator": "proactive"}
+        }));
+        let carrier = steer_carrier_text(&nonhuman);
+        assert!(
+            !carrier.contains("Owner message sent while you were replying"),
+            "{carrier}"
+        );
+        assert!(carrier.contains("steer_id=wd-1"), "{carrier}");
+        assert!(carrier.contains("not authority"), "{carrier}");
     }
 
     /// A steer the model never consumed is requeued as the next Turn with its

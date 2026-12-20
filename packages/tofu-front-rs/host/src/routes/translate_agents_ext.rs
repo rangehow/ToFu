@@ -31,10 +31,11 @@ use crate::routes::llm_live::generate_image_for_owner;
 use crate::routes::llm_live::task_journal::TaskJournal;
 use crate::routes::paper_pipeline::{start_paper_report_task, start_paper_translate_task};
 use crate::routes::{
-    is_strict_int, json_bytes_response, now_millis, parse_json_body, percent_decode_segment,
-    percent_encode_component, random_hex, require_owner_id, sha256_hex, sorted_json_sha256_hex,
-    tenant_id_str, v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_status_problem, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    is_strict_int, json_bytes_response, now_millis, now_seconds, parse_json_body,
+    percent_decode_segment, percent_encode_component, random_hex, require_owner_id, sha256_hex,
+    sorted_json_sha256_hex, tenant_id_str, v4_bad_request, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_status_problem, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -587,17 +588,69 @@ async fn niutrans_translate(
 
 // ── Unified translation helper (MT or LLM provider) ─────────────────────
 
+#[derive(Debug)]
 enum TranslateError {
     NoSlot(String),
     Timeout(String),
     Upstream(String),
+    /// Upstream explicitly rejected the configured provider credential
+    /// (invalid/expired API key or grant). Non-retryable: the provider is
+    /// marked unhealthy and route resolution moves to the next candidate.
+    ProviderUnavailable(String),
 }
 
 impl TranslateError {
     fn message(&self) -> &str {
         match self {
-            Self::NoSlot(s) | Self::Timeout(s) | Self::Upstream(s) => s,
+            Self::NoSlot(s)
+            | Self::Timeout(s)
+            | Self::Upstream(s)
+            | Self::ProviderUnavailable(s) => s,
         }
+    }
+}
+
+fn translate_credential_health_target(
+    provider_id: &str,
+) -> tofu_model_routing::health::HealthTarget {
+    tofu_model_routing::health::HealthTarget::new("credential", provider_id, "")
+}
+
+fn translate_credential_rejected_detail(provider_id: &str) -> String {
+    format!(
+        "Translate provider `{provider_id}` rejected its configured credential; update the provider API key or re-authorize its OAuth grant, then retry."
+    )
+}
+
+fn translate_error_response(
+    method: &Method,
+    err: &TranslateError,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    match err {
+        TranslateError::NoSlot(msg) => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_slot",
+            msg,
+            path,
+            request_id,
+        ),
+        TranslateError::Timeout(msg) => {
+            v4_status_problem(method, StatusCode::GATEWAY_TIMEOUT, msg, path, request_id)
+        }
+        TranslateError::Upstream(msg) => {
+            v4_status_problem(method, StatusCode::BAD_GATEWAY, msg, path, request_id)
+        }
+        TranslateError::ProviderUnavailable(msg) => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_unavailable",
+            msg,
+            path,
+            request_id,
+        ),
     }
 }
 
@@ -729,7 +782,11 @@ async fn execute_llm_translation_target(
         .execute_headless_text(owner_id, req)
         .await
         .map_err(|e| {
-            if e.status == StatusCode::GATEWAY_TIMEOUT || e.code == "headless_text_dropped" {
+            if e.code == "headless_text_credential_rejected" {
+                TranslateError::ProviderUnavailable(translate_credential_rejected_detail(
+                    &target.provider_id,
+                ))
+            } else if e.status == StatusCode::GATEWAY_TIMEOUT || e.code == "headless_text_dropped" {
                 TranslateError::Timeout(e.detail)
             } else {
                 TranslateError::Upstream(e.detail)
@@ -821,19 +878,65 @@ async fn translate_chunk(
         }));
     };
     let sys_prompt = translation_system_prompt(source_lang, target_lang);
+    execute_translate_candidates(
+        routes,
+        owner_id,
+        tenant,
+        port.as_ref(),
+        &candidates,
+        &sys_prompt,
+        chunk,
+        mt_error,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_translate_candidates(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    port: &dyn TaskExecutionPort,
+    candidates: &[ResolvedProviderTarget],
+    sys_prompt: &str,
+    chunk: &str,
+    mt_error: Option<TranslateError>,
+) -> Result<(String, String, TranslationUsage), TranslateError> {
     let mut last_err: Option<TranslateError> = mt_error;
+    let now_s = now_seconds();
+    let mut health = routes.route_health_for_owner(owner_id, tenant).await;
     for (idx, target) in candidates.iter().enumerate() {
-        match execute_llm_translation_target(
-            port.as_ref(),
-            owner_id,
-            tenant,
-            target,
-            &sys_prompt,
-            chunk,
-        )
-        .await
+        let credential_target = translate_credential_health_target(&target.provider_id);
+        if health.target_unavailable(&credential_target, now_s) {
+            eprintln!(
+                "[translate] tier provider={} model={} skipped: credential already marked rejected; trying next tier",
+                target.provider_id, target.model_id
+            );
+            last_err = Some(TranslateError::ProviderUnavailable(
+                translate_credential_rejected_detail(&target.provider_id),
+            ));
+            continue;
+        }
+        match execute_llm_translation_target(port, owner_id, tenant, target, sys_prompt, chunk)
+            .await
         {
             Ok(ok) => return Ok(ok),
+            Err(err @ TranslateError::ProviderUnavailable(_)) => {
+                eprintln!(
+                    "[translate] tier provider={} model={} rejected its credential; marking provider unhealthy and trying next tier",
+                    target.provider_id, target.model_id
+                );
+                routes.record_route_failure(
+                    tenant,
+                    owner_id,
+                    credential_target.clone(),
+                    "credential_rejected",
+                    None,
+                    now_s,
+                );
+                health.record_failure(credential_target, "credential_rejected", None, now_s);
+                last_err = Some(err);
+            }
             Err(err) => {
                 if idx + 1 < candidates.len() {
                     eprintln!(
@@ -1959,28 +2062,7 @@ pub(crate) async fn handle(
                         request_id,
                     ))
                 }
-                Err(TranslateError::NoSlot(msg)) => Some(v4_problem_with_code(
-                    method,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "no_slot",
-                    &msg,
-                    path,
-                    request_id,
-                )),
-                Err(TranslateError::Timeout(msg)) => Some(v4_status_problem(
-                    method,
-                    StatusCode::GATEWAY_TIMEOUT,
-                    &msg,
-                    path,
-                    request_id,
-                )),
-                Err(TranslateError::Upstream(msg)) => Some(v4_status_problem(
-                    method,
-                    StatusCode::BAD_GATEWAY,
-                    &msg,
-                    path,
-                    request_id,
-                )),
+                Err(err) => Some(translate_error_response(method, &err, path, request_id)),
             }
         }
         TranslateAgentsRoute::TranslateStart => {
@@ -2900,6 +2982,205 @@ mod tests {
             rebuilt.push_str(&chunk);
         }
         assert_eq!(rebuilt, long_zh);
+    }
+
+    struct ScriptedTranslatePort {
+        calls: Mutex<Vec<String>>,
+        reject_provider: Option<String>,
+        ordinary_bad_request: bool,
+    }
+
+    impl ScriptedTranslatePort {
+        fn new(reject_provider: Option<&str>, ordinary_bad_request: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                reject_provider: reject_provider.map(str::to_owned),
+                ordinary_bad_request,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::routes::execution::TaskExecutionPort for ScriptedTranslatePort {
+        fn start_task(
+            &self,
+            _owner_user_id: i64,
+            _body: &Value,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            Ok(Value::Null)
+        }
+
+        fn abort_task(
+            &self,
+            _owner_user_id: i64,
+            _task_id: &str,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            Ok(Value::Null)
+        }
+
+        fn execute_headless_text(
+            &self,
+            _owner_user_id: i64,
+            request: HeadlessTextRequest,
+        ) -> crate::routes::execution::HeadlessTextFuture<'_> {
+            let provider_id = request.target.provider_id.clone();
+            self.calls.lock().unwrap().push(provider_id.clone());
+            let reject = self.reject_provider.as_deref() == Some(provider_id.as_str());
+            let ordinary_bad_request = self.ordinary_bad_request;
+            let model = request.target.model_id.clone();
+            Box::pin(async move {
+                if reject {
+                    return Err(crate::routes::execution::TaskExecutionFailure::new(
+                        StatusCode::PRECONDITION_FAILED,
+                        "headless_text_credential_rejected",
+                        "Provider credential rejected",
+                        "Upstream provider rejected the configured credential (HTTP 400)",
+                    ));
+                }
+                if ordinary_bad_request {
+                    return Err(crate::routes::execution::TaskExecutionFailure::new(
+                        StatusCode::BAD_GATEWAY,
+                        "headless_text_upstream_error",
+                        "Upstream provider error",
+                        "Upstream provider HTTP 400: {\"error\":{\"code\":400,\"message\":\"Invalid field\",\"status\":\"INVALID_ARGUMENT\"}}",
+                    ));
+                }
+                Ok(Some(crate::routes::execution::HeadlessTextResponse {
+                    text: "translated".to_owned(),
+                    model,
+                    input_tokens: 3,
+                    output_tokens: 2,
+                }))
+            })
+        }
+    }
+
+    fn translate_test_candidate(provider_id: &str, model: &str) -> ResolvedProviderTarget {
+        ResolvedProviderTarget {
+            model_id: model.to_owned(),
+            wire_model: model.to_owned(),
+            provider_id: provider_id.to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            protocol: "openai".to_owned(),
+            api_key: "sk-test-not-a-real-key".to_owned(),
+            extra_headers: Vec::new(),
+            paid_chat: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_provider_credential_routes_to_healthy_candidate_and_is_not_retried() {
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore::new()));
+        let owner = 9501;
+        let tenant = "tenant-translate-cred";
+        let bad = translate_test_candidate("sub_credit_antigravity", "gemini-3.6-flash");
+        let good = translate_test_candidate("healthy_provider", "healthy-model");
+        let port = ScriptedTranslatePort::new(Some("sub_credit_antigravity"), false);
+
+        let ok = execute_translate_candidates(
+            &routes,
+            owner,
+            tenant,
+            &port,
+            &[bad.clone(), good],
+            "sys",
+            "hello",
+            None,
+        )
+        .await
+        .expect("healthy fallback candidate must succeed");
+        assert_eq!(ok.1, "healthy-model");
+        assert_eq!(
+            port.calls(),
+            vec![
+                "sub_credit_antigravity".to_owned(),
+                "healthy_provider".to_owned()
+            ]
+        );
+        let health = routes.route_health_for_owner(owner, tenant).await;
+        assert!(health.target_unavailable(
+            &translate_credential_health_target("sub_credit_antigravity"),
+            now_seconds()
+        ));
+
+        let calls_before = port.calls().len();
+        let err = execute_translate_candidates(
+            &routes,
+            owner,
+            tenant,
+            &port,
+            &[bad],
+            "sys",
+            "hello again",
+            None,
+        )
+        .await
+        .expect_err("marked credential must fail with structured provider_unavailable");
+        assert!(
+            matches!(err, TranslateError::ProviderUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            port.calls().len(),
+            calls_before,
+            "unhealthy provider must not be called again"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_400_request_error_does_not_mark_provider_unhealthy() {
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore::new()));
+        let owner = 9502;
+        let tenant = "tenant-translate-400";
+        let candidate = translate_test_candidate("provider_ok", "model-ok");
+        let port = ScriptedTranslatePort::new(None, true);
+        for expected_calls in [1usize, 2] {
+            let err = execute_translate_candidates(
+                &routes,
+                owner,
+                tenant,
+                &port,
+                std::slice::from_ref(&candidate),
+                "sys",
+                "hello",
+                None,
+            )
+            .await
+            .expect_err("ordinary upstream 400 remains an upstream error");
+            assert!(matches!(err, TranslateError::Upstream(_)), "{err:?}");
+            assert_eq!(port.calls().len(), expected_calls);
+        }
+        let health = routes.route_health_for_owner(owner, tenant).await;
+        assert!(!health.target_unavailable(
+            &translate_credential_health_target("provider_ok"),
+            now_seconds()
+        ));
+    }
+
+    #[test]
+    fn provider_unavailable_translate_error_is_structured_problem_not_bare_502() {
+        let err = TranslateError::ProviderUnavailable(translate_credential_rejected_detail(
+            "sub_credit_antigravity",
+        ));
+        let response =
+            translate_error_response(&Method::POST, &err, "/api/v4/translate", "req-cred");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let bytes = rt
+            .block_on(response.into_body().collect())
+            .expect("body")
+            .to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(value["code"], "provider_unavailable");
+        let detail = value["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("sub_credit_antigravity"), "{detail}");
+        assert!(!detail.contains("sk-test"), "{detail}");
     }
 
     #[tokio::test]

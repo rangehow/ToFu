@@ -417,6 +417,41 @@ fn decode_response_body(
     decode_json_completion(protocol, &raw)
 }
 
+/// Typed failure for a non-success upstream provider response.
+///
+/// A rejected credential (Google `400 INVALID_ARGUMENT: Please pass a valid API
+/// key`, OpenAI `401 invalid_api_key`, ...) is a non-retryable configuration
+/// error; it carries its own code so callers stop retrying and mark the
+/// provider unhealthy. Ordinary 400 request/payload errors remain gateway
+/// errors and never trigger a provider cooldown.
+fn upstream_failure(status: StatusCode, detail: &str) -> TaskExecutionFailure {
+    if tofu_model_routing::health::is_credential_rejection_http_error(status.as_u16(), detail) {
+        return TaskExecutionFailure::new(
+            StatusCode::PRECONDITION_FAILED,
+            "headless_text_credential_rejected",
+            "Provider credential rejected",
+            format!(
+                "Upstream provider rejected the configured credential (HTTP {})",
+                status.as_u16()
+            ),
+        );
+    }
+    let mapped = if status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::PAYMENT_REQUIRED
+        || status == StatusCode::SERVICE_UNAVAILABLE
+    {
+        status
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    TaskExecutionFailure::new(
+        mapped,
+        "headless_text_upstream_error",
+        "Upstream provider error",
+        format!("Upstream provider HTTP {}: {detail}", status.as_u16()),
+    )
+}
+
 async fn wait_for_cancel(cancel: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     match cancel {
         Some(rx) => {
@@ -607,21 +642,8 @@ impl NativeExecution {
             }
 
             if !status.is_success() {
-                let mapped = if status == StatusCode::TOO_MANY_REQUESTS
-                    || status == StatusCode::PAYMENT_REQUIRED
-                    || status == StatusCode::SERVICE_UNAVAILABLE
-                {
-                    status
-                } else {
-                    StatusCode::BAD_GATEWAY
-                };
                 let detail = String::from_utf8_lossy(&body_bytes);
-                return Err(TaskExecutionFailure::new(
-                    mapped,
-                    "headless_text_upstream_error",
-                    "Upstream provider error",
-                    format!("Upstream provider HTTP {}: {detail}", status.as_u16()),
-                ));
+                return Err(upstream_failure(status, &detail));
             }
 
             let (text, input_tokens, output_tokens) = decode_response_body(
@@ -653,6 +675,33 @@ impl NativeExecution {
 #[cfg(test)]
 mod tests {
     use super::is_loopback_url;
+    use http::StatusCode;
+
+    #[test]
+    fn upstream_failure_types_credential_rejection_without_leaking_or_flagging_payload_400() {
+        let rejected = super::upstream_failure(
+            StatusCode::BAD_REQUEST,
+            r#"[{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}]"#,
+        );
+        assert_eq!(rejected.code, "headless_text_credential_rejected");
+        assert_eq!(rejected.status, StatusCode::PRECONDITION_FAILED);
+        assert!(
+            !rejected.detail.contains("valid API key"),
+            "{}",
+            rejected.detail
+        );
+
+        let payload_bug = super::upstream_failure(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"Invalid field","status":"INVALID_ARGUMENT"}}"#,
+        );
+        assert_eq!(payload_bug.code, "headless_text_upstream_error");
+        assert_eq!(payload_bug.status, StatusCode::BAD_GATEWAY);
+
+        let throttled = super::upstream_failure(StatusCode::TOO_MANY_REQUESTS, "slow down");
+        assert_eq!(throttled.code, "headless_text_upstream_error");
+        assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+    }
 
     #[test]
     fn is_loopback_url_recognizes_ipv4_mapped_loopback() {

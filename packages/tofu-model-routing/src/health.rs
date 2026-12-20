@@ -465,6 +465,77 @@ pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
     .any(|needle| decoded_msg.contains(needle) || trimmed.contains(needle))
 }
 
+/// Non-retryable provider **credential** rejection ("authentication failure").
+///
+/// Providers disagree on the HTTP spelling of a bad key: OpenAI/Anthropic answer
+/// `401 invalid_api_key`, while Google/Gemini answers `400 INVALID_ARGUMENT:
+/// API key not valid. Please pass a valid API key.` Retrying these can never
+/// succeed, so callers mark the credential unhealthy and route around it.
+///
+/// Ordinary `400 INVALID_ARGUMENT` request/payload errors do not name a key or
+/// credential and must stay request errors (never a provider cooldown).
+pub fn is_credential_rejection_http_error(status: u16, detail: &str) -> bool {
+    if status == 401 {
+        return true;
+    }
+    if !matches!(status, 400 | 403 | 422) {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    let needles = [
+        "please pass a valid api key",
+        "api key not valid",
+        "api_key_invalid",
+        "invalid api key",
+        "api key is invalid",
+        "api key is not valid",
+        "api key expired",
+        "api key has expired",
+        "incorrect api key",
+        "invalid_api_key",
+        "invalid x-api-key",
+        "invalid authentication",
+        "authentication_error",
+        "unauthorized_client",
+        "invalid_grant",
+        "invalid credential",
+        "credential_rejected",
+        "credentials are invalid",
+        "credential is invalid",
+    ];
+    if needles.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    if let Some(env) = extract_provider_error_envelope(detail.trim()) {
+        let codes = [
+            env.code.as_deref(),
+            env.err_type.as_deref(),
+            env.status.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(env.error_objects().iter().flat_map(|obj| {
+            ["code", "type", "error_code", "status", "reason"]
+                .into_iter()
+                .filter_map(|key| obj.get(key).and_then(Value::as_str))
+        }));
+        for code in codes {
+            let normalized = code.to_ascii_lowercase();
+            if normalized.contains("api_key_invalid")
+                || normalized.contains("invalid_api_key")
+                || normalized.contains("credential_rejected")
+                || normalized.contains("authentication_error")
+                || normalized.contains("unauthorized_client")
+                || normalized.contains("invalid_grant")
+                || normalized.contains("unauthenticated")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HealthTarget {
     pub scope: String,
@@ -1152,5 +1223,51 @@ mod tests {
             429,
             r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"GenerateContentInputTokensPerModelPerMinute exceeded"}}]"#
         ));
+    }
+
+    #[test]
+    fn credential_rejection_classifier_covers_google_400_and_401_without_payload_400() {
+        for (status, body) in [
+            (
+                400,
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            (
+                400,
+                r#"[{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}]"#,
+            ),
+            (
+                401,
+                r#"{"error":{"type":"invalid_request_error","code":"invalid_api_key","message":"Incorrect API key provided"}}"#,
+            ),
+            (401, ""),
+        ] {
+            assert!(
+                is_credential_rejection_http_error(status, body),
+                "expected credential rejection for ({status}, {body})"
+            );
+        }
+        for (status, body) in [
+            (
+                400,
+                r#"{"error":{"code":400,"message":"Invalid field: temperature","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"invalid_request_error","message":"max_tokens must be positive"}}"#,
+            ),
+            (402, "payment required"),
+            (
+                429,
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}"#,
+            ),
+            (500, "internal error"),
+            (307, "API key not valid. Please pass a valid API key."),
+        ] {
+            assert!(
+                !is_credential_rejection_http_error(status, body),
+                "expected non-credential for ({status}, {body})"
+            );
+        }
     }
 }

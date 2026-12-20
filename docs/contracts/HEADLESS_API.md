@@ -583,6 +583,15 @@ task deadline. `force=true` requests fresh slices; an explicit `model` is
 strictly pinned. A task becomes `done` only after every validated slice is
 confirmed in the owner-scoped artifact repository.
 
+Translation treats a rejected provider credential (HTTP 401, or a
+provider-specific 400 such as Google's `INVALID_ARGUMENT` "Please pass a valid
+API key") as a non-retryable configuration error: the owner route-health table
+marks that provider unhealthy, later chunks and requests skip it and try the
+next candidate, and the route returns HTTP 503 problem code
+`provider_unavailable` when no healthy candidate remains. Ordinary 400 request
+or payload validation errors remain upstream errors and never mark a provider
+unhealthy.
+
 ### 3.5 Webhooks — `/api/v4/webhooks/*`
 
 Subscribe a URL to signed event delivery from the same `PushHub` (`packages/tofu-front-rs/host/src/push/hub.rs`) and outbound delivery engine (`packages/tofu-front-rs/host/src/webhooks_engine.rs`) that power real-time task, deliverable, approval, and chat events.

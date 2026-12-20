@@ -188,14 +188,14 @@ it('renders explicit wait reasons, separated terminal limits, and 1-click revive
     targetedTitles: ['Ghost question'],
   }));
   const archiveLimitsSpy = vi.fn(async () => ({
-    pruned_count: 1,
+    pruned_count: 2,
     pruned_completed: 0,
-    pruned_cancelled: 0,
-    pruned_limits: 1,
+    pruned_cancelled: 2,
+    pruned_limits: 0,
     pruned_orphans: 0,
-    remaining_count: 2,
-    revision: 8,
-    removed_titles: ['Hard limit'],
+    remaining_count: 1,
+    revision: 9,
+    removed_titles: ['Old cancelled', 'Hard limit'],
   }));
   world.dispose();
   shell.reviveBoard = reviveSpy;
@@ -251,4 +251,9 @@ it('renders explicit wait reasons, separated terminal limits, and 1-click revive
   limitsSec.querySelector<HTMLButtonElement>('[data-action="world-archive-limits"]')!.click();
   await flush();
   expect(archiveLimitsSpy).toHaveBeenCalledWith(PROJECT);
+  // The toast reports the real archived cancelled-row total from the follow-up
+  // prune_cancelled receipt (pre-existing cancelled rows included), never a claim
+  // that every archived row was converted by this click.
+  const successToasts = [...document.querySelectorAll('.ui-toast--success')].map(el => el.textContent ?? '');
+  expect(successToasts.at(-1)).toContain(t('coordinatorProgress.prunedToast', { count: 2, remaining: 1 }));
 });

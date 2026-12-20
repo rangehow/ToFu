@@ -84,6 +84,31 @@ describe('queued background command groups', () => {
     expect(host.querySelector('[data-queue-id="human"] .queue-item-src')!.textContent).toContain('peer-conversation');
   });
 
+  it('renders an ordinary queued row as one compact line with trailing cancel ownership', () => {
+    const { host, render, row, intents } = fixture();
+    const ordinary: ConversationQueueItem = { queueId: 'watch-7', position: 7, kind: 'workflow_step',
+      text: 'Conversation Watch Event: completed\nDetails: long details stay in the title tooltip',
+      priority: 90, timestamp: 1, hasImages: true, hasPdfs: true, isPeerMessage: true,
+      isPeerHuman: false, fromConv: 'coordinator-peer' };
+    render([ordinary]);
+    const article = row('watch-7');
+    const header = article.querySelector('.conversation-queue-item__header')!;
+    const body = article.querySelector<HTMLElement>('.conversation-queue-item__body')!;
+    const attachments = article.querySelector<HTMLElement>('.queue-item-attachments')!;
+    const cancel = article.querySelector<HTMLButtonElement>('.queue-item-cancel')!;
+    expect(header.querySelector('.queue-item-number')!.textContent).toBe('#7');
+    expect(header.querySelector('.queue-item-src')!.textContent).toContain('coordinator-peer');
+    expect(header.querySelector('.queue-item-cancel')).toBeNull();
+    expect(body.textContent).toBe(ordinary.text);
+    expect(body.title).toBe(ordinary.text);
+    expect(attachments.textContent).toBe('img · pdf');
+    expect(article.lastElementChild).toBe(cancel);
+    expect(article.parentElement!.className).toBe('conversation-queue');
+    expect(host.querySelectorAll('.conversation-queue > [data-queue-id]')).toHaveLength(1);
+    cancel.click();
+    expect(intents).toEqual([{ type: 'remove-queue', conversationId: 'conversation', queueId: 'watch-7' }]);
+  });
+
   it('preserves disclosure, focus, controls and unchanged selected output as a group changes', () => {
     const { render, row } = fixture();
     const first = completion('q1', 1); const second = completion('q2', 2);

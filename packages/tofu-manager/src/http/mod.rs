@@ -45,8 +45,8 @@ use reload::*;
 use wire::*;
 
 pub use config::{
-    configured_port, is_allowed, lifecycle_control_source_error, parse_allowlist, parse_owner_pid,
-    Config,
+    bind_supervisor_listener, configured_port, is_allowed, lifecycle_control_source_error,
+    parse_allowlist, parse_owner_pid, Config,
 };
 pub use quiescence_policy::{
     deferred_quiesce_max_wait_s, restart_quiesce_budget, restart_quiesce_max_wait_s,

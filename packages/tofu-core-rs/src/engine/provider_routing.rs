@@ -1609,6 +1609,17 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     }
                 }
             }
+            // Capability boundary: the Codex ChatGPT-account endpoint rejects
+            // models outside its accessible catalog with 400 model_not_found.
+            // Never route those to `oauth_codex` (API-key `openai` /
+            // `sub_credit_codex` offerings of the same model remain eligible).
+            if tofu_model_routing::provider_capabilities::is_codex_chatgpt_account_provider(
+                provider_id,
+            ) && !tofu_model_routing::provider_capabilities::codex_chatgpt_account_supports_model(
+                &logical_model_id,
+            ) {
+                continue;
+            }
 
             let offering_deployments: Vec<&Map<String, Value>> = deployments
                 .iter()
@@ -2340,6 +2351,49 @@ fn check_credential_authorization(
         }
     }
 
+    let kind = credential.get("kind").and_then(Value::as_str).unwrap_or("");
+    let account_grants_obj = auth
+        .get("codex_account_grants")
+        .and_then(Value::as_object)
+        .filter(|map| !map.is_empty());
+    let flat_excluded = auth
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|grants| {
+            grants.iter().filter_map(Value::as_object).any(|grant| {
+                grant.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                    && grant.get("model_id").and_then(Value::as_str) == Some(model_id)
+                    && grant
+                        .get("excluded_wire_model_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ids| ids.iter().any(|w| w.as_str() == Some(wire_model_id)))
+            })
+        });
+    if flat_excluded {
+        return AuthCheck::Revoked;
+    }
+    // Scoped OAuth Codex credentials authorize ONLY models present in their
+    // per-account `codex_account_grants`; a flat `authorization.models` grant
+    // must never widen access to a model the Codex ChatGPT-account catalog
+    // rejects (e.g. `gpt-6.3-astra`).
+    if kind == "oauth" {
+        if let Some(acct_map) = account_grants_obj {
+            let matched = acct_map.values().any(|rows| {
+                rows.as_array().is_some_and(|arr| {
+                    arr.iter().filter_map(Value::as_object).any(|g| {
+                        g.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                            && g.get("model_id").and_then(Value::as_str) == Some(model_id)
+                            && g.get("wire_model_id").and_then(Value::as_str) == Some(wire_model_id)
+                    })
+                })
+            });
+            return if matched {
+                AuthCheck::Allowed
+            } else {
+                AuthCheck::Denied
+            };
+        }
+    }
     let Some(grants) = auth.get("models").and_then(Value::as_array) else {
         return AuthCheck::Denied;
     };
@@ -2347,17 +2401,10 @@ fn check_credential_authorization(
         if grant.get("creator_id").and_then(Value::as_str) == Some(creator_id)
             && grant.get("model_id").and_then(Value::as_str) == Some(model_id)
         {
-            let wire_excluded = grant
-                .get("excluded_wire_model_ids")
-                .and_then(Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|w| w.as_str() == Some(wire_model_id)));
-            if wire_excluded {
-                return AuthCheck::Revoked;
-            }
             return AuthCheck::Allowed;
         }
     }
-    if let Some(acct_map) = auth.get("codex_account_grants").and_then(Value::as_object) {
+    if let Some(acct_map) = account_grants_obj {
         let matched = acct_map.values().any(|rows| {
             rows.as_array().is_some_and(|arr| {
                 arr.iter().filter_map(Value::as_object).any(|g| {
@@ -4081,5 +4128,135 @@ mod tests {
             .expect("a cheap route");
         assert_eq!(model, "o3");
         assert!(!routes.is_empty());
+    }
+
+    #[test]
+    fn oauth_codex_capability_boundary_never_routes_unsupported_model_and_scoped_grants_govern_oauth(
+    ) {
+        // 1. Scoped oauth credential: flat authorization.models must not widen
+        // beyond codex_account_grants.
+        let cred = json!({
+            "credential_id": "cred_codex",
+            "kind": "oauth",
+            "authorization": {
+                "connection_ids": ["conn_codex"],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                    {"creator_id": "openai", "model_id": "gpt-6-luna"}
+                ],
+                "codex_account_grants": {
+                    "fp-acct": [
+                        {"creator_id": "openai", "model_id": "gpt-6-luna", "wire_model_id": "gpt-6-luna"}
+                    ]
+                }
+            }
+        });
+        let revocations = HashMap::new();
+        assert!(matches!(
+            check_credential_authorization(
+                cred.as_object().unwrap(),
+                "conn_codex",
+                "openai",
+                "gpt-6.3-astra",
+                "off-codex-astra",
+                false,
+                "gpt-6.3-astra",
+                &revocations
+            ),
+            AuthCheck::Denied
+        ));
+        assert!(matches!(
+            check_credential_authorization(
+                cred.as_object().unwrap(),
+                "conn_codex",
+                "openai",
+                "gpt-6-luna",
+                "off-codex-luna",
+                false,
+                "gpt-6-luna",
+                &revocations
+            ),
+            AuthCheck::Allowed
+        ));
+
+        // 2. resolve_all skips oauth_codex for gpt-6.3-astra and returns the
+        // API-key route (sub_credit_codex) even when oauth_codex is enabled.
+        let key = test_fernet_key();
+        let oauth_secret =
+            seal_secret("oauth-token-fixture", 7, "sec-codex", &key, [3u8; 16], 100).unwrap();
+        let api_secret =
+            seal_secret("sk-credit-fixture", 7, "sec-credit", &key, [4u8; 16], 100).unwrap();
+        let authority = json!({
+            "revision": 3,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 3,
+                "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "capabilities": ["text"], "context_window": 1050000, "quality_rank": 90.0}
+                ],
+                "providers": [
+                    {"provider_id": "oauth_codex", "name": "ChatGPT (Codex subscription)", "scope": "owner"},
+                    {"provider_id": "sub_credit_codex", "name": "ChatGPT (Codex) API", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}},
+                    {"provider_access_id": "pa-credit", "provider_id": "sub_credit_codex", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "conn_codex", "provider_access_id": "pa-codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}},
+                    {"connection_id": "conn_credit", "provider_access_id": "pa-credit", "base_url": "https://api.openai.com/v1", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred_codex",
+                        "provider_access_id": "pa-codex",
+                        "kind": "oauth",
+                        "enabled": true,
+                        "secret_reference": "sec-codex",
+                        "authorization": {
+                            "connection_ids": ["conn_codex"],
+                            "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}],
+                            "codex_account_grants": {
+                                "fp-acct": [{"creator_id": "openai", "model_id": "gpt-6.3-astra", "wire_model_id": "gpt-6.3-astra"}]
+                            }
+                        }
+                    },
+                    {
+                        "credential_id": "cred_credit",
+                        "provider_access_id": "pa-credit",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-credit",
+                        "authorization": {
+                            "connection_ids": ["conn_credit"],
+                            "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "off-codex-astra", "provider_access_id": "pa-codex", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text"], "context_window": 1050000, "enabled": true, "stale": false, "priority": 10},
+                    {"offering_id": "off-credit-astra", "provider_access_id": "pa-credit", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text"], "context_window": 1050000, "enabled": true, "stale": false, "priority": 20}
+                ],
+                "deployments": [
+                    {"deployment_id": "dep-codex-astra", "offering_id": "off-codex-astra", "connection_id": "conn_codex", "wire_model_id": "gpt-6.3-astra", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-credit-astra", "offering_id": "off-credit-astra", "connection_id": "conn_credit", "wire_model_id": "gpt-6.3-astra", "identity_confidence": "high", "probe_status": "unprobed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(
+            7,
+            Some(authority),
+            vec![("sec-codex", oauth_secret), ("sec-credit", api_secret)],
+        );
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+        let routes = resolver
+            .resolve_all(&RouteLookup::for_model(7, "gpt-6.3-astra"))
+            .expect("api-key route resolves");
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert_eq!(routes[0].provider_id, "sub_credit_codex");
+        assert_eq!(routes[0].credential_id, "cred_credit");
+        assert_eq!(routes[0].base_url, "https://api.openai.com/v1");
     }
 }

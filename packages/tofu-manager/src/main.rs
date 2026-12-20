@@ -208,6 +208,11 @@ fn main() {
     }
     manager::capture_inherited_children();
     resident::close_inherited_descriptors_on_exec();
+    if let Ok(raw) = std::env::var(resident::INHERITED_CONSOLE_RELAYS_ENV) {
+        if !raw.is_empty() {
+            resident::adopt_inherited_console_relays(&raw);
+        }
+    }
     let config = match Config::from_environment(source_root) {
         Ok(config) => config,
         Err(error) => {
@@ -298,6 +303,8 @@ fn main() {
                 .unwrap_or(""),
         );
         server.prepare_exec();
+        let relay_entries = resident::prepare_console_relays_for_exec();
+        let relay_env = resident::serialize_inherited_console_relays(&relay_entries);
         let sanitized_path = tofu_manager::envpolicy::process_environment().remove("PATH");
         #[cfg(unix)]
         {
@@ -306,6 +313,9 @@ fn main() {
             cmd.arg0(&server.executable).args(&args[1..]);
             if let Some(ref path) = sanitized_path {
                 cmd.env("PATH", path);
+            }
+            if !relay_env.is_empty() {
+                cmd.env(resident::INHERITED_CONSOLE_RELAYS_ENV, &relay_env);
             }
             let error = cmd.exec();
             slog!(Error, "re-exec failed: {error}");
@@ -317,6 +327,9 @@ fn main() {
             cmd.args(&args[1..]);
             if let Some(ref path) = sanitized_path {
                 cmd.env("PATH", path);
+            }
+            if !relay_env.is_empty() {
+                cmd.env(resident::INHERITED_CONSOLE_RELAYS_ENV, &relay_env);
             }
             tofu_manager::win32::configure_background_command(&mut cmd);
             match cmd.spawn() {

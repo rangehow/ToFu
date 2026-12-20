@@ -1628,7 +1628,7 @@ fn read_packed_ref_names(git_common_dir: &Path) -> HashSet<String> {
     names
 }
 
-fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+pub(crate) fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1649,13 +1649,13 @@ fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     }
 }
 
-fn has_active_lock_file(path: &Path) -> bool {
+pub(crate) fn has_active_lock_file(path: &Path) -> bool {
     let mut lock_os = path.as_os_str().to_os_string();
     lock_os.push(".lock");
     PathBuf::from(lock_os).exists()
 }
 
-fn prune_empty_ref_ancestors(path: &Path, refs_root: &Path) {
+pub(crate) fn prune_empty_ref_ancestors(path: &Path, refs_root: &Path) {
     let mut cur = path.parent();
     while let Some(dir) = cur {
         if dir == refs_root || !dir.starts_with(refs_root) {
@@ -1856,6 +1856,23 @@ pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
                 });
             }
         }
+    }
+
+    let pin_report = crate::git_landing_engine::queue::reconcile_merge_queue_pins_in_common_dir(
+        git_common_dir,
+        apply,
+    );
+    report.repaired += pin_report.repaired;
+    report.errors += pin_report.errors;
+    for pin in pin_report.entries {
+        report.corrupt_refs.push(CorruptGitRef {
+            kind: "merge_queue_orphan_pin".into(),
+            ref_name: pin.ref_name,
+            path: pin.path,
+            size_bytes: pin.size_bytes,
+            action: pin.action,
+            error: pin.error,
+        });
     }
 
     report
@@ -3356,6 +3373,62 @@ mod tests {
         assert_eq!(applied2.repaired_corrupt_refs, 1, "{applied2:?}");
         assert!(!locked_ref.exists());
         git(root, &["gc", "--prune=now"]);
+    }
+
+    #[test]
+    fn prune_worktrees_reconciles_orphan_merge_queue_pins_and_is_reentrant() {
+        let repo = init_repo();
+        let root = repo.path();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let git_common = PathBuf::from(git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let keep_branch = "worker/keep-pin";
+        let keep_key = crate::radar_queue_core::mq_fingerprint("", keep_branch, "");
+        fs::write(
+            git_common.join("tofu-merge-queue.json"),
+            json!({
+                "version": 1,
+                "targetRef": "refs/heads/main",
+                "records": { keep_branch: { "branch": keep_branch, "sourceTip": head } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let live_ref = git_common.join(format!("refs/tofu/merge-queue/{keep_key}/{head}"));
+        fs::create_dir_all(live_ref.parent().unwrap()).unwrap();
+        fs::write(&live_ref, format!("{head}\n")).unwrap();
+        let orphan_ref =
+            git_common.join(format!("refs/tofu/merge-queue/{}/{head}", "9".repeat(64)));
+        fs::create_dir_all(orphan_ref.parent().unwrap()).unwrap();
+        fs::write(&orphan_ref, format!("{head}\n")).unwrap();
+        let zero_ref = git_common.join(format!("refs/tofu/merge-queue/{}/{head}", "8".repeat(64)));
+        fs::create_dir_all(zero_ref.parent().unwrap()).unwrap();
+        fs::write(&zero_ref, b"").unwrap();
+
+        let dry = prune_worktrees(root, PruneWorktreesOptions { apply: false }, None).unwrap();
+        assert_eq!(dry.errors, 0, "{dry:?}");
+        assert_eq!(dry.corrupt_refs_found, 2, "{dry:?}");
+        assert_eq!(dry.repaired_corrupt_refs, 0, "{dry:?}");
+        assert!(zero_ref.exists() && orphan_ref.exists() && live_ref.exists());
+
+        let applied = prune_worktrees(root, PruneWorktreesOptions { apply: true }, None).unwrap();
+        assert_eq!(applied.errors, 0, "{applied:?}");
+        assert_eq!(applied.corrupt_refs_found, 2, "{applied:?}");
+        assert_eq!(applied.repaired_corrupt_refs, 2, "{applied:?}");
+        assert!(!zero_ref.exists());
+        assert!(!orphan_ref.exists());
+        assert!(
+            live_ref.exists(),
+            "live pin from queue records must be preserved"
+        );
+        assert_eq!(fs::metadata(&live_ref).unwrap().len(), 41);
+
+        let again = prune_worktrees(root, PruneWorktreesOptions { apply: true }, None).unwrap();
+        assert_eq!(again.errors, 0, "{again:?}");
+        assert_eq!(again.repaired_corrupt_refs, 0, "{again:?}");
+        assert!(live_ref.exists());
     }
 
     #[test]

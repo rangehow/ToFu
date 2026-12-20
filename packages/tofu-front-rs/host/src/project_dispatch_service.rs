@@ -4672,6 +4672,33 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
     sweep_due_router_scheduler_tasks_inner(routes, user_id, port, now_iso, now_unix_ms, None).await
 }
 
+fn cron_occurrence_already_claimed(task: &Value, task_type: &str, occurrence: &str) -> bool {
+    if occurrence.is_empty() {
+        return false;
+    }
+    // Cron occurrences are minute keys ("YYYY-MM-DDTHH:MM", 16 chars).
+    // A stored last-claim timestamp in the same minute means this
+    // occurrence was already claimed/executed (P1 #6 claim-refused spam).
+    let occ_minute = match occurrence.get(..16) {
+        Some(v) if v.len() == 16 && v.as_bytes().get(10) == Some(&b'T') => v,
+        _ => return false,
+    };
+    let last_claim_field = if task_type == "agent" {
+        "last_poll_at"
+    } else {
+        "last_run"
+    };
+    let last_claim = task
+        .get(last_claim_field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match last_claim.get(..16) {
+        Some(v) if v.len() == 16 => v == occ_minute,
+        _ => false,
+    }
+}
+
 /// Claim due tasks synchronously in this tick, then hand each claimed
 /// occurrence to its own task so one slow shell command (up to 300 s), condition
 /// probe, or maintenance runner never delays the next owner's DAG sweep or
@@ -4970,6 +4997,11 @@ async fn sweep_due_router_scheduler_tasks_inner(
                 .unwrap_or("")
                 .to_owned()
         });
+        // Occurrence already claimed/executed: short-circuit before the claim RPC
+        // to avoid claim-refused audit spam (P1 #6, router_watchdog_review).
+        if cron_occurrence_already_claimed(task, task_type, &occurrence_text) {
+            continue;
+        }
         let mut claim_task = task.clone();
         if let Some(obj) = claim_task.as_object_mut() {
             obj.entry("user_id".to_owned())
@@ -10421,6 +10453,72 @@ mod tests {
         assert_eq!(reviews[1]["severity"], json!("info"));
         assert_eq!(reviews[1]["action_kind"], json!("external_recheck"));
         assert!(watchdog_notice_records(&store, owner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_skips_claim_when_cron_occurrence_already_executed() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        // Cron matches 10:15; last_run shows this minute's occurrence was already executed.
+        // The claim layer would also refuse (same-interval guard), which used to produce
+        // a redundant claim RPC + claim-refused audit record on every sweep tick.
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-router-watchdog-review",
+            "user_id": owner,
+            "system_key": "router-watchdog-review",
+            "name": "Watchdog review",
+            "schedule": "* * * * *",
+            "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review",
+            "enabled": true,
+            "last_run": "2026-12-10T10:15:03"
+        })];
+        store
+            .claim_refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+
+        let before_cmds = store.commands.lock().unwrap().len();
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:30",
+            1_796_897_730_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executed, 0,
+            "already-executed occurrence must not be re-claimed"
+        );
+
+        let commands = store.commands.lock().unwrap();
+        let new_cmds: Vec<_> = commands.iter().skip(before_cmds).collect();
+        assert!(
+            !new_cmds
+                .iter()
+                .any(|(op, _)| op == "scheduler.task.claim_due"),
+            "already-executed occurrence must not issue a claim RPC: {new_cmds:?}"
+        );
+        drop(commands);
+
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert!(
+            !records.iter().any(|r| r["kind"] == "scheduler.task"),
+            "already-executed occurrence must not emit scheduler audit noise: {records:?}"
+        );
     }
 
     #[tokio::test]

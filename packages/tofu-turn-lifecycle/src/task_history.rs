@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::commitments::due_ms;
 use crate::error::RpcError;
-use crate::progress::{board_from_plan, board_from_update};
+use crate::progress::{board_from_plan, board_from_update, same_task_except_title};
 use crate::text::{collapse_ws, is_truthy, py_json_dumps, sha256_hex, strict_i64};
 
 const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
@@ -231,6 +231,7 @@ pub fn plan_transition_match_existing(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let mut keys: Vec<Option<String>> = vec![None; new.len()];
+    let mut matched_old = vec![false; old.len()];
     let mut old_titles = positions_by_title(old);
     let new_titles = positions_by_title(new);
     for (title, positions) in &new_titles {
@@ -249,16 +250,70 @@ pub fn plan_transition_match_existing(
                     return true;
                 };
                 keys[idx] = previous_keys.get(old_idx).cloned();
+                matched_old[old_idx] = true;
                 false
             });
         }
         for &idx in positions {
             if keys[idx].is_none() {
-                keys[idx] = slots
-                    .pop_front()
-                    .and_then(|i| previous_keys.get(i))
-                    .cloned();
+                if let Some(old_idx) = slots.pop_front() {
+                    matched_old[old_idx] = true;
+                    keys[idx] = previous_keys.get(old_idx).cloned();
+                }
             }
+        }
+    }
+    // Content-preserving renames: an unmatched old row and an unmatched new row
+    // with a different title whose non-title fields are identical keep the same
+    // history key. This covers duplicate-title rows renamed to a distinct title
+    // while a namesake keeps the old title. Pair only when the match is
+    // unambiguous (equal candidate groups), never a 2-to-1 guess.
+    for old_idx in 0..old.len() {
+        if matched_old[old_idx] {
+            continue;
+        }
+        let old_title = old[old_idx]
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(old_key) = previous_keys.get(old_idx) else {
+            continue;
+        };
+        let candidates: Vec<usize> = (0..new.len())
+            .filter(|&new_idx| {
+                keys[new_idx].is_none()
+                    && old_title
+                        != new[new_idx]
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                    && same_task_except_title(&old[old_idx], &new[new_idx])
+            })
+            .collect();
+        let Some(&first_candidate) = candidates.first() else {
+            continue;
+        };
+        let unambiguous = candidates.iter().all(|&new_idx| {
+            let new_title = new[new_idx]
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let reciprocal = (0..old.len())
+                .filter(|&other| {
+                    !matched_old[other]
+                        && old[other]
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            != new_title
+                        && same_task_except_title(&old[other], &new[new_idx])
+                })
+                .count();
+            reciprocal == candidates.len()
+        });
+        if unambiguous {
+            keys[first_candidate] = Some(old_key.clone());
+            matched_old[old_idx] = true;
         }
     }
     let has_removed = old_titles.keys().any(|t| !new_titles.contains_key(t));
@@ -283,6 +338,9 @@ pub fn plan_transition_match_existing(
                 .filter(|&idx| !old_titles.contains_key(b[idx]))
                 .collect();
             if removed.len() != 1 || added.len() != 1 {
+                continue;
+            }
+            if keys[added[0]].is_some() || matched_old[removed[0]] {
                 continue;
             }
             let before_status = old[removed[0]]

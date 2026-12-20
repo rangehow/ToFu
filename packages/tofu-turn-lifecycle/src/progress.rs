@@ -1293,7 +1293,7 @@ fn validate_cancelled_reasons(previous: &Value, next: &[Value]) -> Result<(), Rp
 }
 
 /// Whether two board rows carry identical fields except for `title`.
-fn same_task_except_title(a: &Value, b: &Value) -> bool {
+pub(crate) fn same_task_except_title(a: &Value, b: &Value) -> bool {
     let (Some(ao), Some(bo)) = (a.as_object(), b.as_object()) else {
         return false;
     };
@@ -1316,11 +1316,11 @@ fn same_task_except_title(a: &Value, b: &Value) -> bool {
 /// task_history sees the departure from a terminal row instead of recording an
 /// unexplained `dropped` open row.
 ///
-/// A complete replacement may rename an open row (or rename and close it) by
-/// giving it a distinct new title: an open row whose non-title fields are
-/// unchanged, or an accountable terminal row, under a title that did not exist
-/// on `previous` accounts for one unmatched open row. Dropping an open row
-/// without such a successor still fails closed, including duplicate-title edits.
+/// A complete replacement may rename an open row by giving it a distinct new
+/// title while keeping its non-title fields unchanged; that successor accounts
+/// for one unmatched open row. Dropping an open row without such a successor
+/// still fails closed, including duplicate-title edits. Close the renamed row
+/// with `changes` in a later update.
 fn validate_open_rows_retained(
     previous: &Value,
     next: &[Value],
@@ -1332,11 +1332,6 @@ fn validate_open_rows_retained(
     };
     let is_open = |task: &Value| {
         OPEN_TASK_STATUSES.contains(&task.get("status").and_then(Value::as_str).unwrap_or(""))
-    };
-    let is_terminal_accountable = |task: &Value| match task.get("status").and_then(Value::as_str) {
-        Some("completed") => task_completion_evidence_valid(task),
-        Some("cancelled") => filled(task.get("reason")),
-        _ => false,
     };
     let mut prev_by_title: HashMap<String, Vec<&Value>> = HashMap::new();
     for task in prev_tasks {
@@ -1422,8 +1417,8 @@ fn validate_open_rows_retained(
         }
     }
     // Account each open-row deficit with an explicit rename successor: an open
-    // row with identical non-title fields under a new title, or an accountable
-    // terminal row under a new title (rename and close in one replacement).
+    // row with identical non-title fields under a new title. Closing a renamed
+    // row is a separate `changes` update by its new exact title.
     for (title, open_rows, deficit, duplicate) in deficits {
         let mut need = deficit;
         for (idx, candidate) in new_title_rows.iter().enumerate() {
@@ -1441,16 +1436,6 @@ fn validate_open_rows_retained(
                 need -= 1;
             }
         }
-        for (idx, candidate) in new_title_rows.iter().enumerate() {
-            if need == 0 {
-                break;
-            }
-            if used_new[idx] || !is_terminal_accountable(candidate) {
-                continue;
-            }
-            used_new[idx] = true;
-            need -= 1;
-        }
         if need > 0 {
             if duplicate {
                 ambiguous.push(title);
@@ -1467,7 +1452,7 @@ fn validate_open_rows_retained(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(crate::error::value(format!(
-            "ambiguous duplicate-title task(s) {listed}: an update cannot tell which same-title row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields; listing the old title in remove_titles), then edit by exact title or write completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason and prune or remove it in the next update"
+            "ambiguous duplicate-title task(s) {listed}: an update cannot tell which same-title row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove"
         )));
     }
     if offenders.is_empty() {
@@ -1485,7 +1470,7 @@ fn validate_open_rows_retained(
         "update cannot remove open task(s)"
     };
     Err(crate::error::value(format!(
-        "{prefix} {listed} from the board: a pending/in_progress task must first be written completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason, then pruned or removed in the next update, or renamed in a complete replacement (new title, old title listed in remove_titles) while keeping its fields or closing it with evidence/reason"
+        "{prefix} {listed} from the board: a pending/in_progress task must first be written completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason, then pruned or removed in the next update; or rename it in a complete replacement keeping its fields (new title, old title listed in remove_titles), then close it by exact title"
     )))
 }
 
@@ -2231,7 +2216,7 @@ fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Valu
         .unwrap_or_default();
     if matches.len() > 1 {
         return Err(crate::error::value(format!(
-            "ambiguous duplicate-title task(s) {}: an update cannot tell which same-title row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields; listing the old title in remove_titles), then edit by exact title or write completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason and prune or remove it in the next update",
+            "ambiguous duplicate-title task(s) {}: an update cannot tell which same-title row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove",
             py_repr_str(title)
         )));
     }
@@ -3854,9 +3839,9 @@ mod tests {
         .expect("renamed open row can be closed with a reason");
         assert_eq!(closed["tasks"][0]["status"], json!("cancelled"));
         assert_eq!(closed["tasks"][0]["reason"], json!("superseded"));
-        // Complete replacement can also rename and close an open row in one
-        // call: the new title carries an accountable terminal row.
-        let renamed_closed = board_from_update(
+        // A one-step rename+close whose new title changes the row fields is not a
+        // rename successor; rename first keeping fields, then close by title.
+        let err = board_from_update(
             &prev,
             &json!({
                 "summary": "S",
@@ -3867,11 +3852,10 @@ mod tests {
                 "remove_titles": ["C"]
             }),
         )
-        .expect("complete replacement may rename and close the open row");
-        assert_eq!(renamed_closed["tasks"][0]["title"], json!("C closed"));
-        assert_eq!(renamed_closed["tasks"][0]["status"], json!("completed"));
-        // Dropping the open row while only editing/removing same-title rows still
-        // fails closed; a new-title row with different fields does not absorb it.
+        .expect_err("renamed open row must keep its fields");
+        assert!(err.message.contains("ambiguous") && err.message.contains("C"));
+        // Dropping the open row while only editing/removing same-title rows or
+        // swapping in a different open task still fails closed.
         for args in [
             json!({"summary": "S", "tasks": [
                 {"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}
@@ -3890,6 +3874,41 @@ mod tests {
                 err.message
             );
         }
+        // History keeps the renamed open row's identity and records no dropped
+        // open row across the rename and close.
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let mut prev_board = prev.clone();
+        prev_board["revision"] = json!(1);
+        prev_board["updatedAt"] = json!(1000);
+        let mut renamed_board = renamed.clone();
+        renamed_board["revision"] = json!(2);
+        renamed_board["updatedAt"] = json!(2000);
+        let mut closed_board = closed.clone();
+        closed_board["revision"] = json!(3);
+        closed_board["updatedAt"] = json!(3000);
+        let (records, _) = crate::task_history::fold_boards(
+            &scope,
+            &[prev_board, renamed_board, closed_board.clone()],
+        )
+        .unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records.values() {
+            let entry =
+                crate::task_history::build_history_entry(record, Some(&closed_board), None, 4000)
+                    .unwrap();
+            assert_ne!(
+                entry["dropped"], true,
+                "rename must not drop open history: {entry}"
+            );
+            assert_eq!(entry["dropped"], false, "record={record} entry={entry}");
+        }
+        let renamed_rec = records
+            .values()
+            .find(|r| r["title"] == "C renamed")
+            .expect("renamed history record");
+        assert_eq!(renamed_rec["status"], json!("cancelled"));
+        assert_eq!(renamed_rec["formerTitles"], json!(["C"]));
         // Single-title open rows may also be renamed safely, but never omitted.
         let single = json!({"summary": "S", "tasks": [
             {"title": "Solo", "status": "pending",

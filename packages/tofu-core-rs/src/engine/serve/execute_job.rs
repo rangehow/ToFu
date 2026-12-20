@@ -1090,13 +1090,54 @@ fn external_runtime_native_fallback_candidates(config: &Map<String, Value>) -> V
     candidates
 }
 
-fn native_model_all_routes_cooled(ctx: &ServeContext, model: &str) -> bool {
-    // Fail-open: when routes cannot be resolved, do not block the candidate.
-    let resolver = super::super::provider_routing::StorageProviderResolver::for_storage_client(
-        Arc::clone(&ctx.client),
-        ctx.data_root.clone(),
-    );
-    let lookup = super::super::provider_routing::RouteLookup::for_model(ctx.owner_user_id, model);
+fn native_routes_resolver(
+    ctx: &ServeContext,
+    routing_store: &Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+) -> StorageProviderResolver<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>> {
+    let config_dir = if ctx.data_root.join("config").is_dir() {
+        ctx.data_root.join("config")
+    } else {
+        ctx.data_root.clone()
+    };
+    StorageProviderResolver::new(
+        Arc::clone(routing_store),
+        SecretKeySource::ConfigDir(config_dir),
+    )
+    .with_oauth_manager(Arc::clone(&ctx.oauth_manager))
+}
+
+fn native_candidate_lookup(
+    ctx: &ServeContext,
+    attempt_config: &Map<String, Value>,
+    conversation_id: &str,
+    model: &str,
+) -> Option<RouteLookup> {
+    let tenant_id = match resolve_attempt_tenant_id(
+        attempt_config,
+        ctx.owner_user_id,
+        conversation_id,
+        ctx.client.tenant_id(),
+    ) {
+        Ok(tenant) => tenant.unwrap_or_default(),
+        Err(_) => return None,
+    };
+    let mut lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
+    lookup.tenant_id = tenant_id;
+    Some(lookup)
+}
+
+fn native_model_all_routes_cooled(
+    ctx: &ServeContext,
+    routing_store: &Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+    attempt_config: &Map<String, Value>,
+    conversation_id: &str,
+    model: &str,
+) -> bool {
+    // Fail-open: when the lookup or routes cannot be resolved, do not block the candidate.
+    let Some(lookup) = native_candidate_lookup(ctx, attempt_config, conversation_id, model) else {
+        return false;
+    };
+    let resolver = native_routes_resolver(ctx, routing_store);
     let routes = match resolver.resolve_all(&lookup) {
         Ok(r) => r,
         Err(_) => return false,
@@ -1295,6 +1336,7 @@ fn execute_conversation_attempt(
         }
         return;
     }
+    let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
     let mut external_runtime = antigravity::selected(&attempt["config"]);
     let mut external_admission_failover: Option<(String, Vec<Value>)> = None;
     if external_runtime {
@@ -1313,7 +1355,7 @@ fn execute_conversation_attempt(
         );
         let config_map = attempt["config"].as_object().cloned().unwrap_or_default();
         let failover = external_runtime_admission_failover(&config_map, admitted, |m| {
-            !native_model_all_routes_cooled(ctx, m)
+            !native_model_all_routes_cooled(ctx, &routing_store, &config_map, conversation_id, m)
         });
         if let Some(error_code) = failover.terminal_error_code() {
             settle_pending(error_code);
@@ -2000,7 +2042,6 @@ fn execute_conversation_attempt(
         || ctx.provider_base_url.is_some();
     let routing_tenant =
         build_lookup_from_config(ctx.owner_user_id, &attempt_config, &model).tenant_id;
-    let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
     let need_coordinator_resolve = storage_capabilities.coordinator_report
         && standard_turn_tools_allowed
         && !attended_checkpoint;
@@ -9385,89 +9426,9 @@ pub(super) mod settlement_and_queue_tests {
     }
 }
 
-#[cfg(test)]
-mod native_model_all_routes_cooled_tests {
-    use super::credential_scopes_all_cooled;
-    use crate::engine::provider_wire::{ProviderCircuitBreaker, WireEndpointTarget};
-    use std::time::Duration;
-
-    fn make_target(provider_id: &str, credential_id: &str, account_id: &str) -> WireEndpointTarget {
-        WireEndpointTarget {
-            provider_id: provider_id.to_owned(),
-            credential_id: credential_id.to_owned(),
-            account_id: account_id.to_owned(),
-            ..WireEndpointTarget::default()
-        }
-    }
-
-    #[test]
-    fn cooled_credential_scope_marks_all_routes_cooled() {
-        let breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(60));
-        let owner = 7u64;
-        let target = make_target("openai", "cred-1", "acct-a");
-        // 429/quota cooldown recorded on the route's credential scope.
-        let _ = breaker.record_quota_exhausted(
-            owner,
-            &target,
-            Some(breaker.now_ms().saturating_add(60_000)),
-            "insufficient_quota",
-            None,
-        );
-        assert!(
-            credential_scopes_all_cooled(vec![("openai", "cred-1", "acct-a")], &breaker, owner,),
-            "canonical credential scope key must match breaker cooldown"
-        );
-    }
-
-    #[test]
-    fn multi_account_oauth_only_cooled_account_is_not_all_cooled() {
-        let breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(60));
-        let owner = 7u64;
-        let cooled = make_target("oauth_codex", "cred-shared", "acct-a");
-        let _ = breaker.record_quota_exhausted(
-            owner,
-            &cooled,
-            Some(breaker.now_ms().saturating_add(60_000)),
-            "insufficient_quota",
-            None,
-        );
-        // Same credential, different account: must NOT be treated as cooled.
-        assert!(
-            !credential_scopes_all_cooled(
-                vec![
-                    ("oauth_codex", "cred-shared", "acct-a"),
-                    ("oauth_codex", "cred-shared", "acct-b"),
-                ],
-                &breaker,
-                owner,
-            ),
-            "only the cooled account scope must be blocked"
-        );
-        // The cooled account alone is cooled.
-        assert!(credential_scopes_all_cooled(
-            vec![("oauth_codex", "cred-shared", "acct-a")],
-            &breaker,
-            owner,
-        ));
-        // The other account alone is not cooled.
-        assert!(!credential_scopes_all_cooled(
-            vec![("oauth_codex", "cred-shared", "acct-b")],
-            &breaker,
-            owner,
-        ));
-    }
-
-    #[test]
-    fn empty_credential_scope_is_fail_open() {
-        let breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(60));
-        let owner = 7u64;
-        assert!(!credential_scopes_all_cooled(
-            vec![("openai", "", "")],
-            &breaker,
-            owner,
-        ));
-    }
-}
+#[cfg(all(test, unix))]
+#[path = "execute_job_cooled_tests.rs"]
+mod native_model_all_routes_cooled_tests;
 
 #[cfg(test)]
 mod tenant_scope_tests {

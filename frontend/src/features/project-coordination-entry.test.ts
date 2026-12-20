@@ -532,17 +532,19 @@ it.each([
 
 /** presence.js over a mutable folder list, with the main coordinator card and the folder settings opener. */
 function mountFolderView(folders: { id: string; name: string; projectPaths: string[] }[], selected: () => string,
-  reads: Record<string, unknown>, conversations: unknown[] = [], active: () => unknown = () => null, chatHtml = '') {
+  reads: Record<string, unknown>, conversations: unknown[] = [], active: () => unknown = () => null, chatHtml = '',
+  onReconnect?: (callback: () => void) => () => void) {
   document.body.innerHTML = '<div id="convList"></div><div id="presenceStrip"></div>' + chatHtml;
   const runtime: Record<string, any> = {}, settings = vi.fn();
   const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
     + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ""; }, conversationId() { return ""; } });\n'
     + 'const _convStatusFlags = () => ({});\n';
-  new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
+  new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'pushOnReconnect',
+    'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', '_promptRenameFolder', 'conversations',
     stub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
-    runtime, vi.fn(), vi.fn(), createProjectCoordinationSurface, createSameTaskReadJoin, vi.fn(), active, { project: reads },
+    runtime, vi.fn(), vi.fn(), onReconnect ?? vi.fn(), createProjectCoordinationSurface, createSameTaskReadJoin, vi.fn(), active, { project: reads },
     () => folders, selected, vi.fn(), createProjectConversationNavigation(), createCoordinatorConversationGroups, settings, conversations,
   );
   return { runtime, settings };
@@ -843,6 +845,111 @@ it('does not let a synchronous second reconnect reuse the first reconnect read g
   } finally { window.dispatchEvent(new Event('pagehide')); push.close(); }
 });
 
+
+it('re-reads a project demand retired by a new epoch instead of painting the abort as a failure', async () => {
+  const reads = coordinatorReads();
+  const reconnectCallbacks: Array<() => void> = [];
+  const reconnect = () => { for (const callback of reconnectCallbacks) callback(); };
+  const { runtime } = mountFolderView([{ id: 'folder', name: 'Project', projectPaths: ['/project'] }],
+    () => 'folder', reads, [], () => ({ id: 'leader', projectPath: '/project' }), '',
+    (callback) => { reconnectCallbacks.push(callback); return () => {}; });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  type Pending = { signal: AbortSignal; resolve(value: unknown): void };
+  const pending = new Map<string, Pending[]>();
+  const queue = (name: string) => vi.fn((...args: unknown[]) => new Promise((resolve, reject) => {
+    const signal = args[args.length - 1] as AbortSignal;
+    const list = pending.get(name) ?? [];
+    list.push({ signal, resolve });
+    pending.set(name, list);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  try {
+    await vi.waitFor(() => expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="leader"]')).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress')).not.toBeNull());
+    await nextTask();
+    const freshProgress = { ...facts.coordinatorProgress, revision: 2,
+      board: { ...facts.coordinatorProgress.board!, revision: 2, summary: 'Fresh board after epoch.' } };
+    reads.coordination = queue('binding');
+    reads.coordinatorProgress = queue('progress');
+    reads.coordinatorReports = queue('reports');
+    // A reconnect recovery holds its joined reads until they settle.
+    expect(reconnectCallbacks.length).toBeGreaterThan(0);
+    reconnect();
+    await nextTask();
+    await vi.waitFor(() => expect(pending.get('binding')).toHaveLength(1));
+    expect(pending.get('progress')).toHaveLength(1);
+    expect(pending.get('reports')).toHaveLength(1);
+    await nextTask();
+    const retired = pending.get('binding')![0];
+    // A page-wake revalidation advances the epoch while those reads are in
+    // flight. Aborting them is not an answer about the project workspace.
+    runtime.recoverProjectCoordination();
+    await vi.waitFor(() => expect(pending.get('binding')).toHaveLength(2));
+    expect(retired.signal.aborted).toBe(true);
+    expect(pending.get('progress')).toHaveLength(2);
+    expect(pending.get('reports')).toHaveLength(2);
+    await nextTask();
+    expect(document.querySelector('.coordination-read-error')).toBeNull();
+    expect(document.body.textContent).not.toContain('connection generation changed');
+    for (const [name, list] of pending) {
+      list[list.length - 1].resolve(name === 'binding' ? facts.coordination
+        : name === 'progress' ? freshProgress : facts.coordinatorReports);
+    }
+    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress-summary')?.textContent)
+      .toContain('Fresh board after epoch.'));
+    expect(document.querySelector('.coordination-read-error')).toBeNull();
+  } finally { warning.mockRestore(); window.dispatchEvent(new Event('pagehide')); }
+});
+
+it('discards a late answer from an older project epoch and paints the re-read current answer', async () => {
+  const reads = coordinatorReads();
+  const { runtime } = mountFolderView([{ id: 'folder', name: 'Project', projectPaths: ['/project'] }],
+    () => 'folder', reads, [], () => ({ id: 'leader', projectPath: '/project' }));
+  type Pending = { resolve(value: unknown): void };
+  const pending = new Map<string, Pending[]>();
+  const queue = (name: string) => vi.fn((..._args: unknown[]) => new Promise(resolve => {
+    const list = pending.get(name) ?? [];
+    list.push({ resolve });
+    pending.set(name, list);
+  }));
+  try {
+    await vi.waitFor(() => expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="leader"]')).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress')).not.toBeNull());
+    await nextTask();
+    const staleProgress = { ...facts.coordinatorProgress, revision: 2,
+      board: { ...facts.coordinatorProgress.board!, revision: 2, summary: 'STALE epoch answer.' } };
+    const freshProgress = { ...facts.coordinatorProgress, revision: 3,
+      board: { ...facts.coordinatorProgress.board!, revision: 3, summary: 'CURRENT epoch answer.' } };
+    reads.coordination = queue('binding');
+    reads.coordinatorProgress = queue('progress');
+    reads.coordinatorReports = queue('reports');
+    window.dispatchEvent(new Event('tofu:language-change'));
+    await vi.waitFor(() => expect(pending.get('binding')).toHaveLength(1));
+    expect(pending.get('progress')).toHaveLength(1);
+    expect(pending.get('reports')).toHaveLength(1);
+    runtime.recoverProjectCoordination();
+    // A transport that ignores abort still answers the retired request. The
+    // answer belongs to the old epoch and the live demand reads again.
+    for (const [name, list] of pending) {
+      list[0].resolve(name === 'binding' ? facts.coordination
+        : name === 'progress' ? staleProgress : facts.coordinatorReports);
+    }
+    await vi.waitFor(() => expect(pending.get('binding')).toHaveLength(2));
+    expect(pending.get('progress')).toHaveLength(2);
+    expect(pending.get('reports')).toHaveLength(2);
+    await nextTask();
+    expect(document.querySelector('#presenceStrip .coordinator-progress-summary')?.textContent)
+      .not.toContain('STALE epoch answer.');
+    expect(document.querySelector('.coordination-read-error')).toBeNull();
+    for (const [name, list] of pending) {
+      list[list.length - 1].resolve(name === 'binding' ? facts.coordination
+        : name === 'progress' ? freshProgress : facts.coordinatorReports);
+    }
+    await vi.waitFor(() => expect(document.querySelector('#presenceStrip .coordinator-progress-summary')?.textContent)
+      .toContain('CURRENT epoch answer.'));
+    expect(document.querySelector('.coordination-read-error')).toBeNull();
+  } finally { window.dispatchEvent(new Event('pagehide')); }
+});
 
 it('identifies the authorized Coordinator before report metadata settles and fences another project', async () => {
   const reads = coordinatorReads();

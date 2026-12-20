@@ -121,22 +121,34 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
     // without repeating coordination/reports/progress requests on every click.
     function sharedRead(endpoint, args, signal) {
       if (signal && signal.aborted) return Promise.reject(signal.reason);
-      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
-      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
-      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
-      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
-      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
-        return Promise.resolve(epochReadCache.get(cacheKey));
+      // A live demand follows the project read epoch. When a newer project
+      // frame, reconnect, progress observation or mutation retires the request
+      // while it is in flight, its abort is not an API failure for the caller:
+      // the same demand reads again in the current epoch and only the current
+      // epoch's answer reaches it.
+      function attempt() {
+        if (signal && signal.aborted) return Promise.reject(signal.reason);
+        var epoch = projectReadEpoch;
+        var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
+        var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
+        var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
+        var cacheKey = cacheable ? JSON.stringify([epoch, endpoint].concat(args)) : '';
+        if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
+          return Promise.resolve(epochReadCache.get(cacheKey));
+        }
+        var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
+          return api[endpoint].apply(api, args.concat([shared]));
+        }, projectReadRecovery);
+        return flight.then(function (value) {
+          if (epoch !== projectReadEpoch) return attempt();
+          if (cacheable && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
+          return value;
+        }, function (error) {
+          if (epoch !== projectReadEpoch && !(signal && signal.aborted)) return attempt();
+          throw error;
+        });
       }
-      var epoch = projectReadEpoch;
-      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
-        return api[endpoint].apply(api, args.concat([shared]));
-      }, projectReadRecovery);
-      if (!cacheable) return flight;
-      return flight.then(function (value) {
-        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
-        return value;
-      });
+      return attempt();
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,

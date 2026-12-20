@@ -575,6 +575,35 @@ classification).
   grace timeout would invent policy/tuning knobs (Standing Principle 5) where
   the observed outcome vs fallback inference already names the distinction.
 
+### Restart handoff convergence and successor-first settlement (2026-12-21)
+
+- **Problem:** A planned restart dispatches its storage-issued successor
+  Attempt before `record_delegated_worker_restart_handoff` updates the durable
+  assignment record (and a persistence failure only logs). The successor can
+  therefore settle while the assignment still names the predecessor
+  (`status=running`, `attempt_id=att-old`, no `settled_attempt_id`), or a late
+  predecessor settlement can race a `running` successor if the handoff left
+  stale `settled_attempt_id` / `parent_notified_*` markers. Treating every
+  `attempt_id != caller` as stale dropped the successor's completion and left
+  the assignment `running`; treating a same-successor record as fully resolved
+  skipped `task_id` / `restart_resumed_from` convergence.
+- **Decision:** `settle_delegated_worker_attempt` accepts an explicit attempt
+  when it is the current attempt, the row's already-settled attempt on a
+  terminal row (idempotent parent-wake retry), or a storage-issued successor
+  whose `turn.attempt.get` config carries `_resumeSource.attemptId` naming the
+  record's current attempt; otherwise it ignores the settlement. The handoff
+  clears `settled_attempt_id`, `settled_empty`, `parent_notified_status`, and
+  `parent_notified_attempt_id` when it moves to a new successor and converges
+  missing/drifted `task_id` / `restart_resumed_from` instead of short-circuiting
+  on a same-successor row; only exhausted CAS conflicts reconcile to an
+  already-owned running successor as idempotent success.
+- **Alternatives rejected:** Blocking by `current_attempt != caller` alone
+  (drops pre-handoff successor settlements and traps the assignment in
+  `running`); clearing all attempt metadata without lineage proof (cannot tell
+  a legitimate successor from an unrelated stale attempt); accepting any
+  same-successor `running` row without repairing fields (leaves `task_id`
+  pointing at the predecessor and `restart_resumed_from` absent).
+
 ### Office facts & real-time sync consistency (2026-12-15)
 
 - **Problem:** Four state-projection bugs broke truth parity between live Workers and the Office game views:

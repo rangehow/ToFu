@@ -2208,7 +2208,7 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                 "corrupt_git_refs",
                 "warning",
                 format!(
-                    "Git repository has {corrupt_refs} 0-byte corrupt loose ref(s)/reflog(s) that block `git gc`"
+                    "Git repository has {corrupt_refs} corrupt/orphan Git ref(s) or reflog(s) that block `git gc` or retain stale objects"
                 ),
                 Some("tofu project prune-worktrees --apply"),
             );

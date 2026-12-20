@@ -1283,6 +1283,185 @@ impl LandingQueue {
     }
 }
 
+/// One `refs/tofu/merge-queue` orphan pin found or repaired by
+/// [`reconcile_merge_queue_pins_in_common_dir`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MergeQueuePinRepair {
+    pub ref_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub action: String,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct MergeQueuePinReport {
+    pub entries: Vec<MergeQueuePinRepair>,
+    pub repaired: usize,
+    pub errors: usize,
+}
+
+fn pin_oid_component(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_merge_queue_doc_for_pins(bytes: &[u8]) -> Option<Value> {
+    let payload: Value = serde_json::from_slice(bytes).ok()?;
+    if !payload.is_object() || !payload.get("records").is_some_and(Value::is_object) {
+        return None;
+    }
+    Some(payload)
+}
+
+fn read_merge_queue_doc_for_pins(common: &Path) -> Option<Value> {
+    let bytes = crate::fs_compat::read_regular_nofollow_bounded(
+        &common.join("tofu-merge-queue.json"),
+        tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES as u64,
+    )
+    .ok()?;
+    parse_merge_queue_doc_for_pins(&bytes)
+}
+
+fn live_merge_queue_pin_names(doc: &Value) -> HashSet<String> {
+    let mut live = HashSet::new();
+    let Some(records) = doc.get("records").and_then(Value::as_object) else {
+        return live;
+    };
+    for (branch, record) in records {
+        let source = record
+            .get("sourceTip")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !pin_oid_component(&source) {
+            continue;
+        }
+        let key = mq_fingerprint("", branch, "");
+        live.insert(format!("refs/tofu/merge-queue/{key}/{source}"));
+    }
+    live
+}
+
+/// Reconcile `refs/tofu/merge-queue/{key}/{source}` pins with the durable
+/// `tofu-merge-queue.json` records.
+///
+/// Safety invariants (fail-closed, matching
+/// `worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir`):
+/// - A 0-byte loose ref or a pin with an active `.lock` sibling is never
+///   touched here; 0-byte refs are owned by the generic ref repair pass.
+/// - Only regular files reached without following symlinks are inspected.
+/// - Only refs whose path is a well-formed pin (`<64-hex key>/<40|64-hex oid>`)
+///   and is absent from the live record set are deleted.
+/// - If the queue document is missing, unreadable or malformed, no pin is
+///   deleted (the live set is unprovable).
+/// - In `apply` mode the queue state lock is held while re-reading the document
+///   and deleting, so a concurrent `submit`/`settle` (which holds the same lock
+///   around `pin` and `save`) cannot race a fresh pin ahead of its record.
+pub(crate) fn reconcile_merge_queue_pins_in_common_dir(
+    git_common_dir: &Path,
+    apply: bool,
+) -> MergeQueuePinReport {
+    let mut report = MergeQueuePinReport::default();
+    let Some(mut doc) = read_merge_queue_doc_for_pins(git_common_dir) else {
+        return report;
+    };
+    let _lease = if apply {
+        let lock_path = git_common_dir.join("tofu-merge-queue.lock");
+        let file = match crate::fs_compat::open_lockfile_nofollow(&lock_path) {
+            Ok(file) => file,
+            Err(_) => return report,
+        };
+        if FileExt::lock_exclusive(&file).is_err() {
+            return report;
+        }
+        match read_merge_queue_doc_for_pins(git_common_dir) {
+            Some(fresh) => doc = fresh,
+            None => return report,
+        }
+        Some(file)
+    } else {
+        None
+    };
+    let live = live_merge_queue_pin_names(&doc);
+    let namespace_root = git_common_dir.join("refs/tofu/merge-queue");
+    if !namespace_root.is_dir() {
+        return report;
+    }
+    let refs_root = git_common_dir.join("refs");
+    let mut files = Vec::new();
+    crate::worktree_prune::walk_regular_files_no_symlinks(&namespace_root, &mut files);
+    for (file, len) in files {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".lock"))
+        {
+            continue;
+        }
+        if len == 0 || crate::worktree_prune::has_active_lock_file(&file) {
+            continue;
+        }
+        let Ok(rel) = file.strip_prefix(git_common_dir) else {
+            continue;
+        };
+        let ref_name = rel.to_string_lossy().replace('\\', "/");
+        let Some((key, oid)) = ref_name
+            .strip_prefix("refs/tofu/merge-queue/")
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            continue;
+        };
+        if key.len() != 64 || !pin_oid_component(key) || !pin_oid_component(oid) {
+            continue;
+        }
+        if live.contains(&ref_name) {
+            continue;
+        }
+        let path_str = file.to_string_lossy().into_owned();
+        if apply {
+            // Re-verify immediately before unlinking (fail-closed).
+            let still_safe = fs::symlink_metadata(&file)
+                .is_ok_and(|meta| meta.file_type().is_file() && meta.len() != 0)
+                && !crate::worktree_prune::has_active_lock_file(&file);
+            if !still_safe {
+                continue;
+            }
+            match fs::remove_file(&file) {
+                Ok(()) => {
+                    report.repaired += 1;
+                    crate::worktree_prune::prune_empty_ref_ancestors(&file, &refs_root);
+                    report.entries.push(MergeQueuePinRepair {
+                        ref_name,
+                        path: path_str,
+                        size_bytes: len,
+                        action: "removed".into(),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    report.errors += 1;
+                    report.entries.push(MergeQueuePinRepair {
+                        ref_name,
+                        path: path_str,
+                        size_bytes: len,
+                        action: "remove_failed".into(),
+                        error: Some(error.to_string()),
+                    });
+                }
+            }
+        } else {
+            report.entries.push(MergeQueuePinRepair {
+                ref_name,
+                path: path_str,
+                size_bytes: len,
+                action: "would_remove".into(),
+                error: None,
+            });
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1878,5 +2057,187 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
             .expect("the Coordinator lands the Worker's checkpoint");
         assert_eq!(receipt["landed"], json!(true), "{receipt}");
         assert_eq!(fs::read_to_string(main.join("file")).unwrap(), "writer\n");
+    }
+
+    fn merge_queue_ref_path(main: &Path, key: &str, oid: &str) -> PathBuf {
+        main.join(".git")
+            .join("refs/tofu/merge-queue")
+            .join(key)
+            .join(oid)
+    }
+
+    #[test]
+    fn merge_queue_pin_reconcile_removes_zero_byte_and_orphan_pins_but_never_live_pins() {
+        let root = TempDirGuard::new("tofu-merge-queue-pins-").unwrap();
+        let (main, writer) = repository(&root);
+        let branch = LandingQueue::current_branch(&writer, &env())
+            .unwrap()
+            .strip_prefix("refs/heads/")
+            .expect("checked-out branch")
+            .to_owned();
+        let queue = LandingQueue::open(&main, env()).unwrap();
+        let submitted = queue.submit(&branch, "owner-a", 1).unwrap();
+        let source = submitted["sourceTip"].as_str().unwrap().to_owned();
+        let live_key = mq_fingerprint("", &branch, "");
+        let live_path = merge_queue_ref_path(&main, &live_key, &source);
+        assert_eq!(fs::metadata(&live_path).unwrap().len(), 41);
+        assert_eq!(
+            fs::read_to_string(&live_path).unwrap(),
+            format!("{source}\n")
+        );
+
+        // 0-byte interrupted-write residue inside the merge-queue namespace.
+        let zero_key = "a".repeat(64);
+        let zero_oid = "b".repeat(40);
+        let zero_path = merge_queue_ref_path(&main, &zero_key, &zero_oid);
+        fs::create_dir_all(zero_path.parent().unwrap()).unwrap();
+        fs::write(&zero_path, b"").unwrap();
+
+        // Non-zero pin whose branch/source no longer exists in the queue document.
+        let orphan_key = "c".repeat(64);
+        let head = git(&main, &["rev-parse", "HEAD"]);
+        let orphan_ref = format!("refs/tofu/merge-queue/{orphan_key}/{head}");
+        git(&main, &["update-ref", &orphan_ref, &head]);
+        let orphan_path = merge_queue_ref_path(&main, &orphan_key, &head);
+        assert_eq!(fs::metadata(&orphan_path).unwrap().len(), 41);
+
+        // A pin with an active `.lock` sibling is in flight and must survive.
+        let locked_oid = "d".repeat(40);
+        let locked_path = merge_queue_ref_path(&main, &"e".repeat(64), &locked_oid);
+        fs::create_dir_all(locked_path.parent().unwrap()).unwrap();
+        fs::write(&locked_path, format!("{locked_oid}\n")).unwrap();
+        let locked_lock = PathBuf::from(format!("{}.lock", locked_path.to_string_lossy()));
+        fs::write(&locked_lock, b"").unwrap();
+
+        #[cfg(unix)]
+        let symlink_path = {
+            let p = merge_queue_ref_path(&main, &"f".repeat(64), &"1".repeat(40));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&live_path, &p).unwrap();
+            p
+        };
+
+        let common = PathBuf::from(git(
+            &main,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let dry =
+            crate::worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir(&common, false);
+        assert_eq!(dry.errors, 0, "{dry:?}");
+        assert_eq!(dry.repaired, 0, "{dry:?}");
+        assert!(dry.corrupt_refs.iter().any(|r| r.kind == "loose_ref"
+            && r.ref_name == format!("refs/tofu/merge-queue/{zero_key}/{zero_oid}")
+            && r.action == "would_remove"));
+        assert!(dry
+            .corrupt_refs
+            .iter()
+            .any(|r| r.kind == "merge_queue_orphan_pin"
+                && r.ref_name == orphan_ref
+                && r.action == "would_remove"));
+        assert!(zero_path.exists(), "dry-run must not delete");
+        assert!(orphan_path.exists(), "dry-run must not delete");
+        assert!(live_path.exists());
+        assert!(locked_path.exists());
+
+        let applied =
+            crate::worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir(&common, true);
+        assert_eq!(applied.errors, 0, "{applied:?}");
+        assert_eq!(applied.repaired, 2, "{applied:?}");
+        assert!(
+            !zero_path.exists(),
+            "0-byte merge-queue ref must be removed"
+        );
+        assert!(!orphan_path.exists(), "orphan pin must be removed");
+        assert!(live_path.exists(), "live documented pin must be preserved");
+        assert_eq!(fs::metadata(&live_path).unwrap().len(), 41);
+        assert_eq!(
+            fs::read_to_string(&live_path).unwrap(),
+            format!("{source}\n")
+        );
+        assert!(locked_path.exists(), "locked pin must be preserved");
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must never be followed or removed"
+        );
+
+        // Re-entrant: a second apply finds nothing and keeps every live pin.
+        let again =
+            crate::worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir(&common, true);
+        assert_eq!(again.errors, 0, "{again:?}");
+        assert_eq!(again.repaired, 0, "{again:?}");
+        assert!(live_path.exists());
+        assert!(locked_path.exists());
+
+        // Releasing the in-flight lock lets the next apply reconcile that pin too.
+        fs::remove_file(&locked_lock).unwrap();
+        let after_lock =
+            crate::worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir(&common, true);
+        assert_eq!(after_lock.errors, 0, "{after_lock:?}");
+        assert_eq!(after_lock.repaired, 1, "{after_lock:?}");
+        assert!(!locked_path.exists());
+        assert!(live_path.exists());
+    }
+
+    #[test]
+    fn merge_queue_pin_reconcile_fails_closed_on_corrupt_document_and_recovers() {
+        let root = TempDirGuard::new("tofu-merge-queue-pins-corrupt-").unwrap();
+        let (main, writer) = repository(&root);
+        let branch = LandingQueue::current_branch(&writer, &env())
+            .unwrap()
+            .strip_prefix("refs/heads/")
+            .expect("checked-out branch")
+            .to_owned();
+        let queue = LandingQueue::open(&main, env()).unwrap();
+        let submitted = queue.submit(&branch, "owner-a", 1).unwrap();
+        let source = submitted["sourceTip"].as_str().unwrap().to_owned();
+        let live_key = mq_fingerprint("", &branch, "");
+        let live_path = merge_queue_ref_path(&main, &live_key, &source);
+
+        let zero_path = merge_queue_ref_path(&main, &"2".repeat(64), &"3".repeat(40));
+        fs::create_dir_all(zero_path.parent().unwrap()).unwrap();
+        fs::write(&zero_path, b"").unwrap();
+        let orphan_key = "4".repeat(64);
+        let orphan_oid = "5".repeat(40);
+        let orphan_path = merge_queue_ref_path(&main, &orphan_key, &orphan_oid);
+        fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        fs::write(&orphan_path, format!("{orphan_oid}\n")).unwrap();
+
+        let doc_path = queue_document(&main);
+        let healthy_doc = fs::read(&doc_path).unwrap();
+        fs::write(&doc_path, b"{not-json").unwrap();
+
+        let common = PathBuf::from(git(
+            &main,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let unprovable =
+            crate::worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir(&common, true);
+        assert_eq!(unprovable.errors, 0, "{unprovable:?}");
+        // 0-byte corruption is removed unconditionally; non-zero pins are unprovable
+        // while the document is unreadable, so nothing else is deleted.
+        assert!(!zero_path.exists());
+        assert_eq!(unprovable.repaired, 1, "{unprovable:?}");
+        assert!(
+            orphan_path.exists(),
+            "fail-closed: orphan pin stays without a doc"
+        );
+        assert!(
+            live_path.exists(),
+            "fail-closed: live pin stays without a doc"
+        );
+
+        // Restoring the document makes the same pass converge on the orphan only.
+        fs::write(&doc_path, &healthy_doc).unwrap();
+        let recovered =
+            crate::worktree_prune::inspect_or_repair_corrupt_git_refs_in_common_dir(&common, true);
+        assert_eq!(recovered.errors, 0, "{recovered:?}");
+        assert_eq!(recovered.repaired, 1, "{recovered:?}");
+        assert!(!orphan_path.exists());
+        assert!(live_path.exists());
+        assert_eq!(fs::metadata(&live_path).unwrap().len(), 41);
     }
 }

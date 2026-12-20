@@ -1279,16 +1279,14 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
                 prev_ctrl = Some(ctrl);
             }
             'A' => {
-                // rx ry rot large-arc sweep x y - include endpoint and approximate by endpoint.
+                // Arc bbox requires ellipse geometry; fail closed rather than under-estimating.
                 let _rx = read_number(&mut chars)?;
                 let _ry = read_number(&mut chars)?;
                 let _rot = read_number(&mut chars)?;
                 let _la = read_number(&mut chars)?;
                 let _sw = read_number(&mut chars)?;
-                let (x, y) = read_point(&mut chars)?;
-                cur = SvgPoint { x, y };
-                include(cur);
-                prev_ctrl = None;
+                let (_x, _y) = read_point(&mut chars)?;
+                return None;
             }
             'a' => {
                 let _rx = read_number(&mut chars)?;
@@ -1296,10 +1294,8 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
                 let _rot = read_number(&mut chars)?;
                 let _la = read_number(&mut chars)?;
                 let _sw = read_number(&mut chars)?;
-                let (dx, dy) = read_point(&mut chars)?;
-                cur = SvgPoint { x: cur.x + dx, y: cur.y + dy };
-                include(cur);
-                prev_ctrl = None;
+                let (_dx, _dy) = read_point(&mut chars)?;
+                return None;
             }
             'Z' | 'z' => {
                 cur = start;
@@ -1512,7 +1508,9 @@ fn parse_svg_graphic_elements(
             }
             _ => None,
         };
-        let Some((x_min, y_min, x_max, y_max)) = bbox else { continue; };
+        let Some((x_min, y_min, x_max, y_max)) = bbox else {
+            return Err(format!("svg {kind} produced no finite bbox on page {page}"));
+        };
         if !x_min.is_finite() || !y_min.is_finite() || !x_max.is_finite() || !y_max.is_finite() {
             continue;
         }
@@ -2476,7 +2474,7 @@ Ours & Stable & 91.2 \\
         assert_eq!(report["passed"], false, "{report}");
         let errs: Vec<&str> = report["blocking_errors"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(errs.iter().any(|e| e.starts_with("[graphic_graphic_overlaps]")), "{errs:?}");
-        assert!(report["graphic_graphic_overlaps"].as_array().unwrap().len() >= 1);
+        assert!(!report["graphic_graphic_overlaps"].as_array().unwrap().is_empty());
     }
 
     #[test]

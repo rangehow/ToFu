@@ -1011,6 +1011,7 @@
   "coordinatorProgress.pruneCount.orphaned": "Потеряно: {count}",
   "coordinatorProgress.pruneCount.stale": "Зависших: {count}",
   "coordinatorProgress.pruneFailed": "Не удалось очистить доску задач.",
+  "coordinatorProgress.pruneMarkedCancelled": "{count} задач(и) помечено как отменённые с ожиданием архивации (история сохранена; архивация выполняется).",
   "coordinatorProgress.pruneNone": "Нет завершённых или потерянных задач для очистки.",
   "coordinatorProgress.prunePreviewNote": "Активные задачи останутся на доске. Архивные записи сохраняются в истории задач.",
   "coordinatorProgress.prunePreviewToggle": "Показать {count} архивируемых задач",

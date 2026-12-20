@@ -122,7 +122,7 @@ fn normalize_tenant_id(raw: Option<&str>) -> Option<&str> {
 /// carries the bound storage partition; matching that exact storage partition
 /// preserves `None` in personal single-user mode while rejecting all other
 /// conflicts between `_workingFactsScope` and `_turnPrincipalTenantId`.
-fn resolve_attempt_tenant_id(
+pub(super) fn resolve_attempt_tenant_id(
     config: &Map<String, Value>,
     owner_user_id: u64,
     conversation_id: &str,
@@ -10308,5 +10308,68 @@ mod external_runtime_admission_failover_tests {
             external_runtime_admission_failover(&config, true),
             ExternalAdmissionFailover::Admitted
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personal_tofudb_tenant_partition_admits_worker_external_runtime() {
+        use crate::engine::serve::execute_job::settlement_and_queue_tests::test_serve_context;
+        use std::sync::atomic::AtomicUsize;
+        use tofu_storage_client::ClientConfig;
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let root = std::env::temp_dir().join(format!(
+            "tofu-admit-personal-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(root.join("config")).expect("config dir");
+        std::fs::write(
+            root.join("config/auth.json"),
+            json!({"mode": "open"}).to_string(),
+        )
+        .expect("auth mode");
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, SECRET, 1, Some(1)))
+                .expect("storage client"),
+        );
+        let ctx = test_serve_context(
+            client,
+            root.clone(),
+            1,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let config = Value::Object(opencode_worker_config(json!({})));
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "worker-personal-tofudb".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "attempt".into(),
+        };
+        let principal = json!({
+            "kind": "user",
+            "subject_id": "user:1",
+            "owner_user_id": 1,
+            "tenant_id": null,
+            "scopes": [],
+        });
+        assert!(
+            antigravity::admitted(&ctx, &identity, &config, &principal),
+            "personal TofuDB worker (tenant partition Some(1), principal tenant null) must be admitted"
+        );
+        let foreign = json!({
+            "kind": "user",
+            "subject_id": "user:1",
+            "owner_user_id": 1,
+            "tenant_id": "2",
+            "scopes": [],
+        });
+        assert!(
+            !antigravity::admitted(&ctx, &identity, &config, &foreign),
+            "foreign tenant must stay refused"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

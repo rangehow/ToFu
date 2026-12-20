@@ -1011,6 +1011,7 @@
   "coordinatorProgress.pruneCount.orphaned": "孤立 {count}",
   "coordinatorProgress.pruneCount.stale": "停滞中 {count}",
   "coordinatorProgress.pruneFailed": "タスクボードの整理に失敗しました。",
+  "coordinatorProgress.pruneMarkedCancelled": "{count} 件をキャンセル済み（アーカイブ待ち）として記録しました（履歴は保持、アーカイブを実行中）。",
   "coordinatorProgress.pruneNone": "整理対象の完了または孤立タスクはありません。",
   "coordinatorProgress.prunePreviewNote": "進行中のアクティブな作業はボードに残ります。アーカイブされた項目はタスク履歴からいつでも確認できます。",
   "coordinatorProgress.prunePreviewToggle": "アーカイブ予定の {count} 件をプレビュー",

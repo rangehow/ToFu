@@ -483,13 +483,22 @@ export function openWorld(): void {
     },
     async archiveLimits(projectPath) {
       const project = await loadProjectEndpoints();
-      return project.pruneCoordinatorProgress({
+      const first = await project.pruneCoordinatorProgress({
         path: projectPath,
         prune_completed: false,
         prune_cancelled: false,
         prune_limits: true,
         prune_orphaned_dispatches: false,
       });
+      // Open limit rows are rewritten in place to cancelled+reason (never dropped), so a
+      // follow-up prune_cancelled call archives every cancelled row. Its receipt pruned_count
+      // is the real archived total (pre-existing cancelled rows included), never a count of
+      // rows converted by this click.
+      const archived = await project.pruneCoordinatorProgress({
+        path: projectPath,
+        prune_cancelled: true,
+      });
+      return { ...first, ...archived };
     },
     // The dock is the body's data-conversation-dock (01-workspace-dock.css places the column from it).
     dock: mode => {

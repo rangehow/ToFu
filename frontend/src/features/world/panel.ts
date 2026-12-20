@@ -496,6 +496,8 @@ export function createPanel(ports: PanelPorts) {
     try {
       const result = await ports.archiveLimits(projectPath);
       if (result && typeof result.pruned_count === 'number') {
+        // pruned_count is the real archived cancelled-row total from the follow-up
+        // prune_cancelled receipt (it can include pre-existing cancelled rows).
         toast(
           result.pruned_count > 0
             ? t('coordinatorProgress.prunedToast', { count: result.pruned_count, remaining: result.remaining_count })

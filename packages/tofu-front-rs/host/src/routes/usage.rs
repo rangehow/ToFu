@@ -11,14 +11,14 @@
 //!   proxied to Python since boot (or within the flush window); once Python
 //!   has handled proxied API traffic, they fall through cleanly to Python.
 
-use crate::auth::{AuthContext, ADMIN_SCOPE};
-use crate::routes::{
-    civil_from_unix_secs, query_param, read_json_file_bounded, sha256_hex,
-    v4_conditional_read_response, v4_forbidden, NativeRoutes, RouteStorageError,
-};
 use crate::BoxBody;
+use crate::auth::{ADMIN_SCOPE, AuthContext};
+use crate::routes::{
+    NativeRoutes, RouteStorageError, civil_from_unix_secs, query_param, read_json_file_bounded,
+    sha256_hex, v4_conditional_read_response, v4_forbidden,
+};
 use http::{HeaderMap, Method, Response};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -372,19 +372,25 @@ fn clamp_counter(val: Option<&Value>) -> i64 {
 
 fn load_usage_state_from_path(
     path: &std::path::Path,
-) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
+    start_day: i64,
+    end_day: i64,
+) -> (
+    BTreeMap<String, BTreeMap<String, UsageRow>>,
+    BTreeSet<String>,
+) {
     let Ok(text) = read_json_file_bounded(path) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let Some(raw_days) = root.get("days").and_then(Value::as_object) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let today = utc_today_day_num();
     let first = today - (RETENTION_DAYS - 1);
     let mut sanitized: BTreeMap<String, BTreeMap<String, UsageRow>> = BTreeMap::new();
+    let mut retention_active_keys: BTreeSet<String> = BTreeSet::new();
 
     for (raw_day, raw_bucket) in raw_days {
         let Some(day_num) = parse_iso_date_to_day_num(raw_day) else {
@@ -396,22 +402,34 @@ fn load_usage_state_from_path(
         let Some(bucket_obj) = raw_bucket.as_object() else {
             continue;
         };
+        let in_window = day_num >= start_day && day_num <= end_day;
         let mut bucket: BTreeMap<String, UsageRow> = BTreeMap::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         for (raw_key, raw_row) in bucket_obj {
             let Some(row_obj) = raw_row.as_object() else {
                 continue;
             };
             let candidate = bounded_label(raw_key, MAX_KEY_ID_CHARS, "_anon");
-            let key_id = if bucket.contains_key(&candidate) || candidate == OVERFLOW_KEY {
+            let key_id = if seen_keys.contains(&candidate) || candidate == OVERFLOW_KEY {
                 candidate
             } else {
-                let regular = bucket.keys().filter(|k| k.as_str() != OVERFLOW_KEY).count();
+                let regular = seen_keys
+                    .iter()
+                    .filter(|k| k.as_str() != OVERFLOW_KEY)
+                    .count();
                 if regular < MAX_KEYS_PER_DAY - 1 {
                     candidate
                 } else {
                     OVERFLOW_KEY.to_owned()
                 }
             };
+            seen_keys.insert(key_id.clone());
+            // Preserve active_keys semantics across the full 90-day retention window.
+            retention_active_keys.insert(key_id.clone());
+            // Skip row parsing/sanitization for buckets outside the requested window.
+            if !in_window {
+                continue;
+            }
             let entry = bucket.entry(key_id).or_default();
             entry.requests = entry
                 .requests
@@ -447,18 +465,23 @@ fn load_usage_state_from_path(
                 }
             }
         }
-        if !bucket.is_empty() {
+        if in_window && !bucket.is_empty() {
             sanitized.insert(raw_day.clone(), bucket);
         }
     }
-    sanitized
+    (sanitized, retention_active_keys)
 }
 
 async fn load_usage_state_async(
     routes: &NativeRoutes,
-) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
+    start_day: i64,
+    end_day: i64,
+) -> (
+    BTreeMap<String, BTreeMap<String, UsageRow>>,
+    BTreeSet<String>,
+) {
     let path = routes.config_dir().join("usage.json");
-    crate::spawn_blocking(move || load_usage_state_from_path(&path))
+    crate::spawn_blocking(move || load_usage_state_from_path(&path, start_day, end_day))
         .await
         .unwrap_or_default()
 }
@@ -616,13 +639,14 @@ pub(crate) async fn handle(
         let target_key = bounded_label(&target_key, MAX_KEY_ID_CHARS, "_anon");
         let end = utc_today_day_num();
         let start = end - (days - 1);
-        let (state, background) = tokio::join!(load_usage_state_async(routes), async {
-            if include_background {
-                load_background_usage_window(routes, owner_id, start, end).await
-            } else {
-                BackgroundUsageWindow::default()
-            }
-        });
+        let ((state, _retention_active_keys), background) =
+            tokio::join!(load_usage_state_async(routes, start, end), async {
+                if include_background {
+                    load_background_usage_window(routes, owner_id, start, end).await
+                } else {
+                    BackgroundUsageWindow::default()
+                }
+            });
         let mut out_days = Vec::with_capacity(days as usize);
         let mut total_req: i64 = 0;
         let mut total_tok: i64 = 0;
@@ -687,8 +711,8 @@ pub(crate) async fn handle(
     let days = parse_days(query, 7);
     let end = utc_today_day_num();
     let start = end - (days - 1);
-    let (state, background) = tokio::join!(
-        load_usage_state_async(routes),
+    let ((state, retention_active_keys), background) = tokio::join!(
+        load_usage_state_async(routes, start, end),
         load_background_usage_window(routes, owner_id, start, end),
     );
     let mut daily = Vec::with_capacity(days as usize);
@@ -716,12 +740,6 @@ pub(crate) async fn handle(
             "tokens": day_tok,
         }));
     }
-    let mut active_keys: BTreeSet<&str> = BTreeSet::new();
-    for bucket in state.values() {
-        for kid in bucket.keys() {
-            active_keys.insert(kid.as_str());
-        }
-    }
     let per_key_json: Map<String, Value> = per_key
         .into_iter()
         .map(|(k, (r, t))| (k, json!({ "requests": r, "tokens": t })))
@@ -733,7 +751,7 @@ pub(crate) async fn handle(
             "window_days": days,
             "daily": daily,
             "per_key": Value::Object(per_key_json),
-            "active_keys": active_keys.len(),
+            "active_keys": retention_active_keys.len(),
             "background": background.to_json(),
         }),
         request_id,
@@ -980,21 +998,173 @@ mod tests {
         assert!(fail_body["data"]["background"].is_null());
     }
 
+    #[tokio::test]
+    async fn summary_active_keys_counts_retention_keys_outside_requested_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today = utc_today_day_num();
+        let in_window_day = format_utc_day(today);
+        let out_window_day = format_utc_day(today - 10); // inside 90-day retention, outside days=7 window
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::write(
+            tmp.path().join("config").join("usage.json"),
+            serde_json::to_string(&json!({
+                "days": {
+                    &out_window_day: {
+                        "key-old-only": { "requests": 5, "tokens": 50, "by_model": { "m1": 50 } }
+                    },
+                    &in_window_day: {
+                        "key-current": { "requests": 2, "tokens": 20, "by_model": { "m2": 20 } }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records: BTreeMap::new(),
+            fail_records: false,
+        }))
+        .with_data_dir(tmp.path());
+        let principal = admin_principal(7);
+        let headers = HeaderMap::new();
+
+        // days=1: window contains only today. key-old-only is outside window but inside retention.
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=1"),
+            &headers,
+            Some(&principal),
+            "req-summary-1",
+        )
+        .await
+        .unwrap();
+        let body = response_json(resp).await;
+        let data = &body["data"];
+        assert_eq!(
+            data["active_keys"], 2,
+            "retention key outside window must still count"
+        );
+        assert_eq!(data["window_days"], 1);
+        assert_eq!(data["daily"].as_array().unwrap().len(), 1);
+        assert_eq!(data["daily"][0]["date"], in_window_day);
+        assert_eq!(data["daily"][0]["requests"], 2);
+        assert_eq!(data["daily"][0]["tokens"], 20);
+        // per_key reflects only the requested window totals.
+        assert_eq!(data["per_key"]["key-current"]["requests"], 2);
+        assert!(
+            data["per_key"].get("key-old-only").is_none(),
+            "out-of-window key must not appear in window per_key totals"
+        );
+
+        // days=7: window still excludes the 10-days-ago key, but active_keys semantics stay the same.
+        let resp7 = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=7"),
+            &headers,
+            Some(&principal),
+            "req-summary-7",
+        )
+        .await
+        .unwrap();
+        let data7 = &response_json(resp7).await["data"];
+        assert_eq!(data7["active_keys"], 2);
+        assert_eq!(data7["window_days"], 7);
+        assert_eq!(data7["daily"].as_array().unwrap().len(), 7);
+        assert!(data7["per_key"].get("key-old-only").is_none());
+        assert_eq!(data7["per_key"]["key-current"]["requests"], 2);
+
+        // days=90: window includes the old key, so per_key includes it and active_keys is unchanged.
+        let resp90 = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=90"),
+            &headers,
+            Some(&principal),
+            "req-summary-90",
+        )
+        .await
+        .unwrap();
+        let data90 = &response_json(resp90).await["data"];
+        assert_eq!(data90["active_keys"], 2);
+        assert_eq!(data90["window_days"], 90);
+        assert_eq!(data90["daily"].as_array().unwrap().len(), 90);
+        assert_eq!(data90["per_key"]["key-old-only"]["requests"], 5);
+        assert_eq!(data90["per_key"]["key-old-only"]["tokens"], 50);
+        assert_eq!(data90["per_key"]["key-current"]["requests"], 2);
+    }
+
+    #[test]
+    fn load_usage_state_from_path_loads_only_rows_in_requested_window() {
+        let today = utc_today_day_num();
+        let start_day = today - 2;
+        let end_day = today;
+        let before_window = today - 5;
+        let before_retention = today - (RETENTION_DAYS + 5);
+        let out_before_window = format_utc_day(before_window);
+        let out_before_retention = format_utc_day(before_retention);
+        let in_first = format_utc_day(start_day);
+        let in_last = format_utc_day(end_day);
+
+        // usage.json contains rows on days outside the requested window
+        // (one within retention, one before retention) plus in-window days.
+        let usage = json!({
+            "days": {
+                &out_before_window: { "k-out-1": { "requests": 7, "tokens": 700 } },
+                &out_before_retention: { "k-out-2": { "requests": 8, "tokens": 800 } },
+                &in_first: { "k-in": { "requests": 1, "tokens": 10 } },
+                &in_last: { "k-in2": { "requests": 2, "tokens": 20 } }
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage.json");
+        std::fs::write(&path, serde_json::to_string(&usage).unwrap()).unwrap();
+
+        let (loaded, retention_active_keys) = load_usage_state_from_path(&path, start_day, end_day);
+        assert!(loaded.contains_key(&in_first), "window start day must load");
+        assert!(loaded.contains_key(&in_last), "window end day must load");
+        assert!(
+            !loaded.contains_key(&out_before_window),
+            "day before the requested window must be skipped"
+        );
+        assert!(
+            !loaded.contains_key(&out_before_retention),
+            "day outside retention must be skipped"
+        );
+        assert_eq!(loaded[&in_first]["k-in"].requests, 1);
+        assert_eq!(loaded[&in_last]["k-in2"].tokens, 20);
+        // Retention-window key names are still reported (no row parsing needed).
+        assert!(retention_active_keys.contains("k-out-1"));
+        assert!(retention_active_keys.contains("k-in"));
+        assert!(retention_active_keys.contains("k-in2"));
+        assert!(!retention_active_keys.contains("k-out-2"));
+    }
+
     #[test]
     fn load_usage_state_rejects_symlink_and_oversized_and_preserves_normal() {
-        let today_str = format_utc_day(utc_today_day_num());
+        let today = utc_today_day_num();
+        let today_str = format_utc_day(today);
         let valid_json =
             format!(r#"{{"days":{{"{today_str}":{{"key-owner":{{"requests":3,"tokens":90}}}}}}}}"#);
 
         let tmp = tempfile::tempdir().unwrap();
         // Missing file preserves empty map.
-        assert!(load_usage_state_from_path(&tmp.path().join("absent.json")).is_empty());
+        let (missing, missing_keys) =
+            load_usage_state_from_path(&tmp.path().join("absent.json"), today, today);
+        assert!(missing.is_empty());
+        assert!(missing_keys.is_empty());
 
         // Normal file loads cleanly.
         let normal = tmp.path().join("usage.json");
         std::fs::write(&normal, &valid_json).unwrap();
-        let loaded = load_usage_state_from_path(&normal);
+        let (loaded, active_keys) = load_usage_state_from_path(&normal, today, today);
         assert_eq!(loaded[&today_str]["key-owner"].requests, 3);
+        assert!(active_keys.contains("key-owner"));
 
         // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON returns empty map.
         let oversized = tmp.path().join("oversized.json");
@@ -1004,28 +1174,31 @@ mod tests {
         let suffix = r#""}"#;
         let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
         std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        let (oversized_loaded, oversized_keys) =
+            load_usage_state_from_path(&oversized, today, today);
         assert!(
-            load_usage_state_from_path(&oversized).is_empty(),
+            oversized_loaded.is_empty(),
             "oversized usage.json must be rejected"
         );
+        assert!(oversized_keys.is_empty());
 
         #[cfg(unix)]
         {
             let link = tmp.path().join("usage-link.json");
             std::os::unix::fs::symlink(&normal, &link).unwrap();
-            assert!(
-                load_usage_state_from_path(&link).is_empty(),
-                "symlinked usage.json must be rejected"
-            );
+            let (linked, linked_keys) = load_usage_state_from_path(&link, today, today);
+            assert!(linked.is_empty(), "symlinked usage.json must be rejected");
+            assert!(linked_keys.is_empty());
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn load_usage_state_rejects_fifo_without_blocking() {
-        use rustix::fs::{open, Mode, OFlags};
+        use rustix::fs::{Mode, OFlags, open};
         use std::time::Duration;
 
+        let today = utc_today_day_num();
         let tmp = tempfile::tempdir().unwrap();
         let fifo = tmp.path().join("usage.fifo");
         let status = std::process::Command::new("mkfifo")
@@ -1036,7 +1209,8 @@ mod tests {
         let fifo_bg = fifo.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(load_usage_state_from_path(&fifo_bg).is_empty());
+            let (loaded, keys) = load_usage_state_from_path(&fifo_bg, today, today);
+            let _ = tx.send(loaded.is_empty() && keys.is_empty());
         });
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(is_empty) => {

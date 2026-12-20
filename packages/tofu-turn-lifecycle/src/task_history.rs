@@ -263,13 +263,19 @@ pub fn plan_transition_match_existing(
             }
         }
     }
-    // Content-preserving renames: an unmatched old row and an unmatched new row
-    // with a different title whose non-title fields are identical keep the same
-    // history key. This covers duplicate-title rows renamed to a distinct title
-    // while a namesake keeps the old title. Pair only when the match is
-    // unambiguous (equal candidate groups), never a 2-to-1 guess.
+    // Content-preserving renames: an unmatched open old row and an unmatched
+    // open new row with a different title whose non-title fields are identical
+    // keep the same history key. This covers duplicate-title open rows renamed
+    // to a distinct title while a namesake keeps the old title. Terminal rows
+    // are deliberately excluded so unrelated finished tasks never merge history
+    // (terminal renames keep the existing single-edit SequenceMatcher rule);
+    // pair only when the match is unambiguous (equal candidate groups), never a
+    // 2-to-1 guess.
+    let is_open = |row: &Value| {
+        OPEN_STATUSES.contains(&row.get("status").and_then(Value::as_str).unwrap_or(""))
+    };
     for old_idx in 0..old.len() {
-        if matched_old[old_idx] {
+        if matched_old[old_idx] || !is_open(&old[old_idx]) {
             continue;
         }
         let old_title = old[old_idx]
@@ -282,6 +288,7 @@ pub fn plan_transition_match_existing(
         let candidates: Vec<usize> = (0..new.len())
             .filter(|&new_idx| {
                 keys[new_idx].is_none()
+                    && is_open(&new[new_idx])
                     && old_title
                         != new[new_idx]
                             .get("title")
@@ -301,6 +308,7 @@ pub fn plan_transition_match_existing(
             let reciprocal = (0..old.len())
                 .filter(|&other| {
                     !matched_old[other]
+                        && is_open(&old[other])
                         && old[other]
                             .get("title")
                             .and_then(Value::as_str)

@@ -187,9 +187,14 @@ silently absorbs the open row's key). The executable recovery path is an
 explicit rename in a complete replacement: keep the open row's fields under a
 distinct new title and list the omitted old title in `remove_titles`. After the
 duplicate rows have distinct titles, edit or close them by exact title through
-`changes`; the open obligation is never dropped without a successor. History
-matching pairs such content-preserving renames only when the candidate group is
-unambiguous, so the renamed row keeps its original task key and former title.
+`changes`; the open obligation is never dropped without a successor. Rename
+candidate groups must match one-to-one with the needed open rows with no ties
+(for example, two identical new-title rows matching one open row, or one
+candidate matching multiple old rows) — ambiguous groups are refused, never
+guessed. History matching pairs such content-preserving renames only for open
+rows and only when the candidate group is unambiguous, so the renamed row keeps
+its original task key and former title; terminal-row content matches never
+merge history.
 
 `prune_terminal=true` (or `prune_statuses`) archives `completed` and
 `cancelled` rows off the active board into durable task history in one call.

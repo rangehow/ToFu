@@ -1418,30 +1418,46 @@ fn validate_open_rows_retained(
     }
     // Account each open-row deficit with an explicit rename successor: an open
     // row with identical non-title fields under a new title. Closing a renamed
-    // row is a separate `changes` update by its new exact title.
+    // row is a separate `changes` update by its new exact title. The candidate
+    // group must match one-to-one with the needed open rows with no ties, the
+    // same uniqueness rule `plan_transition_match_existing` uses; otherwise
+    // fail closed instead of letting task_history drop the old key.
     for (title, open_rows, deficit, duplicate) in deficits {
-        let mut need = deficit;
-        for (idx, candidate) in new_title_rows.iter().enumerate() {
-            if need == 0 {
-                break;
-            }
-            if used_new[idx] || !is_open(candidate) {
-                continue;
-            }
-            if open_rows
-                .iter()
-                .any(|prev| same_task_except_title(prev, candidate))
-            {
-                used_new[idx] = true;
-                need -= 1;
+        let candidates: Vec<usize> = new_title_rows
+            .iter()
+            .enumerate()
+            .filter(|(idx, candidate)| {
+                !used_new[*idx]
+                    && is_open(candidate)
+                    && open_rows
+                        .iter()
+                        .any(|prev| same_task_except_title(prev, candidate))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut matched = candidates.len() == deficit && deficit > 0;
+        if matched {
+            let mut available_old = vec![true; open_rows.len()];
+            for &ci in &candidates {
+                let candidate = new_title_rows[ci];
+                if let Some(oi) = (0..open_rows.len()).find(|&oi| {
+                    available_old[oi] && same_task_except_title(open_rows[oi], candidate)
+                }) {
+                    available_old[oi] = false;
+                } else {
+                    matched = false;
+                    break;
+                }
             }
         }
-        if need > 0 {
-            if duplicate {
-                ambiguous.push(title);
-            } else {
-                offenders.push(title);
+        if matched {
+            for ci in candidates {
+                used_new[ci] = true;
             }
+        } else if duplicate || !candidates.is_empty() {
+            ambiguous.push(title);
+        } else {
+            offenders.push(title);
         }
     }
     if !ambiguous.is_empty() {
@@ -1452,7 +1468,7 @@ fn validate_open_rows_retained(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(crate::error::value(format!(
-            "ambiguous duplicate-title task(s) {listed}: an update cannot tell which same-title row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove"
+            "ambiguous open-row task update(s) {listed}: an update cannot tell which same-title or renamed row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields and has exactly one matching new title; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove"
         )));
     }
     if offenders.is_empty() {
@@ -2216,7 +2232,7 @@ fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Valu
         .unwrap_or_default();
     if matches.len() > 1 {
         return Err(crate::error::value(format!(
-            "ambiguous duplicate-title task(s) {}: an update cannot tell which same-title row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove",
+            "ambiguous open-row task update(s) {}: an update cannot tell which same-title or renamed row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields and has exactly one matching new title; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove",
             py_repr_str(title)
         )));
     }
@@ -3798,6 +3814,34 @@ mod tests {
         assert_eq!(ok["tasks"][0], prev["tasks"][0]);
         assert_eq!(ok["tasks"][1]["progress"], json!("edited"));
         assert_eq!(ok["tasks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_rename_candidate_groups_must_be_unambiguous() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [{"title": "T", "status": "in_progress", "progress": "running"}]
+        });
+        // A complete replacement that adds two identical new-title rows cannot
+        // prove which one is the renamed open row; task_history would skip both
+        // and drop the old key, so validation must fail closed instead.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    {"title": "N", "status": "in_progress", "progress": "running"},
+                    {"title": "M", "status": "in_progress", "progress": "running"}
+                ],
+                "remove_titles": ["T"]
+            }),
+        )
+        .expect_err("ambiguous rename candidates must be refused");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("T"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

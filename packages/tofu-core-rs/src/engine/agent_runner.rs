@@ -90,9 +90,11 @@ use super::types::{EffectClass, Message, Role, ToolCall, ToolRun};
 use crate::wire::Protocol;
 
 /// Durable storage namespace holding the session-start frozen Layer-1 system
-/// prompt prefix keyed by `u{owner}:{conversation_id}:ep{compaction_epoch}` so
-/// Turn 2..N stay byte-identical even when `.tofu/memory/INDEX.md` or paired
-/// devices mutate mid-session.
+/// prompt prefix keyed canonically by `u{owner}:{conversation_id}:p{profile}`
+/// (compaction-invariant; legacy `:ep{compaction_epoch}:` keys are read-only
+/// fallbacks, see [`layer1_snapshot_candidate_keys`]) so Turn 2..N stay
+/// byte-identical even when `.tofu/memory/INDEX.md`, paired devices, or the
+/// message history compact mid-session.
 pub const LAYER1_PREFIX_SNAPSHOT_NAMESPACE: &str = "session_layer1_prefix_v1";
 
 /// Unified default `max_tokens` ceiling shared by `AgentRunner` (`tofu run`),
@@ -193,13 +195,24 @@ pub struct Layer1AssemblyInput<'a> {
     pub precomputed_resource_ctx: Option<String>,
 }
 
-/// Candidate storage keys for the frozen Layer-1 static context snapshot.
+/// Candidate storage keys for the frozen Layer-1 static context snapshot, in
+/// deterministic lookup order:
 ///
-/// The first key is the canonical compaction-invariant key
-/// `u{owner}:{conversation_id}:p{profile}`: compaction rewrites message history
-/// only, so the stable system header must stay byte-identical across an epoch
-/// change. The remaining keys are read-only compatibility fallbacks for
-/// snapshots written by earlier builds that embedded `:ep{compaction_epoch}:`.
+/// 1. Canonical compaction-invariant `u{owner}:{conversation_id}:p{profile}`.
+///    Compaction rewrites message history only, so the stable system header
+///    must stay byte-identical across an epoch change.
+/// 2. Legacy `u{owner}:{conversation_id}:ep{compaction_epoch}:p{profile}` for
+///    the caller's current epoch (written by earlier builds). Preferring it
+///    over `ep0` keeps continuity with the snapshot most recently sent when
+///    an epoch-scoped snapshot exists.
+/// 3. Legacy `ep0` (`u{owner}:{conversation_id}:ep0:p{profile}`), the Turn-1
+///    origin snapshot, as the final fallback for non-zero epochs.
+///
+/// Intermediate legacy epochs (`epK` for `0 < K != compaction_epoch`) are not
+/// probed: no durable writer persists `_compactionEpoch` today (it is read-only
+/// and always `0`), so only `ep0` can exist in practice, and probing an
+/// unbounded epoch set would add storage round trips for legacy data that the
+/// old writer never produced with a later epoch.
 pub fn layer1_snapshot_candidate_keys(
     owner_user_id: u64,
     conversation_id: &str,
@@ -240,6 +253,12 @@ pub fn layer1_snapshot_candidate_keys(
 /// reused verbatim on Turn 2..N — across compaction epochs too — so mid-session
 /// mutations to `INDEX.md`, paired devices, or history compaction NEVER break
 /// the stable upstream KV-cache prefix.
+/// `compaction_epoch` is only used to locate legacy epoch-scoped fallback
+/// snapshots; it is never part of the canonical key. Note the durable paths
+/// (`execute_job.rs`, `execution_host/storage.rs`) read `_compactionEpoch` but
+/// no code currently writes it, so durable epochs are `0` and the invariant is
+/// exercised by the standalone `AgentRunner` ledger-generation path when it
+/// advances or when a caller supplies a non-zero epoch.
 pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<String> {
     let base_prompt = compose_system_prompt(input.role, input.config, None, &[]);
 
@@ -4084,16 +4103,26 @@ mod tests {
         let ep0 = layer1_snapshot_candidate_keys(7, "conv-1", 0, ToolProfile::Full);
         let ep3 = layer1_snapshot_candidate_keys(7, "conv-1", 3, ToolProfile::Full);
         assert_eq!(
-            ep0[0], "u7:conv-1:pfull",
-            "canonical snapshot key must not embed a compaction epoch"
+            ep0,
+            vec![
+                "u7:conv-1:pfull".to_owned(),
+                "u7:conv-1:ep0:pfull".to_owned(),
+            ],
+            "canonical key first, then the exactly-matching legacy epoch key"
+        );
+        assert_eq!(
+            ep3,
+            vec![
+                "u7:conv-1:pfull".to_owned(),
+                "u7:conv-1:ep3:pfull".to_owned(),
+                "u7:conv-1:ep0:pfull".to_owned(),
+            ],
+            "canonical key first, current-epoch legacy key second to keep continuity with the last sent snapshot, Turn-1 ep0 last; intermediate legacy epochs epK are not probed"
         );
         assert_eq!(
             ep3[0], ep0[0],
             "compaction must resolve the same frozen Layer-1 snapshot key"
         );
-        assert!(ep0.contains(&"u7:conv-1:ep0:pfull".to_owned()));
-        assert!(ep3.contains(&"u7:conv-1:ep3:pfull".to_owned()));
-        assert!(ep3.contains(&"u7:conv-1:ep0:pfull".to_owned()));
         assert_ne!(
             layer1_snapshot_candidate_keys(7, "conv-1", 0, ToolProfile::MinimalCoding)[0],
             ep0[0],

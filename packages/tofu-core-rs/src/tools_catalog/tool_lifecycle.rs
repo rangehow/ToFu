@@ -14,8 +14,9 @@
 //! - Search availability diagnostics for explicitly disabled tools
 //!   (`disabled_tool_search_availability`).
 //! - Compact durable `_toolWireBaseline` validation and construction with
-//!   explicit `(ownerUserId, conversationId)` ownership and automatic
-//!   compaction-boundary garbage collection.
+//!   explicit `(ownerUserId, conversationId)` ownership and compaction-invariant
+//!   carry-forward (a changed `compactionBoundary` re-tags the frozen baseline
+//!   instead of discarding it, so the wire `tools` prefix survives compaction).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -208,8 +209,15 @@ fn schema_index_by_name(tools: &[Value]) -> HashMap<String, Value> {
 /// frozen wire baseline: the validated slot is re-tagged to the current
 /// boundary so the provider-visible `tools` array stays byte-identical across
 /// compaction (the message history after the tools/system header is what
-/// compaction rewrites). Physical GC happens only on conversation reset/fork
-/// (`reset: true`, new `conversationId`, or a different owner).
+/// compaction rewrites).
+///
+/// `None` is returned only when the slot cannot belong to this conversation
+/// (version/owner/conversation mismatch, malformed shape, or the defensive
+/// `reset: true` marker — no writer sets that marker today). No code path
+/// deletes a stored baseline row: a fresh baseline is built and stored only
+/// when no valid slot exists for the current `u{owner}:{conversationId}` key
+/// (e.g. a new conversation or fork with a new `conversationId`, which reads a
+/// different key rather than garbage-collecting the old row).
 pub fn validate_tool_wire_baseline(
     slot: &Value,
     owner_user_id: i64,
@@ -317,7 +325,7 @@ pub fn build_tool_wire_baseline(
 
 /// Reconcile a turn's assembled tool surface against conversation `disabledTools`,
 /// `planMode`, and any frozen `previous_wire_names` from earlier turns of the
-/// same compaction epoch.
+/// same conversation (carried across compaction boundaries).
 ///
 /// Guarantees:
 /// - `executable_catalog` NEVER contains a disabled or Plan-Mode-banned tool.
@@ -505,8 +513,10 @@ pub fn reconcile_tool_lifecycle(payload: &Value) -> Value {
             }
         }
     } else {
-        // Fresh conversation or post-compaction epoch: omit disabled and
+        // Fresh conversation or no valid frozen baseline (Turn 1, or the first
+        // turn under a new owner/conversation key): omit disabled and
         // plan-mode-banned tools directly from wire so Turn 1 stays lean.
+        // Compaction is NOT a fresh path: it carries the frozen baseline.
         prefix_preserved = false;
         for tool in &candidate_wire_tools {
             let name = tool_schema_name(tool);

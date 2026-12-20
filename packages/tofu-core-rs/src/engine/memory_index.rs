@@ -2996,7 +2996,7 @@ pub fn build_static_layer1_context(
 
 /// Builds a frozen Turn-1 snapshot of repo-native `.tofu/memory/{RULES.md,INDEX.md}`
 /// wrapped with a single 1-line passive reference notice. Callers freeze this
-/// snapshot once at session start (per compaction epoch) so background
+/// snapshot once at session start (compaction-invariant) so background
 /// compaction writes to `INDEX.md` never invalidate Layer-1 KV caches.
 pub fn build_project_memory_turn1_snapshot(workspace: &Path) -> Option<String> {
     let pm_store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);

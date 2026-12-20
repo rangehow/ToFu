@@ -61,6 +61,19 @@ The command uses the ordinary Turn/steer path. A synthetic event, a report, a
 worker message or a model-authored summary cannot create human authority or
 grant a Worker access.
 
+A live owner message sent while the router is replying is committed to the
+active reply Turn and appears immediately in the conversation transcript as an
+owner steer row (never hidden until the Turn settles). At the next model
+boundary its carrier is labelled `[Owner message sent while you were replying ·
+steer_id=<id>]` with the owner text; nonhuman mid-reply steers carry a distinct
+nonhuman label and never mark owner words. `route_to_project` accepts that
+live human steer via `source_steer_id` (resolved from the current reply Turn's
+committed `_userSteerInjects` record, still verifying the human author). When a
+stale `source_turn_id`'s excerpt matches exactly one active human steer on the
+current reply, the call resolves that steer record deterministically; otherwise
+an `owner_excerpt_mismatch` error names the active human steer id(s) so the
+caller can pass `source_steer_id`.
+
 ### R3. Project reports and questions relay to the Global Router
 
 A project report records a passive notice for the owner's Global Router

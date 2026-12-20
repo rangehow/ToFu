@@ -1251,10 +1251,11 @@ causes:
     never offers a forwarded input as a router
     `route_to_project(source_turn_id=...)` target.
   - Layer-1 static context is frozen once per `(owner, conversation_id,
-    compaction_epoch, profile)` in `session_layer1_prefix_v1` (removing live
-    node online-state flapping) and consolidated into ONE canonical
-    `Role::System` message (`consolidate_system_messages`) across both ledger
-    and non-ledger paths.
+    profile)` in `session_layer1_prefix_v1` (removing live node online-state
+    flapping) and reused verbatim across compaction epochs (only history spans
+    are rewritten; the stable system/tools header is preserved) and
+    consolidated into ONE canonical `Role::System` message
+    (`consolidate_system_messages`) across both ledger and non-ledger paths.
   - `Session` extracts `<system_turn_context>` as request-time-only (never
     persisted to durable history or `turn.ledger.append_group`); defense-in-depth
     in `tofu-compaction` adds `SpanRecord.is_meta` + `LineageKey::TurnContext`,

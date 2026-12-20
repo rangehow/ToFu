@@ -200,10 +200,16 @@ fn schema_index_by_name(tools: &[Value]) -> HashMap<String, Value> {
     map
 }
 
-/// Validate an existing private `_toolWireBaseline` slot against explicit owner,
-/// conversation identity, and current compaction boundary.
-/// Returns `None` on absence, ownership/fork mismatch, malformed shape, or a
-/// changed compaction boundary (triggering automatic post-compaction GC).
+/// Validate an existing private `_toolWireBaseline` slot against explicit owner
+/// and conversation identity, carrying it forward across compaction boundaries.
+/// Returns `None` on absence, ownership/fork/reset mismatch, or malformed shape.
+///
+/// A changed `compactionBoundary` (Layer-2 compaction) never discards the
+/// frozen wire baseline: the validated slot is re-tagged to the current
+/// boundary so the provider-visible `tools` array stays byte-identical across
+/// compaction (the message history after the tools/system header is what
+/// compaction rewrites). Physical GC happens only on conversation reset/fork
+/// (`reset: true`, new `conversationId`, or a different owner).
 pub fn validate_tool_wire_baseline(
     slot: &Value,
     owner_user_id: i64,
@@ -224,13 +230,6 @@ pub fn validate_tool_wire_baseline(
         return None;
     }
     if obj.get("reset").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    let stored_boundary = obj
-        .get("compactionBoundary")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if stored_boundary != compaction_boundary {
         return None;
     }
     let wire_names = value_string_vec(obj.get("wireNames"), MAX_BASELINE_WIRE_NAMES);
@@ -254,7 +253,7 @@ pub fn validate_tool_wire_baseline(
         "version": TOOL_WIRE_BASELINE_VERSION,
         "ownerUserId": owner_user_id,
         "conversationId": conversation_id.trim(),
-        "compactionBoundary": stored_boundary,
+        "compactionBoundary": compaction_boundary,
         "wireNames": wire_names,
         "executableNames": executable_names,
         "disabledTools": disabled_tools,
@@ -1161,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_validation_enforces_owner_conv_and_compaction_gc() {
+    fn baseline_validation_enforces_owner_conv_and_carries_across_compaction() {
         let slot = build_tool_wire_baseline(
             7,
             "conv-a",
@@ -1175,7 +1174,22 @@ mod tests {
         // Different owner or cloned conversation cannot inherit the wire freeze.
         assert!(validate_tool_wire_baseline(&slot, 8, "conv-a", "epoch-1").is_none());
         assert!(validate_tool_wire_baseline(&slot, 7, "conv-b", "epoch-1").is_none());
-        // Compaction advances the boundary => automatically resets baseline for physical GC.
-        assert!(validate_tool_wire_baseline(&slot, 7, "conv-a", "epoch-2").is_none());
+        // Compaction advances the boundary => the baseline is carried forward
+        // verbatim (re-tagged) so the wire tool prefix stays byte-identical.
+        let carried = validate_tool_wire_baseline(&slot, 7, "conv-a", "epoch-2")
+            .expect("compaction must carry the frozen wire baseline forward");
+        assert_eq!(carried["compactionBoundary"], json!("epoch-2"));
+        assert_eq!(carried["wireNames"], slot["wireNames"]);
+        assert_eq!(carried["executableNames"], slot["executableNames"]);
+        assert_eq!(carried["disabledTools"], slot["disabledTools"]);
+        assert_eq!(carried["planMode"], slot["planMode"]);
+        assert_eq!(carried["hasGateway"], slot["hasGateway"]);
+        // Explicit reset or version mismatch still discards the baseline for GC.
+        let mut reset_slot = slot.clone();
+        reset_slot["reset"] = json!(true);
+        assert!(validate_tool_wire_baseline(&reset_slot, 7, "conv-a", "epoch-2").is_none());
+        let mut stale_version = slot.clone();
+        stale_version["version"] = json!(TOOL_WIRE_BASELINE_VERSION + 1);
+        assert!(validate_tool_wire_baseline(&stale_version, 7, "conv-a", "epoch-2").is_none());
     }
 }

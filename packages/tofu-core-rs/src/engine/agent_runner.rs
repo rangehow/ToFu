@@ -193,49 +193,117 @@ pub struct Layer1AssemblyInput<'a> {
     pub precomputed_resource_ctx: Option<String>,
 }
 
+/// Candidate storage keys for the frozen Layer-1 static context snapshot.
+///
+/// The first key is the canonical compaction-invariant key
+/// `u{owner}:{conversation_id}:p{profile}`: compaction rewrites message history
+/// only, so the stable system header must stay byte-identical across an epoch
+/// change. The remaining keys are read-only compatibility fallbacks for
+/// snapshots written by earlier builds that embedded `:ep{compaction_epoch}:`.
+pub fn layer1_snapshot_candidate_keys(
+    owner_user_id: u64,
+    conversation_id: &str,
+    compaction_epoch: i64,
+    profile: ToolProfile,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(3);
+    keys.push(format!(
+        "u{owner_user_id}:{conversation_id}:p{}",
+        profile.as_str()
+    ));
+    let legacy_epoch = format!(
+        "u{owner_user_id}:{conversation_id}:ep{compaction_epoch}:p{}",
+        profile.as_str()
+    );
+    if !keys.contains(&legacy_epoch) {
+        keys.push(legacy_epoch);
+    }
+    if compaction_epoch != 0 {
+        let legacy_ep0 = format!(
+            "u{owner_user_id}:{conversation_id}:ep0:p{}",
+            profile.as_str()
+        );
+        if !keys.contains(&legacy_ep0) {
+            keys.push(legacy_ep0);
+        }
+    }
+    keys
+}
+
 /// Assemble the single canonical, KV-cache-immutable Layer-1 `Role::System`
 /// prompt string for a Turn.
 ///
 /// When a durable storage authority and non-empty `conversation_id` are bound,
 /// Turn 1's assembled static context snapshot (`AGENTS.md`, `.tofu/memory/{RULES,INDEX}.md`,
 /// `skills_index`, `[Available User Resources]`) is frozen once in
-/// `session_layer1_prefix_v1` per `(owner, conversation_id, compaction_epoch)`
-/// and reused verbatim on Turn 2..N so mid-session mutations to `INDEX.md` or
-/// paired devices NEVER break upstream KV caches.
+/// `session_layer1_prefix_v1` per `(owner, conversation_id, profile)` and
+/// reused verbatim on Turn 2..N — across compaction epochs too — so mid-session
+/// mutations to `INDEX.md`, paired devices, or history compaction NEVER break
+/// the stable upstream KV-cache prefix.
 pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<String> {
     let base_prompt = compose_system_prompt(input.role, input.config, None, &[]);
 
-    let snapshot_key = (!input.conversation_id.is_empty()).then(|| {
-        format!(
-            "u{}:{}:ep{}:p{}",
+    let snapshot_keys = (!input.conversation_id.is_empty()).then(|| {
+        layer1_snapshot_candidate_keys(
             input.owner_user_id,
             input.conversation_id,
             input.compaction_epoch,
-            input.profile.as_str()
+            input.profile,
         )
     });
+    let snapshot_key = snapshot_keys.as_ref().map(|keys| keys[0].clone());
 
     // 1. Check frozen Turn-1 static context snapshot for Turn 2+ KV-cache stability.
-    let frozen_static_ctx = match (input.storage_client, snapshot_key.as_deref()) {
-        (Some(client), Some(key)) => {
-            let req = json!({
-                "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
-                "key": key,
-            });
-            client
-                .query("record.get", req.as_object(), None, None)
-                .ok()
-                .filter(|row| !row.is_null())
-                .and_then(|row| {
-                    row.pointer("/value/context")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+    let frozen_static_ctx = match (input.storage_client, snapshot_keys.as_deref()) {
+        (Some(client), Some(keys)) => {
+            let mut hit: Option<(String, String)> = None;
+            for key in keys {
+                let req = json!({
+                    "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                    "key": key,
+                });
+                if let Some(ctx) = client
+                    .query("record.get", req.as_object(), None, None)
+                    .ok()
+                    .filter(|row| !row.is_null())
+                    .and_then(|row| {
+                        row.pointer("/value/context")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                {
+                    hit = Some((key.clone(), ctx));
+                    break;
+                }
+            }
+            hit
         }
         _ => None,
     };
 
-    let static_ctx_block = if let Some(frozen) = frozen_static_ctx {
+    let static_ctx_block = if let Some((hit_key, frozen)) = frozen_static_ctx {
+        if let (Some(client), Some(canonical)) = (input.storage_client, snapshot_key.as_deref()) {
+            // Promote a legacy epoch-scoped snapshot to the canonical
+            // compaction-invariant key so later turns need one lookup.
+            if hit_key != canonical && !frozen.is_empty() {
+                let put_p = json!({
+                    "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                    "key": canonical,
+                    "value": {
+                        "version": 1,
+                        "context": frozen,
+                    },
+                    "expected_version": 0,
+                });
+                let cmd_id = layer1_prefix_command_id(
+                    input.attempt_id,
+                    input.compaction_epoch,
+                    canonical,
+                    &frozen,
+                );
+                let _ = client.command("record.put", put_p.as_object(), Some(&cmd_id), None);
+            }
+        }
         (!frozen.is_empty()).then_some(frozen)
     } else {
         let stable_ctx = match input.precomputed_stable_ctx.clone() {
@@ -2277,7 +2345,6 @@ struct StandaloneMcpRuntimeState {
 #[derive(Clone, PartialEq, Eq)]
 struct FrozenLayer1Key {
     profile: ToolProfile,
-    compaction_generation: u64,
     system_prompt_override: Option<String>,
 }
 
@@ -2415,15 +2482,31 @@ impl AgentRunner {
     }
 
     /// Reset the in-memory L1 context ledger frame and frozen Layer-1 snapshot
-    /// (call after `/clear`, `/tree`, `/rewind`, `/fork`, or `/compact` so the
-    /// next turn backfills the active branch cleanly).
+    /// (call after `/clear`, `/tree`, `/rewind`, `/fork` so the next turn
+    /// backfills the active branch cleanly and refreshes workspace
+    /// instructions). Context compaction must use
+    /// [`Self::reset_context_ledger_preserving_layer1`] instead.
     pub fn reset_context_ledger(&self) {
+        self.reset_context_ledger_inner(true);
+    }
+
+    /// Reset the in-memory L1 context ledger frame after context compaction
+    /// while keeping the frozen Layer-1 system prefix byte-identical: only
+    /// history spans are rewritten, so the stable system/tools header survives
+    /// compaction and keeps hitting the provider KV cache.
+    pub fn reset_context_ledger_preserving_layer1(&self) {
+        self.reset_context_ledger_inner(false);
+    }
+
+    fn reset_context_ledger_inner(&self, clear_frozen_layer1: bool) {
         self.ledger.reset_frame(&self.ledger_frame());
         if let Ok(mut digests) = self.last_committed_digests.lock() {
             digests.clear();
         }
-        if let Ok(mut frozen) = self.frozen_layer1.lock() {
-            *frozen = None;
+        if clear_frozen_layer1 {
+            if let Ok(mut frozen) = self.frozen_layer1.lock() {
+                *frozen = None;
+            }
         }
     }
 
@@ -2768,7 +2851,7 @@ impl AgentRunner {
             Err(_) => (synthesize_structured_compaction_fallback(history), true),
         };
         let tokens_after = estimate_text_tokens(&summary);
-        self.reset_context_ledger();
+        self.reset_context_ledger_preserving_layer1();
         if self.config.effective_auto_distill() && self.config.workspace.is_dir() {
             let _ = distill_compaction_lessons(
                 &self.config.workspace,
@@ -2875,11 +2958,11 @@ impl AgentRunner {
             });
         }
 
-        // Freeze Layer-1 system prompt per `(profile, compaction_generation, system_prompt)`
-        // so post-turn `.tofu/memory/INDEX.md` updates NEVER break Turn 2..N KV-cache prefix!
+        // Freeze Layer-1 system prompt per `(profile, system_prompt)` for the
+        // runner lifetime so post-turn `.tofu/memory/INDEX.md` updates and
+        // context compaction NEVER break Turn 2..N KV-cache prefix!
         let desired_key = FrozenLayer1Key {
             profile: self.config.profile,
-            compaction_generation: self.ledger.compaction_generation(),
             system_prompt_override: self.config.system_prompt.clone(),
         };
         let sys_prompt = {
@@ -2892,7 +2975,7 @@ impl AgentRunner {
                         storage_client: None,
                         owner_user_id: self.config.owner_user_id,
                         conversation_id: "",
-                        compaction_epoch: desired_key.compaction_generation as i64,
+                        compaction_epoch: 0,
                         attempt_id: &self.config.task_id,
                         role: SessionRole::Unspecified,
                         profile: self.config.profile,
@@ -2921,7 +3004,7 @@ impl AgentRunner {
                     storage_client: None,
                     owner_user_id: self.config.owner_user_id,
                     conversation_id: "",
-                    compaction_epoch: desired_key.compaction_generation as i64,
+                    compaction_epoch: 0,
                     attempt_id: &self.config.task_id,
                     role: SessionRole::Unspecified,
                     profile: self.config.profile,
@@ -3994,6 +4077,94 @@ mod tests {
             "Layer-4 server advertisement must uphold 2026-11-13 search-only invariant (no individual MCP tool names): {}",
             note.content
         );
+    }
+
+    #[test]
+    fn layer1_snapshot_keys_are_compaction_invariant() {
+        let ep0 = layer1_snapshot_candidate_keys(7, "conv-1", 0, ToolProfile::Full);
+        let ep3 = layer1_snapshot_candidate_keys(7, "conv-1", 3, ToolProfile::Full);
+        assert_eq!(
+            ep0[0], "u7:conv-1:pfull",
+            "canonical snapshot key must not embed a compaction epoch"
+        );
+        assert_eq!(
+            ep3[0], ep0[0],
+            "compaction must resolve the same frozen Layer-1 snapshot key"
+        );
+        assert!(ep0.contains(&"u7:conv-1:ep0:pfull".to_owned()));
+        assert!(ep3.contains(&"u7:conv-1:ep3:pfull".to_owned()));
+        assert!(ep3.contains(&"u7:conv-1:ep0:pfull".to_owned()));
+        assert_ne!(
+            layer1_snapshot_candidate_keys(7, "conv-1", 0, ToolProfile::MinimalCoding)[0],
+            ep0[0],
+            "profiles keep distinct snapshot keys"
+        );
+    }
+
+    #[test]
+    fn standalone_compaction_preserves_stable_layer1_header_and_tools() {
+        let ws = temp_workspace("compaction-prefix");
+        std::fs::create_dir_all(ws.join(".tofu/memory")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "# Rules\nversion-one\n").unwrap();
+        std::fs::write(ws.join(".tofu/memory/INDEX.md"), "memory-v1\n").unwrap();
+        let mut cfg = StandaloneRunConfig::new(
+            ws.clone(),
+            "gpt-5.4".into(),
+            "http://127.0.0.1:1/v1".into(),
+            "sk-test".into(),
+        );
+        cfg.profile = ToolProfile::CodingWithSearch;
+        cfg.conversation_id = "conv-compaction".into();
+        cfg.auto_checkpoint = false;
+        let runner = AgentRunner::new(cfg);
+        let (tools_before, _, sys_before) = runner.build_surface_and_system_prompt();
+        let sys_before = sys_before.expect("Layer-1 system prompt");
+        assert!(
+            sys_before.contains("version-one"),
+            "Turn-1 Layer-1 must carry AGENTS.md: {sys_before}"
+        );
+
+        // Simulate workspace/memory drift during the session, then a real
+        // compaction ledger reset (the `compact_history` path).
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "# Rules\nversion-two-after-compaction\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join(".tofu/memory/INDEX.md"), "memory-v2\n").unwrap();
+        let gen_before = runner.context_ledger().compaction_generation();
+        runner.reset_context_ledger_preserving_layer1();
+        assert!(
+            runner.context_ledger().compaction_generation() > gen_before,
+            "compaction reset must advance the ledger generation"
+        );
+
+        let (tools_after, _, sys_after) = runner.build_surface_and_system_prompt();
+        let sys_after = sys_after.expect("Layer-1 system prompt after compaction");
+        assert_eq!(
+            sys_before, sys_after,
+            "compaction must keep the stable Layer-1 system header byte-identical"
+        );
+        assert_eq!(
+            serde_json::to_string(&tools_before).unwrap(),
+            serde_json::to_string(&tools_after).unwrap(),
+            "compaction must keep wire tool definitions byte-identical"
+        );
+        assert!(
+            !sys_after.contains("version-two-after-compaction"),
+            "compaction must not rebuild Layer-1 from mutated workspace files"
+        );
+
+        // An explicit branch reset (`/clear`, `/rewind`, `/fork`) may refresh.
+        runner.reset_context_ledger();
+        let (_, _, sys_refreshed) = runner.build_surface_and_system_prompt();
+        let sys_refreshed = sys_refreshed.expect("refreshed Layer-1 prompt");
+        assert!(
+            sys_refreshed.contains("version-two-after-compaction"),
+            "explicit branch reset must refresh Layer-1: {sys_refreshed}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

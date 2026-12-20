@@ -32,6 +32,9 @@
 /* A styled flex body overrides the UA's closed-<details> hiding rule. Keep
    every injection lane compact until its summary is explicitly opened. */
 .sw-inbox-row:not([open])>.sw-inbox-row-body{display:none}
+.sw-inbox-row.sw-steer-row>.sw-inbox-row-body{display:flex}
+.sw-inbox-row.sw-steer-row>.sw-inbox-row-header{cursor:default}
+.conversation-surface .sw-inbox-row.sw-steer-row>.sw-inbox-row-header::after{content:none}
 .sw-inbox-row-empty{color:var(--text-tertiary);font-size:var(--font-size-sm);font-style:italic}
 /* ── Beautified sub-agent / peer update cards (human view) ──
    Replaces the old raw-<pre> XML dump. Clean field header + Markdown body. */

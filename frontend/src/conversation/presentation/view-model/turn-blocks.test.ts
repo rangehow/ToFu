@@ -275,3 +275,34 @@ describe('slimmed terminal segment hydration', () => {
     expect(batchBlocks.map(block => block.blockId)).toEqual(['tool:child_1']);
   });
 });
+
+describe('mid-reply owner steer visibility', () => {
+  it('projects a pending owner steer immediately as a user-steer sidecar block', () => {
+    const steerRecord = {
+      blockId: 'injection:user-steer:tmp_steer_1',
+      commandId: 'tmp_steer_1',
+      count: 1,
+      deliveryState: 'pending',
+      round: 2,
+      previews: [{ text: '你们要配合' }],
+      author: { actor: 'human', text: '你们要配合' },
+    };
+    const source = {
+      turnId: 'steer-reply', actor: 'assistant', status: 'running', laneId: 'main', projectionRevision: 4,
+      projection: {
+        content: '',
+        segments: [],
+        _userSteerInjects: [steerRecord],
+      },
+    } as unknown as TurnRecord;
+    const before = JSON.stringify(source);
+    const blocks = selectTurnBlocks(source);
+    const steer = blocks.find(block => block.kind === 'injections');
+    expect(steer).toMatchObject({
+      kind: 'injections',
+      channel: 'user-steer',
+      source: steerRecord,
+    });
+    expect(JSON.stringify(source)).toBe(before);
+  });
+});

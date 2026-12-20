@@ -709,6 +709,30 @@ mod real_authority {
             "steer-mid-turn-1",
         );
 
+        // The steer is visible in the Turn projection immediately (before any
+        // model boundary or Turn settlement): transcript consumers read it live.
+        let immediate = client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": "steer-rebase-conv",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                    "include_projection": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let steer_records = immediate["projection"]["_userSteerInjects"]
+            .as_array()
+            .expect("pending steer in turn projection immediately");
+        assert_eq!(steer_records.len(), 1);
+        assert_eq!(steer_records[0]["deliveryState"], "pending");
+        assert_eq!(steer_records[0]["commandId"], "steer-mid-turn-1");
+        assert_eq!(steer_records[0]["author"]["text"], "Check edge case");
+
         // Recording a 2-event batch must rebase onto the post-steer revision,
         // preserve the steer, append text cleanly, and keep future events aligned.
         store

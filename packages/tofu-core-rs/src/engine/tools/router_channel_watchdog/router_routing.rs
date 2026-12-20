@@ -1,5 +1,6 @@
 use serde_json::{json, Map, Value};
 
+use crate::engine::storage_v2::{active_human_steers, human_steer_record};
 use crate::engine::tools::coordination_runtime::{
     binding_key, enqueue_or_steer_live_turn, normalize_project_path, record_get, record_list_all,
     resolve_conversation_model, router_home_path, sha256_hex, watchdog_home_path,
@@ -330,7 +331,47 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                 is_error: true,
             };
         }
-        if let Some(tid) = source_turn {
+
+        // The live reply Turn executing this tool call owns the active human
+        // steers committed while the owner was being answered. Read it once so
+        // a bare `source_steer_id` resolves here and an active steer excerpt
+        // can be matched deterministically.
+        let current_reply_turn = if cc.storage.turn_id.trim().is_empty() {
+            None
+        } else {
+            cc.storage
+                .client
+                .query(
+                    "turn.get",
+                    json!({
+                        "conversation_id": cc.storage.conversation_id,
+                        "user_id": owner,
+                        "turn_id": cc.storage.turn_id,
+                        "include_projection": true,
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .ok()
+                .filter(Value::is_object)
+        };
+        let current_reply_turn_id = current_reply_turn
+            .as_ref()
+            .and_then(|turn| turn.get("turnId").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(cc.storage.turn_id)
+            .to_owned();
+        let reply_active_steers = current_reply_turn
+            .as_ref()
+            .map(|turn| active_human_steers(turn, owner))
+            .unwrap_or_default();
+        let active_steer_ids: Vec<String> = reply_active_steers
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Some(tid) = source_turn.filter(|_| source_steer.is_none()) {
             forwarded.insert("turnId".into(), json!(tid));
             let turn_query = json!({
                 "conversation_id": cc.storage.conversation_id,
@@ -404,20 +445,47 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                 forwarded_attachments.extend(atts.iter().cloned());
             }
             if let Some(excerpt) = owner_excerpt {
-                if !source_content.is_empty() && !source_content.contains(excerpt) {
-                    return ToolRun::Finished {
-                        output: json!({
+                if !source_content.contains(excerpt) {
+                    // A stale source_turn_id from the turn that started this
+                    // reply must not hide a live owner steer: when exactly one
+                    // active human steer on the current reply contains the
+                    // excerpt, resolve that steer record deterministically.
+                    let excerpt_matches: Vec<&(String, String)> = reply_active_steers
+                        .iter()
+                        .filter(|(_, text)| text.contains(excerpt))
+                        .collect();
+                    if excerpt_matches.len() == 1 {
+                        forwarded.insert("steerId".into(), json!(excerpt_matches[0].0.clone()));
+                        forwarded.insert("turnId".into(), json!(current_reply_turn_id));
+                        forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
+                        resolved_text = Some(excerpt.to_owned());
+                        forward_as_human = true;
+                    } else {
+                        let mut error = json!({
                             "error": "owner_excerpt_mismatch",
                             "source_turn_id": tid,
-                            "detail": "owner_excerpt must be an exact verbatim substring of the owner's source turn.",
-                        })
-                        .to_string(),
-                        is_error: true,
-                    };
+                            "active_steer_ids": active_steer_ids.clone(),
+                            "detail": "owner_excerpt must be an exact verbatim substring of the owner's source turn or of one active owner steer on this reply; pass that steer's id as source_steer_id.",
+                        });
+                        if active_steer_ids.len() == 1 {
+                            error["active_steer_id"] = json!(active_steer_ids[0].clone());
+                        }
+                        if excerpt_matches.len() > 1 {
+                            error["matched_steer_ids"] = json!(excerpt_matches
+                                .iter()
+                                .map(|(id, _)| id.clone())
+                                .collect::<Vec<_>>());
+                        }
+                        return ToolRun::Finished {
+                            output: error.to_string(),
+                            is_error: true,
+                        };
+                    }
+                } else {
+                    forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
+                    resolved_text = Some(excerpt.to_owned());
+                    forward_as_human = true;
                 }
-                forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
-                resolved_text = Some(excerpt.to_owned());
-                forward_as_human = true;
             } else if !source_content.trim().is_empty() {
                 resolved_text = Some(source_content.trim().to_owned());
                 forward_as_human = true;
@@ -425,30 +493,39 @@ pub(in crate::engine::tools) fn tool_route_to_project(
         }
         if let Some(sid) = source_steer {
             forwarded.insert("steerId".into(), json!(sid));
-            forwarded
-                .entry("turnId".to_owned())
-                .or_insert_with(|| json!(source_turn.unwrap_or(sid)));
-            // Verify the steer against durable `_userSteerInjects` on the router
-            // conversation's turns so a non-human steer can never be forwarded as
-            // human authority.
+            // Locate the commit record: the current reply Turn first (a live
+            // steer), then the named source Turn, then any Turn in the
+            // conversation. Only a verified human steer can authorize a forward.
             let find_steer_in_turn = |t: &Value| -> Option<Value> {
                 t.pointer("/projection/_userSteerInjects")
                     .and_then(Value::as_array)
                     .and_then(|steers| {
-                        steers.iter().find(|s| {
-                            s.get("commandId").and_then(Value::as_str) == Some(sid)
-                                || s.get("blockId")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|b| b.ends_with(sid))
-                        })
+                        steers
+                            .iter()
+                            .find(|s| {
+                                s.get("commandId").and_then(Value::as_str) == Some(sid)
+                                    || s.get("blockId")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|b| b.ends_with(sid))
+                            })
+                            .cloned()
                     })
-                    .cloned()
             };
-            let steer_doc = source_turn
-                .and_then(|tid| {
-                    cc.storage
-                        .client
-                        .query(
+            let containing_turn_id = |turn: &Value| -> Option<String> {
+                turn.get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            };
+            let mut located: Option<(Value, String)> =
+                current_reply_turn.as_ref().and_then(|reply| {
+                    find_steer_in_turn(reply).map(|record| (record, current_reply_turn_id.clone()))
+                });
+            if located.is_none() {
+                if let Some(tid) = source_turn {
+                    if tid != current_reply_turn_id {
+                        if let Ok(turn) = cc.storage.client.query(
                             "turn.get",
                             json!({
                                 "conversation_id": cc.storage.conversation_id,
@@ -459,38 +536,53 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                             .as_object(),
                             None,
                             None,
-                        )
-                        .ok()
-                        .and_then(|t| find_steer_in_turn(&t))
-                })
-                .or_else(|| {
-                    cc.storage
-                        .client
-                        .query(
-                            "turn.list",
-                            json!({
-                                "conversation_id": cc.storage.conversation_id,
-                                "user_id": owner,
-                                "include_projection": true,
-                            })
-                            .as_object(),
-                            None,
-                            None,
-                        )
-                        .ok()
-                        .and_then(|res| {
-                            let turns = res
-                                .as_array()
-                                .or_else(|| res.get("items").and_then(Value::as_array))
-                                .or_else(|| res.get("turns").and_then(Value::as_array))?;
-                            turns.iter().rev().find_map(find_steer_in_turn)
+                        ) {
+                            if let Some(record) = find_steer_in_turn(&turn) {
+                                let turn_id =
+                                    containing_turn_id(&turn).unwrap_or_else(|| tid.to_owned());
+                                located = Some((record, turn_id));
+                            }
+                        }
+                    }
+                }
+            }
+            if located.is_none() {
+                located = cc
+                    .storage
+                    .client
+                    .query(
+                        "turn.list",
+                        json!({
+                            "conversation_id": cc.storage.conversation_id,
+                            "user_id": owner,
+                            "include_projection": true,
                         })
-                });
-            let Some(steer_rec) = steer_doc else {
+                        .as_object(),
+                        None,
+                        None,
+                    )
+                    .ok()
+                    .and_then(|res| {
+                        let turns = res
+                            .as_array()
+                            .or_else(|| res.get("items").and_then(Value::as_array))
+                            .or_else(|| res.get("turns").and_then(Value::as_array))?;
+                        turns.iter().rev().find_map(|turn| {
+                            find_steer_in_turn(turn).map(|record| {
+                                let turn_id = containing_turn_id(turn)
+                                    .or_else(|| source_turn.map(str::to_owned))
+                                    .unwrap_or_else(|| sid.to_owned());
+                                (record, turn_id)
+                            })
+                        })
+                    });
+            }
+            let Some((steer_rec, steer_turn_id)) = located else {
                 return ToolRun::Finished {
                     output: json!({
                         "error": "source_steer_not_found",
                         "source_steer_id": sid,
+                        "active_steer_ids": active_steer_ids.clone(),
                         "detail": "The named source_steer_id was not found on the current Turn.",
                     })
                     .to_string(),
@@ -507,34 +599,65 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                         "error": "source_steer_not_human",
                         "source_steer_id": sid,
                         "actor": steer_actor,
+                        "active_steer_ids": active_steer_ids.clone(),
                         "detail": "Only a human mid-reply steer may be forwarded as project authorization.",
                     })
                     .to_string(),
                     is_error: true,
                 };
             }
-            let steer_text = steer_rec
-                .pointer("/author/text")
+            let delivery_state = steer_rec
+                .get("deliveryState")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+                .unwrap_or("");
+            let Some((_, steer_text)) = human_steer_record(&steer_rec, owner) else {
+                if delivery_state == "queued" {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "error": "source_steer_not_active",
+                            "source_steer_id": sid,
+                            "deliveryState": delivery_state,
+                            "detail": "This steer missed the current Turn and was requeued as the next request; forward that Turn instead.",
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "source_steer_not_human",
+                        "source_steer_id": sid,
+                        "actor": steer_actor,
+                        "active_steer_ids": active_steer_ids.clone(),
+                        "detail": "Only a verified human mid-reply steer may be forwarded as project authorization.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            };
+            let steer_text = steer_text.trim();
+            forwarded.insert("turnId".into(), json!(steer_turn_id));
             if resolved_text.is_none() {
                 if let Some(excerpt) = owner_excerpt {
-                    if !steer_text.is_empty() && !steer_text.contains(excerpt) {
+                    if !steer_text.contains(excerpt) {
+                        let mut error = json!({
+                            "error": "owner_excerpt_mismatch",
+                            "source_steer_id": sid,
+                            "active_steer_ids": active_steer_ids.clone(),
+                            "detail": "owner_excerpt must be an exact verbatim substring of the owner's steer.",
+                        });
+                        if active_steer_ids.len() == 1 {
+                            error["active_steer_id"] = json!(active_steer_ids[0].clone());
+                        }
                         return ToolRun::Finished {
-                            output: json!({
-                                "error": "owner_excerpt_mismatch",
-                                "source_steer_id": sid,
-                                "detail": "owner_excerpt must be an exact verbatim substring of the owner's steer.",
-                            })
-                            .to_string(),
+                            output: error.to_string(),
                             is_error: true,
                         };
                     }
                     forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
                     resolved_text = Some(excerpt.to_owned());
                     forward_as_human = true;
-                } else if !steer_text.is_empty() {
+                } else {
                     resolved_text = Some(steer_text.to_owned());
                     forward_as_human = true;
                 }

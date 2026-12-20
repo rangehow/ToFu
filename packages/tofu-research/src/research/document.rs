@@ -1658,10 +1658,16 @@ pub struct OpeningFigure {
 /// malformed diagram must never leave a dangling label in the draft prompt.
 pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFigure>, String> {
     build_opening_figure(outline, |spec, caption| {
+        // Presentation facts (layout/font/prose metrics for the style gate) are
+        // measurements, not empirical claims plotted in the figure.
+        let mut claim_spec = spec.clone();
+        if let Some(obj) = claim_spec.as_object_mut() {
+            obj.remove("presentation");
+        }
         // Put array elements on separate lines so a comma separating two
         // coordinates cannot be read as a thousands separator.
         NumberSources::new(vec![brief["sources_text"].as_str().unwrap_or_default()])
-            .unsourced(&format!("{spec:#}\n{caption}"), &HashSet::new())
+            .unsourced(&format!("{claim_spec:#}\n{caption}"), &HashSet::new())
     })
 }
 

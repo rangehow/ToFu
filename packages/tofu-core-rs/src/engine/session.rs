@@ -5235,7 +5235,7 @@ fn parse_done_event_fields(
 
 /// Push into the currently open causal wave; an open wave with no backing
 /// vector is malformed state, reported as a typed error.
-fn push_open_wave<T>(waves: &mut Vec<Vec<T>>, item: T) -> Result<(), StoreError> {
+fn push_open_wave<T>(waves: &mut [Vec<T>], item: T) -> Result<(), StoreError> {
     let wave = waves.last_mut().ok_or_else(|| {
         session_shape_error(
             "causal wave partition",

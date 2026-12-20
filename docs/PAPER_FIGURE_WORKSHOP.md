@@ -44,6 +44,12 @@ Findings: `large_prose_block`, `caption_dependent_meaning`, `narrow_panel`,
 `palette_not_house_style`, plus label budget warnings. Omitted (`None`) fields
 are never guessed. Existing depth rules (`audit_figure_depth`) are unchanged.
 
+`audit_figures_with_style` aggregates every figure for paper readiness and
+render gates: every finding and every omitted presentation fact is a blocking
+error; omitted facts make the summary `unverified` and a paper with bad or
+unverified figures can never be green. Cross-figure palette inconsistency is
+reported as `palette_not_house_style`.
+
 ## Verification
 
 ```sh

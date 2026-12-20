@@ -923,7 +923,7 @@ pub(super) fn advance_folder_index_backfill(
     if rows.len() < MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION {
         mark_folder_index_complete(database, transaction)?;
     } else if let Some((last_key, _)) = rows.last() {
-        let cursor = encode_folder_index_cursor(&last_key.key_bytes())?;
+        let cursor = encode_folder_index_cursor(last_key.key_bytes())?;
         database.entity_put(transaction, folder_index_building_key(transaction)?, cursor)?;
     }
     Ok(())

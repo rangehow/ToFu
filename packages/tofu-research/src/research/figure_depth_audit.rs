@@ -334,6 +334,174 @@ pub fn audit_figure_style(input: &FigureAuditInput) -> FigureAudit {
     audit_figure_depth_with_style(input, &house_style_constraints(input.role))
 }
 
+/// One audited figure record inside a [`FigureAuditSummary`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureAuditRecord {
+    pub figure: String,
+    pub role: FigureRole,
+    pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub unknowns: Vec<String>,
+}
+
+/// Aggregate figure quality gate over every figure in a manuscript/render.
+///
+/// Every finding (depth, readability, caption independence, panel layout,
+/// font, palette) and every missing presentation metric is a blocking error:
+/// callers cannot downgrade them to warnings, so a paper with a bad or
+/// unverified figure can never be green.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureAuditSummary {
+    pub schema: String,
+    /// `passed` | `failed` | `unverified`
+    pub status: String,
+    pub passed: bool,
+    pub verified: bool,
+    pub checked_figures: usize,
+    pub unverified_figures: usize,
+    pub blocking_errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub unknowns: Vec<String>,
+    pub records: Vec<FigureAuditRecord>,
+}
+
+/// Presentation facts that must be supplied before a figure can be verified.
+/// Missing (`None`) facts are unverified, never guessed.
+pub fn figure_presentation_unknowns(input: &FigureAuditInput) -> Vec<String> {
+    let mut missing = Vec::new();
+    if input.prose_chars.is_none() {
+        missing.push("prose_chars".to_string());
+    }
+    if input.caption_dependent.is_none() {
+        missing.push("caption_dependent".to_string());
+    }
+    if input.panel_width_fraction.is_none() {
+        missing.push("panel_width_fraction".to_string());
+    }
+    if input.panel_gutter_cm.is_none() {
+        missing.push("panel_gutter_cm".to_string());
+    }
+    if input.panel_vertical_alignment.is_none() {
+        missing.push("panel_vertical_alignment".to_string());
+    }
+    if input.font_size_pt.is_none() {
+        missing.push("font_size_pt".to_string());
+    }
+    if input.palette.is_none() {
+        missing.push("palette".to_string());
+    }
+    missing
+}
+
+/// Audit every figure with the depth + house-style rules. Any finding
+/// (regardless of its local severity) and any unverified metric becomes a
+/// blocking error.
+pub fn audit_figures_with_style(figures: &[(String, FigureAuditInput)]) -> FigureAuditSummary {
+    if figures.is_empty() {
+        return FigureAuditSummary {
+            schema: "tofu.paper.figure_audit/v1".to_string(),
+            status: "unverified".to_string(),
+            passed: false,
+            verified: false,
+            checked_figures: 0,
+            unverified_figures: 0,
+            blocking_errors: vec![
+                "[figure_quality_unverified] no figures available for figure quality audit"
+                    .to_string(),
+            ],
+            warnings: Vec::new(),
+            unknowns: vec!["figures".to_string()],
+            records: Vec::new(),
+        };
+    }
+
+    let mut records = Vec::with_capacity(figures.len());
+    let mut blocking_errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut all_unknowns: Vec<String> = Vec::new();
+    let mut unverified_figures = 0usize;
+    let mut has_findings = false;
+    let mut first_palette: Option<(String, PalettePreset)> = None;
+
+    for (name, input) in figures {
+        let mut audit = audit_figure_style(input);
+        if let Some(palette) = input.palette {
+            match &first_palette {
+                None => first_palette = Some((name.clone(), palette)),
+                Some((first_name, first)) if *first != palette => {
+                    audit.findings.push(finding(
+                        CODE_PALETTE_NOT_ALLOWED,
+                        Severity::Error,
+                        format!(
+                            "palette {palette:?} differs from figure {first_name} palette {first:?}; one house palette must be consistent across figures"
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let mut unknowns = audit.unknowns.clone();
+        for field in figure_presentation_unknowns(input) {
+            if !unknowns.contains(&field) {
+                unknowns.push(field);
+            }
+        }
+        if !audit.findings.is_empty() {
+            has_findings = true;
+        }
+        for finding in &audit.findings {
+            let line = format!(
+                "[figure_quality] figure {name}: {}: {}",
+                finding.code, finding.detail
+            );
+            if finding.severity == Severity::Warning {
+                warnings.push(line.clone());
+            }
+            blocking_errors.push(line);
+        }
+        if !unknowns.is_empty() {
+            unverified_figures += 1;
+            for field in &unknowns {
+                let key = format!("{name}:{field}");
+                if !all_unknowns.contains(&key) {
+                    all_unknowns.push(key);
+                }
+            }
+            blocking_errors.push(format!(
+                "[figure_quality_unverified] figure {name}: unverified metric(s): {}",
+                unknowns.join(", ")
+            ));
+        }
+        records.push(FigureAuditRecord {
+            figure: name.clone(),
+            role: audit.role,
+            findings: audit.findings,
+            unknowns,
+        });
+    }
+
+    let verified = unverified_figures == 0;
+    let status = if has_findings {
+        "failed"
+    } else if !verified {
+        "unverified"
+    } else {
+        "passed"
+    };
+    FigureAuditSummary {
+        schema: "tofu.paper.figure_audit/v1".to_string(),
+        status: status.to_string(),
+        passed: blocking_errors.is_empty(),
+        verified,
+        checked_figures: figures.len(),
+        unverified_figures,
+        blocking_errors,
+        warnings,
+        unknowns: all_unknowns,
+        records,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +728,113 @@ mod style_tests {
         assert!(audit_figure_depth_with_style(&input, &style)
             .findings
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn verified_input(role: FigureRole) -> FigureAuditInput {
+        FigureAuditInput {
+            role,
+            box_count: Some(4),
+            concrete_examples: Some(1),
+            has_quantitative_values: Some(true),
+            labels: vec!["encoder".to_string()],
+            label_budget_chars: None,
+            is_decorative_only: false,
+            prose_chars: Some(24),
+            caption_dependent: Some(false),
+            panel_width_fraction: Some(1.0),
+            panel_gutter_cm: Some(0.4),
+            panel_vertical_alignment: Some(PanelAlignment::Center),
+            font_size_pt: Some(8.0),
+            palette: Some(PalettePreset::Editorial),
+        }
+    }
+
+    #[test]
+    fn clean_verified_figure_passes_aggregate_gate() {
+        let summary = audit_figures_with_style(&[(
+            "fig:clean".into(),
+            verified_input(FigureRole::ResultChart),
+        )]);
+        assert_eq!(summary.status, "passed", "{summary:#?}");
+        assert!(summary.passed);
+        assert!(summary.verified);
+        assert!(summary.blocking_errors.is_empty(), "{summary:#?}");
+        assert_eq!(summary.checked_figures, 1);
+    }
+
+    #[test]
+    fn bad_figures_make_aggregate_gate_fail_with_blocking_errors() {
+        let mut bad = verified_input(FigureRole::MethodDiagram);
+        bad.prose_chars = Some(400);
+        bad.caption_dependent = Some(true);
+        bad.panel_width_fraction = Some(0.10);
+        bad.panel_gutter_cm = Some(0.02);
+        bad.panel_vertical_alignment = Some(PanelAlignment::Top);
+        bad.font_size_pt = Some(5.0);
+        let summary = audit_figures_with_style(&[("fig:bad".into(), bad)]);
+        assert_eq!(summary.status, "failed", "{summary:#?}");
+        assert!(!summary.passed);
+        for code in [
+            "large_prose_block",
+            "caption_dependent_meaning",
+            "narrow_panel",
+            "top_aligned_panel",
+            "cramped_panel",
+            "font_below_house_style",
+        ] {
+            assert!(
+                summary.blocking_errors.iter().any(|e| e.contains(code)),
+                "missing {code}: {:#?}",
+                summary.blocking_errors
+            );
+        }
+    }
+
+    #[test]
+    fn inconsistent_palettes_fail_style_consistency_as_blocking_error() {
+        let mut other = verified_input(FigureRole::ResultChart);
+        other.palette = Some(PalettePreset::Nature);
+        let summary = audit_figures_with_style(&[
+            ("fig:a".into(), verified_input(FigureRole::ResultChart)),
+            ("fig:b".into(), other),
+        ]);
+        assert_eq!(summary.status, "failed", "{summary:#?}");
+        assert!(summary
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("palette_not_house_style") && e.contains("fig:b")));
+    }
+
+    #[test]
+    fn missing_presentation_facts_are_unverified_and_blocking() {
+        let mut missing = verified_input(FigureRole::ResultChart);
+        missing.prose_chars = None;
+        missing.panel_gutter_cm = None;
+        let summary = audit_figures_with_style(&[("fig:missing".into(), missing)]);
+        assert_eq!(summary.status, "unverified", "{summary:#?}");
+        assert!(!summary.passed);
+        assert!(!summary.verified);
+        assert_eq!(summary.unverified_figures, 1);
+        assert!(summary
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified") && e.contains("prose_chars")));
+        assert!(summary
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("panel_gutter_cm")));
+    }
+
+    #[test]
+    fn no_figures_is_unverified_and_never_passes() {
+        let summary = audit_figures_with_style(&[]);
+        assert_eq!(summary.status, "unverified");
+        assert!(!summary.passed);
+        assert!(!summary.blocking_errors.is_empty());
     }
 }

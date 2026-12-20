@@ -1748,14 +1748,34 @@ fn http_streaming_transport_sends_basic_proxy_authorization_over_authenticated_p
 }
 
 #[test]
-fn provider_does_not_repeat_an_accepted_post_after_a_lost_reply() {
+fn provider_retries_an_accepted_post_after_a_lost_reply_on_a_fresh_connection() {
+    use std::io::Write;
+
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        drop(listener);
-        let body = read_http_post_request(&mut stream);
+        {
+            let (mut first, _) = listener.accept().unwrap();
+            let body = read_http_post_request(&mut first);
+            assert_eq!(body["model"], "gpt-4.1");
+            // Lost reply: close this connection after accepting the POST.
+        }
+        let (mut second, _) = listener.accept().unwrap();
+        let body = read_http_post_request(&mut second);
         assert_eq!(body["model"], "gpt-4.1");
+        let sse = format!(
+            "{}{}data: [DONE]\n\n",
+            text_frame("recovered"),
+            finish_frame("stop")
+        );
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        )
+        .unwrap();
+        second.flush().unwrap();
     });
     let target = WireEndpointTarget {
         wire_model_id: "gpt-4.1".into(),
@@ -1784,9 +1804,10 @@ fn provider_does_not_repeat_an_accepted_post_after_a_lost_reply() {
     let (outcome, attempts) =
         provider.stream_with_stats(&request(), &mut |_| {}, &CancelToken::new());
     server.join().unwrap();
-    assert_eq!(attempts, 1, "{outcome:?}");
+    assert_eq!(attempts, 2, "{outcome:?}");
     assert!(
-        matches!(outcome, ProviderOutcome::Internal { detail } if detail.contains("response head failed"))
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered"),
+        "{outcome:?}"
     );
 }
 
@@ -1893,7 +1914,7 @@ fn lost_reply_after_a_pooled_post_does_not_redial_and_replay() {
         let second = send().err().unwrap();
         server.join().unwrap();
         assert!(
-            matches!(&second, TransportFailure::Internal(s) if s.contains("response head failed")),
+            matches!(&second, TransportFailure::Dropped(s) if s.contains("response head failed")),
             "{second:?}"
         );
     }
@@ -2869,7 +2890,8 @@ fn https_h2_close_after_partial_data_retries_on_fresh_connection() {
 }
 
 #[test]
-fn https_h2_close_after_complete_body_is_not_replayed() {
+fn https_h2_close_after_complete_body_is_retryable_on_a_fresh_dial() {
+    use std::io::Read;
     use std::sync::atomic::Ordering;
 
     let (addr, roots, accept_count, shutdown_tx, server_thread, received) =
@@ -2884,25 +2906,39 @@ fn https_h2_close_after_complete_body_is_not_replayed() {
     };
     let failure = match transport.open_stream(&request, "h2-close-after-body", &CancelToken::new())
     {
-        Ok(_) => panic!("close after the complete request body must not be replayed"),
+        Ok(_) => panic!("transport-level open_stream must report the lost response head"),
         Err(err) => err,
     };
     match failure {
-        TransportFailure::Internal(detail) => assert!(
-            detail.contains("Provider request delivery is unknown"),
-            "expected delivery-unknown internal failure, got {detail:?}"
+        TransportFailure::Dropped(detail) => assert!(
+            detail.contains("h2 response head failed"),
+            "expected retryable dropped response-head failure, got {detail:?}"
         ),
-        other => panic!("expected delivery-unknown internal failure, got {other:?}"),
+        other => panic!("expected retryable dropped response-head failure, got {other:?}"),
     }
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "the transport itself must not replay; the provider retry owns redial"
+    );
+    let opened = transport
+        .open_stream(&request, "h2-retry-after-body", &CancelToken::new())
+        .expect("provider retry must dial a fresh connection after the evicted H2 drop");
+    assert_eq!(opened.status, 200);
+    let mut body = Vec::new();
+    let mut reader = opened.reader;
+    reader.read_to_end(&mut body).unwrap();
+    assert_eq!(body, br#"{"ok":true}"#);
+    drop(reader);
     drop(transport);
     let _ = shutdown_tx.send(());
     server_thread.join().unwrap();
     assert_eq!(
         accept_count.load(Ordering::SeqCst),
-        1,
-        "a fully sent POST body must not be replayed on a new connection"
+        2,
+        "the evicted HTTP/2 connection must be replaced by a fresh dial"
     );
-    assert_eq!(*received.lock().unwrap(), vec![payload]);
+    assert_eq!(*received.lock().unwrap(), vec![payload.clone(), payload]);
 }
 
 #[test]
@@ -3691,6 +3727,92 @@ fn route_service_unconfigured_and_all_unhealthy_are_distinguishable_typed_failur
 
     let _ = std::fs::remove_dir_all(&unconfigured);
     let _ = std::fs::remove_dir_all(&unhealthy);
+}
+
+#[test]
+fn resilient_provider_retries_a_lost_response_head_before_any_output() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest};
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, StreamingHttpBody, StreamingTransportPort,
+        TransportFailure, WireEndpointTarget,
+    };
+    use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role};
+    use tofu_core_rs::wire::{Protocol, SealedRequest};
+
+    struct LostHeadTransport {
+        calls: AtomicUsize,
+    }
+    impl StreamingTransportPort for LostHeadTransport {
+        fn open_stream(
+            &self,
+            _request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(TransportFailure::Dropped(
+                    "h2 response head failed: peer closed connection without close_notify".into(),
+                ));
+            }
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            Ok(StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                response_meta: Default::default(),
+                reader: Box::new(Cursor::new(sse.as_bytes().to_vec())),
+            })
+        }
+    }
+    let provider = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "lost-head-model".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "lost-head-model".into(),
+                base_url: "https://provider.invalid/v1".into(),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport: LostHeadTransport {
+            calls: AtomicUsize::new(0),
+        },
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "lost-head".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+    };
+    let request = ProviderRequest::new(
+        "lost-head-model".into(),
+        vec![Message::text(Role::User, "ping")],
+        1,
+        false,
+    );
+    let mut items = Vec::new();
+    let outcome = provider.stream(&request, &mut |item| items.push(item), &CancelToken::new());
+    assert!(
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered"),
+        "{outcome:?}"
+    );
+    assert_eq!(provider.transport.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(items.len(), 1, "failed first response emitted no output");
 }
 
 #[test]

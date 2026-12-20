@@ -8981,8 +8981,10 @@ pub fn default_gateway_profiles(
     })]
 }
 
-/// Official OpenAI hosts where a documented `prompt_cache_key` mapping makes
-/// default injection safe. Compatible third-party endpoints stay opt-in.
+/// Official OpenAI/Codex host-suffix check on the parsed `base_url` host:
+/// `api.openai.com`, `chatgpt.com`, or any subdomain of `openai.com` /
+/// `chatgpt.com` (case-insensitive). Scheme and proxy/direct routing are not
+/// inspected; compatible third-party hosts stay opt-in.
 fn is_official_openai_endpoint(base_url: &str) -> bool {
     let Ok(url) = url::Url::parse(base_url) else {
         return false;
@@ -8998,8 +9000,8 @@ fn is_official_openai_endpoint(base_url: &str) -> bool {
 /// - explicit `"supported"` on the matching wire enables it;
 /// - explicit `"unsupported"` or `"unknown"` never enables it (so `unknown`
 ///   opts out even when a declaration is present on an official endpoint);
-/// - without a declaration, only a verified direct official OpenAI/Codex
-///   endpoint enables it; compatible endpoints stay opt-in.
+/// - without a declaration, only an official OpenAI/Codex host suffix enables
+///   it (see `is_official_openai_endpoint`); compatible endpoints stay opt-in.
 fn supports_openai_prompt_cache_key(target: &WireEndpointTarget) -> bool {
     let wire = match target.protocol {
         Protocol::OpenAi => "openai",
@@ -9181,6 +9183,40 @@ mod prompt_cache_key_tests {
     }
 
     #[test]
+    fn official_host_suffix_accepts_subdomains_and_ignores_scheme() {
+        for (base_url, protocol, model) in [
+            ("http://api.openai.com/v1", Protocol::OpenAi, "gpt-5.4"),
+            ("https://API.OPENAI.COM/v1", Protocol::OpenAi, "gpt-5.4"),
+            ("https://billing.openai.com/v1", Protocol::OpenAi, "gpt-5.4"),
+            (
+                "https://sub.chatgpt.com/backend-api/codex",
+                Protocol::Responses,
+                "gpt-5.4",
+            ),
+        ] {
+            let provider = make_http_provider(base_url, protocol, "conv-a", model, None);
+            assert!(
+                prepared_prompt_cache_key(&provider, model).is_some(),
+                "{base_url} ({protocol:?}) matches the documented host-suffix check"
+            );
+        }
+        for base_url in [
+            "https://api.openai.com.evil.example/v1",
+            "https://notopenai.com/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "",
+        ] {
+            let provider =
+                make_http_provider(base_url, Protocol::OpenAi, "conv-a", "gpt-5.4", None);
+            assert_eq!(
+                prepared_prompt_cache_key(&provider, "gpt-5.4"),
+                None,
+                "{base_url:?} is not an official OpenAI/Codex host suffix"
+            );
+        }
+    }
+
+    #[test]
     fn compat_endpoints_default_to_no_prompt_cache_key() {
         for (base_url, protocol) in [
             (
@@ -9346,6 +9382,141 @@ mod prompt_cache_key_tests {
         assert!(
             captured[1].get("prompt_cache_key").is_none(),
             "self-heal retry must omit prompt_cache_key"
+        );
+    }
+
+    #[test]
+    fn provider_templates_default_injection_matches_the_58_template_bundle() {
+        let bundle: Value = serde_json::from_str(include_str!(
+            "../../../tofu-front-rs/host/src/routes/provider_templates_static.json"
+        ))
+        .unwrap();
+        let items = bundle["items"].as_array().expect("items array");
+        assert_eq!(
+            items.len(),
+            58,
+            "source: packages/tofu-front-rs/host/src/routes/provider_templates_static.json"
+        );
+        let without_protocol = items
+            .iter()
+            .filter(|item| item.get("protocol").and_then(Value::as_str).is_none())
+            .count();
+        assert_eq!(without_protocol, 56, "56 templates omit explicit protocol");
+        let explicit_protocols: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.get("protocol").and_then(Value::as_str))
+            .collect();
+        assert_eq!(explicit_protocols.len(), 2);
+        assert!(explicit_protocols.contains(&"anthropic"));
+        assert!(explicit_protocols.contains(&"responses"));
+
+        let transport = Arc::new(HttpStreamingTransport::new().unwrap());
+        let mut injected = Vec::new();
+        let mut not_injected = 0usize;
+        for item in items {
+            let key = item["key"].as_str().unwrap();
+            let base_url = item["base_url"].as_str().unwrap_or_default();
+            let protocol = match item
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("openai")
+            {
+                "openai" => Protocol::OpenAi,
+                "responses" => Protocol::Responses,
+                "anthropic" => Protocol::Anthropic,
+                other => panic!("unmapped template protocol {other} for {key}"),
+            };
+            let provider = make_provider(
+                Arc::clone(&transport),
+                base_url,
+                protocol,
+                "conv-a",
+                "probe-model",
+                None,
+            );
+            if prepared_prompt_cache_key(&provider, "probe-model").is_some() {
+                injected.push(key.to_owned());
+            } else {
+                not_injected += 1;
+            }
+        }
+        assert_eq!(
+            injected,
+            vec!["openai".to_owned()],
+            "only the openai template targets an official host"
+        );
+        assert_eq!(not_injected, 57, "58 templates: 1 injects, 57 do not");
+    }
+
+    #[test]
+    fn unrelated_400_does_not_retry_or_strip_prompt_cache_key() {
+        struct Unrelated400Transport {
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+        impl StreamingTransportPort for Unrelated400Transport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let body: Value = serde_json::from_slice(&request.payload).unwrap();
+                self.bodies.lock().unwrap().push(body);
+                let err =
+                    r#"{"error":{"message":"Invalid model id","type":"invalid_request_error"}}"#;
+                Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(err.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let provider = make_provider(
+            Unrelated400Transport {
+                bodies: Arc::clone(&bodies),
+            },
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4",
+            None,
+        );
+        let req = ProviderRequest::new(
+            "gpt-5.4".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let cancel = CancelToken::new();
+        let gemini_cache = GeminiExplicitCacheRegistry::for_test();
+        let (outcome, attempts) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &gemini_cache,
+        );
+        assert!(
+            matches!(outcome, ProviderOutcome::HttpError { status: 400, .. }),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_eq!(attempts, 1);
+        let captured = bodies.lock().unwrap();
+        assert_eq!(
+            captured.len(),
+            1,
+            "unrelated HTTP 400 must not trigger the prompt_cache_key self-heal"
+        );
+        assert!(
+            captured[0].get("prompt_cache_key").is_some(),
+            "unrelated 400 must not strip prompt_cache_key"
         );
     }
 }

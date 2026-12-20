@@ -496,12 +496,18 @@ export function createPanel(ports: PanelPorts) {
     try {
       const result = await ports.archiveLimits(projectPath);
       if (result && typeof result.pruned_count === 'number') {
-        toast(
-          result.pruned_count > 0
-            ? t('coordinatorProgress.prunedToast', { count: result.pruned_count, remaining: result.remaining_count })
-            : t('coordinatorProgress.pruneNone'),
-          { variant: result.pruned_count > 0 ? 'success' : 'info' },
-        );
+        const converted = (result.cancelled_limits ?? 0) + (result.cancelled_orphaned ?? 0);
+        if (converted > 0) {
+          toast(t('coordinatorProgress.pruneMarkedCancelled', { count: converted }), { variant: 'info' });
+        }
+        if (result.pruned_count > 0) {
+          toast(
+            t('coordinatorProgress.prunedToast', { count: result.pruned_count, remaining: result.remaining_count }),
+            { variant: 'success' },
+          );
+        } else if (converted === 0) {
+          toast(t('coordinatorProgress.pruneNone'), { variant: 'info' });
+        }
       }
     } catch (error) {
       toast(error instanceof Error && error.message ? error.message : t('coordinatorProgress.pruneFailed'), { variant: 'warning' });

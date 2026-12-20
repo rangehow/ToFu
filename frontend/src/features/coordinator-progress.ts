@@ -76,6 +76,10 @@ export interface CoordinatorProgressPruneResult {
   pruned_cancelled: number;
   pruned_limits?: number;
   pruned_orphans: number;
+  /** Optional receipt: open terminal-limit rows rewritten in place to cancelled+reason (kept on board until prune_cancelled archives them). */
+  cancelled_limits?: number;
+  /** Optional receipt: open orphaned-dispatch rows rewritten in place to cancelled+reason (kept on board until prune_cancelled archives them). */
+  cancelled_orphaned?: number;
   remaining_count: number;
   revision: number;
   removed_titles: string[];
@@ -221,7 +225,7 @@ export interface CoordinatorProgressActions {
   retry(): void;
   openWorker?(conversationId: string): void;
   /** Owner-triggered 1-click cleanup of finished, limit, and orphaned board rows (preserving full history). */
-  prune?(options?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult | void>;
+  prune?(options?: { includeLimits?: boolean; onlyLimits?: boolean; onlyCancelled?: boolean }): Promise<CoordinatorProgressPruneResult | void>;
   /** Owner-triggered 1-click revival / readiness-probe wake for actionable or recheckable pending tasks. */
   revive?(request: Omit<CoordinatorProgressReviveRequest, 'path'>): Promise<CoordinatorProgressReviveResponse | void>;
   /** Jump directly to a linked live ask_human question card in the Coordinator chat. */
@@ -1011,40 +1015,94 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         badge.textContent = pruneFeedback.text;
       };
 
-      const executePrune = async (trigger: HTMLButtonElement, opts: { onlyLimits?: boolean; includeLimits?: boolean }) => {
+      const executePrune = async (
+        trigger: HTMLButtonElement,
+        opts: { onlyLimits?: boolean; includeLimits?: boolean; onlyCancelled?: boolean },
+      ) => {
         if (pruning) return;
         pruning = true;
         trigger.disabled = true;
         trigger.setAttribute('aria-busy', 'true');
         try {
-          const result = actionPorts.prune
-            ? (opts.onlyLimits || opts.includeLimits
-              ? await actionPorts.prune(opts)
-              : await actionPorts.prune())
-            : await transportRequest<CoordinatorProgressPruneResult>(
+          const requestPrune = async (
+            options: { onlyLimits?: boolean; includeLimits?: boolean; onlyCancelled?: boolean },
+          ): Promise<CoordinatorProgressPruneResult | void> => {
+            if (actionPorts.prune) {
+              if (options.onlyCancelled || options.onlyLimits || options.includeLimits) {
+                return await actionPorts.prune(options);
+              }
+              return await actionPorts.prune();
+            }
+            return await transportRequest<CoordinatorProgressPruneResult>(
               '/api/v4/project/coordination/progress/prune',
               {
                 method: 'POST',
-                json: opts.onlyLimits
-                  ? {
-                      path: view.projectPath,
-                      prune_completed: false,
-                      prune_cancelled: false,
-                      prune_limits: true,
-                      prune_orphaned_dispatches: false,
-                    }
-                  : {
-                      path: view.projectPath,
-                      prune_completed: true,
-                      prune_cancelled: true,
-                      ...(opts.includeLimits ? { prune_limits: true } : {}),
-                      prune_orphaned_dispatches: true,
-                    },
+                json: options.onlyCancelled
+                  ? { path: view.projectPath, prune_cancelled: true }
+                  : options.onlyLimits
+                    ? {
+                        path: view.projectPath,
+                        prune_completed: false,
+                        prune_cancelled: false,
+                        prune_limits: true,
+                        prune_orphaned_dispatches: false,
+                      }
+                    : {
+                        path: view.projectPath,
+                        prune_completed: true,
+                        prune_cancelled: true,
+                        ...(options.includeLimits ? { prune_limits: true } : {}),
+                        prune_orphaned_dispatches: true,
+                      },
                 onError: 'throw',
               },
             );
+          };
+          const result = await requestPrune(opts);
           if (result && typeof result.pruned_count === 'number') {
-            if (result.pruned_count > 0) {
+            const explicitConverted = (result.cancelled_limits ?? 0) + (result.cancelled_orphaned ?? 0);
+            // The handler rewrites open limit/orphan rows in place to cancelled + explicit
+            // reason instead of dropping them. The landed handler leaves pruned_limits /
+            // pruned_orphans at 0 and may omit the optional converted counts, so fall back to
+            // the targeted rows the board preview already classified.
+            const predictedConverted = opts.onlyCancelled
+              ? 0
+              : opts.onlyLimits
+                ? pruneBreakdown.limits
+                : pruneBreakdown.orphaned + (opts.includeLimits ? pruneBreakdown.limits : 0);
+            const converted = explicitConverted > 0 ? explicitConverted : predictedConverted;
+            if (converted > 0) {
+              const marked = t('coordinatorProgress.pruneMarkedCancelled', { count: converted });
+              toast(marked, { variant: 'info' });
+              pruneFeedback = {
+                tone: 'info',
+                text: marked,
+                boardRevision: typeof result.revision === 'number' ? result.revision : board.revision,
+              };
+              // A follow-up prune_cancelled archives the newly cancelled rows with their reason.
+              const archived = await requestPrune({ onlyCancelled: true });
+              const archivedCount = archived && typeof archived.pruned_count === 'number' ? archived.pruned_count : 0;
+              const remaining = archived && typeof archived.remaining_count === 'number'
+                ? archived.remaining_count
+                : result.remaining_count;
+              const deleted = result.pruned_count + archivedCount;
+              if (deleted > 0) {
+                const message = t('coordinatorProgress.prunedToast', { count: deleted, remaining });
+                toast(message, { variant: 'success' });
+                pruneFeedback = {
+                  tone: 'success',
+                  text: message,
+                  boardRevision: archived && typeof archived.revision === 'number'
+                    ? archived.revision
+                    : (result.revision ?? board.revision),
+                };
+                prunePreviewOpen = false;
+              } else {
+                pruneFeedback.boardRevision = archived && typeof archived.revision === 'number'
+                  ? archived.revision
+                  : pruneFeedback.boardRevision;
+              }
+            } else if (result.pruned_count > 0) {
               const message = t('coordinatorProgress.prunedToast', {
                 count: result.pruned_count,
                 remaining: result.remaining_count,

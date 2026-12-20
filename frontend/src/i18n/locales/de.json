@@ -1011,6 +1011,7 @@
   "coordinatorProgress.pruneCount.orphaned": "{count} verwaist",
   "coordinatorProgress.pruneCount.stale": "{count} pausiert",
   "coordinatorProgress.pruneFailed": "Aufgabenboard konnte gerade nicht bereinigt werden.",
+  "coordinatorProgress.pruneMarkedCancelled": "{count} Aufgabe(n) als abgebrochen markiert, wartet auf Archivierung (Verlauf erhalten; wird jetzt archiviert).",
   "coordinatorProgress.pruneNone": "Keine abgeschlossenen oder verwaisten Aufgaben zum Bereinigen.",
   "coordinatorProgress.prunePreviewNote": "Aktive Aufgaben bleiben auf dem Board. Archivierte Einträge bleiben im Aufgabenverlauf durchsuchbar.",
   "coordinatorProgress.prunePreviewToggle": "{count} zu archivierende Einträge ansehen",

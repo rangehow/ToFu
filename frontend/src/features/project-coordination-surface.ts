@@ -679,22 +679,26 @@ export function createProjectCoordinationSurface(ports: {
                   unverifiedTaskKeys: progressUnverifiedTaskKeys, projectPath: scope.path, ownerLabel,
                 }
                 : { kind: 'empty', ownerLabel };
-            const prune = async (opts?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult> => {
-              const payload = opts?.onlyLimits
-                ? {
-                    path: scope.path,
-                    prune_completed: false,
-                    prune_cancelled: false,
-                    prune_limits: true,
-                    prune_orphaned_dispatches: false,
-                  }
-                : {
-                    path: scope.path,
-                    prune_completed: true,
-                    prune_cancelled: true,
-                    ...(opts?.includeLimits ? { prune_limits: true } : {}),
-                    prune_orphaned_dispatches: true,
-                  };
+            const prune = async (
+              opts?: { includeLimits?: boolean; onlyLimits?: boolean; onlyCancelled?: boolean },
+            ): Promise<CoordinatorProgressPruneResult> => {
+              const payload = opts?.onlyCancelled
+                ? { path: scope.path, prune_cancelled: true }
+                : opts?.onlyLimits
+                  ? {
+                      path: scope.path,
+                      prune_completed: false,
+                      prune_cancelled: false,
+                      prune_limits: true,
+                      prune_orphaned_dispatches: false,
+                    }
+                  : {
+                      path: scope.path,
+                      prune_completed: true,
+                      prune_cancelled: true,
+                      ...(opts?.includeLimits ? { prune_limits: true } : {}),
+                      prune_orphaned_dispatches: true,
+                    };
               const result = scope.progress?.prune
                 ? await scope.progress.prune(payload)
                 : await transportRequest<CoordinatorProgressPruneResult>(

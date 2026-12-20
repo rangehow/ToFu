@@ -1011,6 +1011,7 @@
   "coordinatorProgress.pruneCount.orphaned": "{count} orpheline(s)",
   "coordinatorProgress.pruneCount.stale": "{count} en attente prolongée",
   "coordinatorProgress.pruneFailed": "Impossible de nettoyer le tableau pour le moment.",
+  "coordinatorProgress.pruneMarkedCancelled": "{count} tâche(s) marquée(s) comme annulée(s) en attente d'archivage (historique conservé ; archivage en cours).",
   "coordinatorProgress.pruneNone": "Aucune tâche terminée ou orpheline à nettoyer.",
   "coordinatorProgress.prunePreviewNote": "Les tâches actives restent sur le tableau. Les éléments archivés restent consultables dans l’historique.",
   "coordinatorProgress.prunePreviewToggle": "Aperçu des {count} élément(s) à archiver",

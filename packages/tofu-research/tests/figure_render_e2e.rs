@@ -326,6 +326,13 @@ fn receipt_house_style_audit_slots_into_figure_depth_audit() {
         labels: vec!["Encoder Block".to_string(), "42.3% mAP".to_string()],
         label_budget_chars: Some(32),
         is_decorative_only: false,
+        prose_chars: None,
+        caption_dependent: None,
+        panel_width_fraction: None,
+        panel_gutter_cm: None,
+        panel_vertical_alignment: None,
+        font_size_pt: None,
+        palette: None,
     };
     let depth = audit_figure_depth(&depth_input);
     assert!(

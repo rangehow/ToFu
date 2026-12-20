@@ -17636,7 +17636,7 @@
                           0,
                           "toolContent"
                         ],
-                        "value": "Error: invalid arguments for read_file: missing required parameter(s): path. Expected fields: {path: string}"
+                        "value": "Error: invalid arguments for read_file: missing required parameter(s): path; unexpected parameter(s): badField. Expected fields: {path: string}"
                       },
                       {
                         "op": "set",
@@ -17658,7 +17658,7 @@
                           "kind": "schema_validation",
                           "tool": "read_file",
                           "attempted": "{\"badField\":42}",
-                          "reason": "missing required parameter(s): path"
+                          "reason": "missing required parameter(s): path; unexpected parameter(s): badField"
                         }
                       },
                       {
@@ -17672,7 +17672,7 @@
                           "kind": "schema_validation",
                           "tool": "read_file",
                           "attempted": "{\"badField\":42}",
-                          "reason": "missing required parameter(s): path"
+                          "reason": "missing required parameter(s): path; unexpected parameter(s): badField"
                         }
                       },
                       {
@@ -17707,7 +17707,7 @@
                           "input": "{\"badField\":42}",
                           "llmRound": 0,
                           "result": {
-                            "content": "Error: invalid arguments for read_file: missing required parameter(s): path. Expected fields: {path: string}",
+                            "content": "Error: invalid arguments for read_file: missing required parameter(s): path; unexpected parameter(s): badField. Expected fields: {path: string}",
                             "status": "rejected"
                           },
                           "roundNum": 1,
@@ -19023,19 +19023,19 @@
                   "taskId": "golden-task:att-rejection-legacy-1",
                   "attemptId": "att-rejection-legacy-1",
                   "status": "rejected",
-                  "toolContent": "Error: invalid arguments for read_file: missing required parameter(s): path. Expected fields: {path: string}",
+                  "toolContent": "Error: invalid arguments for read_file: missing required parameter(s): path; unexpected parameter(s): badField. Expected fields: {path: string}",
                   "tEnd": 1700000000000,
                   "rejection": {
                     "kind": "schema_validation",
                     "tool": "read_file",
                     "attempted": "{\"badField\":42}",
-                    "reason": "missing required parameter(s): path"
+                    "reason": "missing required parameter(s): path; unexpected parameter(s): badField"
                   },
                   "_rejected": {
                     "kind": "schema_validation",
                     "tool": "read_file",
                     "attempted": "{\"badField\":42}",
-                    "reason": "missing required parameter(s): path"
+                    "reason": "missing required parameter(s): path; unexpected parameter(s): badField"
                   },
                   "isError": true
                 },
@@ -19234,19 +19234,19 @@
                 "taskId": "golden-task:att-rejection-legacy-1",
                 "attemptId": "att-rejection-legacy-1",
                 "status": "rejected",
-                "toolContent": "Error: invalid arguments for read_file: missing required parameter(s): path. Expected fields: {path: string}",
+                "toolContent": "Error: invalid arguments for read_file: missing required parameter(s): path; unexpected parameter(s): badField. Expected fields: {path: string}",
                 "tEnd": 1700000000000,
                 "rejection": {
                   "kind": "schema_validation",
                   "tool": "read_file",
                   "attempted": "{\"badField\":42}",
-                  "reason": "missing required parameter(s): path"
+                  "reason": "missing required parameter(s): path; unexpected parameter(s): badField"
                 },
                 "_rejected": {
                   "kind": "schema_validation",
                   "tool": "read_file",
                   "attempted": "{\"badField\":42}",
-                  "reason": "missing required parameter(s): path"
+                  "reason": "missing required parameter(s): path; unexpected parameter(s): badField"
                 },
                 "isError": true
               },

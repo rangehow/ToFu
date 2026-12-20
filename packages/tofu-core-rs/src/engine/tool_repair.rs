@@ -526,9 +526,26 @@ pub fn coerce_and_validate_schema(
             .filter(|req| !obj.contains_key(*req) || obj[*req].is_null())
             .collect();
         if !missing.is_empty() {
-            let props_hint: Vec<String> = schema_obj
-                .get("properties")
-                .and_then(Value::as_object)
+            let properties = schema_obj.get("properties").and_then(Value::as_object);
+            let allows_extra_fields = matches!(
+                schema_obj.get("additionalProperties"),
+                Some(Value::Bool(true)) | Some(Value::Object(_))
+            );
+            let mut unexpected: Vec<&str> = match properties {
+                Some(properties) if !allows_extra_fields => obj
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| !properties.contains_key(*key))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            unexpected.sort_unstable();
+            let unexpected_clause = if unexpected.is_empty() {
+                String::new()
+            } else {
+                format!("; unexpected parameter(s): {}", unexpected.join(", "))
+            };
+            let props_hint: Vec<String> = properties
                 .map(|p| {
                     p.iter()
                         .map(|(k, v)| {
@@ -539,7 +556,10 @@ pub fn coerce_and_validate_schema(
                 })
                 .unwrap_or_default();
             return Err(ToolInputError {
-                message: format!("missing required parameter(s): {}", missing.join(", ")),
+                message: format!(
+                    "missing required parameter(s): {}{unexpected_clause}",
+                    missing.join(", ")
+                ),
                 schema_hint: (!props_hint.is_empty())
                     .then(|| format!("Expected fields: {{{}}}", props_hint.join(", "))),
             });
@@ -699,12 +719,77 @@ mod tests {
         let err =
             parse_and_repair_tool_arguments("write_file", r#"{"path":"a.txt"}"#, Some(&schema))
                 .unwrap_err();
-        assert!(err.message.contains("content"));
+        assert_eq!(err.message, "missing required parameter(s): content");
         assert!(err
             .schema_hint
             .as_deref()
             .unwrap()
             .contains("content: string"));
+    }
+
+    #[test]
+    fn missing_required_field_names_unexpected_supplied_parameters() {
+        let schemas = crate::engine::tools::registry::builtin_tool_schemas();
+        let schema = &schemas["apply_patch"];
+        let err = parse_and_repair_tool_arguments(
+            "apply_patch",
+            r#"{"input":"const target = 'old'; return {target, replacement: 'new'};"}"#,
+            Some(schema),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "missing required parameter(s): patch; unexpected parameter(s): input"
+        );
+        assert_eq!(
+            err.schema_hint.as_deref(),
+            Some("Expected fields: {patch: string}")
+        );
+        assert_eq!(
+            err.to_model_message("apply_patch"),
+            "Error: invalid arguments for apply_patch: missing required parameter(s): patch; unexpected parameter(s): input. Expected fields: {patch: string}"
+        );
+    }
+
+    #[test]
+    fn unexpected_parameters_are_sorted_and_respect_open_schemas() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"]
+        });
+        let err =
+            parse_and_repair_tool_arguments("write_file", r#"{"zeta":1,"alpha":2}"#, Some(&schema))
+                .unwrap_err();
+        assert_eq!(
+            err.message,
+            "missing required parameter(s): path, content; unexpected parameter(s): alpha, zeta"
+        );
+
+        let err = parse_and_repair_tool_arguments(
+            "write_file",
+            r#"{"path":"a.txt","extra":1}"#,
+            Some(&schema),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "missing required parameter(s): content; unexpected parameter(s): extra"
+        );
+
+        let open = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+            "additionalProperties": true
+        });
+        let err = parse_and_repair_tool_arguments(
+            "write_file",
+            r#"{"path":"a.txt","meta":1}"#,
+            Some(&open),
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "missing required parameter(s): content");
     }
 
     #[test]

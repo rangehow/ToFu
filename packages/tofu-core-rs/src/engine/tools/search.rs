@@ -1127,7 +1127,10 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return ("Error: grep_search requires query or pattern".into(), true);
+        return (
+            "Error: grep_search requires query or pattern (pass a single query, or a searches array of {query: string, path?: string} objects)".into(),
+            true,
+        );
     };
     let mode = args
         .get("mode")
@@ -1621,6 +1624,28 @@ mod tests {
         assert!(!find_out.contains("ignored_dir/secret.rs"), "{find_out}");
         assert!(!find_out.contains("debug.log"), "{find_out}");
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn search_batch_queries_alias_repairs_to_runnable_searches() {
+        let ws = scratch_dir("queries_alias");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/a.rs"), "fn alpha_123() {}\n").unwrap();
+        let schemas = crate::engine::tools::registry::builtin_tool_schemas();
+        let raw = json!({
+            "queries": "[{\"query\": \"alpha_123\", \"path\": \"src\", \"max_results\": 5}]"
+        })
+        .to_string();
+        let repaired = crate::engine::tool_repair::parse_and_repair_tool_arguments(
+            "grep_search",
+            &raw,
+            schemas.get("grep_search"),
+        )
+        .expect("queries batch alias repairs");
+        let (out, err) = tool_grep_search(&ws, &repaired.args);
+        assert!(!err, "{out}");
+        assert!(out.contains("src/a.rs:1:"), "{out}");
         let _ = fs::remove_dir_all(&ws);
     }
 

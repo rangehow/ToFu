@@ -108,10 +108,7 @@ impl PendingClientTool {
     }
 }
 
-fn validated_tool_entries<'a>(
-    validated: &'a Value,
-    expected: usize,
-) -> Result<Vec<&'a Value>, String> {
+fn validated_tool_entries(validated: &Value, expected: usize) -> Result<Vec<&Value>, String> {
     let tools = validated
         .get("tools")
         .and_then(Value::as_array)

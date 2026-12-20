@@ -27,6 +27,9 @@ use tofu_paper::document_engine;
 use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
 use tofu_research::research::document as gates;
 use tofu_research::research::document::opening_figure;
+use tofu_research::research::figure_depth_audit::{
+    self, FigureAuditInput, FigureRole, PanelAlignment,
+};
 use tofu_research::research::figures::{self, PalettePreset};
 use tofu_research::research::venue;
 use tofu_research::research::writing_craft;
@@ -1197,6 +1200,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                         })
                                         .unwrap_or_default()
                                 };
+                                layout_errors.extend(figure_audit_blocking_errors(&written));
                                 let main_tex_written = std::fs::read_to_string(
                                     src_dir.join("main.tex"),
                                 )
@@ -3044,6 +3048,229 @@ fn check_results_chart(brief: &Value, render: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn figure_audit_blocking_errors(meta: &Value) -> Vec<String> {
+    let audit = &meta["figure_audit"];
+    let mut errors: Vec<String> = audit["blocking_errors"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if errors.is_empty() && audit["passed"].as_bool() != Some(true) {
+        errors.push("[figure_quality] figure audit did not pass".to_string());
+    }
+    errors
+}
+
+fn parse_presentation_palette(text: &str) -> Option<PalettePreset> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "editorial" => Some(PalettePreset::Editorial),
+        "okabe_ito" | "okabe-ito" | "colorblind" => Some(PalettePreset::OkabeIto),
+        "nature" | "npg" | "nature_npg" => Some(PalettePreset::Nature),
+        "acl" | "acl_classic" | "acl-classic" | "acl_main" => Some(PalettePreset::Acl),
+        _ => None,
+    }
+}
+
+fn parse_presentation_alignment(value: &Value) -> Option<PanelAlignment> {
+    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "center" | "centre" | "middle" => Some(PanelAlignment::Center),
+        "top" => Some(PanelAlignment::Top),
+        "bottom" => Some(PanelAlignment::Bottom),
+        _ => None,
+    }
+}
+
+fn collect_spec_labels(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if matches!(
+                    key.as_str(),
+                    "short_label" | "title" | "name" | "xlabel" | "ylabel" | "label"
+                ) {
+                    if let Some(text) = child.as_str() {
+                        let clean = text.trim();
+                        if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+                            out.push(clean.to_string());
+                        }
+                    }
+                }
+                if key != "presentation" {
+                    collect_spec_labels(child, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_spec_labels(item, out)),
+        _ => {}
+    }
+}
+
+fn spec_block_count(spec: &Value, role: FigureRole) -> Option<usize> {
+    let blocks_total = |value: &Value| {
+        value.as_array().map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.get("blocks")
+                        .and_then(Value::as_array)
+                        .map_or(1, |b| b.len().max(1))
+                })
+                .sum::<usize>()
+        })
+    };
+    match role {
+        FigureRole::ConceptHero => spec.get("stages").and_then(Value::as_array).map(Vec::len),
+        FigureRole::MethodDiagram => {
+            if let Some(total) = spec.get("stages").and_then(blocks_total) {
+                return Some(total);
+            }
+            if let Some(total) = spec.get("branches").and_then(blocks_total) {
+                return Some(total + 2);
+            }
+            if let Some(prior) = spec
+                .get("prior_steps")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+            {
+                let ours = spec
+                    .get("ours_steps")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                return Some(prior + ours);
+            }
+            spec.get("steps")
+                .or_else(|| spec.get("blocks"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+        }
+        _ => None,
+    }
+}
+
+fn figure_audit_input_from_spec(
+    spec: &Value,
+    item: Option<&Value>,
+    fallback_palette: Option<PalettePreset>,
+) -> FigureAuditInput {
+    let kind = spec["kind"].as_str().unwrap_or("");
+    let role = figures::figure_role_for_kind(kind).unwrap_or(FigureRole::Other);
+    let mut labels = Vec::new();
+    collect_spec_labels(spec, &mut labels);
+    let presentation = item
+        .and_then(|value| value.get("presentation"))
+        .or_else(|| spec.get("presentation"))
+        .and_then(Value::as_object);
+    let mut prose_chars = None;
+    let mut caption_dependent = None;
+    let mut panel_width_fraction = None;
+    let mut panel_gutter_cm = None;
+    let mut panel_vertical_alignment = None;
+    let mut font_size_pt = None;
+    let mut palette = fallback_palette;
+    let mut label_budget_chars = None;
+    if let Some(obj) = presentation {
+        prose_chars = obj
+            .get("prose_chars")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        caption_dependent = obj.get("caption_dependent").and_then(Value::as_bool);
+        panel_width_fraction = obj.get("panel_width_fraction").and_then(Value::as_f64);
+        panel_gutter_cm = obj.get("panel_gutter_cm").and_then(Value::as_f64);
+        panel_vertical_alignment = obj
+            .get("panel_vertical_alignment")
+            .and_then(parse_presentation_alignment);
+        font_size_pt = obj.get("font_size_pt").and_then(Value::as_f64);
+        if let Some(p) = obj.get("palette").and_then(Value::as_str) {
+            palette = parse_presentation_palette(p);
+        }
+        label_budget_chars = obj
+            .get("label_budget_chars")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+    }
+    let box_count = spec_block_count(spec, role);
+    let concrete_examples = match role {
+        FigureRole::ConceptHero => spec
+            .get("concrete_example")
+            .and_then(Value::as_str)
+            .map(|text| usize::from(!text.trim().is_empty())),
+        _ => None,
+    };
+    let has_quantitative_values = match role {
+        FigureRole::ResultChart => spec
+            .get("series")
+            .or_else(|| spec.get("values"))
+            .or_else(|| spec.get("points"))
+            .or_else(|| spec.get("rows"))
+            .map(|_| true),
+        _ => None,
+    };
+    FigureAuditInput {
+        role,
+        box_count,
+        concrete_examples,
+        has_quantitative_values,
+        labels,
+        label_budget_chars,
+        is_decorative_only: false,
+        prose_chars,
+        caption_dependent,
+        panel_width_fraction,
+        panel_gutter_cm,
+        panel_vertical_alignment,
+        font_size_pt,
+        palette,
+    }
+}
+
+fn results_figure_audit_input(brief: &Value, palette: Option<PalettePreset>) -> FigureAuditInput {
+    let presentation = brief
+        .get("results_chart_presentation")
+        .and_then(Value::as_object);
+    let mut input = FigureAuditInput {
+        role: FigureRole::ResultChart,
+        box_count: None,
+        concrete_examples: None,
+        has_quantitative_values: Some(true),
+        labels: vec!["results".to_string()],
+        label_budget_chars: None,
+        is_decorative_only: false,
+        prose_chars: None,
+        caption_dependent: None,
+        panel_width_fraction: None,
+        panel_gutter_cm: None,
+        panel_vertical_alignment: None,
+        font_size_pt: None,
+        palette,
+    };
+    if let Some(obj) = presentation {
+        input.prose_chars = obj
+            .get("prose_chars")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        input.caption_dependent = obj.get("caption_dependent").and_then(Value::as_bool);
+        input.panel_width_fraction = obj.get("panel_width_fraction").and_then(Value::as_f64);
+        input.panel_gutter_cm = obj.get("panel_gutter_cm").and_then(Value::as_f64);
+        input.panel_vertical_alignment = obj
+            .get("panel_vertical_alignment")
+            .and_then(parse_presentation_alignment);
+        input.font_size_pt = obj.get("font_size_pt").and_then(Value::as_f64);
+        if let Some(p) = obj.get("palette").and_then(Value::as_str) {
+            input.palette = parse_presentation_palette(p);
+        }
+        input.label_budget_chars = obj
+            .get("label_budget_chars")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+    }
+    input
+}
+
 fn write_sources(
     src_dir: &Path,
     brief: &Value,
@@ -3060,6 +3287,8 @@ fn write_sources(
 
     let palette = PalettePreset::from_name(brief["palette"].as_str());
     let mut generated_figures: Vec<(String, String)> = Vec::new();
+    let mut figure_audit_inputs: Vec<(String, FigureAuditInput)> = Vec::new();
+    let palette_preset = PalettePreset::from_name(brief["palette"].as_str());
     let mut section_floats: HashMap<String, Vec<String>> = HashMap::new();
     let mut emitted_labels: HashSet<String> = HashSet::new();
 
@@ -3067,6 +3296,10 @@ fn write_sources(
     if let Some(figure) = opening_figure(outline, brief)? {
         let filename = "fig_overview.tex";
         generated_figures.push((filename.to_owned(), figure.tex));
+        figure_audit_inputs.push((
+            filename.to_owned(),
+            figure_audit_input_from_spec(&outline["figure1_spec"], None, Some(palette_preset)),
+        ));
         emitted_labels.insert("fig:overview".to_string());
         opening = figures::wrap_figure_float(
             "figures/fig_overview.tex",
@@ -3113,6 +3346,10 @@ fn write_sources(
                 format!("{safe_name}.tex")
             };
             generated_figures.push((fname.clone(), tex));
+            figure_audit_inputs.push((
+                fname.clone(),
+                figure_audit_input_from_spec(spec_val, Some(item), Some(palette_preset)),
+            ));
             let kind = spec_val["kind"].as_str().unwrap_or("");
             let default_wide = matches!(
                 kind,
@@ -3152,6 +3389,10 @@ fn write_sources(
         }
         results_receipt = receipt;
         generated_figures.push((RESULTS_FILE.to_owned(), tex));
+        figure_audit_inputs.push((
+            RESULTS_FILE.to_owned(),
+            results_figure_audit_input(brief, Some(palette_preset)),
+        ));
         let cap = figures::tex_escape_math_aware(
             brief["figure_caption"]
                 .as_str()
@@ -3210,7 +3451,50 @@ fn write_sources(
         }
     }
 
-    let figure_audit = document_engine::pgfplots_figure_quality_audit(&generated_figures);
+    let pgfplots_audit = document_engine::pgfplots_figure_quality_audit(&generated_figures);
+    let style_audit = figure_depth_audit::audit_figures_with_style(&figure_audit_inputs);
+    let mut blocking_errors: Vec<String> = Vec::new();
+    let mut figure_warnings: Vec<String> = Vec::new();
+    let mut pgfplots_blocking = false;
+    if let Some(arr) = pgfplots_audit["errors"].as_array() {
+        for msg in arr.iter().filter_map(Value::as_str) {
+            pgfplots_blocking = true;
+            blocking_errors.push(format!("[figure_quality_pgfplots] {msg}"));
+        }
+    }
+    if let Some(arr) = pgfplots_audit["warnings"].as_array() {
+        for msg in arr.iter().filter_map(Value::as_str) {
+            pgfplots_blocking = true;
+            figure_warnings.push(format!("[figure_quality_pgfplots] {msg}"));
+            blocking_errors.push(format!("[figure_quality_pgfplots] {msg}"));
+        }
+    }
+    for err in &style_audit.blocking_errors {
+        blocking_errors.push(err.clone());
+    }
+    for warning in &style_audit.warnings {
+        if !figure_warnings.contains(warning) {
+            figure_warnings.push(warning.clone());
+        }
+    }
+    let figure_audit = json!({
+        "schema": "tofu.paper.figure_audit/v1",
+        "passed": blocking_errors.is_empty(),
+        "status": if style_audit.status == "failed" || pgfplots_blocking {
+            "failed"
+        } else {
+            style_audit.status.as_str()
+        },
+        "errors": blocking_errors.clone(),
+        "warnings": figure_warnings,
+        "blocking_errors": blocking_errors,
+        "unverified": !style_audit.verified,
+        "unknowns": style_audit.unknowns.clone(),
+        "checked_figures": generated_figures.len(),
+        "style_audit": serde_json::to_value(&style_audit).unwrap_or(Value::Null),
+        "records": serde_json::to_value(&style_audit.records).unwrap_or(Value::Null),
+        "depth_style_findings": serde_json::to_value(&style_audit.blocking_errors).unwrap_or(Value::Null),
+    });
     let table_audit = document_engine::booktabs_table_quality_audit(&generated_tables);
 
     // Assemble abstract & section body cleanly.
@@ -3971,6 +4255,129 @@ mod tests {
         std::fs::write(kit.join("unexpected.sty"), "unverified").unwrap();
         assert!(write().is_err(), "changed official kit must stop rendering");
         assert!(!out.join("unexpected.sty").exists());
+    }
+
+    fn figure_quality_presentation() -> Value {
+        json!({
+            "prose_chars": 18,
+            "caption_dependent": false,
+            "panel_width_fraction": 1.0,
+            "panel_gutter_cm": 0.4,
+            "panel_vertical_alignment": "center",
+            "font_size_pt": 8.0,
+            "palette": "editorial"
+        })
+    }
+
+    fn passing_bar_figure() -> Value {
+        json!({
+            "kind": "bar",
+            "categories": ["A"],
+            "ylabel": "Metric",
+            "series": [{"name": "run", "values": [1.0]}],
+            "presentation": figure_quality_presentation()
+        })
+    }
+
+    fn write_figure_quality_sources(
+        root: &std::path::Path,
+        brief: &Value,
+        outline: &Value,
+    ) -> Value {
+        write_sources(
+            root,
+            brief,
+            outline,
+            &Value::Null,
+            (root, &Value::Null),
+            &[json!({"id":"introduction","latex":"Figure~\\ref{fig:overview} shows the result."})],
+            "",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn figure_quality_gate_passes_a_clean_verified_figure() {
+        let task = tempfile::tempdir().unwrap();
+        let brief = json!({"title":"Clean figure paper","venue_label":"ACL","palette":"editorial","sources_text":"Observed 1.0."});
+        let outline = json!({
+            "figure1_spec": passing_bar_figure(),
+            "figure1_caption": "Measured metric on one setting."
+        });
+        let written = write_figure_quality_sources(task.path(), &brief, &outline);
+        let audit = &written["figure_audit"];
+        assert_eq!(audit["passed"], true, "{audit}");
+        assert_eq!(audit["status"], "passed", "{audit}");
+        assert_eq!(audit["unverified"], false, "{audit}");
+        assert_eq!(audit["blocking_errors"], json!([]), "{audit}");
+        assert!(figure_audit_blocking_errors(&written).is_empty());
+    }
+
+    #[test]
+    fn figure_quality_gate_blocks_bad_figures_with_depth_style_and_palette_findings() {
+        let task = tempfile::tempdir().unwrap();
+        let brief = json!({"title":"Bad figure paper","venue_label":"ACL","palette":"editorial","sources_text":"Observed 1.0."});
+        let bad_spec = json!({
+            "kind": "bar",
+            "categories": ["A"],
+            "ylabel": "Metric",
+            "series": [{"name": "run", "values": [1.0]}],
+            "presentation": {
+                "prose_chars": 400,
+                "caption_dependent": true,
+                "panel_width_fraction": 0.05,
+                "panel_gutter_cm": 0.01,
+                "panel_vertical_alignment": "top",
+                "font_size_pt": 5.0,
+                "palette": "nature"
+            }
+        });
+        let outline = json!({
+            "figure1_spec": bad_spec,
+            "figure1_caption": "A caption."
+        });
+        let mut second = bad_spec.clone();
+        second["presentation"]["palette"] = json!("acl");
+        let mut brief_with_second = brief.clone();
+        brief_with_second["figures_spec"] = json!([
+            {"filename": "fig_second.tex", "label": "fig:second", "section": "introduction", "caption": "Second.", "spec": second}
+        ]);
+        let written = write_figure_quality_sources(task.path(), &brief_with_second, &outline);
+        let audit = &written["figure_audit"];
+        assert_eq!(audit["passed"], false, "{audit}");
+        assert_eq!(audit["status"], "failed", "{audit}");
+        assert!(!figure_audit_blocking_errors(&written).is_empty());
+        let blocking = audit["blocking_errors"].to_string();
+        for code in [
+            "large_prose_block",
+            "caption_dependent_meaning",
+            "narrow_panel",
+            "top_aligned_panel",
+            "cramped_panel",
+            "font_below_house_style",
+            "palette_not_house_style",
+        ] {
+            assert!(blocking.contains(code), "missing {code}: {blocking}");
+        }
+    }
+
+    #[test]
+    fn figure_quality_gate_marks_missing_presentation_facts_unverified_and_blocks() {
+        let task = tempfile::tempdir().unwrap();
+        let brief = json!({"title":"Unverified figure paper","venue_label":"ACL","sources_text":"Observed 1.0."});
+        let mut spec = passing_bar_figure();
+        spec.as_object_mut().unwrap().remove("presentation");
+        let outline = json!({"figure1_spec": spec, "figure1_caption": "A caption."});
+        let written = write_figure_quality_sources(task.path(), &brief, &outline);
+        let audit = &written["figure_audit"];
+        assert_eq!(audit["passed"], false, "{audit}");
+        assert_eq!(audit["status"], "unverified", "{audit}");
+        assert_eq!(audit["unverified"], true, "{audit}");
+        assert!(!figure_audit_blocking_errors(&written).is_empty());
+        let blocking = audit["blocking_errors"].to_string();
+        assert!(blocking.contains("figure_quality_unverified"), "{blocking}");
+        assert!(blocking.contains("prose_chars"), "{blocking}");
+        assert!(blocking.contains("panel_gutter_cm"), "{blocking}");
     }
 
     #[test]

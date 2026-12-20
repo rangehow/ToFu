@@ -7971,7 +7971,7 @@ fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<Optio
             });
         }
     };
-    let missing_acceptance = acceptance_evidence_gaps(&assignments, &cc.storage.conversation_id);
+    let missing_acceptance = acceptance_evidence_gaps(&assignments, cc.storage.conversation_id);
     if missing_evidence.is_empty() && incomplete_tasks.is_empty() && missing_acceptance.is_empty() {
         return Ok(None);
     }

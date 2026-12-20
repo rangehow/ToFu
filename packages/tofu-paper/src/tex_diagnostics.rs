@@ -4694,7 +4694,7 @@ fn safe_entry_regular_file(canon_root: &Path, candidate: &Path) -> Option<PathBu
         .map(|c| match c {
             Component::Normal(seg) => Some(seg.to_os_string()),
             Component::CurDir => None,
-            _ => return None,
+            _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
     if rel.is_empty() {

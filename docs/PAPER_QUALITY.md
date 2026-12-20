@@ -197,6 +197,50 @@ and sentences enforces the same intent without them. Keeping
 comparison that motivated the complaint; it remains accepted for genuine
 two-path mechanism contrasts.
 
+## Figure quality audit gate
+
+**Problem:** Figure depth and house-style rules existed, but paper readiness and
+the document render gate only carried the advisory pgfplots audit; a paper with
+an unreadable, caption-dependent, prose-heavy, narrow/top-aligned/cramped-panel,
+tiny-font, inconsistent-palette, or unverified figure could still be green.
+
+**Decision:** `packages/tofu-research/src/research/figure_depth_audit.rs`
+provides `audit_figures_with_style`, projecting per-figure `FigureAuditInput`
+through `audit_figure_style` / `audit_figure_depth_with_style`. Every finding
+(depth rules, `large_prose_block`, `caption_dependent_meaning`, `narrow_panel`,
+`top_aligned_panel`, `cramped_panel`, `font_below_house_style`,
+`palette_not_house_style`, label budget) and every missing presentation fact
+(`prose_chars`, `caption_dependent`, `panel_width_fraction`,
+`panel_gutter_cm`, `panel_vertical_alignment`, `font_size_pt`, `palette`) is a
+blocking error in `blocking_errors`; missing facts are marked `unverified`,
+never guessed. Empty figure sets are also unverified. Cross-figure palette
+inconsistency is reported as `palette_not_house_style`.
+
+`packages/tofu-paper/src/project_overview.rs` projects the same summary into
+`SubmissionReadiness.figure_audit`; any blocking error, failed gate, or
+unverified figure metric forces the submission `verdict` to `red` (never green)
+and contributes to `blocking_gaps` / `next_actions`. The overview extracts
+vector figure facts (node prose, self-contained labels, minipage widths,
+alignment, gutters, font size, palette) deterministically from TeX; raster or
+unmeasured figures stay unverified.
+
+`packages/tofu-core-rs/src/engine/serve/research_document.rs` builds the
+`FigureAuditInput` for every generated figure from its typed spec plus explicit
+`presentation` facts, extends the persisted `figure_audit` output with
+`style_audit` / `records` / `blocking_errors` / `unverified` / `depth_style_findings`
+(and treats pgfplots errors/warnings as blocking), and copies every blocking
+error into `layout_errors` before the render gate, so `final ok=false` and the
+run can never be delivered green. Presentation facts are excluded from the
+opening-figure unsourced-number claim check.
+
+**Verification:** `tofu-research` `gate_tests` cover clean verified figures
+(pass), all bad-figure findings (fail), inconsistent palettes (fail), missing
+presentation facts (unverified + blocking) and empty figure sets (unverified).
+`tofu-core-rs` `figure_quality_gate_*` behavior tests cover a clean verified
+generated figure (`passed`), a bad figure (`failed` with every finding code,
+including palette mismatch and `layout_errors` blocking), and missing
+presentation facts (`unverified` + blocking).
+
 ## Verification
 
 `cargo test --locked --offline -p tofu-paper` and `cargo test --locked --offline -p tofu-front-host --test paper_project_overview_route` cover every source rule, graphics resolution, poppler parsing and absence, report shape, dossier budget/content, scaffold slugs, paper-project auto-detection (single/multi-manuscript and non-paper code repo suppression), ETag/304 conditional reads, authz fail-closed 401, confined Range asset serving, and the submission-readiness projection (green/amber/red/unknown from real gates, simulated-review pass-through, override persists without changing red, override route auth/validation/clear). Frontend specs: `frontend/src/features/paper/project-paper-showcase.test.ts` covers readiness pills/panels, unknown-not-green, the force-submit confirm/reason flow, and cancelled/empty-reason no-op. Regression neighbors: `packages/tofu-paper/` and `packages/tofu-front-rs/host/tests/`.

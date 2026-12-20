@@ -76,10 +76,6 @@ export interface CoordinatorProgressPruneResult {
   pruned_cancelled: number;
   pruned_limits?: number;
   pruned_orphans: number;
-  /** Optional receipt: open terminal-limit rows rewritten in place to cancelled+reason (kept on board until prune_cancelled archives them). */
-  cancelled_limits?: number;
-  /** Optional receipt: open orphaned-dispatch rows rewritten in place to cancelled+reason (kept on board until prune_cancelled archives them). */
-  cancelled_orphaned?: number;
   remaining_count: number;
   revision: number;
   removed_titles: string[];
@@ -1060,17 +1056,15 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
           };
           const result = await requestPrune(opts);
           if (result && typeof result.pruned_count === 'number') {
-            const explicitConverted = (result.cancelled_limits ?? 0) + (result.cancelled_orphaned ?? 0);
             // The handler rewrites open limit/orphan rows in place to cancelled + explicit
-            // reason instead of dropping them. The landed handler leaves pruned_limits /
-            // pruned_orphans at 0 and may omit the optional converted counts, so fall back to
-            // the targeted rows the board preview already classified.
-            const predictedConverted = opts.onlyCancelled
+            // reason instead of dropping them, and returns no converted-row count
+            // (pruned_limits / pruned_orphans stay 0). The pre-click board breakdown names
+            // the rows this request targets, so those are the rows marked cancelled below.
+            const converted = opts.onlyCancelled
               ? 0
               : opts.onlyLimits
                 ? pruneBreakdown.limits
                 : pruneBreakdown.orphaned + (opts.includeLimits ? pruneBreakdown.limits : 0);
-            const converted = explicitConverted > 0 ? explicitConverted : predictedConverted;
             if (converted > 0) {
               const marked = t('coordinatorProgress.pruneMarkedCancelled', { count: converted });
               toast(marked, { variant: 'info' });
@@ -1079,7 +1073,8 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
                 text: marked,
                 boardRevision: typeof result.revision === 'number' ? result.revision : board.revision,
               };
-              // A follow-up prune_cancelled archives the newly cancelled rows with their reason.
+              // A follow-up prune_cancelled archives every cancelled row with its reason; its
+              // pruned_count is the real archived total (pre-existing cancelled rows included).
               const archived = await requestPrune({ onlyCancelled: true });
               const archivedCount = archived && typeof archived.pruned_count === 'number' ? archived.pruned_count : 0;
               const remaining = archived && typeof archived.remaining_count === 'number'

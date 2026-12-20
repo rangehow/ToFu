@@ -490,22 +490,15 @@ export function openWorld(): void {
         prune_limits: true,
         prune_orphaned_dispatches: false,
       });
-      const explicitConverted = (first?.cancelled_limits ?? 0) + (first?.cancelled_orphaned ?? 0);
       // Open limit rows are rewritten in place to cancelled+reason (never dropped), so a
-      // follow-up prune_cancelled call archives them into task history.
+      // follow-up prune_cancelled call archives every cancelled row. Its receipt pruned_count
+      // is the real archived total (pre-existing cancelled rows included), never a count of
+      // rows converted by this click.
       const archived = await project.pruneCoordinatorProgress({
         path: projectPath,
         prune_cancelled: true,
       });
-      const archivedCount = archived?.pruned_count ?? 0;
-      // The landed handler leaves pruned_limits at 0 and may omit converted counts; the
-      // rows archived by the follow-up are exactly the rows converted in place.
-      const converted = explicitConverted > 0 ? explicitConverted : archivedCount;
-      return {
-        ...first,
-        ...archived,
-        ...(converted > 0 ? { cancelled_limits: converted } : {}),
-      };
+      return { ...first, ...archived };
     },
     // The dock is the body's data-conversation-dock (01-workspace-dock.css places the column from it).
     dock: mode => {

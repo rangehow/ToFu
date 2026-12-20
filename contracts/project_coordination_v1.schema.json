@@ -991,10 +991,8 @@
         "pruned_count": {"type": "integer", "minimum": 0, "description": "Rows actually archived off the active board by this call; rows rewritten in place to cancelled are excluded."},
         "pruned_completed": {"type": "integer", "minimum": 0},
         "pruned_cancelled": {"type": "integer", "minimum": 0},
-        "pruned_limits": {"type": "integer", "minimum": 0, "description": "Removed-row count for prune_limits; 0 because open terminal-limit rows are rewritten in place to cancelled and stay on the board until prune_cancelled archives them."},
-        "pruned_orphans": {"type": "integer", "minimum": 0, "description": "Removed-row count for prune_orphaned_dispatches; 0 because open orphaned rows are rewritten in place to cancelled and stay on the board until prune_cancelled archives them."},
-        "cancelled_limits": {"type": "integer", "minimum": 0, "description": "Optional receipt of open terminal-limit rows rewritten in place to cancelled with an explicit reason by this call; they remain on the board until prune_cancelled archives them."},
-        "cancelled_orphaned": {"type": "integer", "minimum": 0, "description": "Optional receipt of open orphaned-dispatch rows rewritten in place to cancelled with an explicit reason by this call; they remain on the board until prune_cancelled archives them."},
+        "pruned_limits": {"type": "integer", "minimum": 0, "description": "Removed-row count for prune_limits; always 0 because open terminal-limit rows are rewritten in place to cancelled and stay on the board until prune_cancelled archives them. The response carries no converted-row count; clients read the converted rows from the board."},
+        "pruned_orphans": {"type": "integer", "minimum": 0, "description": "Removed-row count for prune_orphaned_dispatches; always 0 because open orphaned rows are rewritten in place to cancelled and stay on the board until prune_cancelled archives them. The response carries no converted-row count; clients read the converted rows from the board."},
         "remaining_count": {"type": "integer", "minimum": 0},
         "revision": {"type": "integer", "minimum": 0},
         "removed_titles": {"type": "array", "items": {"type": "string"}}

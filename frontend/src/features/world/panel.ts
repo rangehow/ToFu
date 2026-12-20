@@ -496,18 +496,14 @@ export function createPanel(ports: PanelPorts) {
     try {
       const result = await ports.archiveLimits(projectPath);
       if (result && typeof result.pruned_count === 'number') {
-        const converted = (result.cancelled_limits ?? 0) + (result.cancelled_orphaned ?? 0);
-        if (converted > 0) {
-          toast(t('coordinatorProgress.pruneMarkedCancelled', { count: converted }), { variant: 'info' });
-        }
-        if (result.pruned_count > 0) {
-          toast(
-            t('coordinatorProgress.prunedToast', { count: result.pruned_count, remaining: result.remaining_count }),
-            { variant: 'success' },
-          );
-        } else if (converted === 0) {
-          toast(t('coordinatorProgress.pruneNone'), { variant: 'info' });
-        }
+        // pruned_count is the real archived cancelled-row total from the follow-up
+        // prune_cancelled receipt (it can include pre-existing cancelled rows).
+        toast(
+          result.pruned_count > 0
+            ? t('coordinatorProgress.prunedToast', { count: result.pruned_count, remaining: result.remaining_count })
+            : t('coordinatorProgress.pruneNone'),
+          { variant: result.pruned_count > 0 ? 'success' : 'info' },
+        );
       }
     } catch (error) {
       toast(error instanceof Error && error.message ? error.message : t('coordinatorProgress.pruneFailed'), { variant: 'warning' });

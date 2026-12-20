@@ -243,8 +243,6 @@ export interface CoordinatorProgressPruneResponse {
   pruned_cancelled: number;
   pruned_limits?: number;
   pruned_orphans: number;
-  cancelled_limits?: number;
-  cancelled_orphaned?: number;
   remaining_count: number;
   revision: number;
   removed_titles: string[];

@@ -1367,7 +1367,7 @@ it('follows prune_limits with a prune_cancelled archive request when limit rows 
   });
   const prune = vi.fn(async (payload: { prune_cancelled?: boolean }) => payload.prune_cancelled
     ? { pruned_count: 1, pruned_completed: 0, pruned_cancelled: 1, pruned_limits: 0, pruned_orphans: 0, remaining_count: 0, revision: 8, removed_titles: ['Retired rack limit'] }
-    : { pruned_count: 0, pruned_completed: 0, pruned_cancelled: 0, pruned_limits: 0, pruned_orphans: 0, cancelled_limits: 1, remaining_count: 1, revision: 7, removed_titles: [] });
+    : { pruned_count: 0, pruned_completed: 0, pruned_cancelled: 0, pruned_limits: 0, pruned_orphans: 0, remaining_count: 1, revision: 7, removed_titles: [] });
   f.ports.progress!.prune = prune;
   try {
     await f.surface.refresh();

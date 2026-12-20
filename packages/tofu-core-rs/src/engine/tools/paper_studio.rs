@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1814,17 +1814,46 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         .or_else(|| meta["page_limit"].as_u64())
         .unwrap_or(8);
 
-    // Load bibliography
-    let bib_path = if let Some(raw_bib) = args
+    // Resolve the manuscript entry and expand its \input/\include tree in
+    // document reading order, collecting declared bibliography files from
+    // \bibliography{...} / \addbibresource{...}.
+    let main_rel = tofu_paper::tex_diagnostics::declared_entry_tex(&meta)
+        .unwrap_or_else(|| "main.tex".to_owned());
+    let main_path = project_dir.join(&main_rel);
+    let (expanded_sources, collected_bibs) =
+        tofu_paper::tex_diagnostics::expand_entry_sources(&project_dir, &main_rel)
+            .unwrap_or_else(|_| (Vec::new(), Vec::new()));
+
+    // Load bibliography: explicit `bib_path` wins; otherwise use the bibliography
+    // files declared by the manuscript tree (multiple .bib files supported).
+    let bib_files: Vec<(String, String)> = if let Some(raw_bib) = args
         .get("bib_path")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        resolve_confined_path(workspace, raw_bib)?
+        let resolved = resolve_confined_path(workspace, raw_bib)?;
+        let text = std::fs::read_to_string(&resolved).unwrap_or_default();
+        vec![(raw_bib.to_owned(), text)]
     } else {
-        project_dir.join("refs.bib")
+        collected_bibs
+            .iter()
+            .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
+            .collect()
     };
-    let bib_text = std::fs::read_to_string(&bib_path).unwrap_or_default();
+    let bib_text = bib_files
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bib_desc = if bib_files.is_empty() {
+        "bibliography".to_owned()
+    } else {
+        bib_files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let allowed_bib = gates::bib_keys(&bib_text);
 
     // Load optional provenance source files (`experiment_results.md`, CSVs, etc.)
@@ -1845,29 +1874,64 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         source_corpus.push(gates::extract_bib_years_corpus(&bib_text));
     }
 
-    // Collect sections (`sections/*.tex` or fallback to `main.tex`)
-    let mut sections_map: BTreeMap<String, String> = BTreeMap::new();
+    // Collect sections in expanded document reading order (main + \input tree),
+    // then append any unreferenced legacy `sections/*.tex` files.
+    let mut ordered_sections: Vec<(String, String)> = Vec::new();
+    let mut seen_section_ids: HashSet<String> = HashSet::new();
+    let mut closure_rel_paths: HashSet<String> = HashSet::new();
+    for (idx, (rel, raw, _)) in expanded_sources.iter().enumerate() {
+        let norm = rel.replace('\\', "/");
+        closure_rel_paths.insert(norm.clone());
+        let id = if idx == 0 {
+            "main".to_string()
+        } else {
+            let stem = Path::new(&norm)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&norm)
+                .to_string();
+            if seen_section_ids.contains(&stem) {
+                norm.trim_end_matches(".tex").replace('/', "_")
+            } else {
+                stem
+            }
+        };
+        if seen_section_ids.insert(id.clone()) {
+            ordered_sections.push((id, raw.clone()));
+        }
+    }
+    if ordered_sections.is_empty() {
+        if let Ok(txt) = std::fs::read_to_string(&main_path) {
+            ordered_sections.push(("main".to_string(), txt));
+        }
+    }
     let sections_dir = project_dir.join("sections");
     if sections_dir.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&sections_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().is_some_and(|ext| ext == "tex") {
-                    if let (Some(stem), Ok(txt)) = (
-                        p.file_stem().and_then(|s| s.to_str()),
-                        std::fs::read_to_string(&p),
-                    ) {
-                        sections_map.insert(stem.to_string(), txt);
-                    }
+            let mut extra_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "tex"))
+                .collect();
+            extra_paths.sort();
+            for p in extra_paths {
+                let Some(file_name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let rel = format!("sections/{file_name}");
+                if closure_rel_paths.contains(&rel) {
+                    continue;
+                }
+                let (Some(stem), Ok(txt)) = (
+                    p.file_stem().and_then(|s| s.to_str()),
+                    std::fs::read_to_string(&p),
+                ) else {
+                    continue;
+                };
+                if seen_section_ids.insert(stem.to_string()) {
+                    ordered_sections.push((stem.to_string(), txt));
                 }
             }
-        }
-    }
-    let main_only = sections_map.is_empty();
-    if main_only {
-        let main_tex = project_dir.join("main.tex");
-        if let Ok(txt) = std::fs::read_to_string(&main_tex) {
-            sections_map.insert("main".to_string(), txt);
         }
     }
 
@@ -1929,7 +1993,8 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     let mut sec_json_rows = Vec::new();
     let mut sec_map_val = serde_json::Map::new();
 
-    for (sid, tex) in &sections_map {
+    let has_child_sections = ordered_sections.iter().any(|(sid, _)| sid != "main");
+    for (sid, tex) in &ordered_sections {
         sec_json_rows.push(json!({"id": sid, "latex": tex}));
         sec_map_val.insert(sid.clone(), json!(tex));
 
@@ -1955,8 +2020,10 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             }
         }
 
-        // 4. Smart numeric provenance vs supplied source_files
-        if check_provenance {
+        // 4. Smart numeric provenance vs supplied source_files. When the
+        // manuscript delegates body sections to files, `main.tex` is a layout
+        // preamble (float fractions, font sizes, etc.) rather than prose.
+        if check_provenance && !(sid == "main" && has_child_sections) {
             let unsourced = gates::unsourced_numbers(tex, &source_corpus);
             if !unsourced.is_empty() {
                 provenance_issues.push(format!(
@@ -1972,7 +2039,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     if !missing_citations.is_empty() {
         let mut sorted: Vec<String> = missing_citations.into_iter().collect();
         sorted.sort();
-        errors.push(format!("cited keys missing from refs.bib: {sorted:?}"));
+        errors.push(format!("cited keys missing from {bib_desc}: {sorted:?}"));
     }
 
     // 5. Figure & Table quality audits
@@ -1993,7 +2060,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     }
     let table_audit = document_engine::booktabs_table_quality_audit_in_project(
         &tables_vec,
-        sections_map.values().map(String::as_str),
+        ordered_sections.iter().map(|(_, tex)| tex.as_str()),
     );
     if let Some(arr) = table_audit["errors"].as_array() {
         for e in arr {
@@ -2014,7 +2081,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     // `figures/*.tex` in the label/cross-reference universe so `\ref{sec:method}` and
     // `\ref{tab:main}` defined in `main.tex` / `tables/` never trigger false unresolved warnings!
     let mut ref_universe = sec_map_val.clone();
-    if let Ok(main_txt) = std::fs::read_to_string(project_dir.join("main.tex")) {
+    if let Ok(main_txt) = std::fs::read_to_string(&main_path) {
         ref_universe.insert("_main".to_string(), json!(main_txt));
     }
     if tables_dir.is_dir() {
@@ -2075,25 +2142,17 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     warnings.extend(prose_issues.iter().cloned());
 
     // 8. Venue conformance & compiled PDF visual geometry audit (if main.tex / main.pdf exist)
-    let main_tex_str = std::fs::read_to_string(project_dir.join("main.tex")).unwrap_or_default();
+    let main_tex_str = std::fs::read_to_string(&main_path).unwrap_or_default();
     if let Some(note) = writing_craft::title_scope_advice(&main_tex_str) {
         warnings.push(note.to_owned());
     }
     // Inline abstracts and disclosures can coexist with separate section files.
-    let inline = (!main_only).then_some(("main", main_tex_str.as_str()));
-    for (id, tex) in sections_map
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .chain(inline)
-    {
+    for (id, tex) in &ordered_sections {
         for note in writing_craft::evidence_review_advice(tex) {
             warnings.push(format!("{id}: {note}"));
         }
     }
-    let section_pairs: Vec<(String, String)> = sections_map
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let section_pairs: Vec<(String, String)> = ordered_sections.clone();
     let compile_log_qa = std::fs::read_to_string(project_dir.join("previews/compile.log"))
         .ok()
         .map(|log| gates::parse_compile_logs(&log, None, None));
@@ -2186,7 +2245,10 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     };
 
     // 9. BibTeX local field integrity
-    let bib_entries = bib_citations::collect_bib_entries(&bib_text, "refs.bib");
+    let mut bib_entries = Vec::new();
+    for (name, text) in &bib_files {
+        bib_entries.extend(bib_citations::collect_bib_entries(text, name));
+    }
     let mut malformed_bib = Vec::new();
     for e in &bib_entries {
         let k = e["key"].as_str().unwrap_or("");
@@ -2199,7 +2261,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     }
     if !malformed_bib.is_empty() {
         warnings.push(format!(
-            "refs.bib entries missing author/title/year: {malformed_bib:?}"
+            "{bib_desc} entries missing author/title/year: {malformed_bib:?}"
         ));
     }
 
@@ -2541,6 +2603,227 @@ mod tests {
             prov.contains("142") && !prov.contains("2024") && !prov.contains("82.1"),
             "provenance must block .bib pages/volume (142) while allowing cited year (2024) and results (82.1): {audit_v}"
         );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn paper_audit_expands_input_sections_and_declared_bibliographies() {
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-paper-audit-inputs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paper = ws.join("paper");
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        std::fs::create_dir_all(paper.join("refs")).unwrap();
+        let acl_main = |body_inputs: &str, bib_inputs: &str| {
+            format!(
+                r"\documentclass[11pt]{{article}}
+\usepackage[review]{{acl}}
+\usepackage{{booktabs}}
+\usepackage{{microtype}}
+\usepackage{{inconsolata}}
+\begin{{document}}
+\section{{Method}}Method prose.
+{body_inputs}
+\bibliography{{references,extra}}
+{bib_inputs}
+\end{{document}}"
+            )
+        };
+        std::fs::write(
+            paper.join("main.tex"),
+            acl_main("\\input{sections/body}\n\\input{sections/limitations}", ""),
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("sections/body.tex"),
+            "\\section{Conclusion}We compare against prior work \\citep{alpha2024,extra2025} and extend it.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("sections/limitations.tex"),
+            "\\section*{Limitations}Our scope is bounded.\n\\section*{Ethics Statement}No human subjects.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("references.bib"),
+            "@inproceedings{alpha2024,\n  title={Alpha},\n  author={A. Author},\n  year={2024}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("extra.bib"),
+            "@article{extra2025,\n  title={Extra},\n  author={B. Author},\n  year={2025}\n}\n",
+        )
+        .unwrap();
+
+        let (raw, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper", "venue": "ACL 2027"}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let errors = v["errors"].to_string();
+        assert!(
+            !errors.contains("venue.acl-limitations") && !errors.contains("cited keys missing"),
+            "ACL input-tree + references/extra bibliography must have no false positives: {v}"
+        );
+        assert_eq!(v["ready_for_submission"], true, "{v}");
+
+        // \addbibresource with explicit .bib extensions also resolves both files.
+        let adb_main = r"\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\addbibresource{refs/a.bib}
+\addbibresource{refs/b.bib}
+\begin{document}
+\section{Method}Method prose \citep{a2020,b2021}.
+\input{sections/body}
+\input{sections/limitations}
+\printbibliography
+\end{document}";
+        std::fs::write(paper.join("main.tex"), adb_main).unwrap();
+        std::fs::write(
+            paper.join("sections/body.tex"),
+            "\\section{Conclusion}We build on \\citep{a2020,b2021}.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("refs/a.bib"),
+            "@inproceedings{a2020,\n  title={A},\n  author={A. Author},\n  year={2020}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("refs/b.bib"),
+            "@article{b2021,\n  title={B},\n  author={B. Author},\n  year={2021}\n}\n",
+        )
+        .unwrap();
+        let (raw, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper", "venue": "ACL 2027"}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["ready_for_submission"], true, "{v}");
+        assert_eq!(v["bib_entry_count"], 2, "{v}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn paper_audit_still_catches_missing_citations_and_misplaced_limitations() {
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-paper-audit-neg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paper = ws.join("paper");
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        let write_main = |tail: &str| {
+            std::fs::write(
+                paper.join("main.tex"),
+                format!(
+                    r"\documentclass[11pt]{{article}}
+\usepackage[review]{{acl}}
+\usepackage{{booktabs}}
+\usepackage{{microtype}}
+\usepackage{{inconsolata}}
+\begin{{document}}
+\section{{Method}}Method prose.
+\input{{sections/body}}
+\input{{sections/limitations}}
+{tail}
+\end{{document}}"
+                ),
+            )
+            .unwrap();
+        };
+        std::fs::write(
+            paper.join("sections/body.tex"),
+            "\\section{Conclusion}Prior work \\citep{alpha2024} and \\citep{ghost2025}.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("sections/limitations.tex"),
+            "\\section*{Limitations}Scope.\n\\section*{Ethics Statement}None.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("references.bib"),
+            "@inproceedings{alpha2024,\n  title={Alpha},\n  author={A. Author},\n  year={2024}\n}\n",
+        )
+        .unwrap();
+
+        write_main("\\bibliography{references}");
+        let (raw, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper", "venue": "ACL 2027"}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let errors = v["errors"].to_string();
+        assert!(
+            errors.contains("ghost2025") && errors.contains("cited keys missing"),
+            "real missing citation must still error: {v}"
+        );
+        assert!(
+            !errors.contains("venue.acl-limitations"),
+            "valid Limitations position must not be flagged: {v}"
+        );
+        assert_eq!(v["ready_for_submission"], false, "{v}");
+
+        // Limitations moved after the bibliography must be flagged.
+        std::fs::write(
+            paper.join("main.tex"),
+            r"\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\begin{document}
+\section{Method}Method prose.
+\input{sections/body}
+\bibliography{references}
+\input{sections/limitations}
+\end{document}",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("sections/body.tex"),
+            "\\section{Conclusion}Prior work \\citep{alpha2024}.\n",
+        )
+        .unwrap();
+        let (raw, _) = run_paper_studio_tool(
+            &ws,
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper", "venue": "ACL 2027"}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let errors = v["errors"].to_string();
+        assert!(
+            errors.contains("venue.acl-limitations")
+                && errors
+                    .contains("Limitations section must appear BEFORE References/Bibliography"),
+            "misplaced Limitations must still error: {v}"
+        );
+        assert_eq!(v["ready_for_submission"], false, "{v}");
 
         let _ = std::fs::remove_dir_all(&ws);
     }

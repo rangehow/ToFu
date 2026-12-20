@@ -1686,6 +1686,129 @@ fn resolve_catalog_edition_for_label(venue_label: &str, catalogue: &Value) -> Op
         .cloned()
 }
 
+fn normalize_tex_source_key(raw: &str) -> String {
+    let mut key = raw.trim().trim_matches('"').replace('\\', "/");
+    while let Some(rest) = key.strip_prefix("./") {
+        key = rest.to_owned();
+    }
+    let lower = key.to_ascii_lowercase();
+    for ext in [".tex", ".ltx"] {
+        if lower.ends_with(ext) {
+            key.truncate(key.len() - ext.len());
+            break;
+        }
+    }
+    key
+}
+
+fn re_tex_input_directive() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\\(?:input|include|subfile)\b\s*\{([^{}]+)\}")
+            .expect("valid static regex: tex_input")
+    })
+}
+
+fn build_section_lookup(all_section_sources: &[(String, String)]) -> HashMap<String, usize> {
+    let mut lookup = HashMap::new();
+    for (idx, (name, _)) in all_section_sources.iter().enumerate() {
+        let key = normalize_tex_source_key(name);
+        if key.is_empty() {
+            continue;
+        }
+        lookup.entry(key.clone()).or_insert(idx);
+        if let Some(base) = key.rsplit('/').next() {
+            if base != key && !base.is_empty() {
+                lookup.entry(base.to_owned()).or_insert(idx);
+            }
+        }
+    }
+    lookup
+}
+
+fn expand_tex_directives(
+    text: &str,
+    sources: &[(String, String)],
+    lookup: &HashMap<String, usize>,
+    consumed: &mut [bool],
+    active: &mut HashSet<usize>,
+    depth: usize,
+) -> String {
+    if depth >= 32 {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for cap in re_tex_input_directive().captures_iter(text) {
+        let Some(full) = cap.get(0) else { continue };
+        out.push_str(&text[cursor..full.start()]);
+        cursor = full.end();
+        let key = normalize_tex_source_key(cap.get(1).map_or("", |m| m.as_str()));
+        let target = lookup.get(&key).copied().or_else(|| {
+            key.rsplit('/')
+                .next()
+                .and_then(|base| lookup.get(base).copied())
+        });
+        match target {
+            Some(idx) if !active.contains(&idx) => {
+                consumed[idx] = true;
+                active.insert(idx);
+                let body = strip_tex_comments_for_conformance(&sources[idx].1);
+                let expanded =
+                    expand_tex_directives(&body, sources, lookup, consumed, active, depth + 1);
+                out.push_str(&expanded);
+                active.remove(&idx);
+            }
+            _ => out.push_str(full.as_str()),
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Reconstruct logical document order by expanding `\input`/`\include`/
+/// `\subfile` directives in `main_clean` from the supplied section sources
+/// (cycle-safe, depth-bounded). Any section source not consumed by expansion
+/// (the legacy `(name, body)` contract) is appended afterwards so existing
+/// callers without `\input` directives keep their exact behavior.
+fn assemble_document_order(
+    main_clean: &str,
+    main_raw: &str,
+    all_section_sources: &[(String, String)],
+) -> String {
+    let lookup = build_section_lookup(all_section_sources);
+    let mut consumed = vec![false; all_section_sources.len()];
+    let mut active = HashSet::new();
+    let mut combined = expand_tex_directives(
+        main_clean,
+        all_section_sources,
+        &lookup,
+        &mut consumed,
+        &mut active,
+        0,
+    );
+    for (idx, (name, body)) in all_section_sources.iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        if body == main_raw {
+            continue;
+        }
+        let clean = strip_tex_comments_for_conformance(body);
+        let expanded = expand_tex_directives(
+            &clean,
+            all_section_sources,
+            &lookup,
+            &mut consumed,
+            &mut active,
+            0,
+        );
+        combined.push_str(&format!("\n% --- {name} ---\n"));
+        combined.push_str(&expanded);
+    }
+    combined
+}
+
 /// Deterministic hard venue conformance gate driven directly by `venue_catalog.json`
 /// (ACL/ARR, NeurIPS, ICML, ICLR, CVPR, AAAI, IJCAI).
 ///
@@ -1766,11 +1889,7 @@ pub fn audit_venue_conformance(
         .unwrap_or(is_acl);
 
     let main_clean = strip_tex_comments_for_conformance(main_tex);
-    let mut combined = main_clean.clone();
-    for (name, body) in all_section_sources {
-        combined.push_str(&format!("\n% --- {name} ---\n"));
-        combined.push_str(&strip_tex_comments_for_conformance(body));
-    }
+    let combined = assemble_document_order(&main_clean, main_tex, all_section_sources);
 
     // 1. Official style file & layout mode checks
     let uses_acl_sty = main_clean.contains("{acl}");
@@ -1950,7 +2069,7 @@ pub fn audit_venue_conformance(
     });
     static RE_BIB_START: OnceLock<Regex> = OnceLock::new();
     let re_bib = RE_BIB_START.get_or_init(|| {
-        Regex::new(r"\\bibliography\{|\\begin\{thebibliography\}")
+        Regex::new(r"\\bibliography\{|\\printbibliography\b|\\begin\{thebibliography\}")
             .expect("valid static regex: bib_start")
     });
 
@@ -2502,6 +2621,103 @@ mod tests {
         );
         assert!(joined.contains("limitations"), "{errs:?}");
         assert!(joined.contains("overfull"), "{errs:?}");
+    }
+
+    #[test]
+    fn venue_conformance_expands_input_tree_in_document_order() {
+        let catalogue = shipped_catalogue();
+        let main = r"\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\begin{document}
+\section{Introduction}Intro with \citep{alpha2024}.
+\input{sections/06_conclusion}
+\input{sections/07_limitations_ethics}
+\bibliography{references}
+\end{document}";
+        let sections = vec![
+            (
+                "sections/06_conclusion.tex".to_string(),
+                "\\section{Conclusion}Done.".to_string(),
+            ),
+            (
+                "sections/07_limitations_ethics.tex".to_string(),
+                "\\section*{Limitations}Scope.\n\\section*{Ethics Statement}None.".to_string(),
+            ),
+        ];
+        let ok = audit_venue_conformance(
+            "ACL 2027",
+            "submission",
+            Some("long"),
+            main,
+            &sections,
+            None,
+            None,
+            &catalogue,
+        );
+        let ok_errs = ok["errors"].as_array().cloned().unwrap_or_default();
+        assert!(
+            ok_errs.is_empty(),
+            "\\input Limitations placed before bibliography must not be flagged: {ok}"
+        );
+
+        // Limitations moved after \bibliography in main.tex must still be caught.
+        let misplaced_after_bib = r"\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\begin{document}
+\section{Introduction}Intro.
+\input{sections/06_conclusion}
+\bibliography{references}
+\input{sections/07_limitations_ethics}
+\end{document}";
+        let bad = audit_venue_conformance(
+            "ACL 2027",
+            "submission",
+            Some("long"),
+            misplaced_after_bib,
+            &sections,
+            None,
+            None,
+            &catalogue,
+        );
+        let bad_errs = bad["errors"].to_string();
+        assert!(
+            bad_errs.contains("Limitations section must appear BEFORE References/Bibliography"),
+            "Limitations after bibliography must be flagged: {bad}"
+        );
+
+        // Limitations placed before Conclusion via \input must also be flagged.
+        let misplaced_before_conclusion = r"\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\begin{document}
+\section{Introduction}Intro.
+\input{sections/07_limitations_ethics}
+\input{sections/06_conclusion}
+\bibliography{references}
+\end{document}";
+        let early = audit_venue_conformance(
+            "ACL 2027",
+            "submission",
+            Some("long"),
+            misplaced_before_conclusion,
+            &sections,
+            None,
+            None,
+            &catalogue,
+        );
+        let early_errs = early["errors"].to_string();
+        assert!(
+            early_errs.contains("Limitations section must appear AFTER Conclusion"),
+            "Limitations before Conclusion must be flagged: {early}"
+        );
     }
 
     struct TempDirGuard(std::path::PathBuf);

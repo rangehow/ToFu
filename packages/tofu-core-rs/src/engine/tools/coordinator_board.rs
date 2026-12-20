@@ -36,7 +36,7 @@ pub(in crate::engine) fn specification() -> &'static Value {
             "type": "function",
             "function": {
                 "name": NAME,
-                "description": "Read or update this Coordinator's durable task board. Use changes for exact-title edits, remove_titles to remove obsolete rows, prune_terminal=true to archive completed/cancelled rows into durable task history, prune_orphaned_dispatches=true or prune_limits=true to turn verified dead queues or unavailable limits into cancelled rows with a generated reason (a later prune archives them), or read={} before replacing tasks. Pending/in_progress rows never leave silently: write completed+evidence or cancelled+a reason first.",
+                "description": "Read or update the Coordinator task board: changes exact-title edits; remove_titles drops obsolete rows; prune_terminal=true archives terminal rows; prune_orphaned_dispatches/prune_limits turn dead dispatches or unavailable limits into cancelled+reason rows (next prune archives); read={} before replacing tasks. Open rows need evidence or reason to leave.",
                 "parameters": parameters,
             },
         })
@@ -2020,8 +2020,35 @@ mod tests {
             !is_err,
             "cancelling the open task with a reason must succeed: {res}"
         );
-        let attention_before_clear = attention_records(&f.client, owner).len();
-        let turns_before_clear = router_home_turns(&f.client, owner).len();
+        // Cancelling the last open row makes the board all-terminal (non-empty):
+        // that transition records exactly one typed owner-attention row and wakes
+        // the Global Router home once.
+        let attention_after_cancel = attention_records(&f.client, owner);
+        assert_eq!(
+            attention_after_cancel.len(),
+            1,
+            "all-terminal transition must emit one owner-attention row: {attention_after_cancel:?}"
+        );
+        assert_eq!(
+            attention_after_cancel[0]["value"]["kind"],
+            json!(tofu_contracts::router_report_notice::BOARD_TERMINAL_ATTENTION_KIND)
+        );
+        assert_eq!(
+            attention_after_cancel[0]["value"]["coordinatorId"],
+            json!("coord-term")
+        );
+        let turns_after_cancel = router_home_turns(&f.client, owner);
+        assert_eq!(
+            turns_after_cancel.len(),
+            2,
+            "all-terminal transition must start one Router wake Turn (input + reply): {turns_after_cancel:?}"
+        );
+        assert!(
+            turns_after_cancel.iter().any(|t| t["projection"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("board terminal notice"))),
+            "Router wake must carry the typed board-terminal notice: {turns_after_cancel:?}"
+        );
         let (is_err, res) = call_board(
             &f.port,
             json!({"summary": "cleared", "tasks": [], "remove_titles": ["Finish fix"]}),
@@ -2029,12 +2056,13 @@ mod tests {
         assert!(!is_err, "clearing board must succeed: {res}");
         assert_eq!(
             attention_records(&f.client, owner).len(),
-            attention_before_clear,
+            attention_after_cancel.len(),
             "empty board transition must not emit additional owner attention"
         );
         assert_eq!(
             router_home_turns(&f.client, owner).len(),
-            turns_before_clear
+            turns_after_cancel.len(),
+            "empty board transition must not wake the Global Router again"
         );
     }
 

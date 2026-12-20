@@ -858,15 +858,14 @@ fn receipt(changed: bool, board: &Value, patch_summary: &progress::BoardPatchSum
     });
     let has_prune_summary = !patch_summary.removed_titles.is_empty()
         || patch_summary.pruned_terminal > 0
-        || patch_summary.pruned_limits > 0
-        || patch_summary.pruned_orphaned > 0
         || patch_summary.cancelled_orphaned > 0
         || patch_summary.cancelled_limits > 0;
     if has_prune_summary {
+        // pruned_count counts rows archived off the board (removed_titles.len());
+        // in-place cancelled conversions stay on the board and are reported
+        // separately through cancelled_orphaned / cancelled_limits.
         out["pruned_count"] = json!(patch_summary.removed_titles.len());
         out["pruned_terminal"] = json!(patch_summary.pruned_terminal);
-        out["pruned_orphaned"] = json!(patch_summary.pruned_orphaned);
-        out["pruned_limits"] = json!(patch_summary.pruned_limits);
         out["cancelled_orphaned"] = json!(patch_summary.cancelled_orphaned);
         out["cancelled_limits"] = json!(patch_summary.cancelled_limits);
         out["removed_titles"] = json!(patch_summary.removed_titles);
@@ -1350,8 +1349,6 @@ mod tests {
         assert_eq!(res["changed"], json!(true));
         // 250 completed seeded + Ended completed = 251, plus 40 cancelled + Pending #28 cancelled = 292.
         assert_eq!(res["pruned_terminal"], json!(292));
-        assert_eq!(res["pruned_orphaned"], json!(0));
-        assert_eq!(res["pruned_limits"], json!(0));
         assert_eq!(res["cancelled_orphaned"], json!(1));
         assert_eq!(res["cancelled_limits"], json!(0));
         assert_eq!(res["pruned_count"], json!(292));

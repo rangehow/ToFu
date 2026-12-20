@@ -1312,7 +1312,6 @@ mod tests {
             Some(&HashSet::from(["failed".to_owned()])),
         )
         .unwrap();
-        assert_eq!(summary.pruned_orphaned, 0);
         assert_eq!(summary.cancelled_orphaned, 1);
         // The orphan becomes an accountable cancelled row with a generated
         // reason on this board; it does not silently leave as a dropped row.

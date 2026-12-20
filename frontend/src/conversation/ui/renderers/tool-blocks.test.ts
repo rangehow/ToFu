@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 import type { ConversationBlockViewModel, ConversationTurnViewModel } from '../../presentation/conversation-view-model';
 import { createClassicConversationRenderers } from '../classic-conversation-renderers';
 import { createLazyClassicConversationRenderers } from '../classic-conversation-renderers-lazy';
-import { disposeToolBody, renderProgramBlock, renderToolBlock } from './tool-blocks';
+import { disposeToolBody, renderInjectionBlock, renderProgramBlock, renderToolBlock } from './tool-blocks';
 
 const { JSDOM } = await vi.importActual<{
   JSDOM: new (markup: string) => { window: Pick<Window, 'document' | 'close'> };
@@ -195,4 +195,41 @@ it('binds lazy tool-result hydration on program blocks and retains loaded output
   } finally {
     node.remove();
   }
+});
+
+it('degrades an injection thumbnail whose attachment bytes fail to load into an honest placeholder', () => {
+  const node = document.createElement('div');
+  const block = {
+    kind: 'injections', blockId: 'steer', channel: 'user-steer', items: [],
+  } as unknown as Extract<ConversationBlockViewModel, { kind: 'injections' }>;
+  const richHtml = '<details class="sw-inbox-row sw-steer-row">'
+    + '<div class="msg-image-grid sw-inject-img-grid">'
+    + '<button type="button" class="msg-img-thumb sw-inject-img-thumb"'
+    + ' data-preview-src="/api/v4/media/attachments/missing/source"'
+    + ' title="Image attachment" aria-label="Image attachment">'
+    + '<img src="/api/v4/media/attachments/missing/source" alt="Image attachment"'
+    + ' width="80" height="80" loading="lazy">'
+    + '<span class="msg-img-size">12KB</span></button></div></details>';
+  renderInjectionBlock(node, block, {} as ConversationTurnViewModel, {
+    renderSafeMarkdownHtml: source => source,
+    renderInjectionBlockHtml: () => richHtml,
+    localizedText: (key: string, fallback: string) => (
+      key === 'rich.imageError' ? 'Image unavailable.' : fallback
+    ),
+  });
+  const image = node.querySelector<HTMLImageElement>('.sw-inject-img-thumb img');
+  expect(image).not.toBeNull();
+  image!.dispatchEvent(new Event('error'));
+
+  const placeholder = node.querySelector<HTMLElement>('.sw-inject-img-placeholder');
+  expect(placeholder).not.toBeNull();
+  expect(placeholder?.tagName).toBe('SPAN');
+  expect(placeholder?.classList.contains('msg-img-thumb')).toBe(true);
+  expect(placeholder?.classList.contains('placeholder')).toBe(true);
+  expect(placeholder?.getAttribute('role')).toBe('img');
+  expect(placeholder?.getAttribute('aria-label')).toBe('Image attachment — Image unavailable.');
+  expect(placeholder?.querySelector('.msg-img-placeholder-icon')?.textContent).toBe('IMG');
+  expect(placeholder?.querySelector('.msg-img-size')?.textContent).toBe('12KB');
+  expect(node.querySelector('img')).toBeNull();
+  expect(node.querySelector('[data-preview-src]')).toBeNull();
 });

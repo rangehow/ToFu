@@ -3670,6 +3670,55 @@ async fn list_active_conversation_ids(routes: &NativeRoutes, user_id: i64) -> Ha
     active
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaperGoalGap {
+    verdict: String,
+    blocking_gaps: Vec<String>,
+    next_actions: Vec<String>,
+    reasons: Vec<String>,
+}
+
+impl PaperGoalGap {
+    fn measured_lines(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.blocking_gaps.is_empty() {
+            lines.push(format!("blocking_gaps: {}", self.blocking_gaps.join(" | ")));
+        }
+        if !self.next_actions.is_empty() {
+            lines.push(format!("next_actions: {}", self.next_actions.join(" | ")));
+        }
+        if lines.is_empty() && !self.reasons.is_empty() {
+            lines.push(format!("reasons: {}", self.reasons.join(" | ")));
+        }
+        lines.join("; ")
+    }
+}
+
+struct ScheduledGoalGapWake {
+    project_path: String,
+    conversation_id: String,
+    wake_key: String,
+    brief: String,
+}
+
+fn goal_gap_wake_brief(project: &ProjectBoardAttentionItem) -> String {
+    let Some(goal) = &project.goal_gap else {
+        return String::new();
+    };
+    let measured = goal.measured_lines();
+    format!(
+        "[Paper goal gap] Project '{}' (Coordinator {}): the owner's objective is a submittable manuscript. The task board is empty or completed and no live Conversation/Worker exists, but the paper submission readiness verdict is {}.\nMeasured readiness state: {}\nAn empty or completed task board does not mean the goal is achieved. Derive and dispatch the next concrete gap task(s) with delegate_project_work and keep the task board current with update_task_progress. Treat only real technical gaps as actionable; skip work only the owner can perform.",
+        project.project_path,
+        project.conversation_id,
+        goal.verdict,
+        if measured.is_empty() {
+            "no additional detail".to_owned()
+        } else {
+            measured
+        }
+    )
+}
+
 #[derive(Debug, Default, Clone)]
 struct ProjectBoardAttentionItem {
     project_path: String,
@@ -3681,11 +3730,24 @@ struct ProjectBoardAttentionItem {
     task_count: usize,
     task_key_count: usize,
     board_revision: u64,
+    goal_gap: Option<PaperGoalGap>,
 }
 
 impl ProjectBoardAttentionItem {
-    fn actionable_count(&self) -> usize {
+    fn board_actionable_count(&self) -> usize {
         self.dangling_decision + self.orphaned_dispatch + self.ready_to_dispatch
+    }
+
+    fn actionable_count(&self) -> usize {
+        self.board_actionable_count() + usize::from(self.goal_gap.is_some())
+    }
+
+    fn has_board_attention(&self) -> bool {
+        self.board_actionable_count() > 0 || self.recheckable_external_wait > 0
+    }
+
+    fn has_goal_gap(&self) -> bool {
+        self.goal_gap.is_some()
     }
 }
 
@@ -3733,23 +3795,93 @@ impl BoardRevivalAttention {
                         p.recheckable_external_wait
                     ));
                 }
-                format!(
+                let mut line = format!(
                     "- {} ({}): {}",
                     p.project_path,
                     p.conversation_id,
                     parts.join(", ")
-                )
+                );
+                if let Some(goal) = &p.goal_gap {
+                    let measured = goal.measured_lines();
+                    line.push_str(&format!(
+                        "\n  goal_gap verdict={} (task board empty/completed, no live work){}",
+                        goal.verdict,
+                        if measured.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {measured}")
+                        }
+                    ));
+                }
+                line
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
 }
 
+/// Deterministic paper-goal gap from the existing tofu-paper submission
+/// readiness projection. `None` means the paper objective is met (`green` with
+/// no blocking gaps) or the project is not a paper project.
+fn paper_goal_gap_from_overview(
+    overview: &tofu_paper::project_overview::PaperProjectOverview,
+) -> Option<PaperGoalGap> {
+    if !overview.is_paper_project {
+        return None;
+    }
+    let primary = overview.manuscripts.first()?;
+    let readiness = &primary.submission_readiness;
+    let verdict = readiness.verdict.trim().to_ascii_lowercase();
+    let verdict = if verdict.is_empty() {
+        "unknown".to_owned()
+    } else {
+        verdict
+    };
+    if verdict == "green" && readiness.blocking_gaps.is_empty() {
+        return None;
+    }
+    Some(PaperGoalGap {
+        verdict,
+        blocking_gaps: readiness.blocking_gaps.clone(),
+        next_actions: readiness.next_actions.clone(),
+        reasons: readiness.reasons.clone(),
+    })
+}
+
+/// Evaluate the owner's submittable-manuscript goal from the existing
+/// deterministic tofu-paper project overview/readiness analysis (no LLM, no
+/// paid API, no timeout or backoff constant).
+async fn evaluate_paper_goal_gap(project_path: &str) -> Option<PaperGoalGap> {
+    let project_path = project_path.to_owned();
+    let input = tofu_paper::project_overview::PaperOverviewInput {
+        project_id: tofu_paper::project_overview::stable_project_id(&project_path),
+        project_path: std::path::PathBuf::from(&project_path),
+        project_name: std::path::Path::new(&project_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned(),
+        asset_url_prefix: String::new(),
+        retained_builds: Vec::new(),
+        cached_review: None,
+        now_ms: 0,
+    };
+    let overview =
+        crate::spawn_blocking(move || tofu_paper::project_overview::analyze_paper_project(&input))
+            .await
+            .ok()?;
+    paper_goal_gap_from_overview(&overview)
+}
+
 /// Inspect all owned, active (non-paused/archived), idle project task boards
 /// for actionable stalled waits (`dangling_decision`, `orphaned_dispatch`,
 /// `ready_to_dispatch`) and unverified actionable external-resource waits
-/// (`recheckable_external_wait`). Pure structural state check — zero magic
-/// timeout or polling constants (Principle 5).
+/// (`recheckable_external_wait`). For an idle bound project whose board is
+/// empty or all-terminal and has no live Worker, also evaluate the
+/// deterministic paper submission goal from tofu-paper readiness and emit a
+/// `goal_gap` item when the objective is red/amber/unknown or has blocking
+/// gaps. Pure structural state check — zero magic timeout or polling
+/// constants (Principle 5).
 async fn inspect_board_revival_attention(
     routes: &NativeRoutes,
     user_id: i64,
@@ -3873,12 +4005,11 @@ async fn inspect_board_revival_attention(
         let Ok(head_rec) = routes.query("record.get", q).await else {
             continue;
         };
-        let Some(tasks) = head_rec
+        let empty_tasks: Vec<Value> = Vec::new();
+        let tasks = head_rec
             .pointer("/value/board/tasks")
             .and_then(Value::as_array)
-        else {
-            continue;
-        };
+            .unwrap_or(&empty_tasks);
         let task_key_count = head_rec
             .pointer("/value/taskKeys")
             .and_then(Value::as_array)
@@ -3887,12 +4018,44 @@ async fn inspect_board_revival_attention(
             .pointer("/value/board/revision")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if !tasks.iter().any(|t| {
+        let has_open_tasks = tasks.iter().any(|t| {
             matches!(
                 t.get("status").and_then(Value::as_str),
                 Some("pending" | "in_progress")
             )
-        }) {
+        });
+        if !has_open_tasks {
+            // Clearing or completing the task board never proves the owner's
+            // objective is met. For an idle bound project with no live Worker
+            // and no open board row (including owner-only waits, which stay
+            // pending), evaluate the deterministic paper submission goal from
+            // tofu-paper readiness. Green is met; red/amber/unknown or any
+            // blocking gap becomes a goal_gap attention item so the periodic
+            // review wakes the project Coordinator with measured gaps/next
+            // actions.
+            match crate::routes::projects::load_live_assignment_ids_for_project(
+                routes, user_id, &project, conv_id,
+            )
+            .await
+            {
+                Ok(ids) if ids.is_empty() => {}
+                // Live Worker or transient storage failure: never wake.
+                _ => continue,
+            }
+            if let Some(goal_gap) = evaluate_paper_goal_gap(&project).await {
+                items.push(ProjectBoardAttentionItem {
+                    project_path: project,
+                    conversation_id: conv_id.to_owned(),
+                    dangling_decision: 0,
+                    orphaned_dispatch: 0,
+                    ready_to_dispatch: 0,
+                    recheckable_external_wait: 0,
+                    task_count: tasks.len(),
+                    task_key_count,
+                    board_revision,
+                    goal_gap: Some(goal_gap),
+                });
+            }
             continue;
         }
 
@@ -3940,6 +4103,7 @@ async fn inspect_board_revival_attention(
                 task_count: tasks.len(),
                 task_key_count,
                 board_revision,
+                goal_gap: None,
             });
         }
     }
@@ -4104,7 +4268,16 @@ fn watchdog_review_state_digest(
     let project_state: Vec<Value> = projects
         .into_iter()
         .map(|p| {
-            json!({
+            let (task_count, task_key_count, board_revision) = if p.goal_gap.is_some() {
+                // Goal-gap dedupe keys only the measured paper objective state,
+                // never completed-board prose/revision churn: the Coordinator
+                // may tidy a completed board after a wake without that alone
+                // re-waking it.
+                (0, 0, 0)
+            } else {
+                (p.task_count, p.task_key_count, p.board_revision)
+            };
+            let mut entry = json!({
                 "projectPath": p.project_path,
                 "conversationId": p.conversation_id,
                 "actionable": p.actionable_count(),
@@ -4113,10 +4286,19 @@ fn watchdog_review_state_digest(
                 "orphanedDispatch": p.orphaned_dispatch,
                 "readyToDispatch": p.ready_to_dispatch,
                 "recheckableExternalWait": p.recheckable_external_wait,
-                "taskCount": p.task_count,
-                "taskKeyCount": p.task_key_count,
-                "boardRevision": p.board_revision,
-            })
+                "taskCount": task_count,
+                "taskKeyCount": task_key_count,
+                "boardRevision": board_revision,
+            });
+            if let Some(goal) = &p.goal_gap {
+                entry["goalGap"] = json!({
+                    "verdict": goal.verdict,
+                    "blockingGaps": goal.blocking_gaps,
+                    "nextActions": goal.next_actions,
+                    "reasons": goal.reasons,
+                });
+            }
+            entry
         })
         .collect();
     let mut signal_entries = signals.entries.clone();
@@ -4222,8 +4404,10 @@ fn watchdog_action_fields(
 ) -> Map<String, Value> {
     let actionable = project.actionable_count();
     let recheckable = project.recheckable_external_wait;
-    let (severity, action_kind) = if actionable > 0 {
+    let (severity, action_kind) = if project.board_actionable_count() > 0 {
         ("attention", "board_revival")
+    } else if project.goal_gap.is_some() {
+        ("attention", "goal_gap")
     } else {
         ("info", "external_recheck")
     };
@@ -4257,6 +4441,11 @@ fn watchdog_action_fields(
         "dedupe_key".into(),
         json!(watchdog_owner_dedupe_key(review_digest)),
     );
+    if let Some(goal) = &project.goal_gap {
+        fields.insert("goalVerdict".into(), json!(goal.verdict));
+        fields.insert("goalBlockingGaps".into(), json!(goal.blocking_gaps));
+        fields.insert("goalNextActions".into(), json!(goal.next_actions));
+    }
     fields
 }
 
@@ -4996,6 +5185,7 @@ async fn execute_claimed_router_scheduler_task(
     let mut exec_task_id = String::new();
     let mut exec_status = "ok";
     let mut did_execute = false;
+    let mut goal_gap_extra_wakes: Vec<ScheduledGoalGapWake> = Vec::new();
     let (success, result_msg) = if task_type == "python" {
         exec_status = "skipped";
         outcome = "skipped";
@@ -5347,51 +5537,155 @@ async fn execute_claimed_router_scheduler_task(
                                         .to_owned()
                                 });
                                 (None, watchdog_home.clone())
-                            } else if board_attention.has_attention() {
-                                for project in &board_attention.projects {
-                                    let mut fields =
-                                        watchdog_action_fields(project, &review_digest, user_id);
-                                    fields.insert("openSignals".into(), json!(open_signals.total));
-                                    fields.insert("stateDigest".into(), json!(review_digest));
-                                    dispatch_events::record(
-                                        &routes.logs_dir(),
-                                        dispatch_events::WATCHDOG_REVIEW_KIND,
-                                        &fields,
-                                    );
-                                }
-                                if actionable_total > 0 {
-                                    record_watchdog_owner_notice(
-                                        routes,
-                                        user_id,
-                                        &review_digest,
-                                        &board_attention.projects,
-                                        open_signals.total,
-                                        now_iso,
-                                        now_unix_ms,
-                                    )
-                                    .await;
-                                }
-                                let signal_clause = if open_signals.total > 0 {
-                                    format!("{} open fault signal(s) and ", open_signals.total)
-                                } else {
-                                    String::new()
-                                };
-                                structured_brief = Some(format!(
-                                    "Scheduled Watchdog review: {signal_clause}{} idle project board(s) need autonomous revival or external-condition recheck:\n{}\nCall watchdog_snapshot and conversations_snapshot(active_only=true). For dangling_decision rows (questionId absent from live openQuestions), wake the lead to open a real ask_human card or unblock immediately. For orphaned_dispatch and ready_to_dispatch rows, resume stalled continuation. For recheckable_external_wait rows, wake the lead with a read-only readiness probe so work resumes automatically as soon as the external condition clears. Do NOT wake leads solely for terminal_limit (unavailable: true) rows.",
-                                    board_attention.projects.len(),
-                                    board_attention.summary_lines(),
-                                ));
-                                persist_watchdog_state =
-                                    Some((review_digest, actionable_total, recheckable_total));
-                                (Some(id), watchdog_home.clone())
                             } else {
-                                structured_brief = Some(format!(
-                                    "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot and conversations_snapshot(active_only=true), drill into stalled/failed threads with conversation_tail, resolve stale/recovered signals, register conversation_watch subscriptions for ongoing recovery, and take or schedule recovery.",
-                                    open_signals.total
-                                ));
-                                persist_watchdog_state =
-                                    Some((review_digest, actionable_total, recheckable_total));
-                                (Some(id), watchdog_home.clone())
+                                let goal_gap_projects: Vec<&ProjectBoardAttentionItem> =
+                                    board_attention
+                                        .projects
+                                        .iter()
+                                        .filter(|p| p.has_goal_gap())
+                                        .collect();
+                                let board_projects: Vec<&ProjectBoardAttentionItem> =
+                                    board_attention
+                                        .projects
+                                        .iter()
+                                        .filter(|p| p.has_board_attention())
+                                        .collect();
+                                let needs_watchdog_wake =
+                                    has_new_signals || !board_projects.is_empty();
+                                if needs_watchdog_wake {
+                                    if board_attention.has_attention() {
+                                        for project in &board_attention.projects {
+                                            let mut fields = watchdog_action_fields(
+                                                project,
+                                                &review_digest,
+                                                user_id,
+                                            );
+                                            fields.insert(
+                                                "openSignals".into(),
+                                                json!(open_signals.total),
+                                            );
+                                            fields
+                                                .insert("stateDigest".into(), json!(review_digest));
+                                            dispatch_events::record(
+                                                &routes.logs_dir(),
+                                                dispatch_events::WATCHDOG_REVIEW_KIND,
+                                                &fields,
+                                            );
+                                        }
+                                        if actionable_total > 0 {
+                                            record_watchdog_owner_notice(
+                                                routes,
+                                                user_id,
+                                                &review_digest,
+                                                &board_attention.projects,
+                                                open_signals.total,
+                                                now_iso,
+                                                now_unix_ms,
+                                            )
+                                            .await;
+                                        }
+                                        let signal_clause = if open_signals.total > 0 {
+                                            format!(
+                                                "{} open fault signal(s) and ",
+                                                open_signals.total
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
+                                        structured_brief = Some(format!(
+                                            "Scheduled Watchdog review: {signal_clause}{} idle project(s) need autonomous revival, goal-gap work or external-condition recheck:\n{}\nCall watchdog_snapshot and conversations_snapshot(active_only=true). For dangling_decision rows (questionId absent from live openQuestions), wake the lead to open a real ask_human card or unblock immediately. For orphaned_dispatch and ready_to_dispatch rows, resume stalled continuation. For recheckable_external_wait rows, wake the lead with a read-only readiness probe so work resumes automatically as soon as the external condition clears. For goal_gap rows (empty/completed board while paper submission readiness is red/amber/unknown or has blocking gaps), wake the project Coordinator with the measured blocking gaps and next actions so it can derive and dispatch the next gap tasks; clearing the task board is not goal completion. Do NOT wake leads solely for terminal_limit (unavailable: true) rows.",
+                                            board_attention.projects.len(),
+                                            board_attention.summary_lines(),
+                                        ));
+                                    } else {
+                                        structured_brief = Some(format!(
+                                            "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot and conversations_snapshot(active_only=true), drill into stalled/failed threads with conversation_tail, resolve stale/recovered signals, register conversation_watch subscriptions for ongoing recovery, and take or schedule recovery.",
+                                            open_signals.total
+                                        ));
+                                    }
+                                    persist_watchdog_state =
+                                        Some((review_digest, actionable_total, recheckable_total));
+                                    (Some(id), watchdog_home.clone())
+                                } else {
+                                    // Only paper goal gaps remain: wake each idle project
+                                    // Coordinator directly with the measured gaps/next
+                                    // actions so it can derive and dispatch the next gap
+                                    // tasks without a Watchdog LLM round-trip.
+                                    let mut planned: Vec<ScheduledGoalGapWake> = Vec::new();
+                                    for project in &goal_gap_projects {
+                                        let queued = has_pending_queued_source_prefix(
+                                            routes,
+                                            user_id,
+                                            &project.conversation_id,
+                                            &format!("sched-wake:{task_id}:"),
+                                        )
+                                        .await;
+                                        if queued {
+                                            continue;
+                                        }
+                                        let path_digest = crate::routes::sha256_hex(
+                                            project.project_path.as_bytes(),
+                                        );
+                                        planned.push(ScheduledGoalGapWake {
+                                            project_path: project.project_path.clone(),
+                                            conversation_id: project.conversation_id.clone(),
+                                            wake_key: format!(
+                                                "sched-wake:{task_id}:{now_iso}:goal-gap:{}",
+                                                &path_digest[..12.min(path_digest.len())]
+                                            ),
+                                            brief: goal_gap_wake_brief(project),
+                                        });
+                                    }
+                                    if planned.is_empty() {
+                                        skip_reason_code = Some("goal_gap_wake_queued");
+                                        skip_reason = Some(
+                                            "Paper goal-gap wake already queued for every unmet bound project; skipped duplicate wake"
+                                                .to_owned(),
+                                        );
+                                        (None, watchdog_home.clone())
+                                    } else {
+                                        for project in &board_attention.projects {
+                                            let mut fields = watchdog_action_fields(
+                                                project,
+                                                &review_digest,
+                                                user_id,
+                                            );
+                                            fields.insert(
+                                                "openSignals".into(),
+                                                json!(open_signals.total),
+                                            );
+                                            fields
+                                                .insert("stateDigest".into(), json!(review_digest));
+                                            dispatch_events::record(
+                                                &routes.logs_dir(),
+                                                dispatch_events::WATCHDOG_REVIEW_KIND,
+                                                &fields,
+                                            );
+                                        }
+                                        if actionable_total > 0 {
+                                            record_watchdog_owner_notice(
+                                                routes,
+                                                user_id,
+                                                &review_digest,
+                                                &board_attention.projects,
+                                                open_signals.total,
+                                                now_iso,
+                                                now_unix_ms,
+                                            )
+                                            .await;
+                                        }
+                                        let first = planned.remove(0);
+                                        wake_reason = "goal_gap";
+                                        structured_brief = Some(first.brief.clone());
+                                        goal_gap_extra_wakes = planned;
+                                        persist_watchdog_state = Some((
+                                            review_digest,
+                                            actionable_total,
+                                            recheckable_total,
+                                        ));
+                                        (Some(first.conversation_id), first.project_path)
+                                    }
+                                }
                             }
                         }
                     }
@@ -5549,20 +5843,6 @@ async fn execute_claimed_router_scheduler_task(
                 .await;
                 match wake_res {
                     Ok(Ok(wake_outcome)) => {
-                        if let Some((digest, actionable, recheckable)) =
-                            persist_watchdog_state.take()
-                        {
-                            record_watchdog_review_state(
-                                routes,
-                                user_id,
-                                &digest,
-                                actionable,
-                                recheckable,
-                                now_iso,
-                                now_unix_ms,
-                            )
-                            .await;
-                        }
                         reason_code = match wake_outcome {
                             CoordinatorWakeOutcome::Dispatched => "wake_dispatched",
                             CoordinatorWakeOutcome::Steered => "wake_steered",
@@ -5580,14 +5860,103 @@ async fn execute_claimed_router_scheduler_task(
                             None,
                         );
                         routes.notify_conv_changed(user_id, &router_conv, None, false);
-                        did_execute = true;
-                        counted_executed = true;
-                        let label = if !system_key.is_empty() {
-                            system_key
+                        let mut extra_failure: Option<String> = None;
+                        for extra in goal_gap_extra_wakes.drain(..) {
+                            let ScheduledGoalGapWake {
+                                project_path,
+                                conversation_id,
+                                wake_key,
+                                brief,
+                            } = extra;
+                            let wake_port = Arc::clone(&port);
+                            let (p, c, k, b) = (
+                                project_path.clone(),
+                                conversation_id.clone(),
+                                wake_key.clone(),
+                                brief,
+                            );
+                            let extra_res = crate::spawn_blocking(move || {
+                                wake_port.wake_coordinator(user_id, &p, &c, &k, &b)
+                            })
+                            .await;
+                            match extra_res {
+                                Ok(Ok(outcome)) => {
+                                    record_coordinator_wake_attempt(
+                                        routes,
+                                        user_id,
+                                        &project_path,
+                                        &conversation_id,
+                                        &wake_key,
+                                        outcome.as_str(),
+                                        "goal_gap",
+                                        None,
+                                    );
+                                    routes.notify_conv_changed(
+                                        user_id,
+                                        &conversation_id,
+                                        None,
+                                        false,
+                                    );
+                                }
+                                Ok(Err(error)) => {
+                                    record_coordinator_wake_attempt(
+                                        routes,
+                                        user_id,
+                                        &project_path,
+                                        &conversation_id,
+                                        &wake_key,
+                                        "error",
+                                        "goal_gap",
+                                        Some(&error),
+                                    );
+                                    extra_failure = Some(error);
+                                    break;
+                                }
+                                Err(error) => {
+                                    let message = format!("wake task panicked: {error}");
+                                    record_coordinator_wake_attempt(
+                                        routes,
+                                        user_id,
+                                        &project_path,
+                                        &conversation_id,
+                                        &wake_key,
+                                        "error",
+                                        "goal_gap",
+                                        Some(&message),
+                                    );
+                                    extra_failure = Some(message);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(error) = extra_failure {
+                            exec_status = "error";
+                            reason_code = "wake_failed";
+                            (false, format!("goal-gap wake failed: {error}"))
                         } else {
-                            task_id
-                        };
-                        (true, format!("Woke {label} on {router_conv}"))
+                            if let Some((digest, actionable, recheckable)) =
+                                persist_watchdog_state.take()
+                            {
+                                record_watchdog_review_state(
+                                    routes,
+                                    user_id,
+                                    &digest,
+                                    actionable,
+                                    recheckable,
+                                    now_iso,
+                                    now_unix_ms,
+                                )
+                                .await;
+                            }
+                            did_execute = true;
+                            counted_executed = true;
+                            let label = if !system_key.is_empty() {
+                                system_key
+                            } else {
+                                task_id
+                            };
+                            (true, format!("Woke {label} on {router_conv}"))
+                        }
                     }
                     Ok(Err(error)) => {
                         exec_status = "error";
@@ -9136,6 +9505,7 @@ mod tests {
             task_count: 1,
             task_key_count: 1,
             board_revision,
+            goal_gap: None,
         }
     }
 
@@ -10343,5 +10713,467 @@ mod tests {
         assert!(summary.contains("injected record.put failure"), "{summary}");
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    const GOAL_GAP_GREEN_TEX: &str = r#"\documentclass[10pt,twocolumn]{article}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{icml2026}
+\title{Deterministic Submission Readiness}
+\author{Anonymous}
+\begin{document}
+\maketitle
+\begin{abstract}
+We present a deterministic submission readiness projection for research manuscripts with hyperparameter reporting.
+\end{abstract}
+\section{Introduction}
+This paper evaluates readiness using reproducible batch size and random seed reporting.
+\label{tofu-pipeline-body-end}
+\bibliography{refs}
+\end{document}
+"#;
+
+    fn write_goal_gap_paper(project_dir: &std::path::Path, tex: &str) {
+        std::fs::create_dir_all(project_dir).expect("mkdir paper project");
+        std::fs::write(project_dir.join("main.tex"), tex).expect("write main.tex");
+        std::fs::write(project_dir.join("refs.bib"), "").expect("write refs.bib");
+        std::fs::create_dir_all(project_dir.join(".tofu")).expect("mkdir .tofu");
+        std::fs::write(
+            project_dir.join(".tofu_paper_meta.json"),
+            r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#,
+        )
+        .expect("write meta");
+    }
+
+    fn goal_gap_red_tex() -> String {
+        GOAL_GAP_GREEN_TEX.replace("\\begin{document}", "\\linespread{0.9}\n\\begin{document}")
+    }
+
+    fn goal_gap_amber_tex() -> String {
+        GOAL_GAP_GREEN_TEX.replace("\\usepackage{microtype}\n", "")
+    }
+
+    fn seed_watchdog_review_environment(
+        store: &Arc<InMemoryDispatchStore>,
+        owner: i64,
+        data_dir: &std::path::Path,
+        project_bindings: &[(&str, &str)],
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &data_dir.join("router").join(owner.to_string()),
+        );
+        let watchdog_home =
+            crate::routes::resolve_realpath_lexical(&router_home.join(".tofu-watchdog"));
+        let router_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&router_home.to_string_lossy()).as_bytes(),
+        );
+        let wd_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&watchdog_home.to_string_lossy()).as_bytes(),
+        );
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.insert(
+                (
+                    "project.coordination.binding.v1".into(),
+                    format!("{owner}:{router_digest}"),
+                ),
+                (
+                    1,
+                    json!({
+                        "conversationId": "coordinator-global",
+                        "projectPath": router_home.to_string_lossy(),
+                    }),
+                ),
+            );
+            recs.insert(
+                (
+                    "project.coordination.binding.v1".into(),
+                    format!("{owner}:{wd_digest}"),
+                ),
+                (
+                    1,
+                    json!({
+                        "conversationId": "coordinator-watchdog",
+                        "projectPath": watchdog_home.to_string_lossy(),
+                    }),
+                ),
+            );
+            for (project, conversation_id) in project_bindings {
+                let project = crate::routes::normalize_project_path(project);
+                let binding_key =
+                    format!("{owner}:{}", crate::routes::sha256_hex(project.as_bytes()));
+                recs.insert(
+                    ("project.coordination.binding.v1".into(), binding_key),
+                    (
+                        1,
+                        json!({
+                            "user_id": owner,
+                            "projectPath": project,
+                            "conversationId": conversation_id,
+                            "availability": "available",
+                        }),
+                    ),
+                );
+            }
+        }
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": format!("system-{owner}-router-watchdog-review"),
+            "user_id": owner,
+            "system_key": "router-watchdog-review",
+            "name": "Watchdog review",
+            "schedule": "* * * * *",
+            "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review",
+            "enabled": true,
+        })];
+        (router_home, watchdog_home)
+    }
+
+    fn stored_watchdog_review_fingerprint(
+        store: &Arc<InMemoryDispatchStore>,
+        owner: i64,
+    ) -> Option<String> {
+        store
+            .records
+            .lock()
+            .unwrap()
+            .get(&("watchdog.meta.v1".into(), format!("{owner}:review_state")))
+            .and_then(|(_, value)| value["fingerprint"].as_str().map(str::to_owned))
+    }
+
+    fn clear_watchdog_review_fingerprint(store: &Arc<InMemoryDispatchStore>, owner: i64) {
+        store
+            .records
+            .lock()
+            .unwrap()
+            .remove(&("watchdog.meta.v1".into(), format!("{owner}:review_state")));
+    }
+
+    #[tokio::test]
+    async fn goal_gap_wakes_once_for_completed_board_red_paper_and_rewakes_only_on_state_change() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        let project_dir = data_dir.join("paper_project");
+        write_goal_gap_paper(&project_dir, &goal_gap_red_tex());
+        let project = crate::routes::normalize_project_path(
+            &std::fs::canonicalize(&project_dir)
+                .expect("canonical project")
+                .to_string_lossy(),
+        );
+        seed_watchdog_review_environment(
+            &store,
+            owner,
+            &data_dir,
+            &[(project.as_str(), "coord-red")],
+        );
+        let progress_key =
+            tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, &project);
+        store.records.lock().unwrap().insert(
+            (
+                "project.coordinator.progress.v1".into(),
+                progress_key.clone(),
+            ),
+            (
+                1,
+                json!({
+                    "taskKeys": ["k1"],
+                    "board": {
+                        "revision": 7,
+                        "updatedAt": 1_796_897_350_000i64,
+                        "summary": "Completed work",
+                        "tasks": [{
+                            "title": "Draft the manuscript",
+                            "status": "completed",
+                            "evidence": "verified: draft complete"
+                        }]
+                    }
+                }),
+            ),
+        );
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let goal_wakes = || {
+            port.wakes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(project_arg, conv, brief)| {
+                    project_arg == &project
+                        && conv == "coord-red"
+                        && brief.contains("[Paper goal gap]")
+                })
+                .count()
+        };
+
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:11:00",
+            1_796_897_460_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            goal_wakes(),
+            1,
+            "completed board + red paper must wake the project Coordinator once"
+        );
+        {
+            let wakes = port.wakes.lock().unwrap();
+            let (_, conv, brief) = wakes.last().expect("goal-gap wake");
+            assert_eq!(conv, "coord-red");
+            assert!(brief.contains("verdict is red"), "brief: {brief}");
+            assert!(brief.contains("blocking_gaps:"), "brief: {brief}");
+            assert!(brief.contains("next_actions:"), "brief: {brief}");
+            assert!(brief.contains(&project), "brief: {brief}");
+        }
+        let digest_red = stored_watchdog_review_fingerprint(&store, owner).expect("fingerprint");
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let review = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "watchdog.review")
+            .expect("goal-gap watchdog review record");
+        assert_eq!(review["action_kind"], json!("goal_gap"));
+        assert_eq!(review["severity"], json!("attention"));
+        assert_eq!(review["goalVerdict"], json!("red"));
+        assert!(review["goalBlockingGaps"]
+            .as_array()
+            .is_some_and(|gaps| !gaps.is_empty()));
+        assert!(review["goalNextActions"]
+            .as_array()
+            .is_some_and(|actions| !actions.is_empty()));
+        assert_eq!(review["stateDigest"], json!(digest_red));
+        let wake_record = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "coordinator.wake")
+            .expect("coordinator wake record");
+        assert_eq!(wake_record["reason"], json!("goal_gap"));
+        assert_eq!(wake_record["targetConv"], json!("coord-red"));
+
+        // Same red state on the second periodic evaluation must not re-wake.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:12:00",
+            1_796_897_520_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(goal_wakes(), 1, "unchanged goal state must never re-wake");
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let skipped = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("skipped scheduler record");
+        assert_eq!(skipped["reasonCode"], json!("watchdog_state_unchanged"));
+
+        // A real readiness state change (red -> amber) produces a new digest and wakes.
+        write_goal_gap_paper(&project_dir, &goal_gap_amber_tex());
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:13:00",
+            1_796_897_580_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(goal_wakes(), 2, "changed blocker state must wake");
+        {
+            let wakes = port.wakes.lock().unwrap();
+            let (_, conv, brief) = wakes.last().expect("amber goal-gap wake");
+            assert_eq!(conv, "coord-red");
+            assert!(brief.contains("verdict is amber"), "brief: {brief}");
+        }
+        let digest_amber = stored_watchdog_review_fingerprint(&store, owner).expect("fingerprint");
+        assert_ne!(digest_red, digest_amber);
+
+        // Green verdict means the objective is met: no goal-gap wake.
+        write_goal_gap_paper(&project_dir, GOAL_GAP_GREEN_TEX);
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:14:00",
+            1_796_897_640_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(goal_wakes(), 2, "green verdict must not wake");
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let skipped = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("green scheduler record");
+        assert_eq!(skipped["reasonCode"], json!("watchdog_no_attention"));
+    }
+
+    #[tokio::test]
+    async fn goal_gap_wakes_empty_board_and_skips_live_conversation_and_owner_only_waits() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        let project_dir = data_dir.join("empty_board_paper");
+        write_goal_gap_paper(&project_dir, &goal_gap_red_tex());
+        let project = crate::routes::normalize_project_path(
+            &std::fs::canonicalize(&project_dir)
+                .expect("canonical project")
+                .to_string_lossy(),
+        );
+        seed_watchdog_review_environment(
+            &store,
+            owner,
+            &data_dir,
+            &[(project.as_str(), "coord-empty")],
+        );
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let goal_wakes = || {
+            port.wakes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(project_arg, conv, brief)| {
+                    project_arg == &project
+                        && conv == "coord-empty"
+                        && brief.contains("[Paper goal gap]")
+                })
+                .count()
+        };
+
+        // Empty board (no progress record at all) + red paper wakes once.
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T11:11:00",
+            1_796_901_060_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(goal_wakes(), 1, "empty board + red paper must wake once");
+
+        // A live Conversation for the bound project suppresses the goal-gap wake.
+        store.active_jobs.lock().unwrap().push(json!({
+            "taskId": "conversation-attempt:goal-gap-live-1",
+            "taskKind": "conversation-attempt",
+            "status": "running",
+            "payload": {"conversationId": "coord-empty"},
+        }));
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T11:12:00",
+            1_796_901_120_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            goal_wakes(),
+            1,
+            "live active Conversation must suppress the goal-gap wake"
+        );
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let skipped = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("live skip scheduler record");
+        assert_eq!(skipped["reasonCode"], json!("watchdog_no_attention"));
+
+        // Once the live work ends, the same unchanged red goal wakes again because
+        // the previous observation stored no goal-gap attention.
+        store.active_jobs.lock().unwrap().clear();
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T11:13:00",
+            1_796_901_180_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            goal_wakes(),
+            2,
+            "idle project re-wakes after live work ends"
+        );
+
+        // A pending owner-only wait owns the project's attention: no goal-gap wake.
+        let progress_key =
+            tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, &project);
+        store.records.lock().unwrap().insert(
+            ("project.coordinator.progress.v1".into(), progress_key),
+            (
+                1,
+                json!({
+                    "taskKeys": ["owner-wait"],
+                    "board": {
+                        "revision": 3,
+                        "updatedAt": 1_796_901_200_000i64,
+                        "summary": "Waiting for the owner's choice",
+                        "tasks": [{
+                            "title": "Owner chooses arming flag",
+                            "status": "pending",
+                            "blocker": {
+                                "kind": "needs_external_resource",
+                                "resource": "Owner choice",
+                                "check": "owner 在本对话的答复",
+                                "ownerAction": "在本对话回答：选 A 还是 B"
+                            }
+                        }]
+                    }
+                }),
+            ),
+        );
+        clear_watchdog_review_fingerprint(&store, owner);
+        let _ = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T11:14:00",
+            1_796_901_240_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            goal_wakes(),
+            2,
+            "owner-only pending blocker must suppress the goal-gap wake"
+        );
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let skipped = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("owner-only skip scheduler record");
+        assert_eq!(skipped["reasonCode"], json!("watchdog_no_attention"));
     }
 }

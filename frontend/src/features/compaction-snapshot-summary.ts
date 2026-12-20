@@ -24,6 +24,8 @@ export {
   describeCompactionReason,
   describeCompactionStatus,
   formatTokenCompact,
+  isSyntheticCompactionArchiveId,
+  isUnmeasuredCompactionCountKind,
   normalizeCompactionReasonCode,
   positiveInt,
   resolveCopy,

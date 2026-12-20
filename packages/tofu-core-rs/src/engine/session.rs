@@ -44,7 +44,7 @@ use super::context::{
 };
 use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
-use super::events::Emitter;
+use super::events::{Emitter, EventRefused};
 use super::fallback::{
     auto_retry_turn, http_error_kind, FailureKind, FallbackDecision, FallbackState,
     FALLBACK_REASON_CHAR_LIMIT,
@@ -82,6 +82,10 @@ use super::types::{
     Role, ToolCall, ToolRun,
 };
 use crate::pyjson::{dumps_spaced, py_prefix};
+use tofu_contracts::compaction_archive::{
+    LEDGER_SYNTHETIC_ARCHIVE_PREFIX, LEDGER_SYNTHETIC_RECEIPT_STATUS,
+    LEDGER_SYNTHETIC_SNAPSHOT_KIND, LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+};
 
 /// `turn_retry._AUTO_TURN_RETRY_MAX` is the default of the per-task
 /// `autoTurnRetryMax` config; the session takes the resolved value.
@@ -1386,24 +1390,22 @@ impl Loop<'_> {
         }
         if tickets.sync_fallback_episodes > 0 || tickets.sync_fallback_eras > 0 {
             self.ports.tools.on_context_compacted();
-            self.emit(
-                "compaction",
-                json!({
-                    "conversationId": frame.conversation_id,
-                    "origin": "ledger_sync_fallback",
-                    "episodesSealed": tickets.sync_fallback_episodes,
-                    "erasSealed": tickets.sync_fallback_eras,
-                }),
+            let conv_id = frame.conversation_id.clone();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let model = self.fallback.model_for_request(false).to_owned();
+            let (compaction, compaction_done) = ledger_sync_fallback_compaction_fields(
+                &conv_id,
+                group_token,
+                &model,
+                tickets.sync_fallback_episodes,
+                tickets.sync_fallback_eras,
+                ts,
             );
-            self.emit(
-                "compaction_done",
-                json!({
-                    "conversationId": frame.conversation_id,
-                    "origin": "ledger_sync_fallback",
-                    "episodesSealed": tickets.sync_fallback_episodes,
-                    "erasSealed": tickets.sync_fallback_eras,
-                }),
-            );
+            self.emit("compaction", compaction);
+            self.emit("compaction_done", compaction_done);
         }
         self.reconcile_cached_request_view(messages, &tickets);
         Ok(())
@@ -2401,8 +2403,13 @@ impl Loop<'_> {
                     {
                         detail = format_exhausted_sources_detail(&failed_sources, &detail, &kind);
                     }
-                    let skip_turn_retry =
-                        kind == "ratelimit" && self.fallback.fallback_429_attempts() > 0;
+                    // A provider-named reset (Retry-After / resets_at) is
+                    // protocol-sourced: honor it with a turn-level retry
+                    // instead of settling failed. Same-model 429 fallback
+                    // attempts do not suppress a named-reset retry.
+                    let skip_turn_retry = kind == "ratelimit"
+                        && self.fallback.fallback_429_attempts() > 0
+                        && !has_named_reset;
                     if !skip_turn_retry {
                         if let Some(backoff_s) = self.turn_retry(&kind) {
                             let wait_s = upstream_wait_s.filter(|wait| *wait > backoff_s);
@@ -2429,6 +2436,7 @@ impl Loop<'_> {
         }
         let base_messages = self.request_messages.as_ref().unwrap_or(&self.history);
         let tokens_before = super::context::estimate_messages_tokens(base_messages);
+        let msgs_before = base_messages.len() as i64;
 
         // 1. If a unified context ledger is bound, try emergency ledger
         //    alignment/compaction first (adopting any sealed episodes/eras and
@@ -2445,29 +2453,30 @@ impl Loop<'_> {
                     let next_view = messages_from_compiled_view(&compiled, &self.history);
                     let tokens_after = super::context::estimate_messages_tokens(&next_view);
                     if tokens_after < tokens_before {
+                        let msgs_after = next_view.len() as i64;
                         self.request_messages = Some(next_view);
                         self.cached_ledger_watermark = None;
                         self.ledger_unmarked_tail = None;
                         self.ledger_last_msg_is_l0 = false;
                         self.ports.tools.on_context_compacted();
-                        self.emit(
-                            "compaction",
-                            json!({
-                                "conversationId": frame.conversation_id,
-                                "origin": "context_overflow_ledger",
-                                "tokensBefore": tokens_before as i64,
-                                "tokensAfter": tokens_after as i64,
-                            }),
+                        let conv_id = frame.conversation_id.clone();
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let (compaction, compaction_done) = ledger_overflow_compaction_fields(
+                            &conv_id,
+                            round,
+                            &self.config.attempt_id,
+                            model,
+                            tokens_before as i64,
+                            tokens_after as i64,
+                            msgs_before,
+                            msgs_after,
+                            ts,
                         );
-                        self.emit(
-                            "compaction_done",
-                            json!({
-                                "conversationId": frame.conversation_id,
-                                "origin": "context_overflow_ledger",
-                                "tokensBefore": tokens_before as i64,
-                                "tokensAfter": tokens_after as i64,
-                            }),
-                        );
+                        self.emit("compaction", compaction);
+                        self.emit("compaction_done", compaction_done);
                         self.flush_events();
                         return OverflowHeal::Shrank;
                     }
@@ -4289,9 +4298,7 @@ impl Loop<'_> {
         let event = match self.emitter.emit(event_type, fields) {
             Ok(event) => event,
             Err(refused) => {
-                eprintln!(
-                    "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
-                );
+                report_skipped_event(event_type, &refused);
                 return;
             }
         };
@@ -5528,9 +5535,7 @@ impl StreamingDeltaShared {
                         admitted
                     }
                     Err(refused) => {
-                        eprintln!(
-                            "tofu-core-rs session: skipped non-contract event type=\"delta\": {refused:?}"
-                        );
+                        report_skipped_event("delta", &refused);
                         continue;
                     }
                 }
@@ -5560,6 +5565,167 @@ impl StreamingDeltaShared {
             }
         }
     }
+}
+
+/// Report a refused non-contract event without panicking when stderr is
+/// closed or a broken pipe (e.g. EPIPE on a detached supervisor).
+fn skipped_event_warning(
+    writer: &mut impl std::io::Write,
+    event_type: &str,
+    refused: &EventRefused,
+) {
+    let _ = writeln!(
+        writer,
+        "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
+    );
+}
+
+fn report_skipped_event(event_type: &str, refused: &EventRefused) {
+    let mut stderr = std::io::stderr().lock();
+    skipped_event_warning(&mut stderr, event_type, refused);
+}
+
+/// Contract-valid `compaction` + `compaction_done` fields for the synchronous
+/// ledger sync-fallback seal. This is a ledger-internal marker, not a persisted
+/// archive: the id is synthetic, `snapshotKind` is `none`, and all counts are
+/// unmeasured zero placeholders (`tokenCountKind: synthetic_zero`).
+pub(crate) fn ledger_sync_fallback_compaction_fields(
+    conv_id: &str,
+    group_token: &str,
+    model: &str,
+    episodes_sealed: usize,
+    eras_sealed: usize,
+    ts: i64,
+) -> (Value, Value) {
+    let archive_id = format!("{LEDGER_SYNTHETIC_ARCHIVE_PREFIX}{conv_id}:sync:{group_token}");
+    let receipt = json!({
+        "format": "tofu.compaction-receipt/v1",
+        "trigger": "reactive",
+        "status": LEDGER_SYNTHETIC_RECEIPT_STATUS,
+        "strategy": "ledger_sync_fallback",
+        "implementation": "native",
+        "mode": "ledger_sync_fallback",
+        "model": model,
+        "summaryGenerated": false,
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+    });
+    let compaction = json!({
+        "archiveId": archive_id.clone(),
+        "convId": conv_id,
+        "trigger": "reactive",
+        "roundNum": 0_i64,
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+        "model": model,
+        "taskModel": model,
+        "reason": "ledger_sync_fallback",
+        "snapshotKind": LEDGER_SYNTHETIC_SNAPSHOT_KIND,
+        "ts": ts,
+        "conversationId": conv_id,
+        "origin": "ledger_sync_fallback",
+        "episodesSealed": episodes_sealed,
+        "erasSealed": eras_sealed,
+    });
+    let compaction_done = json!({
+        "archiveId": archive_id,
+        "convId": conv_id,
+        "trigger": "reactive",
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+        "reductionPct": 0.0_f64,
+        "roundNum": 0_i64,
+        "receipt": receipt,
+        "taskModel": model,
+        "conversationId": conv_id,
+        "origin": "ledger_sync_fallback",
+        "episodesSealed": episodes_sealed,
+        "erasSealed": eras_sealed,
+    });
+    (compaction, compaction_done)
+}
+
+/// Contract-valid `compaction` + `compaction_done` fields for reactive
+/// overflow-ledger healing. The counts are measured estimates of the compiled
+/// working view, but the event has no persisted archive snapshot: its id is
+/// synthetic and `snapshotKind` is `none`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ledger_overflow_compaction_fields(
+    conv_id: &str,
+    round: u32,
+    attempt_id: &str,
+    model: &str,
+    tokens_before: i64,
+    tokens_after: i64,
+    msgs_before: i64,
+    msgs_after: i64,
+    ts: i64,
+) -> (Value, Value) {
+    let archive_id =
+        format!("{LEDGER_SYNTHETIC_ARCHIVE_PREFIX}{conv_id}:overflow:{round}:{attempt_id}");
+    let reduction_pct = if tokens_before > 0 {
+        ((tokens_before as f64 - tokens_after as f64) / tokens_before as f64) * 100.0
+    } else {
+        0.0_f64
+    };
+    let receipt = json!({
+        "format": "tofu.compaction-receipt/v1",
+        "trigger": "reactive",
+        "status": "completed",
+        "strategy": "context_overflow_ledger",
+        "implementation": "native",
+        "mode": "context_overflow_ledger",
+        "model": model,
+        "summaryGenerated": false,
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+    });
+    let compaction = json!({
+        "archiveId": archive_id.clone(),
+        "convId": conv_id,
+        "trigger": "reactive",
+        "roundNum": i64::from(round),
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "tokenCountKind": "estimated",
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+        "model": model,
+        "taskModel": model,
+        "reason": "context_overflow_ledger",
+        "snapshotKind": LEDGER_SYNTHETIC_SNAPSHOT_KIND,
+        "ts": ts,
+        "conversationId": conv_id,
+        "origin": "context_overflow_ledger",
+    });
+    let compaction_done = json!({
+        "archiveId": archive_id,
+        "convId": conv_id,
+        "trigger": "reactive",
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "tokenCountKind": "estimated",
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+        "reductionPct": reduction_pct,
+        "roundNum": i64::from(round),
+        "receipt": receipt,
+        "taskModel": model,
+        "conversationId": conv_id,
+        "origin": "context_overflow_ledger",
+    });
+    (compaction, compaction_done)
 }
 
 fn take_utf8_prefix(source: &mut String, max_bytes: usize) -> String {
@@ -8687,6 +8853,217 @@ mod smart_429_failover_tests {
     }
 
     #[test]
+    fn ratelimit_429_with_named_reset_retries_turn_after_fallback_429_budget_is_spent() {
+        // Regression: a provider 429 with a protocol retry_after must not settle
+        // failed/ratelimit when the turn can wait and retry, even after the
+        // fallback model's same-model 429 budget (fallback_429_attempts > 0)
+        // was consumed. The fallback chain must be non-empty so the turn really
+        // dispatches the fallback model before this branch is reached.
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        // primary call #0 returns 429 with 60s reset -> falls back to model-b.
+        // The fallback model answers 429 with a 45s named reset four times
+        // (three same-model retries plus the budget-exhausted failure), then
+        // recovers only when the turn-level named-reset retry runs.
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_h = Arc::clone(&fallback_calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(move |_url, model| {
+                    if model == "model-a" {
+                        (429, Some(60), "rate limit".into())
+                    } else {
+                        let n = fallback_calls_h.fetch_add(1, Ordering::SeqCst);
+                        if n < 4 {
+                            (429, Some(45), "rate limit".into())
+                        } else {
+                            (200, None, sse_ok("recovered-after-reset"))
+                        }
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let clock_p = Arc::clone(&clock);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+            clock_p.fetch_add(50_000, Ordering::SeqCst);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done, "{out:?}");
+        assert_eq!(out.content, "recovered-after-reset");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 5);
+        let models: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(models.first().map(String::as_str), Some("model-a"));
+        assert!(
+            models[1..].iter().all(|m| m == "model-b"),
+            "turn retry must stay on the latched fallback model: {models:?}"
+        );
+        assert!(
+            out.events
+                .iter()
+                .any(|event| event["type"] == "retry_reset" && event["kind"] == "ratelimit"),
+            "named-reset retry must emit the turn retry_reset event: {:?}",
+            out.events
+        );
+        let pauses = pauses.lock().unwrap();
+        assert!(
+            pauses.iter().any(|s| *s >= 45.0),
+            "must wait out the provider-named reset, got {pauses:?}"
+        );
+    }
+
+    #[test]
+    fn ratelimit_429_without_named_reset_still_settles_after_fallback_429_budget() {
+        // Companion guard: without a provider-named reset, consuming the
+        // fallback model's same-model 429 budget must still suppress a
+        // whole-turn retry and settle ratelimit instead of looping.
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_h = Arc::clone(&fallback_calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                handler: Box::new(move |_url, model| {
+                    if model == "model-a" {
+                        (429, None, "rate limit".into())
+                    } else {
+                        fallback_calls_h.fetch_add(1, Ordering::SeqCst);
+                        (429, None, "rate limit".into())
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 0,
+                max_total_attempts: 1,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl-nonamed".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.error_kind.as_deref(), Some("ratelimit"), "{out:?}");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 4);
+        assert!(
+            !out.events
+                .iter()
+                .any(|event| event["type"] == "retry_reset"),
+            "no named reset must not start a turn-level retry loop: {:?}",
+            out.events
+        );
+    }
+
+    #[test]
     fn all_sources_exhausted_with_long_retry_after_waits_for_reset_and_recovers() {
         let now_ms = 1_800_000_000_000u64;
         let clock = Arc::new(AtomicU64::new(now_ms));
@@ -10337,3 +10714,6 @@ mod session_shape_guard_tests {
         assert!(error.message.contains("emitter ownership"));
     }
 }
+
+#[cfg(test)]
+mod ledger_compaction_event_tests;

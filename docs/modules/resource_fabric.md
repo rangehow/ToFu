@@ -2186,7 +2186,8 @@ retirement, silent timeouts) without halting delegated work.
   `work_class` and `resource_hints`, selects healthy OpenCode free models
   first under `free_first`/`balanced` (including read-only workers via
   `approval_mode: deny`), skips pre-cooled models (or skips directly to native
-  when all free models are cooled), rotates across healthy free models when
+  when all free models are cooled), filters native fallback candidates whose
+  resolved credential scopes (including OAuth accounts) are cooled, rotates across healthy free models when
   the worktree is clean, and falls back losslessly into ToFu's native Rust
   worker loop (`ExternalRunOutcome::FallbackToNative`) preserving all partial
   worktree edits when free supply fails mid-task.

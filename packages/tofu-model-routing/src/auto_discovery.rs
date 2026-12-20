@@ -1377,6 +1377,13 @@ fn build_targeted_overlay(
                 &[]
             };
             for spec in specs {
+                if crate::provider_capabilities::is_codex_chatgpt_account_provider(&pid)
+                    && !crate::provider_capabilities::codex_chatgpt_account_supports_model(
+                        &spec.model_id,
+                    )
+                {
+                    continue;
+                }
                 if let Some(found) = snapshot
                     .overlay
                     .lookup_model(&spec.creator_id, &spec.model_id)
@@ -1688,6 +1695,15 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
             .or_default();
 
         for spec in specs {
+            if crate::provider_capabilities::is_codex_chatgpt_account_provider(&provider_id)
+                && (!crate::provider_capabilities::codex_chatgpt_account_supports_model(
+                    &spec.model_id,
+                ) || !crate::provider_capabilities::codex_chatgpt_account_supports_model(
+                    &spec.wire_model_id,
+                ))
+            {
+                continue;
+            }
             if is_non_chat_auxiliary_endpoint(&spec.wire_model_id)
                 || is_non_chat_auxiliary_endpoint(&spec.model_id)
             {
@@ -1922,7 +1938,85 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
         }
     }
 
+    // Phase 3: enforce verified provider capability boundaries on existing
+    // catalog rows. The Codex ChatGPT-account endpoint rejects models outside
+    // its accessible catalog with 400 model_not_found; keep those offerings
+    // non-callable (stale) while leaving API-key routes of the same model
+    // untouched. Owner `enabled` switches are preserved; the boundary is
+    // expressed by the contract's existing `stale` flag (excluded from picker
+    // listing, traversal, routing and credential re-grants).
+    if enforce_codex_chatgpt_capability_boundary(document) {
+        report.changed = true;
+    }
+
     Ok(report)
+}
+
+fn enforce_codex_chatgpt_capability_boundary(document: &mut Value) -> bool {
+    let Some(doc) = document.as_object_mut() else {
+        return false;
+    };
+    let codex_accesses: BTreeSet<String> = doc
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|a| {
+                    crate::provider_capabilities::is_codex_chatgpt_account_provider(
+                        &py_text_or_empty(a.get("provider_id")),
+                    )
+                })
+                .map(|a| py_text_or_empty(a.get("provider_access_id")))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if codex_accesses.is_empty() {
+        return false;
+    }
+    let mut wire_by_offering: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(deps) = doc.get("deployments").and_then(Value::as_array) {
+        for d in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(d.get("offering_id"));
+            let wire = py_text_or_empty(d.get("wire_model_id"));
+            if !oid.is_empty() && !wire.is_empty() {
+                wire_by_offering.entry(oid).or_insert(wire);
+            }
+        }
+    }
+    let mut changed = false;
+    if let Some(offerings) = doc.get_mut("offerings").and_then(Value::as_array_mut) {
+        for offering in offerings.iter_mut().filter_map(Value::as_object_mut) {
+            let aid = py_text_or_empty(offering.get("provider_access_id"));
+            if !codex_accesses.contains(&aid) {
+                continue;
+            }
+            let oid = py_text_or_empty(offering.get("offering_id"));
+            let model_id = offering
+                .get("model")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("model_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let wire = wire_by_offering.get(&oid).cloned().unwrap_or_default();
+            let unsupported = crate::provider_capabilities::is_codex_chatgpt_account_unsupported_model(
+                &model_id,
+            ) || (!wire.is_empty()
+                && crate::provider_capabilities::is_codex_chatgpt_account_unsupported_model(
+                    &wire,
+                ));
+            if !unsupported {
+                continue;
+            }
+            if offering.get("stale").and_then(Value::as_bool) != Some(true) {
+                offering.insert("stale".to_owned(), Value::Bool(true));
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn promote_deterministic_pending_offerings(document: &mut Value) -> Result<usize, RoutingError> {
@@ -2450,6 +2544,11 @@ pub fn apply_live_discovered_models(
         };
         let raw_wire = base_meta.raw_id.trim().to_owned();
         if raw_wire.is_empty() || raw_wire.chars().count() > 256 {
+            continue;
+        }
+        if crate::provider_capabilities::is_codex_chatgpt_account_provider(provider_id)
+            && !crate::provider_capabilities::codex_chatgpt_account_supports_model(&raw_wire)
+        {
             continue;
         }
         report.listed_count += 1;
@@ -3233,11 +3332,24 @@ mod tests {
         });
 
         let codex_curated = vec![
+            // Must be ignored even when handed in: the Codex ChatGPT-account
+            // endpoint rejects gpt-6.3-astra (400 model_not_found).
             CuratedOfferingSpec {
                 creator_id: "openai".into(),
                 model_id: "gpt-6.3-astra".into(),
                 wire_model_id: "gpt-6.3-astra".into(),
                 display_name: Some("GPT-6.3 Astra".into()),
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: Some(1_050_000),
+                max_output_tokens: Some(128_000),
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6-luna".into(),
+                wire_model_id: "gpt-6-luna".into(),
+                display_name: Some("GPT-6 Luna".into()),
                 capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
                 context_window: Some(1_050_000),
                 max_output_tokens: Some(128_000),
@@ -3296,8 +3408,9 @@ mod tests {
             );
         }
 
-        // Verify `gpt-6.3-astra` surfaced on `oauth_codex` while explicitly revoked
-        // `gpt-6.2-sol` NEVER resurrected!
+        // Reachable `gpt-6-luna` surfaces on `oauth_codex`, while the
+        // endpoint-unsupported `gpt-6.3-astra` is never surfaced and explicitly
+        // revoked `gpt-6.2-sol` is NEVER resurrected.
         let codex_offerings: Vec<&Value> = doc["offerings"]
             .as_array()
             .unwrap()
@@ -3306,10 +3419,18 @@ mod tests {
             .collect();
         assert!(codex_offerings
             .iter()
-            .any(|o| o["model"]["model_id"] == "gpt-6.3-astra" && o["enabled"] == true));
+            .any(|o| o["model"]["model_id"] == "gpt-6-luna" && o["enabled"] == true));
+        assert!(!codex_offerings
+            .iter()
+            .any(|o| o["model"]["model_id"] == "gpt-6.3-astra"));
         assert!(!codex_offerings
             .iter()
             .any(|o| o["model"]["model_id"] == "gpt-6.2-sol"));
+        assert!(!doc["credentials"][1]["authorization"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["model_id"] == "gpt-6.3-astra"));
 
         // Idempotent second run changes nothing.
         let report2 = reconcile_document_with_builtin_and_curated(
@@ -3619,6 +3740,7 @@ mod tests {
         });
 
         let codex_curated = vec![
+            // Endpoint-unsupported on oauth_codex: must be staled/never granted.
             CuratedOfferingSpec {
                 creator_id: "openai".into(),
                 model_id: "gpt-6.3-astra".into(),
@@ -3654,8 +3776,19 @@ mod tests {
             },
             CuratedOfferingSpec {
                 creator_id: "openai".into(),
-                model_id: "gpt-6.1-terra".into(),
-                wire_model_id: "gpt-6.1-terra".into(),
+                model_id: "gpt-6-luna".into(),
+                wire_model_id: "gpt-6-luna".into(),
+                display_name: None,
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: None,
+                max_output_tokens: None,
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-5.6-terra".into(),
+                wire_model_id: "gpt-5.6-terra".into(),
                 display_name: None,
                 capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
                 context_window: None,
@@ -3678,7 +3811,7 @@ mod tests {
         .expect("reconcile codex");
         assert!(
             report.changed,
-            "must repair orphaned gpt-6.3-astra grant and surface gpt-6.1-terra"
+            "must stale orphaned gpt-6.3-astra and surface reachable gpt-6-luna/gpt-5.6-terra"
         );
 
         // Must pass `record_explicit_revocations` cleanly (narrow-only codex_account_grants preserved!).
@@ -3689,16 +3822,33 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(
-            grants
+            !grants
                 .iter()
                 .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.3-astra"),
-            "orphaned enabled gpt-6.3-astra must be granted on scoped Codex credential"
+            "endpoint-unsupported gpt-6.3-astra must NOT be granted on scoped Codex credential"
+        );
+        let astra_off = doc["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["offering_id"] == "off_cur_astra")
+            .expect("orphaned astra offering retained");
+        assert_eq!(
+            astra_off["stale"],
+            json!(true),
+            "orphaned unsupported astra offering must be staled"
         );
         assert!(
             grants
                 .iter()
-                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.1-terra"),
-            "newly surfaced gpt-6.1-terra must be granted on scoped Codex credential"
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6-luna"),
+            "newly surfaced gpt-6-luna must be granted on scoped Codex credential"
+        );
+        assert!(
+            grants
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-5.6-terra"),
+            "newly surfaced gpt-5.6-terra must be granted on scoped Codex credential"
         );
         assert!(
             !grants
@@ -3739,6 +3889,12 @@ mod tests {
                 .iter()
                 .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.4-nova"),
             "live discovered Codex model must be granted on scoped Codex credential"
+        );
+        assert!(
+            !grants_after
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.3-astra"),
+            "live discovery must never grant endpoint-unsupported gpt-6.3-astra on oauth_codex"
         );
 
         // Second reconcile is idempotent.
@@ -4024,6 +4180,152 @@ mod tests {
             &mut doc,
             &snapshot,
             &[],
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+            ReconcileScope::Targeted,
+        )
+        .expect("reconcile idempotent");
+        assert!(!report2.changed);
+    }
+
+    #[test]
+    fn oauth_codex_unsupported_model_is_never_surfaced_and_existing_offering_is_staled() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 9,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3 Astra",
+                    "capabilities": ["text", "vision", "audio_chat", "video", "thinking"],
+                    "context_window": 1_050_000,
+                    "max_output_tokens": 128_000,
+                    "registration_state": "ready",
+                    "quality_rank": 90.0
+                }
+            ],
+            "providers": [
+                {"provider_id": "oauth_codex", "name": "ChatGPT (Codex subscription)", "scope": "owner"},
+                {"provider_id": "sub_credit_codex", "name": "ChatGPT (Codex) API", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_credit", "provider_id": "sub_credit_codex", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_codex", "provider_access_id": "pa_codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}},
+                {"connection_id": "c_credit", "provider_access_id": "pa_credit", "base_url": "https://api.openai.com/v1", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred_codex",
+                    "provider_access_id": "pa_codex",
+                    "kind": "oauth",
+                    "secret_reference": "oauth_codex",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c_codex"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}],
+                        "codex_account_grants": {
+                            "fp-account": [
+                                {"creator_id": "openai", "model_id": "gpt-6-luna", "wire_model_id": "gpt-6-luna"}
+                            ]
+                        }
+                    }
+                },
+                {
+                    "credential_id": "cred_credit",
+                    "provider_access_id": "pa_credit",
+                    "kind": "api_key",
+                    "secret_reference": "mrs_credit",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c_credit"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off_codex_astra", "provider_access_id": "pa_codex", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "vision", "thinking"], "context_window": 1_050_000, "enabled": true, "stale": false, "priority": 100},
+                {"offering_id": "off_credit_astra", "provider_access_id": "pa_credit", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "vision", "thinking"], "context_window": 1_050_000, "enabled": true, "stale": false, "priority": 100}
+            ],
+            "deployments": [
+                {"deployment_id": "dep_codex_astra", "offering_id": "off_codex_astra", "connection_id": "c_codex", "wire_model_id": "gpt-6.3-astra", "identity_confidence": "high", "probe_status": "unprobed", "enabled": true, "priority": 100},
+                {"deployment_id": "dep_credit_astra", "offering_id": "off_credit_astra", "connection_id": "c_credit", "wire_model_id": "gpt-6.3-astra", "identity_confidence": "high", "probe_status": "unprobed", "enabled": true, "priority": 100}
+            ]
+        });
+        let curated = vec![CuratedOfferingSpec {
+            creator_id: "openai".into(),
+            model_id: "gpt-6.3-astra".into(),
+            wire_model_id: "gpt-6.3-astra".into(),
+            display_name: Some("GPT-6.3 Astra".into()),
+            capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+            context_window: Some(1_050_000),
+            max_output_tokens: Some(128_000),
+            inference_profile: None,
+            metadata_provenance: Some("official_catalog".into()),
+        }];
+        let report = reconcile_document_with_builtin_and_curated_scoped(
+            &mut doc,
+            &snapshot,
+            &curated,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+            ReconcileScope::Targeted,
+        )
+        .expect("reconcile");
+        assert!(report.changed);
+        let codex_off = doc["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["offering_id"] == "off_codex_astra")
+            .unwrap();
+        assert_eq!(
+            codex_off["stale"],
+            json!(true),
+            "oauth_codex unsupported model must be non-callable"
+        );
+        let credit_off = doc["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["offering_id"] == "off_credit_astra")
+            .unwrap();
+        assert_ne!(
+            credit_off["stale"],
+            json!(true),
+            "API-key route must stay callable"
+        );
+        assert_eq!(
+            doc["offerings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["provider_access_id"] == "pa_codex"
+                    && o["model"]["model_id"] == "gpt-6.3-astra")
+                .count(),
+            1,
+            "reconcile must not surface an oauth_codex offering for gpt-6.3-astra"
+        );
+        let report2 = reconcile_document_with_builtin_and_curated_scoped(
+            &mut doc,
+            &snapshot,
+            &curated,
             &defaults,
             &pricing_rows,
             &media_facts,

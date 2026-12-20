@@ -559,11 +559,17 @@ fn codex_cache_fingerprint(config_dir: &Path, allow_host_files: bool) -> String 
         .join("|")
 }
 
-/// Build curated model specs for `oauth_codex` by combining any cached live
-/// `codex_models_cache.json` (plus fresher host `~/.codex/models_cache.json`
-/// when host OAuth files are allowed for the personal owner) with
-/// `tofu_oauth::cloaking::codex_tier_models` so newly shipped models (such as
-/// `gpt-6.3-astra`) always surface even when a local disk cache predates launch.
+/// Build curated model specs for `oauth_codex` from the authoritative cached
+/// live `codex_models_cache.json` (plus fresher host `~/.codex/models_cache.json`
+/// when host OAuth files are allowed for the personal owner).
+///
+/// The Codex `/models` cache is the provider's declared accessible catalog, so
+/// whenever at least one visible model is present it is used exclusively:
+/// `tofu_oauth::cloaking::codex_tier_models` is only an offline bootstrap when
+/// no cache exists. Models rejected by the Codex ChatGPT-account endpoint
+/// (`provider_capabilities::is_codex_chatgpt_account_unsupported_model`, e.g.
+/// `gpt-6.3-astra`) are always excluded even if an older cache still lists
+/// them — they are callable only through OpenAI API-key routes.
 fn load_codex_curated_specs(
     config_dir: &Path,
     plan: &str,
@@ -585,6 +591,11 @@ fn load_codex_curated_specs(
                         let Some(meta) = extract_upstream_model_metadata(entry) else {
                             continue;
                         };
+                        if tofu_model_routing::provider_capabilities::is_codex_chatgpt_account_unsupported_model(
+                            &meta.raw_id,
+                        ) {
+                            continue;
+                        }
                         let lower = meta.raw_id.to_ascii_lowercase();
                         if lower.is_empty() || !seen.insert(lower) {
                             continue;
@@ -605,6 +616,10 @@ fn load_codex_curated_specs(
                 }
             }
         }
+    }
+
+    if !specs.is_empty() {
+        return specs;
     }
 
     for model_id in tofu_oauth::cloaking::codex_tier_models(plan) {
@@ -3042,11 +3057,19 @@ mod tests {
             assert_eq!(off["priority"], json!(expected_prio), "{oid}");
         }
 
-        // Verify `gpt-6.3-astra` surfaced on `oauth_codex` and `deepseek-v4.1-flash-1214` surfaced on `deepseek`.
-        assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
+        // `gpt-6.3-astra` is rejected by the Codex ChatGPT-account endpoint
+        // (400 model_not_found), so `oauth_codex` must NOT surface it; it stays
+        // callable only through official OpenAI API-key routes. The offline
+        // tier bootstrap does surface genuinely reachable Codex models.
+        assert!(!doc["offerings"].as_array().unwrap().iter().any(|o| {
             o["provider_access_id"] == "pa_codex"
                 && o["model"]["creator_id"] == "openai"
                 && o["model"]["model_id"] == "gpt-6.3-astra"
+        }));
+        assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
+            o["provider_access_id"] == "pa_codex"
+                && o["model"]["creator_id"] == "openai"
+                && o["model"]["model_id"] == "gpt-6-luna"
                 && o["enabled"] == true
         }));
         assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
@@ -3055,10 +3078,20 @@ mod tests {
                 && o["model"]["model_id"] == "deepseek-v4.1-flash-1214"
                 && o["enabled"] == true
         }));
-        for (cid, mid) in [
-            ("openai", "gpt-6.3-astra"),
-            ("deepseek", "deepseek-v4.1-flash-1214"),
-        ] {
+        // `gpt-6.3-astra` is intentionally NOT registered/surfaced through the
+        // offline oauth_codex tier bootstrap; it remains an official OpenAI
+        // API-key model (see `gpt_6_3_astra_and_deepseek...` built-in catalog).
+        assert!(doc["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_id"] != "gpt-6.3-astra"));
+        assert!(doc["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["creator_id"] == "openai" && m["model_id"] == "gpt-6-luna"));
+        for (cid, mid) in [("deepseek", "deepseek-v4.1-flash-1214")] {
             let m = doc["models"]
                 .as_array()
                 .unwrap()
@@ -3932,6 +3965,56 @@ mod tests {
             )
             .await;
             assert_eq!(sig_res, None);
+        }
+    }
+
+    #[test]
+    fn codex_curated_specs_exclude_unsupported_astra_even_from_stale_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let oauth_dir = tmp.path().join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        std::fs::write(
+            oauth_dir.join("codex_models_cache.json"),
+            serde_json::to_vec(&json!({
+                "models": [
+                    {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "supported_in_api": true, "visibility": "list", "priority": 1},
+                    {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "supported_in_api": true, "visibility": "list", "priority": 2},
+                    {"slug": "gpt-5.6-terra", "display_name": "GPT-5.6 Terra", "supported_in_api": true, "visibility": "list", "priority": 3},
+                    {"slug": "gpt-reserve", "display_name": "GPT Reserve", "supported_in_api": true, "visibility": "hide", "priority": 4},
+                    {"slug": "gpt-6.3-astra", "display_name": "dup", "supported_in_api": true, "visibility": "list", "priority": 5}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let specs = load_codex_curated_specs(tmp.path(), "pro", false);
+        let ids: Vec<&str> = specs.iter().map(|s| s.model_id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-6-luna", "gpt-5.6-terra"], "{ids:?}");
+        assert!(ids.iter().all(|id| *id != "gpt-6.3-astra"));
+
+        // With no cache at all, the offline tier bootstrap also excludes it on
+        // both team (the default) and the default plan.
+        let empty = tempfile::tempdir().unwrap();
+        for plan in ["team", "pro", "free"] {
+            let tier_ids: Vec<String> = load_codex_curated_specs(empty.path(), plan, false)
+                .into_iter()
+                .map(|s| s.model_id)
+                .collect();
+            assert!(
+                !tier_ids.iter().any(|m| m == "gpt-6.3-astra"),
+                "plan={plan}: {tier_ids:?}"
+            );
+            if plan == "free" {
+                assert!(
+                    tier_ids.iter().any(|m| m == "gpt-5.6-terra"),
+                    "plan={plan}: {tier_ids:?}"
+                );
+            } else {
+                assert!(
+                    tier_ids.iter().any(|m| m == "gpt-6-luna"),
+                    "plan={plan}: {tier_ids:?}"
+                );
+            }
         }
     }
 }

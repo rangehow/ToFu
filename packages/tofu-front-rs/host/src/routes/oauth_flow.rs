@@ -2628,6 +2628,11 @@ fn load_codex_provision_models_from_candidates(
                         if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
                             continue;
                         }
+                        if tofu_model_routing::provider_capabilities::is_codex_chatgpt_account_unsupported_model(
+                            slug,
+                        ) {
+                            continue;
+                        }
                         if entry.get("visibility").and_then(Value::as_str) == Some("hide") {
                             continue;
                         }
@@ -2792,8 +2797,8 @@ mod oauth_flow_unit_tests {
             serde_json::to_vec(&json!({
                 "models": [
                     {
-                        "slug": "gpt-6.2-sol",
-                        "display_name": "GPT-6.2-Sol",
+                        "slug": "gpt-6-luna",
+                        "display_name": "GPT-6-Luna",
                         "visibility": "list",
                         "priority": 1,
                         "supported_in_api": true,
@@ -2808,6 +2813,14 @@ mod oauth_flow_unit_tests {
                         ],
                         "input_modalities": ["text", "image"],
                         "context_window": 500000
+                    },
+                    {
+                        "slug": "gpt-6.3-astra",
+                        "display_name": "GPT-6.3-Astra",
+                        "visibility": "list",
+                        "priority": 2,
+                        "supported_in_api": true,
+                        "context_window": 1050000
                     },
                     {
                         "slug": "codex-auto-review",
@@ -2826,8 +2839,8 @@ mod oauth_flow_unit_tests {
         let models = load_codex_provision_models(&tmp, "pro", false);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].model_id, "gpt-6.2-sol");
-        assert_eq!(models[0].display_name, "GPT-6.2-Sol");
+        assert_eq!(models[0].model_id, "gpt-6-luna");
+        assert_eq!(models[0].display_name, "GPT-6-Luna");
         assert_eq!(models[0].context_window, 500_000);
         assert_eq!(
             models[0].capabilities,

@@ -507,6 +507,37 @@ classification).
   whether a deferred job will resume (violates Standing Principle 5); adding a second
   reconciliation loop instead of reusing the assignment settlement owner.
 
+### One terminal settlement per attempt (2026-12-21)
+
+- **Problem:** Several owners settle the same delegated Worker attempt
+  concurrently — the Worker job's own terminal path (`execute_job.rs`), orphan
+  reconciliation (`reconcile_orphaned_delegated_workers`), and admission/refusal
+  settling (`settle_attempt_refusal`). They can disagree on the label
+  (`failed` vs `cancelled`, or an inferred `orphaned_no_live_worker` vs an
+  observed completion), and `settle_delegated_worker_attempt` only fenced the
+  exact same status. Live forensics (2026-12-19 → 2026-12-21) recorded 4
+  same-attempt conflicting settlements: the second settlement rewrote the
+  durable assignment status/error, cleared `parent_notified_*`, and enqueued a
+  second `[Worker Settlement Notice]` under a different
+  `(assignment_id, attempt_id, mapped_status)` wake command id (for example
+  `failed/external_runtime_admission_required` at 12-21 00:41:59.150 followed
+  88 ms later by `cancelled/orphaned_no_live_worker` for the same attempt).
+- **Decision:** A durable terminal settlement of an attempt is final for that
+  attempt. A later settlement for the same `settled_attempt_id` with a
+  different terminal status returns before any write, worktree cleanup,
+  dependent release, parent wake or `worker.settled` trace. The single
+  exception is an orphan-inferred fallback (`orphaned_no_live_worker` /
+  `orphaned_launching_no_payload`): it is not an observed attempt outcome, so a
+  later observed settlement for the same attempt supersedes it (and clears the
+  stale `error_detail`), keeping a real completion deliverable. Same-status
+  replays still take the existing idempotent parent-wake retry path, and rework
+  / re-dispatch resets `status` to `running` with a fresh `attempt_id`.
+- **Alternatives rejected:** Making the parent-wake command id independent of
+  status would hide one of two conflicting outcomes behind the other instead
+  of keeping the evaluated outcome; adding a status-precedence table or a
+  grace timeout would invent policy/tuning knobs (Standing Principle 5) where
+  the observed outcome vs fallback inference already names the distinction.
+
 ### Office facts & real-time sync consistency (2026-12-15)
 
 - **Problem:** Four state-projection bugs broke truth parity between live Workers and the Office game views:

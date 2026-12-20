@@ -3043,6 +3043,7 @@ pub(super) fn tool_delegate_project_work(
             "pending_launch": pending_launch,
             "status": "waiting_dependencies",
             "route_decision": route_decision.clone(),
+            "native_fallback_model": native_fallback_model.clone(),
             "turn_id": "",
             "attempt_id": "",
             "task_id": "",
@@ -3247,6 +3248,7 @@ pub(super) fn tool_delegate_project_work(
         "dependencies": dependencies,
         "board_task_keys": board_task_keys,
         "route_decision": route_decision.clone(),
+        "native_fallback_model": native_fallback_model.clone(),
         "status": "pending",
         "turn_id": "",
         "attempt_id": "",
@@ -3852,6 +3854,11 @@ fn launch_claimed_dependent_assignment(
         .or_else(|| dep_doc["role"].as_str())
         .unwrap_or("implementer")
         .to_owned();
+    let tier = pending["tier"]
+        .as_str()
+        .or_else(|| dep_doc["tier"].as_str())
+        .unwrap_or("standard")
+        .to_owned();
     let read_only = pending["read_only"]
         .as_bool()
         .or_else(|| dep_doc["read_only"].as_bool())
@@ -3971,8 +3978,34 @@ fn launch_claimed_dependent_assignment(
     worker_cfg.insert("workerReadOnly".into(), json!(read_only));
     worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
 
+    let native_hint = pending.get("native_fallback_model").and_then(Value::as_str);
+    if let Err(err) = apply_worker_external_runtime_admission(
+        &mut worker_cfg,
+        native_hint,
+        client,
+        owner,
+        &[parent_conv_id, worker_conv_id.as_str()],
+        &role_label,
+        &tier,
+        Some(data_root),
+    ) {
+        let _ = cleanup_managed_worker_worktree(
+            &project_dir,
+            &worker_workspace,
+            branch.as_deref(),
+            false,
+            true,
+        );
+        persist_dependent_launch_failure(client, owner, row, &dep_asgn_id, "routefail", err);
+        return LaunchClaimOutcome::Failed;
+    }
+    let effective_model = worker_cfg
+        .get("model")
+        .cloned()
+        .unwrap_or_else(|| json!(worker_model));
+    let effective_external_runtime = worker_cfg.get("externalRuntime").cloned();
     let mut defaults_settings = json!({
-        "model": worker_model,
+        "model": effective_model,
         "projectPath": worker_workspace_str,
         "canonicalProjectPath": project_path,
         "sessionRole": "task_worker_l2",
@@ -3982,7 +4015,7 @@ fn launch_claimed_dependent_assignment(
         "codeExecEnabled": !read_only,
         "workerReadOnly": read_only,
     });
-    if let Some(ref sel) = ext_sel {
+    if let Some(ref sel) = effective_external_runtime {
         defaults_settings["externalRuntime"] = sel.clone();
     }
     let defaults = json!({
@@ -5428,6 +5461,40 @@ pub fn settle_delegated_worker_attempt(
                 return;
             }
         }
+        // Same-attempt terminal finality fence: once this exact attempt has a
+        // durable terminal outcome, a later settlement of the same attempt must
+        // not rewrite that outcome (status, error, final answer, commit
+        // evidence) or emit another parent wake. The worker job's own terminal
+        // path, orphan reconciliation and admission/refusal settling race on one
+        // attempt and can label it differently (`failed` vs `cancelled`); the
+        // first observed outcome is authoritative. The one exception is an
+        // orphan-inferred fallback (`orphaned_no_live_worker` /
+        // `orphaned_launching_no_payload`), which is not an observed attempt
+        // outcome: a later observed settlement for the same attempt supersedes it
+        // so completed work is not lost. Same-status replays still fall through
+        // to the idempotent parent-wake retry below, and rework/re-dispatch
+        // resets `status` to `"running"` with a fresh `attempt_id`.
+        let settled_this_attempt = doc
+            .get("settled_attempt_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            == Some(attempt_token);
+        let inferred_orphan_settlement = matches!(
+            doc.get("error_detail").and_then(Value::as_str),
+            Some("orphaned_no_live_worker" | "orphaned_launching_no_payload")
+        );
+        let incoming_inferred_orphan = matches!(
+            error_detail,
+            Some("orphaned_no_live_worker" | "orphaned_launching_no_payload")
+        );
+        if is_terminal_assignment_status(current_status)
+            && settled_this_attempt
+            && current_status != Some(mapped_status)
+            && !(inferred_orphan_settlement && !incoming_inferred_orphan)
+        {
+            return;
+        }
         let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
         let already_notified_attempt = doc
             .get("parent_notified_attempt_id")
@@ -5522,6 +5589,10 @@ pub fn settle_delegated_worker_attempt(
                 obj.insert("final_answer".into(), json!(summary));
                 if let Some(err) = error_detail {
                     obj.insert("error_detail".into(), json!(err));
+                } else {
+                    // A clean outcome carries no error code; never leave a
+                    // previous attempt's or an orphan inference's code behind.
+                    obj.remove("error_detail");
                 }
                 // The stop that ended this attempt, in the attempt's own record: the
                 // closed-set cause, the restart that asked for it (or the fact that
@@ -6361,6 +6432,261 @@ fn delegate_external_runtime_admitted(
     cfg!(unix)
         && owner_user_id == 1
         && data_root.is_some_and(tofu_oauth::antigravity::personal_host_enabled)
+}
+
+fn worker_config_selects_external_runtime(config: &Map<String, Value>) -> bool {
+    config.get("externalRuntime").is_some_and(Value::is_object)
+        || config
+            .get(tofu_oauth::antigravity::ATTEMPT_ACCOUNT)
+            .is_some_and(|value| !value.is_null())
+}
+
+fn worker_config_external_runtime_known(config: &Map<String, Value>) -> bool {
+    let Some(raw) = config.get("externalRuntime").and_then(Value::as_object) else {
+        return false;
+    };
+    matches!(
+        (
+            raw.get("runtime").and_then(Value::as_str),
+            raw.get("subscription").and_then(Value::as_str)
+        ),
+        (Some("acp"), Some("antigravity"))
+            | (Some("opencode_acp"), Some("opencode"))
+            | (Some("codex_app_server"), Some("codex" | "openai") | None)
+            | (Some("claude_code"), Some("claude" | "anthropic") | None)
+    )
+}
+
+/// Predicate used at worker turn construction time, before any durable Attempt
+/// exists. Mirrors `serve::antigravity::admitted` for the static worker-scope
+/// gates (host mode, interactive-only, worker scope) so an unadmitted external
+/// runtime never becomes a claimed/running Attempt that only fails at
+/// settlement time.
+fn worker_external_runtime_admitted(
+    config: &Map<String, Value>,
+    data_root: Option<&Path>,
+    owner: u64,
+) -> bool {
+    if !worker_config_selects_external_runtime(config) {
+        return true;
+    }
+    if !delegate_external_runtime_admitted(data_root, owner)
+        || !worker_config_external_runtime_known(config)
+        || config
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(|model| model.trim().is_empty())
+        || config.get("sessionRole").and_then(Value::as_str) != Some("task_worker_l2")
+        || tofu_tasks::external_runtime::check_external_runtime_interactive_only(
+            config, false, false,
+        )
+    {
+        return false;
+    }
+    let Some(scope) = config
+        .get(DELEGATED_WORKER_SCOPE_KEY)
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let read_only = scope
+        .get("readOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || config
+            .get("workerReadOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let subscription = config
+        .get("externalRuntime")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("subscription"))
+        .and_then(Value::as_str);
+    (!read_only || matches!(subscription, Some("opencode" | "codex" | "claude")))
+        && scope.get("owner").and_then(Value::as_u64) == Some(1)
+        && scope
+            .get("assignmentId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && scope
+            .get("parentConversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn is_native_worker_model_candidate(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.starts_with("opencode/")
+        || lower.starts_with("opencode:")
+        || lower.starts_with("local_cli:"))
+}
+
+fn select_worker_native_fallback_model(
+    config: &Map<String, Value>,
+    doc_hint: Option<&str>,
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_ids: &[&str],
+    role_label: &str,
+    tier: &str,
+    data_root: Option<&Path>,
+) -> Option<String> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(hint) = doc_hint {
+        candidates.push(hint);
+    }
+    for key in [
+        "nativeFallbackModel",
+        "native_fallback_model",
+        "fallbackModel",
+        "fallback_model",
+    ] {
+        if let Some(model) = config.get(key).and_then(Value::as_str) {
+            candidates.push(model);
+        }
+    }
+    if let Some(model) = config.get("model").and_then(Value::as_str) {
+        candidates.push(model);
+    }
+    for candidate in candidates {
+        if is_native_worker_model_candidate(candidate) {
+            return Some(candidate.trim().to_owned());
+        }
+    }
+    for conversation_id in conversation_ids {
+        if conversation_id.trim().is_empty() {
+            continue;
+        }
+        if let Some(model) =
+            resolve_worker_model(client, owner, conversation_id, role_label, tier, data_root)
+        {
+            if is_native_worker_model_candidate(&model) {
+                return Some(model.trim().to_owned());
+            }
+        }
+    }
+    let root = data_root?;
+    let cfg_dir = if root.join("config").is_dir() {
+        root.join("config")
+    } else {
+        root.to_path_buf()
+    };
+    let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+    let fallback = tofu_core_utils::server_config::default_fallback_model(&saved);
+    is_native_worker_model_candidate(&fallback).then(|| fallback.trim().to_owned())
+}
+
+fn rewrite_worker_config_to_native(config: &mut Map<String, Value>, native_model: &str) {
+    config.remove("externalRuntime");
+    config.remove(tofu_oauth::antigravity::ATTEMPT_ACCOUNT);
+    for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
+        config.remove(stale_pin);
+    }
+    for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
+        if config
+            .get(provider_key)
+            .and_then(Value::as_str)
+            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+        {
+            config.remove(provider_key);
+        }
+    }
+    let stale_model_ref = config
+        .get("modelRef")
+        .and_then(Value::as_object)
+        .is_some_and(|model_ref| {
+            model_ref
+                .get("provider_id")
+                .or_else(|| model_ref.get("providerId"))
+                .and_then(Value::as_str)
+                .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+                || model_ref
+                    .get("model_id")
+                    .or_else(|| model_ref.get("modelId"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|model_id| !model_id.is_empty() && model_id != native_model)
+        });
+    if stale_model_ref {
+        config.remove("modelRef");
+    }
+    config.insert("model".into(), json!(native_model));
+}
+
+/// Admit or convert one worker turn config BEFORE any Attempt is enqueued.
+///
+/// - Admitted external runtime: keep it, and ensure a native fallback model is
+///   present so execution-time admission failure still continues natively.
+/// - Unadmitted external runtime with an available native candidate: rewrite the
+///   config to the admitted native route and return the skip record.
+/// - Unadmitted external runtime without any native candidate: return a typed
+///   refusal so callers fail before creating an Attempt.
+#[allow(clippy::too_many_arguments)]
+fn apply_worker_external_runtime_admission(
+    config: &mut Map<String, Value>,
+    doc_hint: Option<&str>,
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_ids: &[&str],
+    role_label: &str,
+    tier: &str,
+    data_root: Option<&Path>,
+) -> Result<Option<Value>, String> {
+    if !worker_config_selects_external_runtime(config) {
+        return Ok(None);
+    }
+    let runtime = config
+        .get("externalRuntime")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or("external_runtime")
+        .to_owned();
+    let subscription = config
+        .get("externalRuntime")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("subscription"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let native_fallback = select_worker_native_fallback_model(
+        config,
+        doc_hint,
+        client,
+        owner,
+        conversation_ids,
+        role_label,
+        tier,
+        data_root,
+    );
+    if worker_external_runtime_admitted(config, data_root, owner) {
+        if let Some(native_model) = native_fallback {
+            let existing_valid = config
+                .get("nativeFallbackModel")
+                .and_then(Value::as_str)
+                .is_some_and(is_native_worker_model_candidate);
+            if !existing_valid {
+                config.insert("nativeFallbackModel".into(), json!(native_model));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(native_model) = native_fallback else {
+        return Err(format!(
+            "external_runtime_admission_required: external runtime `{runtime}:{subscription}` is not admitted on this host and no admitted native worker model is available"
+        ));
+    };
+    rewrite_worker_config_to_native(config, &native_model);
+    Ok(Some(json!({
+        "runtime": runtime,
+        "subscription": subscription,
+        "kind": "external_runtime",
+        "reason": "external_runtime_admission_required",
+        "continued_model": native_model,
+    })))
 }
 
 fn opencode_admission_skipped_entry(
@@ -7619,6 +7945,37 @@ pub(super) fn tool_dispatch_project_assignment(
             "readOnly": read_only,
         }),
     );
+    let parent_conversation_id = doc["parent_conversation_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let role_label = doc["role"].as_str().unwrap_or("implementer");
+    let tier = doc["tier"].as_str().unwrap_or("standard");
+    let native_hint = doc
+        .get("native_fallback_model")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            doc.pointer("/pending_launch/native_fallback_model")
+                .and_then(Value::as_str)
+        });
+    let route_admission = match apply_worker_external_runtime_admission(
+        &mut cfg,
+        native_hint,
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        &[parent_conversation_id.as_str(), worker_conv.as_str()],
+        role_label,
+        tier,
+        cc.data_root,
+    ) {
+        Ok(skipped) => skipped,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error dispatching follow-up to worker {worker_conv}: {err}"),
+                is_error: true,
+            };
+        }
+    };
 
     let dispatch_token = dispatch_attempt_token(&doc, instruction);
     let cmd_id = cc
@@ -7657,6 +8014,9 @@ pub(super) fn tool_dispatch_project_assignment(
             {
                 doc["turn_id"] = json!(new_turn);
             }
+            if let Some(ref skipped) = route_admission {
+                doc["dispatch_route_admission"] = skipped.clone();
+            }
             if let Some(obj) = doc.as_object_mut() {
                 obj.remove("settled_attempt_id");
                 obj.remove("settled_empty");
@@ -7682,7 +8042,8 @@ pub(super) fn tool_dispatch_project_assignment(
                 };
             }
             ToolRun::Finished {
-                output: json!({
+                output: {
+                    let mut out = json!({
                     "ok": true,
                     "assignment_id": assignment_id,
                     "worker_conversation_id": worker_conv,
@@ -7690,8 +8051,12 @@ pub(super) fn tool_dispatch_project_assignment(
                     "delivery": res["delivery"],
                     "attempt_id": res["attempt"]["attemptId"].as_str().or_else(|| res["attempt_id"].as_str()),
                     "queue_id": res["queue_id"],
-                })
-                .to_string(),
+                    });
+                    if let Some(ref skipped) = route_admission {
+                        out["route_admission"] = skipped.clone();
+                    }
+                    out.to_string()
+                },
                 is_error: false,
             }
         }
@@ -11577,6 +11942,7 @@ fn dispatch_review_loop_rework(
     loop_id: &str,
     round_number: i64,
     instruction: &str,
+    data_root: Option<&Path>,
 ) -> Result<Option<String>, String> {
     let Some((key, mut doc, version)) = find_assignment(client, owner, author_aid)? else {
         return Err(format!("author assignment {author_aid} not found"));
@@ -11589,6 +11955,12 @@ fn dispatch_review_loop_rework(
     let project_path = doc["project_path"].as_str().unwrap_or("").to_owned();
     let read_only = doc["read_only"].as_bool().unwrap_or(false);
     let model = doc["model"].as_str().unwrap_or("default").to_owned();
+    let parent_conversation_id = doc["parent_conversation_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let role_label = doc["role"].as_str().unwrap_or("implementer");
+    let tier = doc["tier"].as_str().unwrap_or("standard");
 
     let mut cfg = Map::new();
     cfg.insert("model".into(), json!(model));
@@ -11617,6 +11989,23 @@ fn dispatch_review_loop_rework(
             "reviewRound": round_number,
         }),
     );
+    let native_hint = doc
+        .get("native_fallback_model")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            doc.pointer("/pending_launch/native_fallback_model")
+                .and_then(Value::as_str)
+        });
+    let _ = apply_worker_external_runtime_admission(
+        &mut cfg,
+        native_hint,
+        client,
+        owner,
+        &[parent_conversation_id.as_str(), worker_conv.as_str()],
+        role_label,
+        tier,
+        data_root,
+    )?;
 
     let cmd_id = format!("review-rework:{loop_id}:r{round_number}:{author_aid}");
     let res = enqueue_or_steer_live_turn(
@@ -12059,6 +12448,7 @@ pub(super) fn advance_and_summarize_review_loop(
                 loop_id,
                 round_number,
                 &instruction,
+                data_root,
             )?;
             loop_obj["rounds"][last_idx]["findings"] = json!(combined_findings);
             loop_obj["rounds"][last_idx]["rework"] = json!({
@@ -15982,6 +16372,283 @@ mod supply_and_liveness_tests {
     }
 
     #[test]
+    fn settle_delegated_worker_attempt_keeps_one_terminal_outcome_per_attempt() {
+        let db = IsolatedDb::start("settle-terminal-finality");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("settle-terminal-finality-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        for coord in [
+            "coord-final-a",
+            "coord-final-b",
+            "coord-final-c",
+            "coord-final-d",
+        ] {
+            create_conv(&client, coord, &proj_str, "project_coordinator_l1");
+        }
+        let scope = |aid: &str, coord: &str| {
+            json!({
+                "assignmentId": aid,
+                "parentConversationId": coord,
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "title": aid,
+            })
+        };
+        let seed = |aid: &str, coord: &str, worker: &str, doc: Value| {
+            let mut row = json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "parent_conversation_id": coord,
+                "worker_conversation_id": worker,
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": aid,
+            });
+            for (key, value) in doc.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            seed_assignment(&client, &worker_assignment_key(OWNER_ID, aid), row);
+        };
+
+        // 1. An observed `failed` settlement for `att-final-1` is terminal: a late
+        //    `cancelled`/`orphaned_no_live_worker` race for the same attempt must
+        //    not flip the status, replace the error or emit a second parent wake.
+        seed(
+            "asgn-final-failed",
+            "coord-final-a",
+            "worker-final-a",
+            json!({
+                "status": "failed",
+                "attempt_id": "att-final-1",
+                "settled_attempt_id": "att-final-1",
+                "error_detail": "external_runtime_admission_required",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-final-1",
+            }),
+        );
+        let (_, _, failed_ver) = find_assignment(&client, OWNER_ID, "asgn-final-failed")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-a",
+            Some("att-final-1"),
+            &scope("asgn-final-failed", "coord-final-a"),
+            "cancelled",
+            "",
+            Some("orphaned_no_live_worker"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "a conflicting terminal settlement for a settled attempt must not write or wake: {recorded:?}"
+        );
+        let (_, failed_doc, failed_ver_after) =
+            find_assignment(&client, OWNER_ID, "asgn-final-failed")
+                .unwrap()
+                .unwrap();
+        assert_eq!(failed_doc["status"], json!("failed"), "{failed_doc}");
+        assert_eq!(
+            failed_doc["error_detail"],
+            json!("external_runtime_admission_required"),
+            "{failed_doc}"
+        );
+        assert_eq!(
+            failed_doc["settled_attempt_id"],
+            json!("att-final-1"),
+            "{failed_doc}"
+        );
+        assert_eq!(
+            failed_doc["parent_notified_status"],
+            json!("failed"),
+            "{failed_doc}"
+        );
+        assert_eq!(
+            failed_doc["parent_notified_attempt_id"],
+            json!("att-final-1"),
+            "{failed_doc}"
+        );
+        assert_eq!(failed_ver_after, failed_ver, "record must not be rewritten");
+        assert!(
+            coord_turn_text(&client, "coord-final-a").is_empty(),
+            "blocked settlement must not wake the parent coordinator"
+        );
+
+        // 2. The reverse race: an observed `cancelled` settlement is not flipped to
+        //    `failed` by a late failure for the same attempt.
+        seed(
+            "asgn-final-cancelled",
+            "coord-final-b",
+            "worker-final-b",
+            json!({
+                "status": "cancelled",
+                "attempt_id": "att-final-2",
+                "settled_attempt_id": "att-final-2",
+                "parent_notified_status": "cancelled",
+                "parent_notified_attempt_id": "att-final-2",
+            }),
+        );
+        let (_, _, cancelled_ver) = find_assignment(&client, OWNER_ID, "asgn-final-cancelled")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-b",
+            Some("att-final-2"),
+            &scope("asgn-final-cancelled", "coord-final-b"),
+            "failed",
+            "",
+            Some("quota_exhausted"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "a late failure must not overwrite a settled cancellation: {recorded:?}"
+        );
+        let (_, cancelled_doc, cancelled_ver_after) =
+            find_assignment(&client, OWNER_ID, "asgn-final-cancelled")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            cancelled_doc["status"],
+            json!("cancelled"),
+            "{cancelled_doc}"
+        );
+        assert_eq!(
+            cancelled_doc["settled_attempt_id"],
+            json!("att-final-2"),
+            "{cancelled_doc}"
+        );
+        assert!(
+            cancelled_doc.get("error_detail").is_none(),
+            "{cancelled_doc}"
+        );
+        assert_eq!(
+            cancelled_ver_after, cancelled_ver,
+            "record must not be rewritten"
+        );
+        assert!(coord_turn_text(&client, "coord-final-b").is_empty());
+
+        // 3. An observed completion is not flipped to failed/cancelled either.
+        seed(
+            "asgn-final-completed",
+            "coord-final-c",
+            "worker-final-c",
+            json!({
+                "status": "completed",
+                "attempt_id": "att-final-3",
+                "settled_attempt_id": "att-final-3",
+                "final_answer": "delivered",
+                "parent_notified_status": "completed",
+                "parent_notified_attempt_id": "att-final-3",
+            }),
+        );
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-c",
+            Some("att-final-3"),
+            &scope("asgn-final-completed", "coord-final-c"),
+            "cancelled",
+            "",
+            Some("planned_restart"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "a late cancellation must not overwrite a settled completion: {recorded:?}"
+        );
+        let (_, completed_doc, _) = find_assignment(&client, OWNER_ID, "asgn-final-completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            completed_doc["status"],
+            json!("completed"),
+            "{completed_doc}"
+        );
+        assert_eq!(
+            completed_doc["final_answer"],
+            json!("delivered"),
+            "{completed_doc}"
+        );
+        assert!(coord_turn_text(&client, "coord-final-c").is_empty());
+
+        // 4. An orphan reconciliation fallback (`orphaned_no_live_worker`) is an
+        //    inference, not an observed outcome: a late observed completion for the
+        //    same attempt supersedes it, clears the stale error code and notifies
+        //    the parent once with the real delivery.
+        seed(
+            "asgn-final-orphan",
+            "coord-final-d",
+            "worker-final-d",
+            json!({
+                "status": "failed",
+                "attempt_id": "att-final-4",
+                "settled_attempt_id": "att-final-4",
+                "error_detail": "orphaned_no_live_worker",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-final-4",
+            }),
+        );
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-d",
+            Some("att-final-4"),
+            &scope("asgn-final-orphan", "coord-final-d"),
+            "completed",
+            "real deliverable",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, orphan_doc, _) = find_assignment(&client, OWNER_ID, "asgn-final-orphan")
+            .unwrap()
+            .unwrap();
+        assert_eq!(orphan_doc["status"], json!("completed"), "{orphan_doc}");
+        assert!(
+            orphan_doc.get("error_detail").is_none(),
+            "an observed completion must clear the orphan-inferred error: {orphan_doc}"
+        );
+        assert_eq!(
+            orphan_doc["final_answer"],
+            json!("real deliverable"),
+            "{orphan_doc}"
+        );
+        assert_eq!(
+            orphan_doc["parent_notified_status"],
+            json!("completed"),
+            "{orphan_doc}"
+        );
+        let orphan_wake = coord_turn_text(&client, "coord-final-d");
+        assert!(
+            orphan_wake.contains("status=completed") && orphan_wake.contains("real deliverable"),
+            "observed completion must notify the parent once: {orphan_wake}"
+        );
+    }
+
+    #[test]
     fn settle_delegated_worker_attempt_blocks_stale_attempt_on_terminal_and_allows_rework() {
         let db = IsolatedDb::start("settle-stale-guard");
         let proxy = FaultProxy::start(db.port);
@@ -18084,6 +18751,223 @@ mod supply_and_liveness_tests {
         std::fs::write(tmp.0.join("config/auth.json"), json!({"mode": "multi_user"}).to_string())
             .expect("auth");
         assert!(!super::delegate_external_runtime_admitted(Some(&tmp.0), 1));
+    }
+
+    #[test]
+    fn followup_dispatch_converts_unadmitted_external_runtime_to_native_before_attempt() {
+        let db = IsolatedDb::start("followup-admit-native");
+        let proxy = FaultProxy::start(db.port);
+        let client = Arc::new(proxy.client());
+        let data_root = ScratchDir::new("followup-admit-native-data");
+        std::fs::create_dir_all(data_root.0.join("config")).expect("config dir");
+        std::fs::write(
+            data_root.0.join("config/auth.json"),
+            json!({"mode": "multi_user"}).to_string(),
+        )
+        .expect("auth");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-followup",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-followup", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-followup-native"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-followup-native",
+                "parent_conversation_id": "coord-followup",
+                "worker_conversation_id": "worker-followup",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Follow-up route admission",
+                "status": "pending",
+                "attempt_id": "",
+                "turn_id": "",
+                "model": "opencode/big-pickle",
+                "native_fallback_model": "test-model",
+                "external_runtime": {"runtime": "opencode_acp", "subscription": "opencode"},
+            }),
+        );
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: "coord-followup",
+            task_id: "task-coord-followup",
+            turn_id: "turn-coord-followup",
+            call_id: "call-followup",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let output = tool_json_output(
+            tool_dispatch_project_assignment(
+                &cc,
+                &json!({
+                    "assignment_id": "asgn-followup-native",
+                    "instruction": "continue the remaining work",
+                }),
+            ),
+            "followup native route",
+        );
+        assert_eq!(output["ok"], json!(true), "{output}");
+        assert_eq!(
+            output["route_admission"]["reason"],
+            json!("external_runtime_admission_required"),
+            "{output}"
+        );
+        assert_eq!(
+            output["route_admission"]["continued_model"],
+            json!("test-model"),
+            "{output}"
+        );
+        let attempt_config = latest_attempt_config(&client, "worker-followup");
+        assert!(
+            attempt_config.get("externalRuntime").is_none(),
+            "unadmitted external runtime must not reach the Attempt: {attempt_config}"
+        );
+        assert_eq!(
+            attempt_config["model"],
+            json!("test-model"),
+            "{attempt_config}"
+        );
+        assert_eq!(
+            attempt_config["sessionRole"],
+            json!("task_worker_l2"),
+            "{attempt_config}"
+        );
+        let doc = find_assignment(&client, OWNER_ID, "asgn-followup-native")
+            .expect("find assignment")
+            .expect("assignment persisted")
+            .1;
+        assert_eq!(doc["status"], json!("running"), "{doc}");
+        assert_eq!(
+            doc["dispatch_route_admission"]["reason"],
+            json!("external_runtime_admission_required"),
+            "{doc}"
+        );
+    }
+
+    #[test]
+    fn followup_dispatch_refuses_unadmitted_external_runtime_without_native_route() {
+        let db = IsolatedDb::start("followup-refuse-no-native");
+        let proxy = FaultProxy::start(db.port);
+        let client = Arc::new(proxy.client());
+        let data_root = ScratchDir::new("followup-refuse-no-native-data");
+        std::fs::create_dir_all(data_root.0.join("config")).expect("config dir");
+        std::fs::write(
+            data_root.0.join("config/auth.json"),
+            json!({"mode": "multi_user"}).to_string(),
+        )
+        .expect("auth");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv_with_settings(
+            &client,
+            "coord-followup-none",
+            json!({"projectPath": proj_str, "sessionRole": "project_coordinator_l1"}),
+        );
+        create_conv_with_settings(
+            &client,
+            "worker-followup-none",
+            json!({"projectPath": proj_str, "sessionRole": "task_worker_l2"}),
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-followup-none"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-followup-none",
+                "parent_conversation_id": "coord-followup-none",
+                "worker_conversation_id": "worker-followup-none",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Follow-up no native route",
+                "status": "pending",
+                "attempt_id": "",
+                "turn_id": "",
+                "model": "opencode/big-pickle",
+                "external_runtime": {"runtime": "opencode_acp", "subscription": "opencode"},
+            }),
+        );
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: "coord-followup-none",
+            task_id: "task-coord-followup-none",
+            turn_id: "turn-coord-followup-none",
+            call_id: "call-followup-none",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let crate::engine::types::ToolRun::Finished { output, is_error } =
+            tool_dispatch_project_assignment(
+                &cc,
+                &json!({
+                    "assignment_id": "asgn-followup-none",
+                    "instruction": "continue without any route",
+                }),
+            )
+        else {
+            panic!("expected Finished tool output");
+        };
+        assert!(is_error, "expected explicit refusal, got: {output}");
+        assert!(
+            output.contains("external_runtime_admission_required"),
+            "{output}"
+        );
+        let doc = find_assignment(&client, OWNER_ID, "asgn-followup-none")
+            .expect("find assignment")
+            .expect("assignment persisted")
+            .1;
+        assert_eq!(doc["status"], json!("pending"), "{doc}");
+        assert_eq!(doc["attempt_id"], json!(""), "{doc}");
+        let turns = client
+            .query(
+                "turn.list",
+                json!({
+                    "conversation_id": "worker-followup-none",
+                    "user_id": OWNER_ID,
+                    "include_projection": false,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .expect("turn.list");
+        assert!(
+            !turns
+                .as_array()
+                .expect("turns array")
+                .iter()
+                .any(|turn| turn["kind"] == json!("reply")),
+            "refused dispatch must not create a reply attempt: {turns}"
+        );
     }
 }
 

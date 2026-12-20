@@ -47,7 +47,7 @@ use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{
     auto_retry_turn, http_error_kind, FailureKind, FallbackDecision, FallbackState,
-    AUTO_TURN_BACKOFF_MAX_S, FALLBACK_REASON_CHAR_LIMIT,
+    FALLBACK_REASON_CHAR_LIMIT,
 };
 use super::intent_stall::{
     delivered_answer, detect_failing_cycle, detect_redundant_cycle, detect_same_error_stall,
@@ -2284,23 +2284,15 @@ impl Loop<'_> {
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.discard_announced_tools(round, &announced);
                     self.reset_live_text(round, &streamed, &streamed_thinking);
-                    if upstream_wait_s.is_some_and(|wait| wait > AUTO_TURN_BACKOFF_MAX_S) {
-                        let raw_detail = match &outcome {
-                            ProviderOutcome::HttpError { detail, .. } => detail.as_str(),
-                            _ => "",
-                        };
-                        return RoundEnd::Failed {
-                            finish_reason: "error".to_owned(),
-                            kind: "ratelimit".to_owned(),
-                            detail: format_exhausted_sources_detail(
-                                &failed_sources,
-                                raw_detail,
-                                "ratelimit",
-                            ),
-                        };
-                    }
+                    // A same-model 429 resend waits exactly the provider's
+                    // named reset (the pause is cancellable) instead of
+                    // failing fast merely because that wait exceeds the
+                    // generic local backoff cap. With no named reset, keep
+                    // the pre-existing short-backoff resend: the provider
+                    // may have reset instantly, and the bounded 429 budget
+                    // still stops a persistently closed window honestly.
                     let effective_backoff = upstream_wait_s
-                        .filter(|wait| *wait > backoff_s && *wait <= AUTO_TURN_BACKOFF_MAX_S)
+                        .filter(|wait| *wait > backoff_s)
                         .unwrap_or(backoff_s);
                     (self.ports.pause)(effective_backoff);
                     canonical_text_retry &= text_only
@@ -2388,18 +2380,26 @@ impl Loop<'_> {
                         self.reset_live_text(round, &streamed, &streamed_thinking);
                     }
                     let (finish_reason, kind, mut detail) = failure_text(&kind, &outcome);
-                    let wait_exceeds_max =
-                        upstream_wait_s.is_some_and(|wait| wait > AUTO_TURN_BACKOFF_MAX_S);
+                    // Whether the provider named a reset time decides only
+                    // how the exhausted-sources receipt is phrased. It must
+                    // never veto the whole-turn retry budget below: a 41s
+                    // reset is still inside retryable ratelimit, and the
+                    // generic local backoff cap is not a provider limit.
+                    let has_named_reset = upstream_wait_s.is_some();
                     if matches!(kind.as_str(), "quota" | "ratelimit")
-                        && (failed_sources.len() > 1 || wait_exceeds_max)
+                        && (failed_sources.len() > 1 || has_named_reset)
                     {
                         detail = format_exhausted_sources_detail(&failed_sources, &detail, &kind);
                     }
-                    let skip_turn_retry = kind == "ratelimit"
-                        && (self.fallback.fallback_429_attempts() > 0 || wait_exceeds_max);
+                    let skip_turn_retry =
+                        kind == "ratelimit" && self.fallback.fallback_429_attempts() > 0;
                     if !skip_turn_retry {
                         if let Some(backoff_s) = self.turn_retry(&kind) {
-                            return RoundEnd::RetryTurn { backoff_s, kind };
+                            let wait_s = upstream_wait_s.filter(|wait| *wait > backoff_s);
+                            return RoundEnd::RetryTurn {
+                                backoff_s: wait_s.unwrap_or(backoff_s),
+                                kind,
+                            };
                         }
                     }
                     return RoundEnd::Failed {
@@ -8166,7 +8166,7 @@ mod streaming_delta_tests {
 #[cfg(test)]
 mod smart_429_failover_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::super::provider_wire::{
@@ -8579,13 +8579,14 @@ mod smart_429_failover_tests {
     }
 
     #[test]
-    fn all_sources_exhausted_with_long_retry_after_fails_fast_with_structured_sources_and_reset() {
+    fn all_sources_exhausted_with_long_retry_after_waits_for_reset_and_recovers() {
         let now_ms = 1_800_000_000_000u64;
         let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
         let cb = ProviderCircuitBreaker::with_clock(
             3,
             Duration::from_secs(30),
-            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
         );
         let mut routes = HashMap::new();
         routes.insert(
@@ -8597,15 +8598,30 @@ mod smart_429_failover_tests {
             vec![target("prov_b", "b.example", "model-b", "cred-b")],
         );
         let seen = Arc::new(Mutex::new(Vec::new()));
+        // After the named reset, the primary source answers again: the turn
+        // must wait out the provider window and then succeed, not settle
+        // failed on the first 429.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_h = Arc::clone(&calls);
         let provider = ResilientStreamingProvider {
             routes,
             transport: RoutingScriptTransport {
                 seen: Arc::clone(&seen),
-                handler: Box::new(|url, _| {
+                handler: Box::new(move |url, _| {
                     if url.contains("a.example") {
-                        (429, Some(60), "rate limit a".into())
-                    } else {
+                        if calls_h.load(Ordering::SeqCst) == 0 {
+                            calls_h.store(1, Ordering::SeqCst);
+                            (429, Some(60), "rate limit a".into())
+                        } else {
+                            (200, None, sse_ok("recovered-after-reset"))
+                        }
+                    } else if calls_h.load(Ordering::SeqCst) == 0 {
                         (429, Some(120), "rate limit b".into())
+                    } else {
+                        // The session latches onto the fallback after the
+                        // first switch, so it recovers there once that
+                        // source's own window has passed.
+                        (200, None, sse_ok("recovered-after-reset"))
                     }
                 }),
             },
@@ -8634,6 +8650,19 @@ mod smart_429_failover_tests {
             auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
         };
         let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        // The test clock is frozen, so the recording pause must advance it
+        // past the circuit breaker's exact reset — production pauses sleep
+        // in wall-clock time, which advances the real clock the same way.
+        let clock_p = Arc::clone(&clock);
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+            // The session waits for the LAST exhausted source's reset
+            // (120s); by then the primary's earlier 60s reset has passed
+            // too, so the retry can actually reach it.
+            clock_p.store(now_ms + 130_000, Ordering::SeqCst);
+        };
         let out = run_with_runtime(
             &cfg,
             vec![Message::text(Role::User, "hi")],
@@ -8644,7 +8673,7 @@ mod smart_429_failover_tests {
                 store: &NoopStore,
                 sink: &NoopSink,
                 redactor: &redactor,
-                pause: &|s| panic!("unexpected pause {s}"),
+                pause: &pause,
             },
             &RuntimeOptions {
                 fallback_models: vec!["model-b".into()],
@@ -8654,18 +8683,101 @@ mod smart_429_failover_tests {
             &CancelToken::new(),
         );
         assert_eq!(out.kind, TerminalKind::Done);
-        assert_eq!(out.finish_reason.as_deref(), Some("error"));
-        assert_eq!(out.error_kind.as_deref(), Some("ratelimit"));
-        let detail: Value = serde_json::from_str(out.error_detail.as_deref().unwrap()).unwrap();
-        assert_eq!(detail["error"]["retry_after_seconds"], 60);
-        assert_eq!(detail["error"]["earliest_resets_at"], (now_ms / 1000) + 60);
-        let sources = detail["error"]["sources"].as_array().unwrap();
-        assert_eq!(sources.len(), 2);
-        let msg = detail["error"]["message"].as_str().unwrap();
+        assert_eq!(out.content, "recovered-after-reset");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        // Every wait this turn took was a provider-named reset: after the
+        // failover latch, the fallback source answers once its own window
+        // passes, so no local-cap-sized sleep and no fast failure occur.
         assert!(
-            msg.contains("model-a@prov_a") && msg.contains("model-b@prov_b"),
-            "{msg}"
+            pauses.lock().unwrap().iter().all(|s| *s >= 60.0),
+            "{:?}",
+            pauses.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn single_source_ratelimit_reset_over_local_cap_waits_and_recovers() {
+        // The owner's actual failure shape: one eligible source, a 41s
+        // named reset, no fallback model to switch to. The turn must wait
+        // out the window and answer, never settle `failed/ratelimit` on
+        // the first 429.
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("opencode_go", "a.example", "model-a", "cred-a")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_h = Arc::clone(&calls);
+        let clock_single = Arc::new(AtomicU64::new(1_800_000_000_000u64));
+        let clock_p = Arc::clone(&clock_single);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(move |_url, _| {
+                    if calls_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (429, Some(41), "rate limit".into())
+                    } else {
+                        (200, None, sse_ok("recovered-after-41s"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-single".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(ProviderCircuitBreaker::with_clock(
+                3,
+                Duration::from_secs(30),
+                Arc::new(move || clock_single.load(Ordering::SeqCst)),
+            )),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        // Advance the frozen circuit-breaker clock by the waited duration,
+        // exactly as a production wall-clock sleep would.
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+            clock_p.fetch_add((s * 1000.0) as u64, Ordering::SeqCst);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.content, "recovered-after-41s");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        assert_eq!(*pauses.lock().unwrap(), vec![41.0]);
     }
 
     #[test]

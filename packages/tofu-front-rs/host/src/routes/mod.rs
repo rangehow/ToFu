@@ -992,8 +992,8 @@ impl NativeRoutes {
     }
 
     /// Construct a lightweight detached `NativeRoutes` sharing the store,
-    /// directories, push hub, wake broker, and `TaskExecutionPort` for spawned
-    /// background tasks.
+    /// directories, push hub, wake broker, `TaskExecutionPort`, and route
+    /// health for spawned background tasks.
     pub(crate) fn clone_for_background(
         &self,
         store: Arc<dyn ApiStoragePort>,
@@ -1012,6 +1012,14 @@ impl NativeRoutes {
         if let Some(port) = execution {
             bg = bg.with_task_execution(port);
         }
+        // Route health is an owner-scoped circuit/cooldown state, not a
+        // per-request scratch table: background work that observes a rejected
+        // provider credential must be visible to later synchronous and
+        // background requests (and vice versa). No other per-request state is
+        // shared here.
+        Arc::get_mut(&mut bg)
+            .expect("background routes are uniquely owned before spawn")
+            .route_health = Arc::clone(&self.route_health);
         bg
     }
 

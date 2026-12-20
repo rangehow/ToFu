@@ -1262,6 +1262,42 @@ pub fn sweep_orphaned_foreground_commands(data_root: &Path) -> usize {
     reaped
 }
 
+/// Release the persisted foreground-command record for `session_id` because the
+/// stop deliberately preserves that command session as the restart requester
+/// (`ship` running inside a server-managed session). Without this, the
+/// successor engine's startup orphan sweep would see a dead owner and SIGTERM
+/// the requester's process group before it can finish its post-restart work.
+pub fn release_preserved_foreground_command(data_root: &Path, session_id: u32) -> usize {
+    let dir = data_root.join(FOREGROUND_COMMAND_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut released = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let matches = ["pid", "pgid"].iter().any(|key| {
+            record
+                .get(*key)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                == Some(session_id)
+        });
+        if matches && std::fs::remove_file(&path).is_ok() {
+            released += 1;
+        }
+    }
+    released
+}
+
 /// Parameters for executing one command.
 pub struct CommandSpec {
     pub command: String,
@@ -4714,6 +4750,37 @@ mod stdin_tests {
         let status = orphan.wait().unwrap();
         assert!(!status.success());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserving_the_requester_foreground_session_releases_only_its_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-fg-preserve-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let records = dir.join(FOREGROUND_COMMAND_DIR);
+        std::fs::create_dir_all(&records).unwrap();
+        let preserved = records.join("1_4242_call-ship.json");
+        let other = records.join("1_4343_call-other.json");
+        for (path, pid) in [(&preserved, 4242u32), (&other, 4343u32)] {
+            std::fs::write(
+                path,
+                serde_json::to_vec(&json!({"pid": pid, "pgid": pid})).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(release_preserved_foreground_command(&dir, 4242), 1);
+        assert!(!preserved.exists(), "the requester's record is released");
+        assert!(
+            other.exists(),
+            "an unrelated foreground record stays for the sweep"
+        );
+        assert_eq!(release_preserved_foreground_command(&dir, 4242), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

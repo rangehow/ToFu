@@ -142,7 +142,11 @@ POST_STATUS=""
 POST_RC=0
 post_restart() {
     local payload
-    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server", expectedBinarySha256: process.argv[2] }))' "$PROJECT_PATH" "$EXPECTED_SHA")"
+    # `requesterPid` identifies this caller's process session. When the deploy
+    # runs inside a server-managed session attempt, the supervisor resolves it
+    # against the engine's tracked command sessions so the restart does not
+    # deadlock holding for (or drain-kill) the very attempt that asked for it.
+    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server", expectedBinarySha256: process.argv[2], requesterPid: Number(process.argv[3]) }))' "$PROJECT_PATH" "$EXPECTED_SHA" "$$")"
     POST_STATUS=""
     POST_RC=0
     POST_STATUS="$(curl -sS -m 600 -o /dev/null -w '%{http_code}' -X POST "$SUPERVISOR/restart" \

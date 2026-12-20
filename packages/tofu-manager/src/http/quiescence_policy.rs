@@ -240,8 +240,76 @@ impl FrontDoorProof {
     }
 }
 
+/// The engine-resolved restart requester: the command session (and owning
+/// attempt/background command) a caller-supplied `requesterPid` belongs to.
+///
+/// Only an active attempt is excluded from the gate's in-flight count; the
+/// session is also carried into the restart record so the stop's drain spares
+/// that process group and lets the requester finish its post-restart work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartRequester {
+    pub pid: u32,
+    pub session_id: u32,
+    pub task_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub background_command_id: Option<String>,
+    pub active_attempt: bool,
+}
+
+impl RestartRequester {
+    /// Parse the engine's `restartRequester` object. A malformed record is
+    /// `None`, never a guessed exemption.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let pid = value
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)?;
+        let session_id = value
+            .get("sessionId")
+            .and_then(Value::as_u64)
+            .and_then(|sid| u32::try_from(sid).ok())
+            .filter(|sid| *sid > 1)?;
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        Some(Self {
+            pid,
+            session_id,
+            task_id: text("taskId"),
+            attempt_id: text("attemptId"),
+            background_command_id: text("backgroundCommandId"),
+            active_attempt: value
+                .get("activeAttempt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "pid": self.pid,
+            "sessionId": self.session_id,
+            "taskId": self.task_id,
+            "attemptId": self.attempt_id,
+            "backgroundCommandId": self.background_command_id,
+            "activeAttempt": self.active_attempt,
+        })
+    }
+
+    /// This requester's own attempt was removed from the gate's in-flight count.
+    pub fn excluded_from_hold(&self) -> bool {
+        self.active_attempt
+    }
+}
+
 /// One observation of the serving worker's live work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestartTriggerObservation {
     /// No attempt is in flight in any source that could be observed.
     pub quiet: bool,
@@ -261,6 +329,10 @@ pub struct RestartTriggerObservation {
     /// state (`draining`/`stopped`/`failed`) — leaves the gate with the fail-closed
     /// hold it already had.
     pub engine_record: Option<EngineRecordState>,
+    /// The engine-resolved requester whose own active attempt was excluded
+    /// from `in_flight` (if the caller supplied a `requesterPid` and it
+    /// belonged to a tracked command session).
+    pub requester: Option<RestartRequester>,
 }
 
 impl RestartTriggerObservation {
@@ -283,6 +355,17 @@ impl RestartTriggerObservation {
         engine: Option<usize>,
         engine_record: Option<EngineRecordState>,
     ) -> Self {
+        Self::combine_with_record_and_requester(front_door, engine, engine_record, None)
+    }
+
+    /// [`Self::combine_with_record`], plus the engine-resolved restart
+    /// requester excluded from the engine's count.
+    pub fn combine_with_record_and_requester(
+        front_door: FrontDoorProof,
+        engine: Option<usize>,
+        engine_record: Option<EngineRecordState>,
+        requester: Option<RestartRequester>,
+    ) -> Self {
         let in_flight = match (engine, engine_record, front_door) {
             (None, None, FrontDoorProof::WorkerRegistry(count)) => Some(count),
             (engine, _, _) => engine,
@@ -293,6 +376,7 @@ impl RestartTriggerObservation {
             front_door,
             engine_in_flight: engine,
             engine_record,
+            requester,
         }
     }
 
@@ -326,7 +410,7 @@ impl RestartTriggerObservation {
 /// stop, and a restart of a stopped worker must not wait), while a *serving*
 /// worker whose engine cannot be read is exactly the case the gate must fail
 /// closed on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestartProbe {
     /// No worker process is serving: nothing this restart could discard.
     NotServing,
@@ -401,6 +485,10 @@ pub struct RestartTriggerDecision {
     /// The engine record's own lifecycle word at the last observation, when it said
     /// anything this gate may act on.
     pub engine_record_at_release: Option<EngineRecordState>,
+    /// The engine-resolved restart requester whose own active attempt was
+    /// excluded from the hold count (and whose command session the stop's
+    /// drain must preserve).
+    pub requester: Option<RestartRequester>,
     /// Worker observations made.
     pub probes: usize,
     /// The release rests on evidence about the worker: the engine was read (its
@@ -550,6 +638,7 @@ impl RestartTriggerDecision {
             "frontDoorProofAtRelease": self.front_door_at_release.as_str(),
             "engineAtRelease": self.engine_repr(true),
             "engineRecordState": self.engine_record_at_release.map(EngineRecordState::as_str),
+            "requester": self.requester.as_ref().map(RestartRequester::to_json),
             "probes": self.probes,
             "settlement": self.settlement(),
             "proceedReason": self.proceed_reason(),
@@ -597,6 +686,26 @@ impl RestartTriggerDecision {
             FrontDoorProof::Refused => "refused".to_owned(),
             FrontDoorProof::Unknown => "unknown".to_owned(),
         };
+        let requester_pid = self
+            .requester
+            .as_ref()
+            .map(|requester| requester.pid.to_string())
+            .unwrap_or_else(|| "none".to_owned());
+        let requester_session = self
+            .requester
+            .as_ref()
+            .map(|requester| requester.session_id.to_string())
+            .unwrap_or_else(|| "none".to_owned());
+        let requester_attempt = self
+            .requester
+            .as_ref()
+            .and_then(|requester| requester.attempt_id.as_deref())
+            .unwrap_or("none")
+            .to_owned();
+        let requester_excluded = self
+            .requester
+            .as_ref()
+            .is_some_and(RestartRequester::excluded_from_hold);
         format!(
             "door={} cause={} actor={} outcome={} observed={} observedSkipReason={} frontDoor={} frontDoorProof={} engine={} engineAtRelease={} engineRecordState={} inFlightAtStart={} inFlightAtRelease={} waitedS={:.1} heldForS={:.1} maxWaitS={:.1} maxWaitClampedFromS={} maxWaitCeilingS={} settlement={}",
             self.door.as_str(),
@@ -630,6 +739,13 @@ impl RestartTriggerDecision {
                 RestartTriggerDoor::Deferred => "none".to_owned(),
             },
             self.settlement()
-        ) + &format!(" proceedReason={}", self.proceed_reason())
+        ) + &format!(
+            " proceedReason={} requesterPid={} requesterSession={} requesterAttempt={} requesterExcluded={}",
+            self.proceed_reason(),
+            requester_pid,
+            requester_session,
+            requester_attempt,
+            requester_excluded
+        )
     }
 }

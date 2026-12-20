@@ -50,7 +50,7 @@ pub use config::{
 };
 pub use quiescence_policy::{
     deferred_quiesce_max_wait_s, restart_quiesce_budget, restart_quiesce_max_wait_s,
-    restart_quiesce_poll_s, FrontDoorProof, RestartProbe, RestartQuiesceBudget,
+    restart_quiesce_poll_s, FrontDoorProof, RestartProbe, RestartQuiesceBudget, RestartRequester,
     RestartTriggerDecision, RestartTriggerDoor, RestartTriggerObservation,
     RESTART_QUIESCE_BOOTING_GRACE_S, RESTART_QUIESCE_CALLER_PATIENCE_S,
     RESTART_QUIESCE_CEILING_MAX_WAIT_S, RESTART_QUIESCE_MAX_WAIT_ENV, RESTART_QUIESCE_POLL_ENV,
@@ -420,8 +420,21 @@ impl Server {
                 // The trigger holds while live attempts are registered: a
                 // landing-driven deploy must not silently discard a working
                 // Turn. Bounded, and never a reason to skip the restart.
-                let gate = Self::hold_restart_for_live_attempts(&manager, &source);
-                let gate_json = gate.to_json();
+                // `requesterPid` names the caller process; when it belongs to
+                // one of the engine's own tracked command sessions, the engine
+                // excludes that requester attempt from the hold count (a
+                // self-referential restart must not deadlock on itself) and the
+                // stop's drain preserves its session/process group.
+                let requester_pid = body
+                    .get("requesterPid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .filter(|pid| *pid > 1);
+                let gate = Self::hold_restart_for_live_attempts(&manager, &source, requester_pid);
+                let mut gate_json = gate.to_json();
+                if let Some(pid) = requester_pid {
+                    gate_json["requesterPid"] = json!(pid);
+                }
                 let mut result = manager.restart_with_expected_and_quiesce(
                     body.get("serverArgs").filter(|v| !v.is_null()),
                     body.get("serverEnv").filter(|v| !v.is_null()),

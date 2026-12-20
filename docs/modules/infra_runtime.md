@@ -207,6 +207,45 @@ recovery while the outgoing worker keeps its full drain time.
 The manager reads the outgoing lock before changing directories and refuses
 a restart if another host or a running worker holds the destination lock.
 
+### Self-referential restart requester (`ship` inside an active attempt)
+
+**Problem (2026-12-20 14:36–14:39).** `tofu-xtask ship` ran as a
+server-managed session's background command and called `POST /restart` through
+`scripts/supervisor_restart.sh`. The manager's quiescence gate counted the
+ship's own live attempt among the attempts in flight and held for the whole
+120 s budget, then released with `deadline-live-attempts-force-settled`. When
+the old engine drained, its background-command teardown sent `SIGTERM` to the
+ship's process group, killing the deploy before `/restart` even answered; the
+smoke gate and receipt confirmation never ran and the slot stayed
+`state=restarting`.
+
+**Decision.** A restart request may name its caller process (`requesterPid`;
+`supervisor_restart.sh` and `release_server.sh` pass `$$`). The manager forwards
+that pid to the engine's existing `command_control_v1` `health` call as an
+optional `requesterPid` parameter (older engines that refuse the parameter fall
+back to the plain count, fail closed). The engine resolves the pid's isolated
+command session against the `setsid` sessions it tracks — foreground commands
+and durable background commands — and returns `activeTurns` excluding the
+requester's own active attempt plus a `restartRequester` record naming the
+session, attempt and background command. The gate records that exclusion in
+`triggerQuiesce` (and the `lastRestart` record), so only the requester's own
+attempt is excluded; every other live attempt still holds the gate and keeps
+the existing deadline/force-settle semantics. At stop, the engine reads
+`requesterPid` from the supervisor's `lastRestart.triggerQuiesce`, resolves the
+requester's session again, and the planned-restart drain neither cancels nor
+waits for that attempt (`requesterPreserved` in the drain record) and
+`shutdown_background_commands_preserving` spares that background command's
+process group so the deploy can finish smoke/probe/receipt closure after the
+restart answers.
+
+**Alternatives rejected.** Raising the gate timeout or draining in a separate
+process group only hides the self-deadlock (the gate would still wait for the
+requester and force-settle real work); exempting any attempt with a live
+background command would discard real user work; letting the manager guess the
+caller from `/proc`/sockets adds a racy second identity authority instead of
+the caller naming its own pid and the engine verifying it against its tracked
+sessions.
+
 For a Git source installation, the manager selects the committed revision when
 the restart begins. A private Git index materializes that revision under
 `target/tofu-managed-server`; one Cargo invocation prepares the complete

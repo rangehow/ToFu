@@ -1,7 +1,9 @@
 use super::*;
 use crate::engine::abort::{post_loop_stop, stop_verdict, TurnStatus};
 use crate::engine::cancel::CancelToken;
-use crate::engine::resident::{ActiveTurnRegistration, REFUSED_BY_PLANNED_RESTART};
+use crate::engine::resident::{
+    ActiveTurnRegistration, BackgroundCommandHandle, REFUSED_BY_PLANNED_RESTART,
+};
 use crate::engine::stop_attribution::RestartIdentity;
 use serde_json::json;
 use std::time::Duration;
@@ -200,7 +202,10 @@ fn an_idle_restart_drains_without_force_settling() {
     assert_eq!(report.force_settled, 0, "{report:?}");
     assert_eq!(report.resumable, Vec::<String>::new(), "{report:?}");
     assert_eq!(report.still_running, 0, "{report:?}");
-    assert_eq!(report.waited_ms, 0, "{report:?}");
+    assert!(
+        report.waited_ms < 10,
+        "an idle drain waits for no clock budget (only measurement noise): {report:?}"
+    );
     assert_eq!(report.verdict(), "planned", "{report:?}");
     let durable = registry.last_drain_report().unwrap();
     assert_eq!(durable["verdict"], json!("planned"));
@@ -236,6 +241,7 @@ fn the_stop_is_derived_from_the_evidence_not_assumed() {
         actor: "restart".to_owned(),
         cause: "restart".to_owned(),
         passed_by: "supervisor_record",
+        requester_pid: None,
     };
     let planned = StopKind::classify(some_signal(), Some(PLANNED_RESTART_STOP), true);
     assert_eq!(planned, StopKind::PlannedRestart);
@@ -247,6 +253,7 @@ fn the_stop_is_derived_from_the_evidence_not_assumed() {
             actor: "restart".to_owned(),
             cause: "restart".to_owned(),
             passed_by: "supervisor_record",
+            requester_pid: None,
         })
     );
     // A person's stop is never a restart, whatever the supervisor recorded.
@@ -258,6 +265,7 @@ fn the_stop_is_derived_from_the_evidence_not_assumed() {
             actor: "restart".to_owned(),
             cause: "restart".to_owned(),
             passed_by: "supervisor_record",
+            requester_pid: None,
         })),
         RestartLookup::NoRestart
     );
@@ -348,7 +356,10 @@ fn an_unobserved_stop_with_no_live_attempt_still_names_itself() {
     assert_eq!(report.reason, PLANNED_RESTART_STOP);
     assert_eq!(report.verdict(), "unclear");
     assert_eq!(report.force_settled, 0);
-    assert_eq!(report.waited_ms, 0);
+    assert!(
+        report.waited_ms < 10,
+        "an empty stop waits for no clock budget: {report:?}"
+    );
 }
 
 /// The report states what it measured, never a budget it obeyed.
@@ -357,9 +368,12 @@ fn the_drain_records_what_it_measured_not_a_budget_it_obeyed() {
     let registry = ActiveTurnRegistry::new();
     let report = drain_for_planned_restart(&registry);
     assert_eq!(report.verdict(), "planned");
-    assert_eq!(report.waited_ms, 0, "{report:?}");
+    assert!(
+        report.waited_ms < 10,
+        "the measurement is not a budget: {report:?}"
+    );
     let durable = registry.last_drain_report().unwrap();
-    assert_eq!(durable["waitedMs"], json!(0));
+    assert_eq!(durable["waitedMs"], json!(report.waited_ms));
     assert!(durable.get("maxWait").is_none(), "{durable}");
     assert!(durable.get("timedOut").is_none(), "{durable}");
 }
@@ -490,4 +504,178 @@ fn drain_report_records_still_running_attempts_and_phase_durations() {
     );
     assert_eq!(durable["cooperativeMs"], json!(report.cooperative_ms));
     assert_eq!(durable["unwindMs"], json!(report.unwind_ms));
+}
+
+/// A real isolated command session leader, the way `run_command` spawns a
+/// server-managed session's background command (`setsid` pid == pgid == sid).
+#[cfg(target_os = "linux")]
+fn spawn_session_sleeper(seconds: u32) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", &format!("exec sleep {seconds}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: only async-signal-safe setsid runs before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn().expect("spawn session sleeper")
+}
+
+/// The 2026-12-20 ship incident, reproduced as behaviour: a restart requested
+/// from a server-managed session's background command must not be held for its
+/// own attempt, and the planned-restart drain must neither settle that attempt
+/// nor SIGTERM the requester's process group. Real user work in another attempt
+/// keeps the ordinary named force-settle semantics.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_self_referential_restart_requester_is_excluded_from_the_hold_and_spared_by_the_drain() {
+    let registry = ActiveTurnRegistry::new();
+    let ship_cancel = CancelToken::new();
+    let ship_guard = registry
+        .register(registration("task-ship", &ship_cancel))
+        .unwrap();
+    let child = spawn_session_sleeper(30);
+    let ship_pid = child.id();
+    let handle = BackgroundCommandHandle::spawn_tracker(
+        7,
+        "task-ship".to_owned(),
+        "conv-ship".to_owned(),
+        "bg_ship".to_owned(),
+        "make ship".to_owned(),
+        ship_pid,
+        child,
+        None,
+        None,
+        None,
+        None,
+    );
+    registry.register_background_command(handle);
+
+    let requester = registry
+        .restart_requester(ship_pid)
+        .expect("the requester's session is one this registry tracks");
+    assert_eq!(requester.session_id, ship_pid, "{requester:?}");
+    assert_eq!(requester.task_id.as_deref(), Some("task-ship"));
+    assert_eq!(requester.attempt_id.as_deref(), Some("attempt-task-ship"));
+    assert_eq!(requester.background_command_id.as_deref(), Some("bg_ship"));
+    assert!(requester.active_attempt, "{requester:?}");
+
+    let (user_cancel, user_attempt) = spawn_running_attempt(&registry, "task-user");
+    assert_eq!(registry.active_count(), 2);
+    assert_eq!(
+        registry.active_count_excluding(Some(&requester)),
+        1,
+        "only the requester's own attempt is excluded from the gate count"
+    );
+
+    let report = drain_for_stop_with_grace_and_hook_preserving(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+        Some(requester.clone()),
+        || {},
+    );
+    assert_eq!(
+        report.requester_preserved,
+        vec!["attempt-task-ship".to_owned()],
+        "{report:?}"
+    );
+    assert_eq!(
+        report.force_settled_attempts,
+        vec!["attempt-task-user".to_owned()],
+        "real user work keeps its named force-settle semantics: {report:?}"
+    );
+    assert!(report.still_running_attempts.is_empty(), "{report:?}");
+    assert_eq!(report.verdict(), "forced", "{report:?}");
+    assert!(
+        ship_cancel.reason().is_none(),
+        "the requester's own attempt must not be settled by the stop it asked for"
+    );
+    assert_eq!(user_cancel.reason().as_deref(), Some(PLANNED_RESTART));
+    assert_eq!(
+        user_attempt.join().unwrap().as_deref(),
+        Some(PLANNED_RESTART)
+    );
+    let durable = report.to_json();
+    assert_eq!(
+        durable["requester"]["backgroundCommandId"],
+        json!("bg_ship"),
+        "{durable}"
+    );
+    assert_eq!(
+        durable["requesterPreserved"],
+        json!(["attempt-task-ship"]),
+        "{durable}"
+    );
+
+    registry.shutdown_background_commands_preserving(Some("bg_ship"));
+    assert_eq!(
+        unsafe { libc::kill(ship_pid as libc::pid_t, 0) },
+        0,
+        "the preserved requester command session must stay alive across engine shutdown"
+    );
+    // SAFETY: cleanup of the isolated session this test spawned.
+    unsafe { libc::kill(-(ship_pid as libc::pid_t), libc::SIGKILL) };
+    drop(ship_guard);
+}
+
+/// The foreground half of the same mechanism: a session leader registered as a
+/// live attempt's foreground command resolves to that attempt and is spared.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_foreground_requester_session_resolves_to_its_attempt_and_is_spared() {
+    let registry = ActiveTurnRegistry::new();
+    let cancel = CancelToken::new();
+    let guard = registry.register(registration("task-fg", &cancel)).unwrap();
+    let mut child = spawn_session_sleeper(30);
+    let session = child.id();
+    registry.register_foreground_command(
+        "task-fg",
+        "call-fg",
+        session,
+        CancelToken::new(),
+        Arc::new(|_| None),
+    );
+    let requester = registry
+        .restart_requester(session)
+        .expect("foreground command session resolves");
+    assert_eq!(requester.task_id.as_deref(), Some("task-fg"));
+    assert_eq!(requester.attempt_id.as_deref(), Some("attempt-task-fg"));
+    assert!(requester.background_command_id.is_none());
+    assert!(requester.active_attempt);
+
+    let report = drain_for_stop_with_grace_and_hook_preserving(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::ZERO,
+        Duration::from_millis(20),
+        Some(requester),
+        || {},
+    );
+    assert!(
+        cancel.reason().is_none(),
+        "foreground requester attempt spared"
+    );
+    assert_eq!(
+        report.requester_preserved,
+        vec!["attempt-task-fg".to_owned()]
+    );
+    assert_eq!(report.verdict(), "requester_preserved", "{report:?}");
+    assert_eq!(report.force_settled, 0);
+    // SAFETY: cleanup of the isolated session this test spawned.
+    unsafe { libc::kill(-(session as libc::pid_t), libc::SIGKILL) };
+    let _ = child.wait();
+    drop(guard);
 }

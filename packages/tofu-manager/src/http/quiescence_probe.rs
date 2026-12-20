@@ -134,6 +134,7 @@ where
         front_door_at_release: FrontDoorProof::Unknown,
         engine_at_release: None,
         engine_record_at_release: None,
+        requester: None,
         probes: 0,
     };
     // `POST /restart` with a `0` budget is the owner disabling the hold: it never
@@ -182,6 +183,7 @@ where
                 decision.front_door_at_release = observation.front_door;
                 decision.engine_at_release = observation.engine_in_flight;
                 decision.engine_record_at_release = observation.engine_record;
+                decision.requester = observation.requester.clone();
                 // The deferred door's `0` budget: the one observation it owes is
                 // taken above and recorded, and the skip is named. Whatever it saw
                 // is on the record (`engineAtStart`, `inFlightAtStart`); what it
@@ -354,13 +356,14 @@ impl Server {
     pub(super) fn hold_restart_for_live_attempts(
         manager: &Arc<LifecycleManager>,
         source: &str,
+        requester_pid: Option<u32>,
     ) -> RestartTriggerDecision {
         let decision = await_restart_quiescence(
             source,
             source,
             restart_quiesce_max_wait_s(),
             std::time::Duration::from_secs_f64(restart_quiesce_poll_s()),
-            || Self::observe_worker_live_attempts(manager),
+            || Self::observe_worker_live_attempts(manager, requester_pid),
         );
         log_restart_trigger(&decision);
         decision
@@ -400,7 +403,7 @@ impl Server {
                 "TOFU_SUPERVISOR_DEFER_QUIESCE_POLL_S",
                 DEFER_QUIESCE_DEFAULT_POLL_S,
             )),
-            || Self::observe_worker_live_attempts(manager),
+            || Self::observe_worker_live_attempts(manager, None),
         );
         log_restart_trigger(&decision);
         audit_log("deferred_restart_gate", decision.to_json());
@@ -420,7 +423,10 @@ impl Server {
     /// [`Self::deferred_restart_gate`] — so there is no second, looser rule for the
     /// deferred path to fall back to, and no path that decides quiescence from the
     /// front-door constant.
-    pub fn observe_worker_live_attempts(manager: &Arc<LifecycleManager>) -> RestartProbe {
+    pub fn observe_worker_live_attempts(
+        manager: &Arc<LifecycleManager>,
+        requester_pid: Option<u32>,
+    ) -> RestartProbe {
         let status = manager.status(false);
         let port = status
             .get("port")
@@ -428,16 +434,22 @@ impl Server {
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(0);
         let engine_record = manager.execution.record();
-        Self::observe_sources_with_registry(status.truthy("running"), port, &engine_record, || {
-            // A missing or unreadable resident probe is different from a
-            // single-process worker. Only the latter can own this registry.
-            manager
-                .execution
-                .state_path
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && worker_registry_listener_matches(&status, port)
-        })
+        Self::observe_sources_with_registry(
+            status.truthy("running"),
+            port,
+            &engine_record,
+            requester_pid,
+            || {
+                // A missing or unreadable resident probe is different from a
+                // single-process worker. Only the latter can own this registry.
+                manager
+                    .execution
+                    .state_path
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && worker_registry_listener_matches(&status, port)
+            },
+        )
     }
 
     /// The gate's one observation, given the two facts the manager can reach.
@@ -456,15 +468,32 @@ impl Server {
         front_door_port: u16,
         engine_record: &Object,
     ) -> RestartProbe {
-        Self::observe_sources_with_registry(worker_running, front_door_port, engine_record, || {
-            false
-        })
+        Self::observe_sources_with_requester(worker_running, front_door_port, engine_record, None)
+    }
+
+    /// [`Self::observe_sources`] with the restart caller's pid, so the engine
+    /// can resolve and exclude the requester's own active attempt from the
+    /// gate's count (and name the session the stop must preserve).
+    pub fn observe_sources_with_requester(
+        worker_running: bool,
+        front_door_port: u16,
+        engine_record: &Object,
+        requester_pid: Option<u32>,
+    ) -> RestartProbe {
+        Self::observe_sources_with_registry(
+            worker_running,
+            front_door_port,
+            engine_record,
+            requester_pid,
+            || false,
+        )
     }
 
     fn observe_sources_with_registry(
         worker_running: bool,
         front_door_port: u16,
         engine_record: &Object,
+        requester_pid: Option<u32>,
         verify_registry_owner: impl FnOnce() -> bool,
     ) -> RestartProbe {
         let front_door = Self::observe_front_door(front_door_port, || {
@@ -475,21 +504,30 @@ impl Server {
         // proves this incarnation has published no attempt, while `ready` is an
         // engine that must be asked (and whose silence fails closed).
         let engine_state = EngineRecordState::from_record(engine_record);
-        let engine = crate::engine_control::live_attempts(
+        let observed = crate::engine_control::live_attempts_observation(
             engine_record,
             crate::engine_control::PROBE_TIMEOUT,
+            requester_pid,
         );
+        let engine = observed.as_ref().map(|observed| observed.active_turns);
+        let requester = observed
+            .as_ref()
+            .and_then(|observed| observed.requester.as_ref())
+            .and_then(RestartRequester::from_json);
         if !worker_running && engine.is_none() {
             // No worker process and no engine record: nothing this restart could
             // discard. This is the only release that does not rest on a hold, and
             // it rests on the worker lock, not on a quiet answer.
             return RestartProbe::NotServing;
         }
-        RestartProbe::Observed(RestartTriggerObservation::combine_with_record(
-            front_door,
-            engine,
-            engine_state,
-        ))
+        RestartProbe::Observed(
+            RestartTriggerObservation::combine_with_record_and_requester(
+                front_door,
+                engine,
+                engine_state,
+                requester,
+            ),
+        )
     }
 
     /// What the front door proved on one probe: a count, a refusal, or nothing.
@@ -603,7 +641,7 @@ mod tests {
         .unwrap()
         .clone();
         update_status(&mut status);
-        let probe = Server::observe_sources_with_registry(true, port, resident, || {
+        let probe = Server::observe_sources_with_registry(true, port, resident, None, || {
             worker_registry_listener_matches(&status, port)
         });
         task.join().unwrap();
@@ -628,7 +666,7 @@ mod tests {
 
         let deadline =
             await_restart_quiescence("test", "manager", 0.02, Duration::from_millis(1), || {
-                RestartProbe::Observed(busy)
+                RestartProbe::Observed(busy.clone())
             });
         assert_eq!(deadline.outcome, "deadline");
         assert_eq!(deadline.in_flight_at_release, Some(3));

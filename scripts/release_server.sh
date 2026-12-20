@@ -261,7 +261,7 @@ encoded_project() {
 
 restart_manager() {
     local payload
-    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }) + "\n")' "$PROJECT")"
+    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server", requesterPid: Number(process.argv[2]) }) + "\n")' "$PROJECT" "$$")"
     curl -fsS -m 600 -X POST "$SUPERVISOR/restart" \
         -H 'content-type: application/json' \
         --data-binary "$payload" >/dev/null

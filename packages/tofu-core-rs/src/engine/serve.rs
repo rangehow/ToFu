@@ -1730,6 +1730,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // borrow the identity of a restart that did not settle it — even when the
     // supervisor's record still carries the restart it performed a moment ago.
     let restart = crate::engine::restart_drain::restart_identity_for_stop(stop, || stop_identity());
+    // The restart requester's own command session (e.g. `ship` running inside a
+    // server-managed session attempt) is waiting on the restart answer: resolve
+    // it before the drain so the stop neither settles its attempt nor reaps its
+    // process group. Only a supervisor's planned restart may name one.
+    let requester = if stop == crate::engine::restart_drain::StopKind::PlannedRestart {
+        restart
+            .identity()
+            .and_then(|identity| identity.requester_pid)
+            .and_then(|pid| registry.restart_requester(pid))
+    } else {
+        None
+    };
     // Two-phase drain bounded strictly by the existing supervisor stop contract
     // (`SUPERVISOR_STOP_CONTRACT` = 100s) and durable worker contract constants:
     // one `HEARTBEAT_INTERVAL_MS` (20s) cooperative boundary wait for planned
@@ -1762,12 +1774,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             subsystem_grace,
         );
     };
-    let drain = crate::engine::restart_drain::drain_for_stop_with_grace_and_hook(
+    let drain = crate::engine::restart_drain::drain_for_stop_with_grace_and_hook_preserving(
         &registry,
         stop,
         restart,
         cooperative_wait,
         unwind_wait,
+        requester.clone(),
         cancel_runtime_subsystems,
     );
     // The drain itself ended on the observable state: every attempt is either
@@ -1816,7 +1829,17 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // terminated during cooperative drain or escalation; `ActiveTurnRegistry`
     // owns those handles privately and workers do not block on background
     // command reapers during `unwind_wait`.
-    registry.shutdown_background_commands();
+    if let Some(requester) = requester.as_ref() {
+        super::tools::command::release_preserved_foreground_command(
+            &config.data_root,
+            requester.session_id,
+        );
+    }
+    registry.shutdown_background_commands_preserving(
+        requester
+            .as_ref()
+            .and_then(|requester| requester.background_command_id.as_deref()),
+    );
     #[cfg(target_os = "linux")]
     let _ = background_recovery.join();
     let _ = subsystem_shutdown.finish(subsystem_teardown_grace(&drain));
@@ -3632,6 +3655,8 @@ mod restart_guard_tests {
             force_settled_attempts: Vec::new(),
             still_running,
             still_running_attempts: Vec::new(),
+            requester: None,
+            requester_preserved: Vec::new(),
             cooperative_ms: 0,
             unwind_ms,
             waited_ms: unwind_ms,

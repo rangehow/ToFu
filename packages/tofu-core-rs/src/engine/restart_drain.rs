@@ -27,7 +27,7 @@
 //! The graceful shutdown path in `engine::serve` calls [`drain_for_stop_with_grace`].
 
 use crate::engine::abort::PLANNED_RESTART;
-use crate::engine::resident::{ActiveTurnRegistry, LiveAttempt};
+use crate::engine::resident::{ActiveTurnRegistry, LiveAttempt, RestartRequester};
 use crate::engine::stop_attribution::{RestartLookup, StopAttribution};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -180,6 +180,13 @@ pub struct RestartDrainReport {
     /// Attempts still registered at the end of the unwind wait, including any
     /// resumable attempts that have yet to release their guards.
     pub still_running: usize,
+    /// The restart requester resolved from the supervisor's record, when the
+    /// stop carried one: its command session (and owning attempt/background
+    /// command) is the self-referential work this drain must not settle.
+    pub requester: Option<RestartRequester>,
+    /// Attempt IDs preserved because they are the restart requester's own live
+    /// attempt: not cancelled, not waited for, not force-settled.
+    pub requester_preserved: Vec<String>,
     /// Wall clock spent in the cooperative wait phase (a measurement, never a bound).
     pub cooperative_ms: u64,
     /// Wall clock spent in the post-escalation unwind wait phase (a measurement, never a bound).
@@ -211,6 +218,8 @@ impl RestartDrainReport {
             "resumable"
         } else if self.still_running > 0 {
             "incomplete"
+        } else if !self.requester_preserved.is_empty() {
+            "requester_preserved"
         } else {
             match self.stop {
                 StopKind::PlannedRestart => "planned",
@@ -240,6 +249,8 @@ impl RestartDrainReport {
             "forceSettled": self.force_settled,
             "stillRunningAttempts": self.still_running_attempts,
             "stillRunning": self.still_running,
+            "requester": self.requester.as_ref().map(RestartRequester::to_json),
+            "requesterPreserved": self.requester_preserved,
             "cooperativeMs": self.cooperative_ms,
             "unwindMs": self.unwind_ms,
             "waitedMs": self.waited_ms,
@@ -334,10 +345,55 @@ pub fn drain_for_stop_with_grace_and_hook(
     unwind_wait: Duration,
     on_escalate: impl FnOnce(),
 ) -> RestartDrainReport {
+    drain_for_stop_with_grace_and_hook_preserving(
+        registry,
+        stop,
+        restart,
+        cooperative_wait,
+        unwind_wait,
+        None,
+        on_escalate,
+    )
+}
+
+/// Like [`drain_for_stop_with_grace_and_hook`], sparing the restart requester's
+/// own command session and live attempt (`requester`).
+///
+/// The requester is waiting on the restart answer, so the planned-restart stop
+/// it asked for must not cancel, wait for, or force-settle its attempt, and the
+/// background command it runs from must not be reaped before it finishes the
+/// deploy's smoke/probe/receipt closure. Every other attempt keeps the ordinary
+/// drain semantics: cooperative wait, resumable boundary, or named force-settle.
+pub fn drain_for_stop_with_grace_and_hook_preserving(
+    registry: &Arc<ActiveTurnRegistry>,
+    stop: StopKind,
+    restart: RestartLookup,
+    cooperative_wait: Duration,
+    unwind_wait: Duration,
+    requester: Option<RestartRequester>,
+    on_escalate: impl FnOnce(),
+) -> RestartDrainReport {
     let started = Instant::now();
     registry.begin_quiesce();
     let quiesced = registry.is_quiescing();
     let active_at_start = registry.active_count();
+    let preserved_task_id = requester
+        .as_ref()
+        .filter(|requester| requester.active_attempt)
+        .and_then(|requester| requester.task_id.as_deref())
+        .filter(|task| {
+            registry
+                .live_attempts()
+                .iter()
+                .any(|attempt| attempt.task_id == *task)
+        });
+    let requester_preserved: Vec<String> = match (preserved_task_id, &requester) {
+        (Some(task), Some(requester)) => vec![requester
+            .attempt_id
+            .clone()
+            .unwrap_or_else(|| task.to_owned())],
+        _ => Vec::new(),
+    };
     // An attempt the stop itself cancelled earlier (the shutdown hook fires
     // before this drain) already carries `forced: false`; repeating the same
     // attribution at the drain's start keeps the identity on it.
@@ -347,16 +403,26 @@ pub fn drain_for_stop_with_grace_and_hook(
 
     let cooperative_ms = if stop == StopKind::PlannedRestart && !cooperative_wait.is_zero() {
         let cooperative_started = Instant::now();
-        let _ = registry.wait_until_drained_for(cooperative_wait);
+        let _ = registry.wait_until_drained_for_excluding(cooperative_wait, preserved_task_id);
         u64::try_from(cooperative_started.elapsed().as_millis()).unwrap_or(u64::MAX)
     } else {
         0
     };
 
-    let (_, initial_unmarked) = classify_live(registry.live_attempts());
+    let live_for_classify: Vec<LiveAttempt> = match preserved_task_id {
+        Some(preserved) => registry
+            .live_attempts()
+            .into_iter()
+            .filter(|attempt| attempt.task_id != preserved)
+            .collect(),
+        None => registry.live_attempts(),
+    };
+    let (_, initial_unmarked) = classify_live(live_for_classify);
     let settled_by_stop = if !initial_unmarked.is_empty() {
         let cancelled = match StopAttribution::new(stop.reason(), restart.clone(), true) {
-            Some(attribution) => registry.cancel_unmarked_for_stop(&attribution),
+            Some(attribution) => {
+                registry.cancel_unmarked_for_stop_excluding(&attribution, preserved_task_id)
+            }
             None => Vec::new(),
         };
         if !cancelled.is_empty() {
@@ -367,32 +433,38 @@ pub fn drain_for_stop_with_grace_and_hook(
         Vec::new()
     };
     let unwind_started = Instant::now();
-    let still_live = registry.wait_until_unwound_for(unwind_wait);
+    let still_live = registry.wait_until_unwound_for_excluding(unwind_wait, preserved_task_id);
     let unwind_ms = u64::try_from(unwind_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut still_running_attempts: Vec<String> = still_live
         .iter()
+        .filter(|attempt| Some(attempt.task_id.as_str()) != preserved_task_id)
         .map(|attempt| attempt.attempt_id.clone())
         .collect();
     still_running_attempts.sort();
-    let still_running = still_live.len();
+    let still_running = still_running_attempts.len();
 
     let forced_set: BTreeSet<&str> = settled_by_stop.iter().map(String::as_str).collect();
     let mut resumable_set: BTreeSet<String> = still_live
         .iter()
         .filter(|attempt| {
-            attempt.at_resumable_boundary && !forced_set.contains(attempt.attempt_id.as_str())
+            Some(attempt.task_id.as_str()) != preserved_task_id
+                && attempt.at_resumable_boundary
+                && !forced_set.contains(attempt.attempt_id.as_str())
         })
         .map(|attempt| attempt.attempt_id.clone())
         .collect();
     if stop == StopKind::PlannedRestart {
         for attempt_id in registry.quiesce_resumable_attempts() {
-            if !forced_set.contains(attempt_id.as_str()) {
+            if !forced_set.contains(attempt_id.as_str())
+                && !requester_preserved.contains(&attempt_id)
+            {
                 resumable_set.insert(attempt_id);
             }
         }
     }
     let resumable: Vec<String> = resumable_set.into_iter().collect();
-    let running_at_start = active_at_start.max(resumable.len() + settled_by_stop.len());
+    let running_at_start =
+        active_at_start.max(resumable.len() + settled_by_stop.len() + requester_preserved.len());
 
     let report = RestartDrainReport {
         stop,
@@ -400,12 +472,15 @@ pub fn drain_for_stop_with_grace_and_hook(
         reason: stop.reason().to_owned(),
         quiesced,
         running_at_start,
-        settled_quietly: running_at_start.saturating_sub(resumable.len() + settled_by_stop.len()),
+        settled_quietly: running_at_start
+            .saturating_sub(resumable.len() + settled_by_stop.len() + requester_preserved.len()),
         resumable,
         force_settled: settled_by_stop.len(),
         force_settled_attempts: settled_by_stop,
         still_running_attempts,
         still_running,
+        requester,
+        requester_preserved,
         cooperative_ms,
         unwind_ms,
         waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),

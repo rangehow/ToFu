@@ -516,6 +516,13 @@ impl ControlHandler for ResidentControlHandler {
                     let (host, port) = client.endpoint();
                     json!({"storageEndpoint":[host,port],"storageTenantId":client.tenant_id(),"kinds":kinds()})
                 });
+                let requester = request
+                    .params
+                    .get("requesterPid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .and_then(|pid| self.registry.restart_requester(pid));
+                let active_turns = self.registry.active_count_excluding(requester.as_ref());
                 Ok(json!({
                     "state": if closing { "closing" } else { "ready" },
                     "durableJobs": durable_jobs,
@@ -523,7 +530,8 @@ impl ControlHandler for ResidentControlHandler {
                     "host": host,
                     "port": port,
                     "pid": std::process::id(),
-                    "activeTurns": self.registry.active_count(),
+                    "activeTurns": active_turns,
+                    "restartRequester": requester.map(|requester| requester.to_json()),
                     "startedAtMs": self.started_at_ms,
                     "implementation": "rust",
                 }))
@@ -1244,6 +1252,15 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
             params.is_empty()
                 || (params.len() == 1
                     && params.get("includeSettled").is_some_and(Value::is_boolean))
+        }
+        "health" => {
+            params.is_empty()
+                || (params.len() == 1
+                    && params.get("requesterPid").is_some_and(|pid| {
+                        pid.as_u64()
+                            .and_then(|pid| u32::try_from(pid).ok())
+                            .is_some_and(|pid| pid > 1)
+                    }))
         }
         "abort" | "shutdown" => {
             params.is_empty()

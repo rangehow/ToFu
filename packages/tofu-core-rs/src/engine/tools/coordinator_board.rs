@@ -36,7 +36,7 @@ pub(in crate::engine) fn specification() -> &'static Value {
             "type": "function",
             "function": {
                 "name": NAME,
-                "description": "Read or update this Coordinator's durable task board. Use changes for exact-title edits, remove_titles in patch mode to remove obsolete rows, prune_terminal=true to archive all completed/cancelled rows into durable task history in one call, prune_orphaned_dispatches=true to clear verified dead/missing active_dispatch rows, or read={} before replacing tasks.",
+                "description": "Read or update this Coordinator's durable task board. Use changes for exact-title edits, remove_titles to remove obsolete rows, prune_terminal=true to archive completed/cancelled rows into durable task history, prune_orphaned_dispatches=true or prune_limits=true to turn verified dead queues or unavailable limits into cancelled rows with a generated reason (a later prune archives them), or read={} before replacing tasks. Pending/in_progress rows never leave silently: write completed+evidence or cancelled+a reason first.",
                 "parameters": parameters,
             },
         })
@@ -856,10 +856,18 @@ fn receipt(changed: bool, board: &Value, patch_summary: &progress::BoardPatchSum
         "plan":crate::tools_catalog::todo::render_todo_snapshot(&plan, "Progress"),
         "next_step":"Shown to the human above this chat and kept as your checklist.",
     });
-    if !patch_summary.removed_titles.is_empty() {
+    let has_prune_summary = !patch_summary.removed_titles.is_empty()
+        || patch_summary.pruned_terminal > 0
+        || patch_summary.cancelled_orphaned > 0
+        || patch_summary.cancelled_limits > 0;
+    if has_prune_summary {
+        // pruned_count counts rows archived off the board (removed_titles.len());
+        // in-place cancelled conversions stay on the board and are reported
+        // separately through cancelled_orphaned / cancelled_limits.
         out["pruned_count"] = json!(patch_summary.removed_titles.len());
         out["pruned_terminal"] = json!(patch_summary.pruned_terminal);
-        out["pruned_orphaned"] = json!(patch_summary.pruned_orphaned);
+        out["cancelled_orphaned"] = json!(patch_summary.cancelled_orphaned);
+        out["cancelled_limits"] = json!(patch_summary.cancelled_limits);
         out["removed_titles"] = json!(patch_summary.removed_titles);
     }
     out
@@ -1197,7 +1205,11 @@ mod tests {
         // 250 completed + 40 cancelled + 29 pending + 1 live + 1 ended + 1 zombie + 28 manual in_progress = 350.
         let mut initial_tasks = Vec::with_capacity(350);
         for i in 0..250 {
-            initial_tasks.push(json!({"title": format!("Completed #{i}"), "status": "completed"}));
+            initial_tasks.push(json!({
+                "title": format!("Completed #{i}"),
+                "status": "completed",
+                "evidence": format!("verified step {i}"),
+            }));
         }
         for i in 0..40 {
             initial_tasks.push(json!({
@@ -1264,7 +1276,8 @@ mod tests {
             &port,
             json!({
                 "changes": [
-                    {"title": "Ended dispatch task", "status": "completed"},
+                    {"title": "Ended dispatch task", "status": "completed",
+                     "evidence": "dispatch ended; archive verified"},
                     {"title": "Pending #0", "progress": "still queued"},
                 ],
             }),
@@ -1304,15 +1317,29 @@ mod tests {
             "error must suggest closest board title: {res}"
         );
 
-        // D. Single tiny patch call prunes all 291 terminal rows + 1 verified orphan + 1 explicit
-        //    remove_titles row while keeping the genuinely LIVE worker & all 28 manual rows!
+        // D. Open rows never leave silently: first cancel Pending #28 with a reason,
+        //    then in the next update prune all terminal rows and turn the verified
+        //    orphan into an accountable cancelled row with a generated reason.
+        let (is_err, res) = call_board(
+            &port,
+            json!({
+                "changes": [{
+                    "title": "Pending #28",
+                    "status": "cancelled",
+                    "reason": "obsolete cleanup",
+                }],
+            }),
+        );
+        assert!(
+            !is_err,
+            "cancelling Pending #28 with a reason must succeed: {res}"
+        );
         let (is_err, res) = call_board(
             &port,
             json!({
                 "prune_terminal": true,
                 "prune_orphaned_dispatches": true,
-                "remove_titles": ["Pending #28"],
-                "summary": "Cleaned 350-task board in one call",
+                "summary": "Cleaned 350-task board in one accountable call",
             }),
         );
         assert!(
@@ -1320,12 +1347,15 @@ mod tests {
             "one-call patch prune on 350-task board must succeed: {res}"
         );
         assert_eq!(res["changed"], json!(true));
-        assert_eq!(res["pruned_terminal"], json!(291));
-        assert_eq!(res["pruned_orphaned"], json!(1));
-        assert_eq!(res["pruned_count"], json!(293));
-        assert_eq!(res["task_count"], json!(57)); // 28 pending + 1 live + 28 manual
+        // 250 completed seeded + Ended completed = 251, plus 40 cancelled + Pending #28 cancelled = 292.
+        assert_eq!(res["pruned_terminal"], json!(292));
+        assert_eq!(res["cancelled_orphaned"], json!(1));
+        assert_eq!(res["cancelled_limits"], json!(0));
+        assert_eq!(res["pruned_count"], json!(292));
+        assert_eq!(res["task_count"], json!(58)); // 28 pending + 1 live + 1 converted cancelled + 28 manual
 
-        // Read back the board and verify exact survivors.
+        // Read back the board and verify exact survivors; the orphan is still on
+        // the board as cancelled with a generated reason, not silently removed.
         let (is_err, view) = call_board(&port, json!({"read": {}}));
         assert!(!is_err, "reading cleaned board must succeed: {view}");
         let surviving_titles: HashSet<String> = view["tasks"]
@@ -1334,11 +1364,55 @@ mod tests {
             .iter()
             .filter_map(|t| t["title"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(surviving_titles.len(), 57);
+        assert_eq!(surviving_titles.len(), 58);
         assert!(
             surviving_titles.contains("Live worker task"),
             "genuinely live worker row must NEVER be pruned"
         );
+        assert!(
+            surviving_titles.contains("Zombie dispatch task"),
+            "converted orphan row stays on the board until the next prune"
+        );
+        let zombie_row = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["title"] == "Zombie dispatch task")
+            .expect("converted orphan row");
+        assert_eq!(zombie_row["status"], json!("cancelled"));
+        assert!(
+            zombie_row["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch aid-zombie")),
+            "converted orphan row must carry a generated reason: {zombie_row}"
+        );
+        assert!(!surviving_titles.contains("Ended dispatch task"));
+        assert!(!surviving_titles.contains("Pending #28"));
+        assert!(!surviving_titles.contains("Completed #0"));
+        assert!(!surviving_titles.contains("Cancelled #0"));
+
+        // A later prune archives the converted cancelled row from its terminal state.
+        let (is_err, res) = call_board(
+            &port,
+            json!({"prune_terminal": true, "summary": "Final cleanup"}),
+        );
+        assert!(
+            !is_err,
+            "archiving the converted cancelled row must succeed: {res}"
+        );
+        assert_eq!(res["pruned_terminal"], json!(1));
+        assert_eq!(res["pruned_count"], json!(1));
+        assert_eq!(res["task_count"], json!(57)); // 28 pending + 1 live + 28 manual
+        let (is_err, view) = call_board(&port, json!({"read": {}}));
+        assert!(!is_err, "reading final cleaned board must succeed: {view}");
+        let surviving_titles: HashSet<String> = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(surviving_titles.len(), 57);
+        assert!(surviving_titles.contains("Live worker task"));
         assert!(!surviving_titles.contains("Zombie dispatch task"));
         assert!(!surviving_titles.contains("Ended dispatch task"));
         assert!(!surviving_titles.contains("Pending #28"));
@@ -1853,7 +1927,7 @@ mod tests {
     fn finish_open_task(f: &TerminalFixture) -> Value {
         let (is_err, res) = call_board(
             &f.port,
-            json!({"changes": [{"title": "Finish fix", "status": "completed", "progress": "verified"}]}),
+            json!({"changes": [{"title": "Finish fix", "status": "completed", "progress": "verified", "evidence": "tests passed; fix committed"}]}),
         );
         assert!(!is_err, "completing board task must succeed: {res}");
         res
@@ -1937,16 +2011,31 @@ mod tests {
         assert!(!is_err, "empty board write must succeed: {res}");
         assert!(attention_records(&f.client, owner).is_empty());
         seed_open_task(&f);
+        // An open row cannot leave the board silently; cancel it with a reason first.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "Finish fix", "status": "cancelled", "reason": "cleared"}]}),
+        );
+        assert!(
+            !is_err,
+            "cancelling the open task with a reason must succeed: {res}"
+        );
+        let attention_before_clear = attention_records(&f.client, owner).len();
+        let turns_before_clear = router_home_turns(&f.client, owner).len();
         let (is_err, res) = call_board(
             &f.port,
             json!({"summary": "cleared", "tasks": [], "remove_titles": ["Finish fix"]}),
         );
         assert!(!is_err, "clearing board must succeed: {res}");
-        assert!(
-            attention_records(&f.client, owner).is_empty(),
-            "empty board must not emit owner attention"
+        assert_eq!(
+            attention_records(&f.client, owner).len(),
+            attention_before_clear,
+            "empty board transition must not emit additional owner attention"
         );
-        assert!(router_home_turns(&f.client, owner).is_empty());
+        assert_eq!(
+            router_home_turns(&f.client, owner).len(),
+            turns_before_clear
+        );
     }
 
     #[test]

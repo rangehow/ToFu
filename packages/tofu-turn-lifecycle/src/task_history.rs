@@ -1312,17 +1312,64 @@ mod tests {
             Some(&HashSet::from(["failed".to_owned()])),
         )
         .unwrap();
-        assert_eq!(summary.pruned_orphaned, 1);
+        assert_eq!(summary.cancelled_orphaned, 1);
+        // The orphan becomes an accountable cancelled row with a generated
+        // reason on this board; it does not silently leave as a dropped row.
+        let failed_row = after["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["status"] == "cancelled")
+            .unwrap();
+        assert!(failed_row["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("orphaned dispatch failed")));
         after["revision"] = json!(2);
         after["updatedAt"] = json!(2000);
 
-        let (records, keys) = fold_boards(&scope, &[before, after]).unwrap();
-        let failed = &records[&title_key("Build")];
         let live_key = unique_key("Build", 1, 1);
+        let (mut records, keys) = fold_boards(&scope, &[before.clone(), after.clone()]).unwrap();
+        let failed_before_prune = &records[&title_key("Build")];
+        assert_eq!(failed_before_prune["status"], "cancelled");
+        assert!(failed_before_prune.get("departedRevision").is_none());
+        assert_eq!(
+            keys.clone().unwrap(),
+            [title_key("Build"), live_key.clone()]
+        );
+
+        // The next update may prune the now-terminal cancelled row; task_history
+        // records a cancelled departure carrying the generated reason, never a
+        // dropped open row and never an empty reason.
+        let (mut after_prune, prune_summary) = crate::progress::board_from_update_with_orphans(
+            &after,
+            &json!({"prune_terminal": true}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prune_summary.pruned_terminal, 1);
+        after_prune["revision"] = json!(3);
+        after_prune["updatedAt"] = json!(3000);
+        let (folded, final_keys) =
+            fold_boards(&scope, &[before, after, after_prune.clone()]).unwrap();
+        records = folded;
+        let failed = &records[&title_key("Build")];
         let live = &records[&live_key];
-        assert_eq!(keys.unwrap(), [live_key]);
-        assert_eq!(failed["departedRevision"], 2);
+        assert_eq!(final_keys.unwrap(), vec![live_key.clone()]);
+        assert_eq!(failed["departedRevision"], 3);
+        assert_eq!(failed["status"], "cancelled");
         assert_eq!(failed["lastAssignmentId"], "failed");
+        assert!(
+            failed["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch failed")),
+            "departed cancelled record must keep its reason: {failed}"
+        );
+        let failed_entry = build_history_entry(failed, None, None, 4000).unwrap();
+        assert_eq!(failed_entry["onBoard"], false);
+        assert_eq!(failed_entry["dropped"], false);
+        assert!(failed_entry["reason"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty()));
         assert!(live.get("departedRevision").is_none());
         assert_eq!(live["lastAssignmentId"], "live");
     }

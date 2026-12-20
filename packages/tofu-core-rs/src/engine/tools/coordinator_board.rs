@@ -2210,6 +2210,12 @@ mod tests {
         let turns = router_home_turns(&f.client, owner);
         assert_eq!(records.len(), 1);
         assert!(!turns.is_empty());
+        let receipt = records[0]["value"].clone();
+        assert_eq!(
+            receipt["kind"],
+            json!(tofu_contracts::router_report_notice::BOARD_TERMINAL_ATTENTION_KIND)
+        );
+        assert_eq!(receipt["status"], json!("open"));
         let head = f
             .client
             .query(
@@ -2225,23 +2231,49 @@ mod tests {
             )
             .unwrap();
         let board = head["value"]["board"].clone();
-        let again = super::super::coordination_runtime::emit_board_terminal_owner_attention(
-            &f.client,
-            &f.scope,
-            &board,
-            0,
-            Some(&f.db._root),
+        // Repeated settlements return the same client-visible terminal receipt
+        // without writing a second record or replaying the Router wake.
+        for _ in 0..2 {
+            let again = super::super::coordination_runtime::emit_board_terminal_owner_attention(
+                &f.client,
+                &f.scope,
+                &board,
+                0,
+                Some(&f.db._root),
+            );
+            assert_eq!(
+                again.as_ref(),
+                Some(&receipt),
+                "repeated settlement must idempotently return the stored terminal receipt"
+            );
+        }
+        assert_eq!(
+            attention_records(&f.client, owner),
+            records,
+            "repeated settlement must not change the client-visible attention state"
         );
-        assert!(
-            again.is_none(),
-            "repeated settlement must not emit a second record"
+        assert_eq!(
+            router_home_turns(&f.client, owner),
+            turns,
+            "repeated settlement must not replay the Router wake"
         );
+        // Repeated client polling returns the same terminal board and changes
+        // neither the attention record nor the Router wake state.
+        let (is_err, view1) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading terminal board must succeed: {view1}");
+        let (is_err, view2) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "repeated read must succeed: {view2}");
+        assert_eq!(view1, view2);
+        assert_eq!(attention_records(&f.client, owner), records);
+        assert_eq!(router_home_turns(&f.client, owner), turns);
+        // A later client board poll that edits an already-terminal board stays
+        // terminal and does not replay the completed settlement.
         let (is_err, res) = call_board(
             &f.port,
             json!({"changes": [{"title": "Finish fix", "progress": "verified twice"}]}),
         );
         assert!(!is_err, "all-terminal board edit must succeed: {res}");
-        assert_eq!(attention_records(&f.client, owner).len(), 1);
-        assert_eq!(router_home_turns(&f.client, owner).len(), turns.len());
+        assert_eq!(attention_records(&f.client, owner), records);
+        assert_eq!(router_home_turns(&f.client, owner), turns);
     }
 }

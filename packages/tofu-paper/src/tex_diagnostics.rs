@@ -4810,7 +4810,7 @@ fn collect_entry_sources(
     let main_dir = main_path.parent().unwrap_or(canon_root).to_path_buf();
     let main_rel_root = rel_posix_under(canon_root, &main_path).unwrap_or(normalized);
     let mut tex: Vec<ScannedSourceTriple> = Vec::new();
-    let mut bib_refs: Vec<String> = Vec::new();
+    let mut bib_refs: Vec<(PathBuf, String)> = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut used_bytes = 0usize;
 
@@ -4822,7 +4822,7 @@ fn collect_entry_sources(
         used_bytes: &mut usize,
         visited: &mut HashSet<PathBuf>,
         tex: &mut Vec<ScannedSourceTriple>,
-        bib_refs: &mut Vec<String>,
+        bib_refs: &mut Vec<(PathBuf, String)>,
     ) {
         if tex.len() >= CHECK_MAX_SOURCE_FILES || !visited.insert(path.to_path_buf()) {
             return;
@@ -4839,12 +4839,13 @@ fn collect_entry_sources(
         let raw = String::from_utf8_lossy(&data).into_owned();
         let stripped = crate::bib_citations::strip_tex_comments(&raw);
         let rel = rel_posix_under(canon_root, path).unwrap_or_default();
+        let cur_dir = path.parent().unwrap_or(main_dir).to_path_buf();
         for cap in entry_bib_re().captures_iter(&stripped) {
             if let Some(m) = cap.get(1) {
                 for b in m.as_str().split(',') {
                     let clean = b.trim();
                     if !clean.is_empty() && !clean.contains("..") {
-                        bib_refs.push(clean.to_owned());
+                        bib_refs.push((cur_dir.clone(), clean.to_owned()));
                     }
                 }
             }
@@ -4888,13 +4889,18 @@ fn collect_entry_sources(
 
     let mut bibs: Vec<ScannedSourceTriple> = Vec::new();
     let mut seen_bibs: HashSet<PathBuf> = HashSet::new();
-    for raw_bib in &bib_refs {
+    let had_bib_declaration = !bib_refs.is_empty();
+    for (source_dir, raw_bib) in &bib_refs {
         let with_ext = if raw_bib.to_ascii_lowercase().ends_with(".bib") {
             raw_bib.clone()
         } else {
             format!("{raw_bib}.bib")
         };
-        if let Some(found) = resolve_entry_child(canon_root, &[&main_dir, canon_root], &with_ext) {
+        if let Some(found) = resolve_entry_child(
+            canon_root,
+            &[source_dir.as_path(), &main_dir, canon_root],
+            &with_ext,
+        ) {
             if seen_bibs.insert(found.clone()) {
                 if let Ok(data) = crate::build_runner::read_regular_nofollow_bounded(
                     &found,
@@ -4908,7 +4914,7 @@ fn collect_entry_sources(
             }
         }
     }
-    if bibs.is_empty() {
+    if bibs.is_empty() && !had_bib_declaration {
         if let Ok(rd) = std::fs::read_dir(&main_dir) {
             let mut direct: Vec<PathBuf> = rd
                 .flatten()
@@ -4936,6 +4942,19 @@ fn collect_entry_sources(
     }
     let _ = main_rel_root;
     Ok((tex, bibs))
+}
+
+/// Public entry-point for expanding a manuscript's `\input`/`\include`/`\subfile`
+/// tree in document reading order, together with the `.bib` files declared by
+/// `\bibliography{...}` / `\addbibresource{...}` across that tree (falling back
+/// to sibling `.bib` files beside the entry when none are declared).
+pub fn expand_entry_sources(
+    root: &Path,
+    main_file: &str,
+) -> PaperResult<(Vec<ScannedSourceTriple>, Vec<ScannedSourceTriple>)> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|_| PaperError::build_error("source_path", "Source root is unavailable"))?;
+    collect_entry_sources(&canon_root, main_file, CHECK_SOURCE_BUDGET_BYTES)
 }
 
 /// Resolve an explicit `entry_tex` declaration from `<root>/.tofu_paper_meta.json`.
@@ -5645,6 +5664,79 @@ h2,5:6578176,26312704:13156352,657818,0\n\
         ));
         assert!(!has_pdf_cross_reference(b"%PDF-1.4\nxref\n0 1\n%%EOF"));
         assert!(!has_pdf_cross_reference(b"plain text without xref"));
+    }
+
+    #[test]
+    fn source_checks_expand_inputs_and_resolve_declared_bibliography() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sections")).unwrap();
+        std::fs::write(
+            dir.path().join("main.tex"),
+            r"\documentclass[11pt]{article}
+\begin{document}
+\input{sections/body}
+\bibliography{references}
+\end{document}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("sections/body.tex"),
+            "\\section{Conclusion}Known \\citep{alpha2024} and missing \\citep{ghost2025}.\n\\input{sections/body}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("references.bib"),
+            "@inproceedings{alpha2024,\n  title={Alpha},\n  author={A. Author},\n  year={2024}\n}\n",
+        )
+        .unwrap();
+
+        let scanned = scan_tex_sources_dir(&json!({
+            "root": dir.path(),
+            "main_file": "main.tex",
+        }))
+        .unwrap();
+        let tex_paths: Vec<String> = scanned["tex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            tex_paths,
+            vec!["main.tex", "sections/body.tex"],
+            "{scanned}"
+        );
+        let bib_paths: Vec<String> = scanned["bibs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(bib_paths, vec!["references.bib"], "{scanned}");
+
+        let rows = run_source_checks_dir(&json!({
+            "root": dir.path(),
+            "main_file": "main.tex",
+        }))
+        .unwrap();
+        let rows = rows.as_array().unwrap();
+        let undef: Vec<String> = rows
+            .iter()
+            .filter(|r| r["code"] == "undefined_citation")
+            .map(|r| r["message"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert!(
+            undef.iter().any(|m| m.contains("ghost2025")),
+            "missing citation must be reported: {rows:?}"
+        );
+        assert!(
+            !undef.iter().any(|m| m.contains("alpha2024")),
+            "references.bib must resolve declared \\bibliography key: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r["code"] == "missing_bibliography"),
+            "declared references.bib must be discovered: {rows:?}"
+        );
     }
 
     #[test]

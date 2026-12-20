@@ -29,7 +29,19 @@ that is rigorous instead of a vibe check.
   delegated to `citation_audit.audit_citations` (only its
   `undefined_citation`/`undefined_reference` rows join the gate) so .bib
   parsing and log-key dedupe stay single-sourced.
-- **PDF-level checks ride the retained build**, never a recompile: the PDF
+- **Input-tree expansion and declared bibliography resolution.** Source
+  scanning (`expand_entry_sources`, used by `paper_audit` and
+  `run_source_checks_dir`/`paper_check`) expands `\input`/`\include`/
+  `\subfile` recursively relative to the main file with cycle prevention, and
+  resolves bibliography files from `\bibliography{...}`/`\addbibresource{...}`
+  (comma-separated multiple `.bib` files, optional `.bib` suffix; sibling
+  `.bib` files only when none are declared) instead of hard-coding `refs.bib`.
+  Venue conformance reconstructs the expanded logical document order before
+  checking ACL Limitations placement and bibliography ordering, so a
+  `\section*{Limitations}` supplied through `\input` before
+  `\bibliography{references}` is not misreported, while a Limitations section
+  placed after the bibliography or before Conclusion still errors.
+- **PDF-level checks ride the retained build**, never a recompile: the PDF- **PDF-level checks ride the retained build**, never a recompile: the PDF
   is copied to a bounded temp file through the scheduler cache lease and
   probed with `pdffonts`/`pdfimages` when poppler-utils is installed
   (`shutil.which` guard, ≤30 s timeout, no shell, ≤1 MiB captured output).

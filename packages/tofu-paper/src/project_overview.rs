@@ -4742,20 +4742,32 @@ fn parse_year_token(text: &str) -> Option<u32> {
 /// Load the optional `.tofu_paper_meta.json` written by `paper_frame`
 /// (manuscript directory first, then project root) while recording both paths
 /// in the watch manifest so metadata edits invalidate cached overviews.
-fn load_paper_meta_for(root: &Path, main_dir: &Path, recorder: &mut WatchRecorder) -> Value {
-    for path in [
-        main_dir.join(".tofu_paper_meta.json"),
-        root.join(".tofu_paper_meta.json"),
-    ] {
+fn load_paper_meta_for(
+    root: &Path,
+    main_dir: &Path,
+    main_rel: &str,
+    recorder: &mut WatchRecorder,
+) -> Value {
+    for meta_dir in [main_dir, root] {
+        let path = meta_dir.join(".tofu_paper_meta.json");
         recorder.record_file(&path);
         let Some(bytes) = safe_read_file_inside(root, &path) else {
             continue;
         };
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-            if val.as_object().is_some_and(|obj| !obj.is_empty()) {
-                return val;
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !val.as_object().is_some_and(|obj| !obj.is_empty()) {
+            continue;
+        }
+        if crate::tex_diagnostics::declared_entry_tex(&val).is_some() {
+            let matches = crate::tex_diagnostics::resolve_declared_entry_tex(root, meta_dir, &val)
+                .is_some_and(|(_, rel)| rel == main_rel);
+            if !matches {
+                continue;
             }
         }
+        return val;
     }
     Value::Null
 }
@@ -5783,7 +5795,7 @@ fn analyze_tex_manuscript(
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
     let manuscript_id = stable_manuscript_id(&main_rel);
-    let meta = load_paper_meta_for(root, main_dir, recorder);
+    let meta = load_paper_meta_for(root, main_dir, &main_rel, recorder);
     let venue_sources: Vec<(String, String)> = sources
         .iter()
         .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
@@ -6057,6 +6069,12 @@ pub fn analyze_paper_project_summary_with_manifest(
     let discovered = discover_paper_candidates(input, &canon_root, &mut recorder);
     let project_path_str = canon_root.to_string_lossy().into_owned();
 
+    let declared_ids: HashSet<String> = discovered
+        .main_tex_candidates
+        .iter()
+        .filter(|c| c.declared)
+        .filter_map(|c| path_to_posix(&canon_root, &c.path).map(|rel| stable_manuscript_id(&rel)))
+        .collect();
     let mut tex_candidates: Vec<SummaryTexCandidate> = Vec::new();
     for cand in &discovered.main_tex_candidates {
         if let Some(ms) = analyze_tex_manuscript_summary_brief(
@@ -6073,6 +6091,7 @@ pub fn analyze_paper_project_summary_with_manifest(
     if !tex_candidates.is_empty() {
         tex_candidates.sort_by_key(|m| {
             (
+                u8::from(!declared_ids.contains(&m.brief.id)),
                 compile_status_rank(&m.brief.compile_status),
                 std::cmp::Reverse(m.compiled_at_ms.unwrap_or(0)),
             )
@@ -6154,7 +6173,12 @@ pub fn analyze_paper_project_summary_with_manifest(
                 has_local_review_venue: parsed.has_local_review_venue,
                 has_local_review_issues: parsed.has_local_review_issues,
             };
-            let meta = load_paper_meta_for(&canon_root, &cand.main_dir, &mut recorder);
+            let meta = load_paper_meta_for(
+                &canon_root,
+                &cand.main_dir,
+                cand.brief.main_tex_path.as_deref().unwrap_or(""),
+                &mut recorder,
+            );
             let main_raw = cand
                 .sources
                 .first()
@@ -6404,6 +6428,7 @@ fn compile_status_rank(status: &str) -> u8 {
 struct KeptTexCandidate {
     path: PathBuf,
     artifacts: (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
+    declared: bool,
 }
 
 struct DiscoveredPaperCandidates {
@@ -6440,7 +6465,49 @@ fn discover_paper_candidates(
         has_pdf: bool,
         pdf_mtime_ms: i64,
         is_copy_dir: bool,
+        declared: bool,
         artifacts: (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
+    }
+
+    let mut meta_dirs: BTreeMap<PathBuf, Value> = BTreeMap::new();
+    let mut declared_by_rel: BTreeMap<String, (PathBuf, Value)> = BTreeMap::new();
+    let mut record_meta = |dir: &Path| {
+        if meta_dirs.contains_key(dir) {
+            return;
+        }
+        let path = dir.join(".tofu_paper_meta.json");
+        recorder.record_file(&path);
+        let Some(bytes) = safe_read_file_inside(canon_root, &path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return;
+        };
+        if !val.as_object().is_some_and(|obj| !obj.is_empty()) {
+            return;
+        }
+        if let Some((resolved, rel)) =
+            crate::tex_diagnostics::resolve_declared_entry_tex(canon_root, dir, &val)
+        {
+            declared_by_rel
+                .entry(rel)
+                .or_insert_with(|| (resolved, val.clone()));
+        }
+        meta_dirs.insert(dir.to_path_buf(), val);
+    };
+    record_meta(canon_root);
+    for tex in &tex_files {
+        let mut dir = tex.parent();
+        while let Some(d) = dir {
+            if !d.starts_with(canon_root) {
+                break;
+            }
+            record_meta(d);
+            if d == canon_root {
+                break;
+            }
+            dir = d.parent();
+        }
     }
 
     let mut raw_candidates: Vec<TexCandidate> = Vec::new();
@@ -6449,6 +6516,7 @@ fn discover_paper_candidates(
         let Some(rel) = path_to_posix(canon_root, tex) else {
             continue;
         };
+        let declared = declared_by_rel.contains_key(&rel);
         let Some(bytes) = safe_read_file_prefix_inside(canon_root, tex, MAX_TEX_HEADER_BYTES)
         else {
             continue;
@@ -6458,10 +6526,11 @@ fn discover_paper_candidates(
             continue;
         };
         let extracted_title = extract_manuscript_title(&header, None);
-        if is_fixture_rel_path(&rel)
-            || is_aux_manuscript_rel_path(&rel)
-            || NON_MANUSCRIPT_DOC_CLASSES.contains(&doc_class.as_str())
-            || is_bundled_template_tex(&rel, extracted_title.as_deref())
+        if !declared
+            && (is_fixture_rel_path(&rel)
+                || is_aux_manuscript_rel_path(&rel)
+                || NON_MANUSCRIPT_DOC_CLASSES.contains(&doc_class.as_str())
+                || is_bundled_template_tex(&rel, extracted_title.as_deref()))
         {
             excluded_aux_count += 1;
             continue;
@@ -6483,6 +6552,7 @@ fn discover_paper_candidates(
         raw_candidates.push(TexCandidate {
             path: tex.clone(),
             is_copy_dir: is_copy_mirror_rel_path(&rel),
+            declared,
             rel,
             parent_rel,
             norm_title,
@@ -6496,6 +6566,7 @@ fn discover_paper_candidates(
     // Rank canonical manuscript paths ahead of mirrors, variant backups, and source-only copies.
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct CandidateRank<'a> {
+        declared_rank: u8,
         compiled_rank: u8,
         copy_rank: u8,
         paper_dir_rank: u8,
@@ -6508,6 +6579,7 @@ fn discover_paper_candidates(
     }
 
     fn canonical_candidate_rank(c: &TexCandidate) -> CandidateRank<'_> {
+        let declared_rank = u8::from(!c.declared);
         let compiled_rank = u8::from(!c.has_pdf);
         let copy_rank = u8::from(c.is_copy_dir);
         let paper_dir_rank = u8::from(
@@ -6537,6 +6609,7 @@ fn discover_paper_candidates(
         let venue_rank = u8::from(c.venue_key.is_none());
         let depth = c.rel.matches('/').count();
         CandidateRank {
+            declared_rank,
             compiled_rank,
             copy_rank,
             paper_dir_rank,
@@ -6555,8 +6628,13 @@ fn discover_paper_candidates(
     // distinct explicit-venue editions (e.g., ICML `paper/main.tex` alongside
     // ACL `paper/acl2027/main.tex`) in separate canonical directories.
     let mut kept_candidates: Vec<TexCandidate> = Vec::with_capacity(raw_candidates.len());
+    let has_declared_entries = !declared_by_rel.is_empty();
     for cand in raw_candidates {
-        let is_dup = if let Some(ref nt) = cand.norm_title {
+        let is_dup = if cand.declared {
+            false
+        } else if cand.is_copy_dir && has_declared_entries {
+            true
+        } else if let Some(ref nt) = cand.norm_title {
             kept_candidates.iter().any(|prev| {
                 if prev.norm_title.as_deref() != Some(nt.as_str()) {
                     return false;
@@ -6589,6 +6667,7 @@ fn discover_paper_candidates(
             .map(|c| KeptTexCandidate {
                 path: c.path,
                 artifacts: c.artifacts,
+                declared: c.declared,
             })
             .collect(),
         untracked_relevant_files,
@@ -6653,6 +6732,12 @@ fn analyze_paper_project_inner(
         None
     };
 
+    let declared_ids: HashSet<String> = discovered
+        .main_tex_candidates
+        .iter()
+        .filter(|c| c.declared)
+        .filter_map(|c| path_to_posix(&canon_root, &c.path).map(|rel| stable_manuscript_id(&rel)))
+        .collect();
     let mut manuscripts: Vec<PaperManuscriptOverview> = Vec::new();
     for cand in &discovered.main_tex_candidates {
         if let Some(ms) = analyze_tex_manuscript(
@@ -6722,9 +6807,11 @@ fn analyze_paper_project_inner(
         }
     }
 
-    // Prefer a compiled manuscript as primary when multiple manuscripts exist.
+    // A declared submission entry is always primary; otherwise prefer a compiled
+    // manuscript when multiple manuscripts exist.
     manuscripts.sort_by_key(|m| {
         (
+            u8::from(!declared_ids.contains(&m.id)),
             compile_status_rank(&m.compile_status),
             std::cmp::Reverse(m.compiled_at_ms.unwrap_or(0)),
         )
@@ -9214,5 +9301,220 @@ This paper reports readiness checks.
             .manuscripts
             .iter()
             .all(|m| m.submission_policy.is_none()));
+    }
+    fn write_paper_fixture(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, content.as_ref()).expect("write");
+    }
+
+    const BROKEN_SIBLING_BODY: &str = r#"
+\label{sec:dup}
+\label{sec:dup}
+\begin{figure}\includegraphics{figures/missing_sibling_figure.pdf}\caption{Broken.}\label{fig:missing}\end{figure}
+\todo{broken sibling copy must not contribute}
+"#;
+
+    fn broken_copy_tex() -> String {
+        CLEAN_ICML_TEX.replace("\\end{document}", "").to_owned()
+            + BROKEN_SIBLING_BODY
+            + "\\end{document}\n"
+    }
+
+    #[test]
+    fn declared_green_entry_stays_green_with_bad_sibling_and_mirror_copies() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"paper/acl2027/main.tex"}"#;
+        write_paper_fixture(tmp.path(), ".tofu_paper_meta.json", meta);
+        write_paper_fixture(tmp.path(), "paper/acl2027/main.tex", CLEAN_ICML_TEX);
+        write_paper_fixture(tmp.path(), "paper/acl2027/refs.bib", "");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let base = analyze_paper_project(&test_overview_input("declared-base", &canon));
+        let base_ms = base
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper/acl2027/main.tex"))
+            .expect("declared manuscript");
+        assert_eq!(base_ms.submission_readiness.verdict, "green");
+        assert_eq!(base_ms.check_health.open_blocker_count, 0);
+        assert_eq!(base_ms.check_health.warning_count, 0);
+        assert_eq!(
+            base.primary_manuscript_id.as_deref(),
+            Some(base_ms.id.as_str())
+        );
+
+        let broken = broken_copy_tex();
+        write_paper_fixture(tmp.path(), "paper/main.tex", &broken);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", &sample_pdf_bytes(4));
+        write_paper_fixture(tmp.path(), "paper/anonymous_submission/main.tex", &broken);
+        write_paper_fixture(
+            tmp.path(),
+            "paper/anonymous_submission/appendix.tex",
+            "\\label{sec:dup}\n\\label{app:dup}\n\\label{app:dup}\n",
+        );
+        write_paper_fixture(tmp.path(), "paper/legacy/main.tex", &broken);
+        write_paper_fixture(
+            tmp.path(),
+            "paper/acl2027/sections/orphan_copy.tex",
+            "\\label{sec:dup}\n\\label{sec:orphan}\n\\label{sec:orphan}\n",
+        );
+
+        let with_copies = analyze_paper_project(&test_overview_input("declared-copies", &canon));
+        let ms = with_copies
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper/acl2027/main.tex"))
+            .expect("declared manuscript survives copies");
+        let issue_key = |m: &PaperManuscriptOverview| -> Vec<(String, String, String)> {
+            m.check_health
+                .issues
+                .iter()
+                .map(|i| (i.severity.clone(), i.code.clone(), i.source_file.clone()))
+                .collect()
+        };
+        assert_eq!(issue_key(ms), issue_key(base_ms));
+        assert_eq!(ms.submission_readiness.verdict, "green");
+        assert_eq!(ms.check_health.open_blocker_count, 0);
+        assert_eq!(ms.check_health.warning_count, 0);
+        assert!(
+            ms.check_health.issues.is_empty(),
+            "{:?}",
+            ms.check_health.issues
+        );
+        assert!(ms
+            .source_files
+            .iter()
+            .all(|f| f.path.starts_with("paper/acl2027/")));
+        assert_eq!(
+            with_copies.primary_manuscript_id.as_deref(),
+            Some(ms.id.as_str())
+        );
+        let summary =
+            analyze_paper_project_summary(&test_overview_input("declared-summary", &canon))
+                .expect("summary");
+        assert_eq!(summary.manuscript_id, ms.id);
+        assert_eq!(summary.verdict, "green");
+    }
+    #[test]
+    fn declared_broken_entry_is_red_even_when_sibling_copy_is_clean() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"paper/acl2027/main.tex"}"#;
+        write_paper_fixture(tmp.path(), ".tofu_paper_meta.json", meta);
+        let broken = CLEAN_ICML_TEX
+            .replace(
+                "\\section{Introduction}",
+                "\\section{Introduction}\n\\label{sec:dup}\n\\label{sec:dup}",
+            )
+            .replace("\\begin{document}", "\\linespread{0.9}\n\\begin{document}");
+        write_paper_fixture(tmp.path(), "paper/acl2027/main.tex", &broken);
+        write_paper_fixture(tmp.path(), "paper/acl2027/refs.bib", "");
+        write_paper_fixture(tmp.path(), "paper/main.tex", CLEAN_ICML_TEX);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", &sample_pdf_bytes(4));
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let overview = analyze_paper_project(&test_overview_input("declared-red", &canon));
+        let ms = overview
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper/acl2027/main.tex"))
+            .expect("declared manuscript");
+        assert_eq!(
+            ms.submission_readiness.verdict, "red",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        assert!(ms.check_health.open_blocker_count > 0);
+        assert!(ms
+            .submission_readiness
+            .reasons
+            .iter()
+            .any(|r| r.contains("venue policy failed")));
+    }
+
+    #[test]
+    fn multi_paper_project_lists_distinct_declared_and_undeclared_targets() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"main.tex"}"#;
+        write_paper_fixture(tmp.path(), "paper/acl2027/.tofu_paper_meta.json", meta);
+        write_paper_fixture(tmp.path(), "paper/acl2027/main.tex", CLEAN_ICML_TEX);
+        write_paper_fixture(tmp.path(), "paper/acl2027/refs.bib", "");
+        write_paper_fixture(tmp.path(), "paper3/.tofu_paper_meta.json", meta);
+        let second = CLEAN_ICML_TEX.replace(
+            "Deterministic Submission Readiness",
+            "Second Distinct Paper Title",
+        );
+        write_paper_fixture(tmp.path(), "paper3/main.tex", &second);
+        write_paper_fixture(tmp.path(), "paper3/refs.bib", "");
+        let third = CLEAN_ICML_TEX.replace(
+            "Deterministic Submission Readiness",
+            "Third Distinct Paper Title",
+        );
+        write_paper_fixture(tmp.path(), "c4l/paper/main.tex", &third);
+        write_paper_fixture(tmp.path(), "c4l/paper/refs.bib", "");
+        write_paper_fixture(tmp.path(), "paper/main.tex", CLEAN_ICML_TEX);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", &sample_pdf_bytes(5));
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let overview = analyze_paper_project(&test_overview_input("multi-declared", &canon));
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "paper/acl2027/main.tex",
+                "paper3/main.tex",
+                "c4l/paper/main.tex",
+            ]),
+            "{:?}",
+            overview
+                .manuscripts
+                .iter()
+                .map(|m| (
+                    m.main_tex_path.as_deref(),
+                    m.submission_readiness.verdict.as_str()
+                ))
+                .collect::<Vec<_>>()
+        );
+        let primary = overview
+            .manuscripts
+            .iter()
+            .find(|m| Some(m.id.as_str()) == overview.primary_manuscript_id.as_deref())
+            .expect("primary");
+        assert!(
+            primary.main_tex_path.as_deref() == Some("paper/acl2027/main.tex")
+                || primary.main_tex_path.as_deref() == Some("paper3/main.tex"),
+            "declared entry must be primary: {:?}",
+            primary.main_tex_path
+        );
+        let summary =
+            analyze_paper_project_summary(&test_overview_input("multi-declared-summary", &canon))
+                .expect("summary");
+        assert_eq!(summary.manuscript_count, 3);
+        assert_eq!(summary.papers.len(), 3);
+    }
+
+    #[test]
+    fn entry_tex_declaration_rejects_unsafe_paths() {
+        assert_eq!(
+            crate::tex_diagnostics::normalize_entry_tex_rel("paper/acl2027/main.tex").as_deref(),
+            Some("paper/acl2027/main.tex")
+        );
+        for bad in [
+            "",
+            "../escape/main.tex",
+            "/abs/main.tex",
+            "paper/./main.tex",
+            "paper\\main.tex",
+            "paper/main",
+            "paper/../other/main.tex",
+        ] {
+            assert!(
+                crate::tex_diagnostics::normalize_entry_tex_rel(bad).is_none(),
+                "unsafe entry_tex accepted: {bad:?}"
+            );
+        }
     }
 }

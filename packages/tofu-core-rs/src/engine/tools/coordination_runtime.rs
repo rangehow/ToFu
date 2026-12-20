@@ -5375,44 +5375,6 @@ fn send_and_record_parent_wake(
     )
 }
 
-/// True when storage's accepted successor `successor_attempt_id` records the
-/// immutable `_resumeSource.attemptId` receipt naming `source_attempt_id`.
-/// A planned restart dispatches its successor before updating the assignment's
-/// handoff record, so this lineage is the durable proof that a settlement for
-/// the successor owns the row even while the record still names its
-/// predecessor. Missing/unreadable attempt metadata fails closed.
-fn attempt_resumed_from(
-    client: &StorageV2Client,
-    owner: u64,
-    successor_attempt_id: &str,
-    source_attempt_id: &str,
-) -> bool {
-    if owner == 0
-        || successor_attempt_id.is_empty()
-        || source_attempt_id.is_empty()
-        || successor_attempt_id == source_attempt_id
-    {
-        return false;
-    }
-    let payload = json!({
-        "attempt_id": successor_attempt_id,
-        "user_id": owner,
-        "include_execution_config": true,
-    });
-    client
-        .query("turn.attempt.get", payload.as_object(), None, None)
-        .ok()
-        .and_then(|attempt| {
-            attempt
-                .pointer("/config/_resumeSource/attemptId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|source| !source.is_empty())
-                .map(str::to_owned)
-        })
-        .is_some_and(|source| source == source_attempt_id)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn settle_delegated_worker_attempt(
     client: &StorageV2Client,
@@ -5544,29 +5506,31 @@ pub fn settle_delegated_worker_attempt(
                 .is_some_and(|settled| settled != caller_attempt && settled != "initial");
             let caller_is_current = current_attempt == Some(caller_attempt);
             let caller_already_settled_row = settled_attempt == Some(caller_attempt);
-            let restart_resumed_from = doc
-                .get("restart_resumed_from")
+            let caller_already_notified_row = doc
+                .get("parent_notified_attempt_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                == Some(caller_attempt);
             let current_is_terminal = is_terminal_assignment_status(current_status);
-            // Lineage only proves ownership while the row is still live: once
-            // the assignment is terminal (including coordinator-cancelled rows
-            // whose `settled_attempt_id` was cleared), an unrecorded restart
-            // successor must never overwrite the terminal outcome or wake the
-            // parent. Terminal replay/retry is limited to `current == caller`
-            // or `settled == caller`.
-            let caller_is_unrecorded_successor = !current_is_terminal
-                && !caller_is_current
-                && restart_resumed_from != Some(caller_attempt)
-                && current_attempt.is_some_and(|active| {
-                    attempt_resumed_from(client, owner, caller_attempt, active)
-                });
-            let caller_owns_row = caller_is_current
-                || caller_is_unrecorded_successor
-                || (caller_already_settled_row && current_is_terminal);
-            let stale_against_current = !caller_owns_row;
-            if stale_against_current || (current_is_terminal && stale_against_settled) {
+            // A non-terminal row keeps the base settlement behavior: rework and
+            // re-dispatch reset `status = "running"` with a fresh attempt, and a
+            // pending row with an empty `attempt_id` accepts its first explicit
+            // attempt settlement. Only a predecessor that already settled or
+            // notified this row may not replay over the live attempt that
+            // replaced it. Once the assignment is terminal (including
+            // coordinator-cancelled rows whose `settled_attempt_id` was
+            // cleared), replay/retry is limited to `current == caller` or
+            // `settled == caller`, so an unrecorded successor can never
+            // overwrite the terminal outcome or wake the parent.
+            let caller_is_stale_settled_predecessor =
+                !caller_is_current && (caller_already_settled_row || caller_already_notified_row);
+            let caller_owns_terminal_row = caller_is_current || caller_already_settled_row;
+            if current_is_terminal {
+                if !caller_owns_terminal_row || stale_against_settled {
+                    return;
+                }
+            } else if caller_is_stale_settled_predecessor {
                 return;
             }
         }
@@ -16821,6 +16785,85 @@ mod supply_and_liveness_tests {
         assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
         assert_eq!(doc["settled_attempt_id"], json!("att-old"), "{doc}");
         assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn pending_empty_attempt_fast_initial_settlement_is_accepted() {
+        let db = IsolatedDb::start("pending-empty-initial-settle");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("pending-empty-initial-settle-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-pending-init",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-pending-init", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-pending-init"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-pending-init",
+                "parent_conversation_id": "coord-pending-init",
+                "worker_conversation_id": "worker-pending-init",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Pending fast initial settlement",
+                "status": "pending",
+                "attempt_id": "",
+                "turn_id": "",
+                "task_id": "",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-pending-init",
+            "parentConversationId": "coord-pending-init",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Pending fast initial settlement",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-pending-init",
+            Some("att-initial"),
+            &scope,
+            "completed",
+            "initial attempt finished before dispatch update",
+            None,
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "pending empty-attempt settlement must persist and wake: {recorded:?}"
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-pending-init")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-initial"), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!("att-initial"),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-pending-init");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("initial attempt finished before dispatch update"),
+            "parent coordinator must be woken: {coord_text}"
+        );
     }
 
     #[test]

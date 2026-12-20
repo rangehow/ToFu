@@ -587,14 +587,16 @@ classification).
   `attempt_id != caller` as stale dropped the successor's completion and left
   the assignment `running`; treating a same-successor record as fully resolved
   skipped `task_id` / `restart_resumed_from` convergence.
-- **Decision:** `settle_delegated_worker_attempt` accepts an explicit attempt
-  when it is the current attempt, the row's already-settled attempt on a
-  terminal row (idempotent parent-wake retry), or — only while the row is
-  non-terminal — a storage-issued successor whose `turn.attempt.get` config
-  carries `_resumeSource.attemptId` naming the record's current attempt;
-  otherwise it ignores the settlement (so an unrecorded successor can never
-  overwrite a coordinator-cancelled or other terminal row whose
-  `settled_attempt_id` was cleared). The handoff
+- **Decision:** `settle_delegated_worker_attempt` keeps the base settlement
+  behavior on non-terminal rows: a pending row with an empty `attempt_id`
+  accepts its first explicit attempt settlement, a rework/re-dispatch row
+  accepts its fresh attempt, and a storage-issued successor that settled before
+  the handoff record update is not dropped; only a predecessor that already
+  settled or notified the row may not replay over the live attempt that
+  replaced it. On a terminal row the fence is stricter: it accepts only the
+  current attempt or the row's already-settled attempt (idempotent parent-wake
+  retry); an unrecorded successor can never overwrite a coordinator-cancelled
+  or other terminal row whose `settled_attempt_id` was cleared. The handoff
   clears `settled_attempt_id`, `settled_empty`, `parent_notified_status`, and
   `parent_notified_attempt_id` when it moves to a new successor and converges
   missing/drifted `task_id` / `restart_resumed_from` instead of short-circuiting
@@ -602,8 +604,8 @@ classification).
   already-owned running successor as idempotent success.
 - **Alternatives rejected:** Blocking by `current_attempt != caller` alone
   (drops pre-handoff successor settlements and traps the assignment in
-  `running`); clearing all attempt metadata without lineage proof (cannot tell
-  a legitimate successor from an unrelated stale attempt); accepting any
+  `running`); applying the terminal-only strict fence to non-terminal rows
+  (breaks review-loop rework and pending first settlements); accepting any
   same-successor `running` row without repairing fields (leaves `task_id`
   pointing at the predecessor and `restart_resumed_from` absent).
 

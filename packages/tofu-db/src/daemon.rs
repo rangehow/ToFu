@@ -785,11 +785,39 @@ pub(crate) fn reclaim_watch(
     )))
 }
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_shutdown_signal(_: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+fn install_shutdown_signal_handlers() {
+    // Reset so a reused test process or a forked child does not inherit a
+    // stale stop request. The handler is process-global but the flag is the
+    // only state it touches.
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
 pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
     mut config: DaemonConfig,
     parent_lease_reader: R,
     readiness_writer: &mut W,
 ) -> io::Result<LoopbackListenerMetrics> {
+    install_shutdown_signal_handlers();
     if config.fastpath.is_some() && std::env::var_os("TOFU_DB_DISABLE_ONLINE_BACKGROUND").is_some()
     {
         return Err(invalid_input("native fastpath requires online replication"));
@@ -1196,11 +1224,17 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         rotation_barrier,
         Some(published_queries),
         || {
+            if shutdown_requested() {
+                return Ok(false);
+            }
             if let Some(observer) = maintenance_observer.as_ref() {
                 observer.require_healthy()?;
             }
             if let Some(observer) = packer_observer.as_ref() {
                 observer.require_healthy()?;
+            }
+            if shutdown_requested() {
+                return Ok(false);
             }
             parent_lease.poll_alive()
         },
@@ -1733,6 +1767,23 @@ mod tests {
     use super::*;
     use crate::generated_storage_v2::MAX_CONNECTION_REUSE_TARGET;
     use crate::resource_probe::LaunchResourceSnapshot;
+
+    #[test]
+    fn parent_lease_eof_triggers_shutdown_without_sigkill() {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let monitor = ParentLeaseMonitor::spawn(reader).unwrap();
+        assert!(monitor.poll_alive().unwrap());
+        drop(writer); // EOF = manager closed the control pipe
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while monitor.poll_alive().unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "control-pipe EOF did not stop the parent lease monitor"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        monitor.join_if_finished().unwrap();
+    }
 
     #[test]
     fn a_graceful_stop_retires_the_wal_window_into_indexed_history_without_materializing_staged_blocks(

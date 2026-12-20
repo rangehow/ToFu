@@ -678,16 +678,38 @@ impl MaintenanceScheduler {
                 .lock()
                 .map_err(|_| io::Error::other("maintenance scheduler worker is poisoned"))?,
         );
-        // Join every thread before reporting, so none outlives the call.
-        let mut panicked = false;
-        for worker in workers {
-            panicked |= worker.join().is_err();
+        // Bounded join: stop has been signaled, so a worker stuck inside a
+        // long maintenance pass must not hold daemon shutdown hostage (which
+        // made the manager's stop budget expire and forced a SIGKILL). Detach
+        // on timeout; the worker exits at its next stop check and holds no
+        // authority resource the shutdown tail still needs.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tofu-maintenance-join".to_owned())
+            .spawn(move || {
+                let mut panicked = false;
+                for worker in workers {
+                    panicked |= worker.join().is_err();
+                }
+                let _ = done_tx.send(panicked);
+            })
+            .map_err(|e| io::Error::other(format!("spawn maintenance join waiter: {e}")))?;
+        match done_rx.recv_timeout(crate::authority_gc_online::DRIVER_STOP_JOIN_BUDGET) {
+            Ok(false) => {
+                self.observer().require_healthy()?;
+                self.observer().metrics()
+            }
+            Ok(true) => Err(io::Error::other("maintenance scheduler worker panicked")),
+            Err(_) => {
+                crate::engine_log::warn(
+                    "maintenance_stop_join_detached",
+                    "reason=stop_join_budget_exceeded detached=true",
+                );
+                // Best-effort metrics; the detached waiter still joins the
+                // workers once they observe the stop signal.
+                self.observer().metrics()
+            }
         }
-        if panicked {
-            return Err(io::Error::other("maintenance scheduler worker panicked"));
-        }
-        self.observer().require_healthy()?;
-        self.observer().metrics()
     }
 }
 

@@ -113,6 +113,8 @@ pub fn gateway_trait<'v>(profiles: &'v [Value], name: &str, base_url: &str) -> O
 /// Python adapters may act on it.
 const PROTOCOL_FEATURES: &[(&str, &str)] = &[
     ("chat_cache_breakpoints", "openai"),
+    ("prompt_cache_key", "openai"),
+    ("prompt_cache_key", "responses"),
     ("responses_reasoning_replay", "responses"),
 ];
 const AFFINITY_HEADER_CARRIERS: &[(&str, &str)] = &[
@@ -163,6 +165,28 @@ pub fn route_feature(profile: Option<&Value>, feature: &str, protocol: &str) -> 
         return Some(false);
     }
     Some(declared_feature(profile, feature).and_then(Value::as_str) == Some("supported"))
+}
+
+/// Raw declaration of a closed-world route feature on its matching wire:
+/// `None` without a profile, for an unregistered feature/wire pair, or when
+/// the profile does not declare it; otherwise the declared string
+/// (`supported` / `unsupported` / `unknown`).
+pub fn route_feature_declaration<'v>(
+    profile: Option<&'v Value>,
+    feature: &str,
+    protocol: &str,
+) -> Option<&'v str> {
+    profile?;
+    if !AFFINITY_HEADER_CARRIERS
+        .iter()
+        .any(|(name, _)| *name == feature)
+        && !PROTOCOL_FEATURES
+            .iter()
+            .any(|(name, wire)| *name == feature && *wire == protocol)
+    {
+        return None;
+    }
+    declared_feature(profile, feature).and_then(Value::as_str)
 }
 
 // ── prompt-cache affinity ──────────────────────────────────────────────────
@@ -725,6 +749,53 @@ mod tests {
         assert_eq!(
             type_err,
             crate::canonical::Error::Unsupported("non-string profile feature value".to_owned())
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_feature_binds_to_openai_and_responses_wires() {
+        let supported = json!({"features": {"prompt_cache_key": "supported"}});
+        let unsupported = json!({"features": {"prompt_cache_key": "unsupported"}});
+        let unknown = json!({"features": {"prompt_cache_key": "unknown"}});
+        assert_eq!(
+            route_feature(Some(&supported), "prompt_cache_key", "openai"),
+            Some(true)
+        );
+        assert_eq!(
+            route_feature(Some(&supported), "prompt_cache_key", "responses"),
+            Some(true)
+        );
+        for wire in ["anthropic", "gemini", "openai_responses"] {
+            assert_eq!(
+                route_feature(Some(&supported), "prompt_cache_key", wire),
+                Some(false),
+                "unregistered wire {wire} must refuse the feature"
+            );
+        }
+        assert_eq!(
+            route_feature(Some(&unsupported), "prompt_cache_key", "openai"),
+            Some(false)
+        );
+        assert_eq!(
+            route_feature(Some(&unknown), "prompt_cache_key", "openai"),
+            Some(false)
+        );
+        assert_eq!(route_feature(None, "prompt_cache_key", "openai"), None);
+        assert_eq!(
+            route_feature_declaration(Some(&supported), "prompt_cache_key", "responses"),
+            Some("supported")
+        );
+        assert_eq!(
+            route_feature_declaration(Some(&unknown), "prompt_cache_key", "openai"),
+            Some("unknown")
+        );
+        assert_eq!(
+            route_feature_declaration(Some(&supported), "prompt_cache_key", "gemini"),
+            None
+        );
+        assert_eq!(
+            route_feature_declaration(None, "prompt_cache_key", "openai"),
+            None
         );
     }
 }

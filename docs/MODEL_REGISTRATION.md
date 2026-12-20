@@ -186,6 +186,20 @@ A successful chat probe cannot establish context capacity. A provider catalog
 may supply real context fields; an unbound listing gets one admission budget,
 not a guessed model specification.
 
+Closed-world `features` declarations (`supported` / `unsupported` / `unknown`)
+are read per wire. `prompt_cache_key` is registered only for the `openai` and
+`responses` wires: `"supported"` opts a compatible route into injection,
+`"unsupported"` and `"unknown"` are not enabled (so either opts out even on an
+official-host endpoint), and an endpoint whose parsed `base_url` host matches
+`api.openai.com`, `chatgpt.com`, or a subdomain of `openai.com` / `chatgpt.com`
+injects it by default only when the feature is undeclared (host-suffix check
+only; scheme and proxy/direct routing are not inspected). On an unmetered
+OpenAI/Responses route before any output, a request that may carry
+`prompt_cache_key` (gated injection or wire extras) and receives HTTP 400 whose
+detail contains `prompt_cache_key` plus an unsupported / unrecognized / invalid
+marker self-heals once by omitting the field; unrelated HTTP 400 responses are
+not retried.
+
 ## Selection and computed routes
 
 - Candidate order comes from the owner's grants and the maintained catalog,

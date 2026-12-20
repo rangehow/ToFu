@@ -2393,8 +2393,13 @@ impl Loop<'_> {
                     {
                         detail = format_exhausted_sources_detail(&failed_sources, &detail, &kind);
                     }
-                    let skip_turn_retry =
-                        kind == "ratelimit" && self.fallback.fallback_429_attempts() > 0;
+                    // A provider-named reset (Retry-After / resets_at) is
+                    // protocol-sourced: honor it with a turn-level retry
+                    // instead of settling failed. Same-model 429 fallback
+                    // attempts do not suppress a named-reset retry.
+                    let skip_turn_retry = kind == "ratelimit"
+                        && self.fallback.fallback_429_attempts() > 0
+                        && !has_named_reset;
                     if !skip_turn_retry {
                         if let Some(backoff_s) = self.turn_retry(&kind) {
                             let wait_s = upstream_wait_s.filter(|wait| *wait > backoff_s);
@@ -8737,6 +8742,217 @@ mod smart_429_failover_tests {
             .map(|(_, m)| m.clone())
             .collect();
         assert_eq!(models_tried, vec!["model-a"]);
+    }
+
+    #[test]
+    fn ratelimit_429_with_named_reset_retries_turn_after_fallback_429_budget_is_spent() {
+        // Regression: a provider 429 with a protocol retry_after must not settle
+        // failed/ratelimit when the turn can wait and retry, even after the
+        // fallback model's same-model 429 budget (fallback_429_attempts > 0)
+        // was consumed. The fallback chain must be non-empty so the turn really
+        // dispatches the fallback model before this branch is reached.
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        // primary call #0 returns 429 with 60s reset -> falls back to model-b.
+        // The fallback model answers 429 with a 45s named reset four times
+        // (three same-model retries plus the budget-exhausted failure), then
+        // recovers only when the turn-level named-reset retry runs.
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_h = Arc::clone(&fallback_calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(move |_url, model| {
+                    if model == "model-a" {
+                        (429, Some(60), "rate limit".into())
+                    } else {
+                        let n = fallback_calls_h.fetch_add(1, Ordering::SeqCst);
+                        if n < 4 {
+                            (429, Some(45), "rate limit".into())
+                        } else {
+                            (200, None, sse_ok("recovered-after-reset"))
+                        }
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let clock_p = Arc::clone(&clock);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+            clock_p.fetch_add(50_000, Ordering::SeqCst);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done, "{out:?}");
+        assert_eq!(out.content, "recovered-after-reset");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 5);
+        let models: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(models.first().map(String::as_str), Some("model-a"));
+        assert!(
+            models[1..].iter().all(|m| m == "model-b"),
+            "turn retry must stay on the latched fallback model: {models:?}"
+        );
+        assert!(
+            out.events
+                .iter()
+                .any(|event| event["type"] == "retry_reset" && event["kind"] == "ratelimit"),
+            "named-reset retry must emit the turn retry_reset event: {:?}",
+            out.events
+        );
+        let pauses = pauses.lock().unwrap();
+        assert!(
+            pauses.iter().any(|s| *s >= 45.0),
+            "must wait out the provider-named reset, got {pauses:?}"
+        );
+    }
+
+    #[test]
+    fn ratelimit_429_without_named_reset_still_settles_after_fallback_429_budget() {
+        // Companion guard: without a provider-named reset, consuming the
+        // fallback model's same-model 429 budget must still suppress a
+        // whole-turn retry and settle ratelimit instead of looping.
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_h = Arc::clone(&fallback_calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                handler: Box::new(move |_url, model| {
+                    if model == "model-a" {
+                        (429, None, "rate limit".into())
+                    } else {
+                        fallback_calls_h.fetch_add(1, Ordering::SeqCst);
+                        (429, None, "rate limit".into())
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 0,
+                max_total_attempts: 1,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl-nonamed".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.error_kind.as_deref(), Some("ratelimit"), "{out:?}");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 4);
+        assert!(
+            !out.events
+                .iter()
+                .any(|event| event["type"] == "retry_reset"),
+            "no named reset must not start a turn-level retry loop: {:?}",
+            out.events
+        );
     }
 
     #[test]

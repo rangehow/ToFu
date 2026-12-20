@@ -193,7 +193,7 @@ fn a_deferred_restart_over_live_attempts_is_not_released_by_the_front_door_const
     );
     // Held for the whole budget instead of releasing at the first probe, and it
     // says it released with the attempts still there.
-    assert_eq!(decision.outcome, "deadline", "{decision:?}");
+    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
     assert!(
         decision.probes > 1,
         "the gate must poll, not glance: {decision:?}"
@@ -206,7 +206,7 @@ fn a_deferred_restart_over_live_attempts_is_not_released_by_the_front_door_const
     assert!(!decision.settles_quietly(), "{decision:?}");
     assert_eq!(
         decision.settlement(),
-        "live_attempts_force_settled",
+        "planned_restart_cooperative_handoff",
         "{decision:?}"
     );
     assert_eq!(decision.door, RestartTriggerDoor::Deferred);
@@ -214,13 +214,10 @@ fn a_deferred_restart_over_live_attempts_is_not_released_by_the_front_door_const
     let json = decision.to_json();
     assert_eq!(json["door"], "deferred");
     assert_eq!(json["engineAtStart"], 4);
-    assert_eq!(json["settlement"], "live_attempts_force_settled");
-    assert_eq!(
-        json["proceedReason"],
-        "deadline-live-attempts-force-settled"
-    );
+    assert_eq!(json["settlement"], "planned_restart_cooperative_handoff");
+    assert_eq!(json["proceedReason"], "cooperative-restart-handoff");
     let line = decision.log_line();
-    assert!(line.contains("outcome=deadline"), "{line}");
+    assert!(line.contains("outcome=cooperative-handoff"), "{line}");
     assert!(line.contains("engine=4"), "{line}");
 }
 
@@ -407,7 +404,12 @@ fn both_doors_reach_the_same_verdict_for_the_same_observation() {
     // engine that cannot be read.
     let cases: [(&str, Option<u64>, &str, &str); 3] = [
         ("quiet", Some(0), "quiet-now", "quiet-now"),
-        ("live", Some(2), "deadline", "deadline"),
+        (
+            "live",
+            Some(2),
+            "cooperative-handoff",
+            "cooperative-handoff",
+        ),
         ("unreadable", None, "deadline-unobserved", "unobserved"),
     ];
     for (label, engine, blocking_expected, deferred_expected) in cases {
@@ -485,7 +487,7 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
         "{decision:?}"
     );
     assert_eq!(decision.engine_at_start, Some(5), "{decision:?}");
-    assert_eq!(decision.outcome, "deadline", "{decision:?}");
+    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
     assert!(!decision.settles_quietly(), "{decision:?}");
 
     // A `500` whose body claims a count is `unknown`, never that count: the front
@@ -504,7 +506,7 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
         "{broken:?}"
     );
     assert_eq!(broken.engine_at_start, Some(5), "{broken:?}");
-    assert_eq!(broken.outcome, "deadline", "{broken:?}");
+    assert_eq!(broken.outcome, "cooperative-handoff", "{broken:?}");
     assert!(!broken.settles_quietly(), "{broken:?}");
 
     // And the readable front door changes nothing: it never outranks the engine.
@@ -519,7 +521,10 @@ fn a_front_door_that_cannot_be_read_does_not_hide_the_engines_count() {
         quiet_looking.front_door_at_start,
         FrontDoorProof::Counted(0)
     );
-    assert_eq!(quiet_looking.outcome, "deadline", "{quiet_looking:?}");
+    assert_eq!(
+        quiet_looking.outcome, "cooperative-handoff",
+        "{quiet_looking:?}"
+    );
 }
 
 /// (7) Real HTTP end-to-end wiring for `POST /restart-deferred`: drives the live

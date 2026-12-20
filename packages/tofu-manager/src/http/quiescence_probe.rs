@@ -233,14 +233,13 @@ where
                     break;
                 }
                 if deadline.expired() {
-                    // Only a count that was actually read may be released as
-                    // `deadline`: the gate watched attempts until its budget ran
-                    // out. A hold that never saw the engine is a different fact
-                    // and says so — it proceeded on the admission that it could
-                    // not observe the worker, never as evidence of quiescence.
+                    // Real in-flight count drives release: if the engine reported
+                    // live attempts, do not force-settle them at a fixed budget.
+                    // Proceed with cooperative restart handoff (the drain path)
+                    // while keeping the observation on record.
                     decision.outcome = if decision.in_flight_at_release.is_some() {
                         decision.observed = true;
-                        "deadline".into()
+                        "cooperative-handoff".into()
                     } else {
                         "deadline-unobserved".into()
                     };
@@ -278,6 +277,13 @@ pub(super) fn log_restart_trigger(decision: &RestartTriggerDecision) {
             decision.log_line()
         ),
         "quiet-now" => slog!(Info, "restart trigger: {}", decision.log_line()),
+        "cooperative-handoff" => slog!(
+            Warning,
+            "restart trigger proceeding with cooperative handoff after observing {} live attempt(s) still in flight under cause {}; not force-settling: {}",
+            decision.in_flight_at_release.unwrap_or(0),
+            decision.proceed_reason(),
+            decision.log_line()
+        ),
         "deadline" => slog!(
             Warning,
             "restart trigger released at its deadline with attempts still in flight; explicitly force-settling {} live attempt(s) under cause {}: {}",
@@ -656,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn the_owned_single_process_registry_releases_only_after_it_is_idle() {
+    fn the_owned_single_process_registry_releases_by_real_inflight_without_force_settle() {
         let absent = Object::new();
         let busy = probe_registry(measured_registry(3), &absent, |_| {});
         assert_eq!(busy.front_door, FrontDoorProof::WorkerRegistry(3));
@@ -664,16 +670,22 @@ mod tests {
         assert!(!busy.quiet);
         assert_eq!(busy.engine_in_flight, None);
 
-        let deadline =
+        // Budget elapsed while attempts are still live: proceed with
+        // cooperative handoff (real observed count), never force-settle.
+        let handoff =
             await_restart_quiescence("test", "manager", 0.02, Duration::from_millis(1), || {
                 RestartProbe::Observed(busy.clone())
             });
-        assert_eq!(deadline.outcome, "deadline");
-        assert_eq!(deadline.in_flight_at_release, Some(3));
-        assert!(deadline.observed);
+        assert_eq!(handoff.outcome, "cooperative-handoff");
+        assert_eq!(handoff.in_flight_at_release, Some(3));
+        assert!(handoff.observed);
+        assert_eq!(handoff.settlement(), "planned_restart_cooperative_handoff");
+        assert_eq!(handoff.proceed_reason(), "cooperative-restart-handoff");
+        assert!(!handoff.settles_quietly());
 
+        // Driven by real in-flight count: releases only once the engine reports 0.
         let idle = probe_registry(measured_registry(0), &absent, |_| {});
-        let mut observations = [busy, idle].into_iter();
+        let mut observations = [busy.clone(), busy, idle].into_iter();
         let settled = await_deferred_restart_quiescence(
             "test",
             "manager",
@@ -683,7 +695,8 @@ mod tests {
         );
         assert_eq!(settled.outcome, "quiet");
         assert_eq!(settled.in_flight_at_release, Some(0));
-        assert_eq!(settled.probes, 2);
+        assert_eq!(settled.probes, 3);
+        assert!(settled.settles_quietly());
     }
 
     #[test]

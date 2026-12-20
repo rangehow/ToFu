@@ -466,6 +466,10 @@
     },
     {
       "path": "contracts/worker_control_v1.json"
+    },
+    {
+      "path": "contracts/paper_figure_style_reference_v1.json",
+      "guard": "packages/tofu-paper/tests/paper_figure_style_reference.rs"
     }
   ],
   "authority": [
@@ -522,6 +526,7 @@
     "docs/PAPER_QUALITY.md",
     "docs/DOCUMENT_PIPELINE.md",
     "docs/PAPER_STYLE_EVIDENCE.md",
+    "docs/PAPER_FIGURE_STYLE_REFERENCE.md",
     "docs/STORAGE_PERFORMANCE_CHARTER.md",
     "docs/TOFUDB_SCALE_PROGRAM.md",
     "docs/TOFUDB_PIPELINE_CRITICAL_PATH.md",

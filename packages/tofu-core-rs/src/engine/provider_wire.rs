@@ -7330,11 +7330,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         };
         if !self.lineage.is_empty()
             && !merged_extras.contains_key("_prompt_cache_key")
-            && supports_openai_prompt_cache_key(
-                target.protocol,
-                &target.base_url,
-                &target.wire_model_id,
-            )
+            && supports_openai_prompt_cache_key(target.protocol, target.inference_profile.as_ref())
         {
             merged_extras.insert(
                 "_prompt_cache_key".into(),
@@ -8929,26 +8925,16 @@ pub fn default_gateway_profiles(
     })]
 }
 
-fn supports_openai_prompt_cache_key(
-    protocol: Protocol,
-    base_url: &str,
-    wire_model_id: &str,
-) -> bool {
-    if protocol == Protocol::Responses {
-        return true;
-    }
-    if protocol != Protocol::OpenAi {
+fn supports_openai_prompt_cache_key(protocol: Protocol, inference_profile: Option<&Value>) -> bool {
+    if !matches!(protocol, Protocol::OpenAi | Protocol::Responses) {
         return false;
     }
-    let lower_url = base_url.to_ascii_lowercase();
-    let lower_model = wire_model_id.to_ascii_lowercase();
-    lower_url.contains("openai.com")
-        || lower_url.contains("chatgpt.com")
-        || lower_model.starts_with("gpt-")
-        || lower_model.contains("/gpt-")
-        || lower_model.starts_with("o1")
-        || lower_model.starts_with("o3")
-        || lower_model.starts_with("o4")
+    inference_profile
+        .and_then(|p| p.get("features"))
+        .and_then(Value::as_object)
+        .and_then(|features| features.get("prompt_cache_key"))
+        .and_then(Value::as_str)
+        != Some("unsupported")
 }
 
 fn derive_prompt_cache_key(lineage: &str, model: &str) -> String {
@@ -8959,6 +8945,102 @@ fn derive_prompt_cache_key(lineage: &str, model: &str) -> String {
     hasher.update(model.as_bytes());
     let digest = hex::encode(hasher.finalize());
     format!("tofu:{}", &digest[..24])
+}
+
+#[cfg(test)]
+mod prompt_cache_key_tests {
+    use super::super::types::{Message, Role};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn make_openai_compat_provider(
+        lineage: &str,
+        wire_model_id: &str,
+        profile: Option<Value>,
+    ) -> ResilientStreamingProvider<Arc<HttpStreamingTransport>> {
+        let target = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            api_key: "sk-test".into(),
+            wire_model_id: wire_model_id.into(),
+            max_tokens: 1024,
+            inference_profile: profile,
+            ..WireEndpointTarget::default()
+        };
+        let mut routes = HashMap::new();
+        routes.insert(wire_model_id.into(), vec![target]);
+        ResilientStreamingProvider {
+            transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+            routes,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: lineage.into(),
+            working_dir: String::new(),
+            trace_id: "test-prompt-cache-key".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+            retry: RetryBackoffConfig::default(),
+        }
+    }
+
+    fn prepared_prompt_cache_key(
+        provider: &ResilientStreamingProvider<Arc<HttpStreamingTransport>>,
+        wire_model_id: &str,
+    ) -> Option<String> {
+        let req = ProviderRequest::new(
+            wire_model_id.into(),
+            vec![Message::text(Role::User, "hello")],
+            1,
+            false,
+        );
+        let target = &provider.routes[wire_model_id][0];
+        let prep = provider
+            .prepare_for_target(&req, target, None, None, true, false, false, false, false)
+            .unwrap();
+        let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
+        body.get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn deepseek_openai_compat_gets_stable_prompt_cache_key_per_lineage_and_model() {
+        let p1 = make_openai_compat_provider("conv-a", "deepseek-v3", None);
+        let p2 = make_openai_compat_provider("conv-a", "deepseek-v3", None);
+        let k1 = prepared_prompt_cache_key(&p1, "deepseek-v3").expect("key injected");
+        let k2 = prepared_prompt_cache_key(&p2, "deepseek-v3").expect("key injected");
+        assert_eq!(k1, k2, "same lineage+model must produce same key");
+        assert!(k1.starts_with("tofu:"));
+
+        let p_other_lineage = make_openai_compat_provider("conv-b", "deepseek-v3", None);
+        let k_other_lineage = prepared_prompt_cache_key(&p_other_lineage, "deepseek-v3").unwrap();
+        assert_ne!(
+            k1, k_other_lineage,
+            "different lineage must produce different key"
+        );
+
+        let p_other_model = make_openai_compat_provider("conv-a", "deepseek-r1", None);
+        let k_other_model = prepared_prompt_cache_key(&p_other_model, "deepseek-r1").unwrap();
+        assert_ne!(
+            k1, k_other_model,
+            "different model must produce different key"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_opt_out_via_inference_profile_features() {
+        let profile = json!({
+            "features": {"prompt_cache_key": "unsupported"}
+        });
+        let p = make_openai_compat_provider("conv-a", "deepseek-v3", Some(profile));
+        let key = prepared_prompt_cache_key(&p, "deepseek-v3");
+        assert_eq!(key, None, "explicit opt-out must suppress prompt_cache_key");
+    }
 }
 
 fn contains_system_section(payload: &[u8], section: &str) -> bool {

@@ -365,6 +365,12 @@ pub struct FigureAuditSummary {
     pub records: Vec<FigureAuditRecord>,
 }
 
+impl Default for FigureAuditSummary {
+    fn default() -> Self {
+        audit_figures_with_style(&[])
+    }
+}
+
 /// Presentation facts that must be supplied before a figure can be verified.
 /// Missing (`None`) facts are unverified, never guessed.
 pub fn figure_presentation_unknowns(input: &FigureAuditInput) -> Vec<String> {

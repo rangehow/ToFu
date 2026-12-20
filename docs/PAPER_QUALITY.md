@@ -216,6 +216,14 @@ blocking error in `blocking_errors`; missing facts are marked `unverified`,
 never guessed. Empty figure sets are also unverified. Cross-figure palette
 inconsistency is reported as `palette_not_house_style`.
 
+`packages/tofu-paper/src/project_overview.rs` projects the same summary into
+`SubmissionReadiness.figure_audit`; any blocking error, failed gate, or
+unverified figure metric forces the submission `verdict` to `red` (never green)
+and contributes to `blocking_gaps` / `next_actions`. The overview extracts
+vector figure facts (node prose, self-contained labels, minipage widths,
+alignment, gutters, font size, palette) deterministically from TeX; raster or
+unmeasured figures stay unverified.
+
 `packages/tofu-core-rs/src/engine/serve/research_document.rs` builds the
 `FigureAuditInput` for every generated figure from its typed spec plus explicit
 `presentation` facts, extends the persisted `figure_audit` output with

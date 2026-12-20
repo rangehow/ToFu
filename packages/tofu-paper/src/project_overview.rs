@@ -25,6 +25,11 @@ use crate::bib_citations::{
 };
 use crate::pdf_text::extract_pdf_text;
 use crate::review::extract_review_values;
+use tofu_research::research::figure_depth_audit::{
+    audit_figures_with_style, FigureAuditInput, FigureAuditSummary, FigureRole, PanelAlignment,
+};
+use tofu_research::research::figures::PalettePreset;
+
 use crate::tex_diagnostics::{
     balanced_braces, check_wide_figure_pdf_heights, extract_latex_errors, overfull_boxes,
     pages_from_log_text, parse_synctex_struct, run_pure_source_checks, section_headings,
@@ -647,6 +652,10 @@ pub struct SubmissionReadiness {
     pub gate_summary: SubmissionGateSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub venue_policy: Option<VenueGateSummary>,
+    /// Deterministic figure depth/style/readability gate. Any finding or
+    /// unverified presentation metric blocks submission readiness.
+    #[serde(default)]
+    pub figure_audit: FigureAuditSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_review: Option<SimulatedReviewSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4956,6 +4965,371 @@ fn simulated_review_from_health(check_health: &PaperCheckHealth) -> Option<Simul
     })
 }
 
+fn parse_fraction_spec(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if !(trimmed.contains("\\linewidth")
+        || trimmed.contains("\\textwidth")
+        || trimmed.contains("\\columnwidth")
+        || trimmed.contains("\\hsize"))
+    {
+        return None;
+    }
+    let num: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_cm_spec(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if !trimmed.contains("cm") {
+        return None;
+    }
+    let num: String = trimmed
+        .chars()
+        .skip_while(|c| !(c.is_ascii_digit() || *c == '.'))
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn figure_body_is_vector(body: &str) -> bool {
+    body.contains("\\begin{tikzpicture}")
+        || body.contains("\\begin{axis}")
+        || body.contains("\\begin{groupplot}")
+}
+
+fn extract_tikz_node_texts(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = body[pos..].find("\\node") {
+        let after_cmd = pos + rel + "\\node".len();
+        let Some(open_rel) = body[after_cmd..].find('{') else {
+            break;
+        };
+        let open = after_cmd + open_rel;
+        let (raw, next) = balanced_braces(body, open);
+        let cleaned = clean_latex_prose(&raw).trim().to_string();
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+        pos = next.max(after_cmd + 1);
+    }
+    out
+}
+
+fn extract_axis_label_texts(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["xlabel", "ylabel"] {
+        let mut pos = 0usize;
+        while let Some(rel) = body[pos..].find(key) {
+            let mut cursor = pos + rel + key.len();
+            while cursor < body.len()
+                && body[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '=')
+            {
+                cursor += body[cursor..].chars().next().map_or(0, char::len_utf8);
+            }
+            if body[cursor..].starts_with('{') {
+                let (raw, next) = balanced_braces(body, cursor);
+                let cleaned = clean_latex_prose(&raw).trim().to_string();
+                if !cleaned.is_empty() {
+                    out.push(cleaned);
+                }
+                pos = next.max(cursor + 1);
+            } else {
+                pos = cursor.max(pos + 1);
+            }
+        }
+    }
+    out
+}
+
+struct MiniPanelSpec {
+    alignment: Option<PanelAlignment>,
+    width_fraction: Option<f64>,
+}
+
+fn extract_minipages(body: &str) -> Vec<MiniPanelSpec> {
+    let mut panels = Vec::new();
+    let mut pos = 0usize;
+    let needle = "\\begin{minipage}";
+    while let Some(rel) = body[pos..].find(needle) {
+        let mut cursor = pos + rel + needle.len();
+        while cursor < body.len()
+            && body[cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            cursor += body[cursor..].chars().next().map_or(0, char::len_utf8);
+        }
+        let mut alignment = None;
+        if body[cursor..].starts_with('[') {
+            if let Some(close) = body[cursor..].find(']') {
+                alignment = match body[cursor + 1..cursor + close].trim() {
+                    "t" => Some(PanelAlignment::Top),
+                    "b" => Some(PanelAlignment::Bottom),
+                    "c" => Some(PanelAlignment::Center),
+                    _ => None,
+                };
+                cursor += close + 1;
+            }
+        }
+        while cursor < body.len()
+            && body[cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            cursor += body[cursor..].chars().next().map_or(0, char::len_utf8);
+        }
+        let mut width_fraction = None;
+        if body[cursor..].starts_with('{') {
+            width_fraction = parse_fraction_spec(&balanced_braces(body, cursor).0);
+        }
+        panels.push(MiniPanelSpec {
+            alignment,
+            width_fraction,
+        });
+        pos = cursor.max(pos + needle.len());
+    }
+    panels
+}
+
+fn extract_panel_gutter_cm(body: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for (needle, braced) in [("\\hspace{", true), ("horizontal sep=", false)] {
+        let mut pos = 0usize;
+        while let Some(rel) = body[pos..].find(needle) {
+            let start = pos + rel + needle.len();
+            let raw = if braced && body[start..].starts_with('{') {
+                balanced_braces(body, start).0
+            } else {
+                body[start..]
+                    .split([',', ']', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if let Some(v) = parse_cm_spec(&raw) {
+                best = Some(best.map_or(v, |b: f64| b.min(v)));
+            }
+            pos = start.max(pos + 1);
+        }
+    }
+    best
+}
+
+fn extract_min_font_pt(body: &str) -> f64 {
+    let mut min_pt = 10.0f64;
+    for (cmd, pt) in [
+        ("\\tiny", 5.0),
+        ("\\scriptsize", 7.0),
+        ("\\footnotesize", 8.0),
+        ("\\small", 9.0),
+        ("\\normalsize", 10.0),
+    ] {
+        if body.contains(cmd) && pt < min_pt {
+            min_pt = pt;
+        }
+    }
+    min_pt
+}
+
+fn detect_body_palette(body: &str) -> PalettePreset {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("0072b2") || lower.contains("okabe") {
+        PalettePreset::OkabeIto
+    } else if lower.contains("3c5488") || lower.contains("nature") || lower.contains("npg") {
+        PalettePreset::Nature
+    } else if lower.contains("003b73") || lower.contains("acl_classic") {
+        PalettePreset::Acl
+    } else {
+        PalettePreset::Editorial
+    }
+}
+
+fn overview_figure_audit_input(body: &str) -> FigureAuditInput {
+    let mut input = FigureAuditInput {
+        role: FigureRole::Other,
+        box_count: None,
+        concrete_examples: None,
+        has_quantitative_values: None,
+        labels: Vec::new(),
+        label_budget_chars: None,
+        is_decorative_only: false,
+        prose_chars: None,
+        caption_dependent: None,
+        panel_width_fraction: None,
+        panel_gutter_cm: None,
+        panel_vertical_alignment: None,
+        font_size_pt: None,
+        palette: None,
+    };
+    if !figure_body_is_vector(body) {
+        return input;
+    }
+    let node_texts = extract_tikz_node_texts(body);
+    let mut labels = node_texts.clone();
+    for text in extract_axis_label_texts(body) {
+        if !labels.contains(&text) {
+            labels.push(text);
+        }
+    }
+    let prose_chars: usize = node_texts.iter().map(|t| t.chars().count()).sum();
+    let panels = extract_minipages(body);
+    let (width_fraction, gutter_cm, alignment) = if panels.len() >= 2 {
+        let min_width = panels
+            .iter()
+            .map(|p| p.width_fraction)
+            .collect::<Option<Vec<f64>>>()
+            .map(|widths| widths.into_iter().fold(f64::INFINITY, f64::min));
+        let alignment = if panels
+            .iter()
+            .any(|p| p.alignment == Some(PanelAlignment::Top))
+        {
+            Some(PanelAlignment::Top)
+        } else if panels
+            .iter()
+            .any(|p| p.alignment == Some(PanelAlignment::Bottom))
+        {
+            Some(PanelAlignment::Bottom)
+        } else {
+            Some(PanelAlignment::Center)
+        };
+        (min_width, extract_panel_gutter_cm(body), alignment)
+    } else {
+        (Some(1.0), Some(0.25), Some(PanelAlignment::Center))
+    };
+    input.role = if body.contains("\\begin{axis}") || body.contains("\\begin{groupplot}") {
+        FigureRole::ResultChart
+    } else if body.contains("hero_example") {
+        FigureRole::ConceptHero
+    } else {
+        FigureRole::Other
+    };
+    input.has_quantitative_values = match input.role {
+        FigureRole::ResultChart => {
+            if body.contains("\\addplot") || body.contains("xbar") || body.contains("ybar") {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    input.labels = labels;
+    input.prose_chars = Some(prose_chars);
+    input.caption_dependent = Some(input.labels.is_empty());
+    input.panel_width_fraction = width_fraction;
+    input.panel_gutter_cm = gutter_cm;
+    input.panel_vertical_alignment = alignment;
+    input.font_size_pt = Some(extract_min_font_pt(body));
+    input.palette = Some(detect_body_palette(body));
+    input
+}
+
+fn audit_overview_figures(
+    sources: &[(String, String, Option<i64>)],
+    figures: &[PaperVisualAsset],
+) -> FigureAuditSummary {
+    let stripped: Vec<(String, String)> = sources
+        .iter()
+        .map(|(rel, raw, _)| (rel.clone(), strip_tex_comments(raw)))
+        .collect();
+    let source_map: HashMap<&str, &str> = stripped
+        .iter()
+        .map(|(rel, raw)| (rel.as_str(), raw.as_str()))
+        .collect();
+    let resolve_body = |rel: &str, body: &str| -> Option<String> {
+        if figure_body_is_vector(body) {
+            return Some(body.to_string());
+        }
+        let re = re_input_cmd()?;
+        let base = rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        for cap in re.captures_iter(body) {
+            let target = cap.get(1)?.as_str().trim();
+            let mut candidates = Vec::new();
+            if target.ends_with(".tex") || target.ends_with(".ltx") {
+                candidates.push(target.to_string());
+            } else {
+                candidates.push(format!("{target}.tex"));
+                candidates.push(target.to_string());
+            }
+            let with_base: Vec<String> = candidates
+                .iter()
+                .map(|c| {
+                    if base.is_empty() {
+                        c.clone()
+                    } else {
+                        format!("{base}/{c}")
+                    }
+                })
+                .collect();
+            for cand in with_base.into_iter().chain(candidates) {
+                if let Some(found) = source_map.get(cand.as_str()) {
+                    return Some((*found).to_string());
+                }
+            }
+        }
+        None
+    };
+    let mut inputs: Vec<(String, FigureAuditInput)> = Vec::new();
+    for (rel, raw) in &stripped {
+        for (env_name, span, body) in iter_latex_environments(raw, FLOAT_ENVS) {
+            if !env_name.starts_with("figure") {
+                continue;
+            }
+            let label = re_label_cmd()
+                .and_then(|re| re.captures(body))
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{rel}:{}", line_number_at_byte(raw, span.start)));
+            let vector_body = resolve_body(rel, body).unwrap_or_default();
+            inputs.push((label, overview_figure_audit_input(&vector_body)));
+        }
+    }
+    if inputs.is_empty() {
+        for asset in figures.iter().filter(|f| f.kind == "figure") {
+            let name = if asset.label.is_empty() {
+                asset
+                    .asset_rel_path
+                    .clone()
+                    .unwrap_or_else(|| format!("figure{}", asset.index))
+            } else {
+                asset.label.clone()
+            };
+            let empty = FigureAuditInput {
+                role: FigureRole::Other,
+                box_count: None,
+                concrete_examples: None,
+                has_quantitative_values: None,
+                labels: Vec::new(),
+                label_budget_chars: None,
+                is_decorative_only: false,
+                prose_chars: None,
+                caption_dependent: None,
+                panel_width_fraction: None,
+                panel_gutter_cm: None,
+                panel_vertical_alignment: None,
+                font_size_pt: None,
+                palette: None,
+            };
+            inputs.push((name, empty));
+        }
+    }
+    audit_figures_with_style(&inputs)
+}
+
 /// Derive the honest per-paper submission verdict from existing check/review/venue gates.
 pub fn derive_submission_readiness(
     venue: Option<String>,
@@ -4964,6 +5338,7 @@ pub fn derive_submission_readiness(
     compile_status: &str,
     has_source_checks: bool,
     venue_policy: Option<&VenueGateSummary>,
+    figure_audit: &FigureAuditSummary,
     user_override: Option<SubmissionOverride>,
 ) -> SubmissionReadiness {
     let blockers = check_health.open_blocker_count;
@@ -4979,9 +5354,16 @@ pub fn derive_submission_readiness(
         check_health.review_score.is_some() && check_health.review_decision.is_none();
     let venue_policy_clean =
         venue_policy.is_some_and(|gate| gate.passed == Some(true) && gate.errors.is_empty());
+    let figure_gate_failed =
+        !figure_audit.blocking_errors.is_empty() || !figure_audit.passed || !figure_audit.verified;
     let verdict = if !evaluated {
         "unknown"
-    } else if blockers > 0 || compile_status == "error" || venue_errors > 0 || review_negative {
+    } else if blockers > 0
+        || compile_status == "error"
+        || venue_errors > 0
+        || review_negative
+        || figure_gate_failed
+    {
         "red"
     } else if venue.is_none()
         || venue_policy.is_none()
@@ -5009,6 +5391,7 @@ pub fn derive_submission_readiness(
                 .into_iter()
                 .flat_map(|gate| gate.errors.iter().take(8).cloned()),
         )
+        .chain(figure_audit.blocking_errors.iter().take(8).cloned())
     {
         let clean = truncate_text(&issue, 240);
         if !clean.is_empty() && !blocking_gaps.contains(&clean) && blocking_gaps.len() < 12 {
@@ -5043,6 +5426,13 @@ pub fn derive_submission_readiness(
     } else {
         reasons.push("no target venue specified; venue policy gate not evaluated".to_owned());
     }
+    reasons.push(format!(
+        "figure quality audit: status={}, checked={}, unverified={}, blocking_errors={}",
+        figure_audit.status,
+        figure_audit.checked_figures,
+        figure_audit.unverified_figures,
+        figure_audit.blocking_errors.len()
+    ));
     if let Some(review) = &simulated_review {
         let parts = [
             review.venue.clone(),
@@ -5103,6 +5493,16 @@ pub fn derive_submission_readiness(
             "Review {count} warning(s) in Checks & Review and re-run paper_audit."
         ));
     }
+    if figure_gate_failed {
+        let first = figure_audit
+            .blocking_errors
+            .first()
+            .map(|e| truncate_text(e, 160))
+            .unwrap_or_else(|| {
+                "Fix or verify the figure quality audit before submission.".to_string()
+            });
+        next_actions.push(format!("Fix figure quality gate: {first}"));
+    }
     if let Some(review) = &simulated_review {
         let weakness = review.weaknesses.first().cloned().or_else(|| {
             review
@@ -5153,6 +5553,7 @@ pub fn derive_submission_readiness(
             review_decision: check_health.review_decision.clone(),
         },
         venue_policy: venue_policy.cloned(),
+        figure_audit: figure_audit.clone(),
         simulated_review,
         user_override,
     }
@@ -5170,6 +5571,7 @@ pub fn recompute_submission_readiness(ms: &mut PaperManuscriptOverview) {
         &ms.compile_status,
         ms.main_tex_path.is_some(),
         prev.venue_policy.as_ref(),
+        &prev.figure_audit,
         prev.user_override,
     );
 }
@@ -5795,6 +6197,7 @@ fn analyze_tex_manuscript(
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
     let manuscript_id = stable_manuscript_id(&main_rel);
+    let figure_audit = audit_overview_figures(&sources, &figures);
     let meta = load_paper_meta_for(root, main_dir, &main_rel, recorder);
     let venue_sources: Vec<(String, String)> = sources
         .iter()
@@ -5817,6 +6220,7 @@ fn analyze_tex_manuscript(
         &compile_status,
         true,
         venue_policy.as_ref(),
+        &figure_audit,
         overrides.get(&manuscript_id).cloned(),
     );
 
@@ -5960,6 +6364,7 @@ fn analyze_pdf_only_manuscript(
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
     let pdf_manuscript_id = stable_manuscript_id(&rel);
+    let figure_audit = audit_overview_figures(&[], &[]);
     let overrides = load_submission_overrides(root, recorder);
     let submission_readiness = derive_submission_readiness(
         None,
@@ -5968,6 +6373,7 @@ fn analyze_pdf_only_manuscript(
         "compiled",
         false,
         None,
+        &figure_audit,
         overrides.get(&pdf_manuscript_id).cloned(),
     );
 
@@ -6192,6 +6598,7 @@ pub fn analyze_paper_project_summary_with_manifest(
                 cand.log_text.as_deref(),
             );
             let overrides = load_submission_overrides(&canon_root, &mut recorder);
+            let figure_audit = audit_overview_figures(&cand.sources, &[]);
             let readiness = derive_submission_readiness(
                 venue,
                 year,
@@ -6199,6 +6606,7 @@ pub fn analyze_paper_project_summary_with_manifest(
                 &cand.brief.compile_status,
                 true,
                 venue_policy.as_ref(),
+                &figure_audit,
                 overrides.get(&cand.brief.id).cloned(),
             );
             cand.brief.verdict = readiness.verdict.clone();
@@ -8948,6 +9356,14 @@ We present a deterministic submission readiness projection for research manuscri
 \end{abstract}
 \section{Introduction}
 This paper evaluates readiness using reproducible batch size and random seed reporting.
+Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
+\begin{figure}[t]
+\begin{tikzpicture}
+\node[font=\small] {Encoder};
+\end{tikzpicture}
+\caption{Deterministic readiness overview.}
+\label{fig:overview}
+\end{figure}
 \label{tofu-pipeline-body-end}
 \bibliography{refs}
 \end{document}
@@ -9049,6 +9465,97 @@ This paper evaluates readiness using reproducible batch size and random seed rep
             "{:#?}",
             ms.submission_readiness
         );
+    }
+
+    #[test]
+    fn submission_readiness_blocks_figure_audit_failures_even_when_paper_check_is_clean() {
+        let icml_meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#;
+        let long_prose = "This deterministic pipeline summary explains every stage in a long paragraph that makes the figure unreadable without reading the caption and crowds the canvas beyond the house prose budget.";
+        let prose_tex = CLEAN_ICML_TEX.replace(
+            r"\node[font=\small] {Encoder};",
+            &format!(r"\node[font=\small] {{{long_prose}}};"),
+        );
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(&tmp, &prose_tex, Some(icml_meta));
+        let ms = readiness_overview(&tmp);
+        assert_eq!(ms.check_health.open_blocker_count, 0);
+        assert_eq!(ms.check_health.warning_count, 0);
+        assert_eq!(ms.submission_readiness.figure_audit.status, "failed");
+        assert_eq!(
+            ms.submission_readiness.verdict, "red",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        assert!(ms
+            .submission_readiness
+            .figure_audit
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("large_prose_block")));
+
+        let panel_tex = CLEAN_ICML_TEX.replace(
+            "\\begin{tikzpicture}\n\\node[font=\\small] {Encoder};\n\\end{tikzpicture}",
+            "\\begin{tikzpicture}\n\\begin{minipage}[t]{0.05\\linewidth}\\tiny First panel\\end{minipage}\\hspace{0.01cm}\\begin{minipage}[t]{0.05\\linewidth}\\tiny Second panel\\end{minipage}\n\\end{tikzpicture}",
+        );
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(&tmp, &panel_tex, Some(icml_meta));
+        let ms = readiness_overview(&tmp);
+        assert_eq!(ms.check_health.open_blocker_count, 0);
+        assert_eq!(
+            ms.submission_readiness.verdict, "red",
+            "{:#?}",
+            ms.submission_readiness
+        );
+        let errors = ms
+            .submission_readiness
+            .figure_audit
+            .blocking_errors
+            .join("\n");
+        for code in [
+            "caption_dependent_meaning",
+            "narrow_panel",
+            "top_aligned_panel",
+            "cramped_panel",
+            "font_below_house_style",
+        ] {
+            assert!(errors.contains(code), "missing {code}: {errors}");
+        }
+    }
+
+    #[test]
+    fn submission_readiness_marks_missing_figure_metrics_unverified_and_never_green() {
+        let icml_meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#;
+        let raster_tex = CLEAN_ICML_TEX.replace(
+            "\\begin{tikzpicture}\n\\node[font=\\small] {Encoder};\n\\end{tikzpicture}",
+            "\\includegraphics{figures/plot.png}",
+        );
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(&tmp, &raster_tex, Some(icml_meta));
+        fs::create_dir_all(tmp.path().join("figures")).expect("mkdir figures");
+        fs::write(tmp.path().join("figures/plot.png"), b"\x89PNG\r\n\x1a\n").expect("write png");
+        let ms = readiness_overview(&tmp);
+        assert_eq!(ms.submission_readiness.figure_audit.status, "unverified");
+        assert!(ms.submission_readiness.figure_audit.unverified_figures > 0);
+        assert_ne!(ms.submission_readiness.verdict, "green");
+        assert_eq!(ms.submission_readiness.verdict, "red");
+        assert!(ms
+            .submission_readiness
+            .figure_audit
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+    }
+
+    #[test]
+    fn submission_readiness_passing_figures_can_be_green() {
+        let icml_meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long"}"#;
+        let tmp = TempDir::new().expect("tempdir");
+        write_readiness_fixture(&tmp, CLEAN_ICML_TEX, Some(icml_meta));
+        let ms = readiness_overview(&tmp);
+        assert_eq!(ms.submission_readiness.figure_audit.status, "passed");
+        assert!(ms.submission_readiness.figure_audit.passed);
+        assert!(ms.submission_readiness.figure_audit.verified);
+        assert_eq!(ms.submission_readiness.verdict, "green");
     }
 
     #[test]

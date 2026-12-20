@@ -269,6 +269,7 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
 
     manager::capture_inherited_children();
     resident::close_inherited_descriptors_on_exec();
+    resident::adopt_inherited_console_relays_from_env();
 
     let config = match Config::from_environment(source_root) {
         Ok(config) => config,
@@ -359,9 +360,10 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let error = std::process::Command::new(&executable)
-                .args(full_args.get(1..).unwrap_or(&[]))
-                .exec();
+            let mut cmd = std::process::Command::new(&executable);
+            cmd.args(full_args.get(1..).unwrap_or(&[]));
+            resident::apply_console_relay_env(&mut cmd);
+            let error = cmd.exec();
             slog!(Error, "re-exec failed: {error}");
             return 1;
         }
@@ -369,6 +371,7 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
         {
             let mut cmd = std::process::Command::new(&executable);
             cmd.args(full_args.get(1..).unwrap_or(&[]));
+            resident::apply_console_relay_env(&mut cmd);
             tofu_manager::win32::configure_background_command(&mut cmd);
             if let Err(error) = cmd.spawn() {
                 slog!(Error, "re-exec spawn failed: {error}");
@@ -489,6 +492,28 @@ mod tests {
             ),
             2
         );
+    }
+
+    #[test]
+    fn manager_startup_and_reload_use_console_relay_handoff_owner() {
+        // Composition contract for both manager entrypoints (`tofu-manager`
+        // main and `tofu manager`): startup must clear the inherited relay env,
+        // and reload must never forward a stale relay env.
+        let key = tofu_manager::resident::INHERITED_CONSOLE_RELAYS_ENV;
+        std::env::set_var(key, "999999\t/tmp/nope.log\tengine");
+        tofu_manager::resident::adopt_inherited_console_relays_from_env();
+        assert!(
+            std::env::var_os(key).is_none(),
+            "startup composition must remove inherited console relay env"
+        );
+
+        let mut cmd = std::process::Command::new("true");
+        cmd.env(key, "stale");
+        tofu_manager::resident::apply_console_relay_env(&mut cmd);
+        let has_stale = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new(key) && v == Some(std::ffi::OsStr::new("stale"))
+        });
+        assert!(!has_stale, "reload must not forward stale relay env");
     }
 
     #[test]

@@ -1394,6 +1394,15 @@ operator's terminal and refused by nothing. Refusing it instead would strand
 every manager whose checkout moved ahead of it, since convergence after a
 landing is exactly that path (`ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built`).
 
+A supervisor that already answers `/health` owns the supervisor port even when
+its generation is behind the checkout's; `ensure` returns that manager (and
+still promotes a matching candidate in place) instead of spawning a second
+`tofu-manager` that can only fail with `EADDRINUSE`. When `/health` does not
+answer but the port still has listeners, `ensure` waits for that owner up to
+its existing deadline and otherwise refuses naming the listener PID(s), never
+launching beside it. A refused manager bind itself names the owning PID(s) and
+exits before creating any lifecycle state.
+
 So the manager reports on itself, and every reader compares that:
 
 | surface | field | says |

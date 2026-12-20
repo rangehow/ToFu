@@ -236,18 +236,14 @@ fn main() {
     }
     // Bind before constructing managers: a second manager fails without
     // touching desired state or racing the active owner.
-    let listener = match std::net::TcpListener::bind((config.host.as_str(), config.port)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            slog!(
-                Error,
-                "cannot bind {}:{}: {error}",
-                config.host,
-                config.port
-            );
-            std::process::exit(1);
-        }
-    };
+    let listener =
+        match tofu_manager::http::bind_supervisor_listener(config.host.as_str(), config.port) {
+            Ok(listener) => listener,
+            Err(error) => {
+                slog!(Error, "{error}");
+                std::process::exit(1);
+            }
+        };
     let server = match Server::new(config) {
         Ok(server) => server,
         Err(error) => {

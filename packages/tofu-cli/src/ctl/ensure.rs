@@ -143,26 +143,54 @@ enum LaunchSlot {
 /// Single-flight gate before spawning: take the launch lock, recheck health
 /// immediately before returning the spawn slot, and if another ensure holds
 /// the lock, wait for its manager to become healthy until `deadline`.
+///
+/// Any live supervisor that answers `/health` owns the port even when its
+/// reported generation is behind the checkout: returning a launch slot there
+/// made `ensure` spawn a second `tofu-manager` that could only fail with
+/// EADDRINUSE. When no health answers but the port still has listeners, wait
+/// for that owner until `deadline` and otherwise refuse with the owner's PID
+/// instead of launching beside it.
 fn wait_for_launch_slot(
     config: &CtlConfig,
     project: &Path,
     project_text: &str,
-    expected_fp: &str,
     deadline: Instant,
 ) -> Result<LaunchSlot, EnsureError> {
     loop {
         if let Some(launch_lock) = try_acquire_launch_lock(project) {
             if let Some(health) = probe_manager_health_for_project(config, project_text)? {
-                if health_matches_generation(&health, expected_fp) {
-                    return Ok(LaunchSlot::Existing(health));
+                return Ok(LaunchSlot::Existing(health));
+            }
+            let owners = tofu_manager::lockstatus::listener_pids(config.supervisor_port);
+            if !owners.is_empty() {
+                while Instant::now() < deadline {
+                    if let Some(health) = probe_manager_health_for_project(config, project_text)? {
+                        return Ok(LaunchSlot::Existing(health));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
+                let owners = tofu_manager::lockstatus::listener_pids(config.supervisor_port);
+                let owners = if owners.is_empty() {
+                    "an unidentified process".to_owned()
+                } else {
+                    format!(
+                        "pid {}",
+                        owners
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                };
+                return Err(EnsureError::Unavailable(format!(
+                    "supervisor port {} on {} is already owned by {owners} but /health did not answer before the deadline; not launching a second manager beside it",
+                    config.supervisor_port, config.supervisor_host
+                )));
             }
             return Ok(LaunchSlot::Launch(launch_lock));
         }
         if let Some(health) = probe_manager_health_for_project(config, project_text)? {
-            if health_matches_generation(&health, expected_fp) {
-                return Ok(LaunchSlot::Existing(health));
-            }
+            return Ok(LaunchSlot::Existing(health));
         }
         if Instant::now() >= deadline {
             return Err(EnsureError::Unavailable(format!(
@@ -172,6 +200,98 @@ fn wait_for_launch_slot(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Settle a manager that already answers `/health`: current generation is
+/// ready, an unbuilt checkout edit stays untouched, and a stale generation
+/// with a matching candidate is promoted in place.
+fn settle_existing_manager(
+    config: &CtlConfig,
+    project: &Path,
+    project_text: &str,
+    checkout_fp: Option<&str>,
+    expected_fp: &str,
+    timeout_secs: f64,
+    health: Value,
+) -> Result<Value, EnsureError> {
+    if health_matches_generation(&health, expected_fp) {
+        return Ok(health);
+    }
+    // In a source checkout, unbuilt edits under `packages/tofu-manager/`
+    // advance `expected_fp` immediately before any new candidate binary
+    // exists on disk. When the live manager is already healthy and no
+    // installed/built candidate matches `expected_fp`, return Ok without
+    // spamming doomed `POST /reload` 409 requests every 60s via `ctl
+    // ensure`, while reloading immediately once a matching binary appears.
+    let reload_target_fp = reload_fingerprint_for_manager(&health, expected_fp);
+    let is_legacy_protocol_upgrade = reload_target_fp != expected_fp;
+    if checkout_fp.is_some()
+        && !is_legacy_protocol_upgrade
+        && !tofu_manager::http::has_reload_candidate_matching(project, expected_fp)
+    {
+        return Ok(health);
+    }
+    // Manager is running an older generation: trigger in-place reload and poll.
+    //
+    // This promotion is IMPLICIT — nobody typed "reload"; an incidental
+    // `tofu` command noticed the checkout's generation was ahead. It is
+    // therefore named, not hidden: the request says `ctl_ensure` in the
+    // manager's closed requester set, carries a requestId, and the manager
+    // journals it before the exec so the image it creates can answer who
+    // asked. On 2026-12-13 22:16:03 the same promotion re-exec'd pid 3683
+    // onto a release build written 25.8s earlier and nothing, anywhere,
+    // named it.
+    let requester = tofu_manager::reload_request::ReloadRequester::CtlEnsure;
+    let request_id = lifecycle_request_id(requester);
+    // Say it on the operator's own terminal as well: a command that promotes
+    // a build it did not make is the one case where a reload must not be
+    // discovered afterwards by noticing the PID changed.
+    eprintln!(
+        "tofu: the serving manager is at generation {} and the checkout at {}; promoting the built image (requestedBy={} requestId={request_id})",
+        &reload_fingerprint_for_manager(&health, expected_fp)[..reload_target_fp.len().min(12)],
+        &expected_fp[..expected_fp.len().min(12)],
+        requester.as_str(),
+    );
+    let reload_body = json!({
+        "projectPath": project_text,
+        "expectedFingerprint": reload_target_fp,
+        "source": config.source,
+        "requestedBy": requester.as_str(),
+        "requestId": request_id,
+    });
+    let reload_resp = http_client::post_json(
+        &config.supervisor_host,
+        config.supervisor_port,
+        "/reload",
+        &reload_body,
+        DEFAULT_RELOAD_TIMEOUT_SECS,
+    )
+    .map_err(|err| {
+        EnsureError::Unavailable(format!("cannot refresh stale lifecycle manager: {err}"))
+    })?;
+    if reload_resp.json.get("ok") != Some(&Value::Bool(true)) {
+        let msg = reload_resp
+            .json
+            .get("message")
+            .or_else(|| reload_resp.json.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("reload refused");
+        return Err(EnsureError::Unavailable(format!(
+            "cannot refresh stale lifecycle manager: {msg}"
+        )));
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(8.0));
+    while Instant::now() < deadline {
+        if let Some(refreshed) = probe_manager_health_for_project(config, project_text)? {
+            if health_matches_generation(&refreshed, expected_fp) {
+                return Ok(refreshed);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(EnsureError::Unavailable(
+        "lifecycle manager restarted but did not report the current source generation".into(),
+    ))
 }
 
 pub(super) fn ensure_manager_ready(
@@ -193,84 +313,15 @@ pub(super) fn ensure_manager_ready(
     }
 
     if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
-        if health_matches_generation(&health, &expected_fp) {
-            return Ok(health);
-        }
-        // In a source checkout, unbuilt edits under `packages/tofu-manager/`
-        // advance `expected_fp` immediately before any new candidate binary
-        // exists on disk. When the live manager is already healthy and no
-        // installed/built candidate matches `expected_fp`, return Ok without
-        // spamming doomed `POST /reload` 409 requests every 60s via `ctl
-        // ensure`, while reloading immediately once a matching binary appears.
-        let reload_target_fp = reload_fingerprint_for_manager(&health, &expected_fp);
-        let is_legacy_protocol_upgrade = reload_target_fp != expected_fp;
-        if checkout_fp.is_some()
-            && !is_legacy_protocol_upgrade
-            && !tofu_manager::http::has_reload_candidate_matching(&project, &expected_fp)
-        {
-            return Ok(health);
-        }
-        // Manager is running an older generation: trigger in-place reload and poll.
-        //
-        // This promotion is IMPLICIT — nobody typed "reload"; an incidental
-        // `tofu` command noticed the checkout's generation was ahead. It is
-        // therefore named, not hidden: the request says `ctl_ensure` in the
-        // manager's closed requester set, carries a requestId, and the manager
-        // journals it before the exec so the image it creates can answer who
-        // asked. On 2026-12-13 22:16:03 the same promotion re-exec'd pid 3683
-        // onto a release build written 25.8s earlier and nothing, anywhere,
-        // named it.
-        let requester = tofu_manager::reload_request::ReloadRequester::CtlEnsure;
-        let request_id = lifecycle_request_id(requester);
-        // Say it on the operator's own terminal as well: a command that promotes
-        // a build it did not make is the one case where a reload must not be
-        // discovered afterwards by noticing the PID changed.
-        eprintln!(
-            "tofu: the serving manager is at generation {} and the checkout at {}; promoting the built image (requestedBy={} requestId={request_id})",
-            &reload_fingerprint_for_manager(&health, &expected_fp)[..reload_target_fp.len().min(12)],
-            &expected_fp[..expected_fp.len().min(12)],
-            requester.as_str(),
+        return settle_existing_manager(
+            config,
+            &project,
+            &project_text,
+            checkout_fp.as_deref(),
+            &expected_fp,
+            timeout_secs,
+            health,
         );
-        let reload_body = json!({
-            "projectPath": project_text,
-            "expectedFingerprint": reload_target_fp,
-            "source": config.source,
-            "requestedBy": requester.as_str(),
-            "requestId": request_id,
-        });
-        let reload_resp = http_client::post_json(
-            &config.supervisor_host,
-            config.supervisor_port,
-            "/reload",
-            &reload_body,
-            DEFAULT_RELOAD_TIMEOUT_SECS,
-        )
-        .map_err(|err| {
-            EnsureError::Unavailable(format!("cannot refresh stale lifecycle manager: {err}"))
-        })?;
-        if reload_resp.json.get("ok") != Some(&Value::Bool(true)) {
-            let msg = reload_resp
-                .json
-                .get("message")
-                .or_else(|| reload_resp.json.get("error"))
-                .and_then(Value::as_str)
-                .unwrap_or("reload refused");
-            return Err(EnsureError::Unavailable(format!(
-                "cannot refresh stale lifecycle manager: {msg}"
-            )));
-        }
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(8.0));
-        while Instant::now() < deadline {
-            if let Some(refreshed) = probe_manager_health_for_project(config, &project_text)? {
-                if health_matches_generation(&refreshed, &expected_fp) {
-                    return Ok(refreshed);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        return Err(EnsureError::Unavailable(
-            "lifecycle manager restarted but did not report the current source generation".into(),
-        ));
     }
 
     if !allow_launch {
@@ -281,11 +332,20 @@ pub(super) fn ensure_manager_ready(
     }
 
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
-    let _launch_lock =
-        match wait_for_launch_slot(config, &project, &project_text, &expected_fp, deadline)? {
-            LaunchSlot::Existing(health) => return Ok(health),
-            LaunchSlot::Launch(launch_lock) => launch_lock,
-        };
+    let _launch_lock = match wait_for_launch_slot(config, &project, &project_text, deadline)? {
+        LaunchSlot::Existing(health) => {
+            return settle_existing_manager(
+                config,
+                &project,
+                &project_text,
+                checkout_fp.as_deref(),
+                &expected_fp,
+                timeout_secs,
+                health,
+            )
+        }
+        LaunchSlot::Launch(launch_lock) => launch_lock,
+    };
     let manager_bin = resolve_manager_launcher(&project)?;
     let log_dir = project.join("logs");
     let _ = log_retention::ensure_private_log_directory(&log_dir);
@@ -630,7 +690,7 @@ mod tests {
             check_inherited_env: false,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        let slot = wait_for_launch_slot(&config, &project, &project_text, &expected_fp, deadline)
+        let slot = wait_for_launch_slot(&config, &project, &project_text, deadline)
             .expect("waiter observes the healthy manager");
         match slot {
             LaunchSlot::Existing(health) => {
@@ -640,6 +700,85 @@ mod tests {
             LaunchSlot::Launch(_) => panic!("concurrent ensure must not get a spawn slot"),
         }
         drop(held);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    fn unreachable_config(project: &Path, port: u16) -> CtlConfig {
+        CtlConfig {
+            project: project.to_path_buf(),
+            supervisor_host: "127.0.0.1".into(),
+            supervisor_port: port,
+            json: false,
+            source: "tofu-ctl".into(),
+            timeout_override: None,
+            check_inherited_env: false,
+        }
+    }
+
+    #[test]
+    fn stale_generation_health_returns_existing_supervisor_not_a_spawn_slot() {
+        let project = scratch_project("stale");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let project_text = project.to_string_lossy().into_owned();
+        let reported_fp = "e".repeat(64);
+        serve_health_once(listener, project_text.clone(), reported_fp.clone());
+        let config = unreachable_config(&project, port);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match wait_for_launch_slot(&config, &project, &project_text, deadline)
+            .expect("an answering manager is observed")
+        {
+            LaunchSlot::Existing(health) => {
+                assert_eq!(health["sourceFingerprint"], Value::String(reported_fp));
+            }
+            LaunchSlot::Launch(_) => panic!(
+                "a live supervisor at another generation owns the port; ensure must not spawn a second one"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn occupied_supervisor_port_refuses_with_owner_pid_instead_of_spawning_beside_it() {
+        let project = scratch_project("occupied");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+        let project_text = project.to_string_lossy().into_owned();
+        let config = unreachable_config(&project, port);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let error = match wait_for_launch_slot(&config, &project, &project_text, deadline) {
+            Ok(LaunchSlot::Existing(_)) => panic!("unresponsive listener must not answer /health"),
+            Ok(LaunchSlot::Launch(_)) => {
+                panic!("an occupied port must never receive a second manager launch slot")
+            }
+            Err(error) => error,
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+        match error {
+            EnsureError::Unavailable(message) => {
+                assert!(
+                    message.contains(&format!("pid {}", std::process::id())),
+                    "refusal must name the port owner pid: {message}"
+                );
+                assert!(
+                    message.contains("not launching a second manager"),
+                    "refusal must say no second manager was launched: {message}"
+                );
+            }
+            other => panic!("expected attributable refusal, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&project);
     }
 }

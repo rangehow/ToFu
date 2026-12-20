@@ -13,7 +13,9 @@ use crate::routes::sorted_json_sha256_hex;
 use tofu_contracts::project_dispatch::{DispatchDocument, CUTOVER_FORMAT, LEGACY_NAMESPACE};
 use tofu_project::dispatch_repo_ext::seg_key;
 use tofu_turn_lifecycle::commitments::merge_commitments;
-use tofu_turn_lifecycle::progress::{build_translation, stored_translations, task_is_limit};
+use tofu_turn_lifecycle::progress::{
+    build_translation, stored_translations, task_completion_evidence_valid, task_is_limit,
+};
 use tofu_turn_lifecycle::task_history::{
     apply_board, is_indexed, plan_transition_in_memory, progress_head_key as canonical_head_key,
     scope_prefix,
@@ -865,14 +867,56 @@ pub(super) async fn handle_coordination_progress_prune(
         for title in &req.remove_titles {
             *explicit_remove_counts.entry(title.clone()).or_insert(0) += 1;
         }
+        if !req.remove_titles.is_empty() {
+            let mut validated = explicit_remove_counts.clone();
+            for task in &old_tasks {
+                let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+                let Some(remaining) = validated.get_mut(title) else {
+                    continue;
+                };
+                if *remaining == 0 {
+                    continue;
+                }
+                let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+                let reject = if matches!(status, "pending" | "in_progress") {
+                    Some(format!(
+                        "remove_titles cannot drop open task {title:?} (status {status}): first record a closed outcome with completed + evidence (or `verified-free: <reason>`) or cancelled + non-empty reason"
+                    ))
+                } else if status == "completed" && !task_completion_evidence_valid(task) {
+                    Some(format!(
+                        "remove_titles cannot drop completed task {title:?} without completion evidence: add evidence (changed files, commit SHA, or verification result) or an explicit `verified-free: <reason>` in reason first"
+                    ))
+                } else if status == "cancelled"
+                    && task
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    Some(format!(
+                        "remove_titles cannot drop cancelled task {title:?} without a reason: record a non-empty reason first"
+                    ))
+                } else if !matches!(status, "completed" | "cancelled") {
+                    Some(format!(
+                        "remove_titles cannot drop task {title:?} with unaccountable status {status}"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(detail) = reject {
+                    return v4_bad_request(method, &detail, path, request_id);
+                }
+                *remaining -= 1;
+            }
+        }
 
         let mut remaining_tasks: Vec<Value> = Vec::with_capacity(old_tasks.len());
         let mut pruned_completed: usize = 0;
         let mut pruned_cancelled: usize = 0;
-        let mut pruned_limits: usize = 0;
-        let mut pruned_orphans: usize = 0;
+        let pruned_limits: usize = 0;
+        let pruned_orphans: usize = 0;
         let mut removed_titles: Vec<String> = Vec::new();
-        let mut cancelled_stale: usize = 0;
+        let mut accountable_cancellations: usize = 0;
 
         for (task, tkey) in old_tasks.iter().zip(previous_keys.iter()) {
             let title = task
@@ -922,10 +966,11 @@ pub(super) async fn handle_coordination_progress_prune(
                     }
                 });
 
-            // Explicit `remove_titles` takes effect unless the row is a genuinely live worker.
+            // Explicit `remove_titles` only drops closed, accountable terminal rows
+            // (validated above fail-closed for open or unaccountable terminal rows).
             let mut explicit_drop = false;
             if let Some(rem) = explicit_remove_counts.get_mut(&title) {
-                if *rem > 0 && !has_live_worker {
+                if *rem > 0 {
                     *rem -= 1;
                     explicit_drop = true;
                 }
@@ -941,44 +986,60 @@ pub(super) async fn handle_coordination_progress_prune(
                 removed_titles.push(title);
                 continue;
             }
-            if req.prune_limits && is_terminal_limit {
-                pruned_limits += 1;
-                removed_titles.push(title);
-                continue;
-            }
-            if req.prune_orphaned_dispatches && is_orphaned_dispatch {
-                pruned_orphans += 1;
-                removed_titles.push(title);
-                continue;
-            }
             if explicit_drop {
                 if status == "completed" {
                     pruned_completed += 1;
                 } else if status == "cancelled" {
                     pruned_cancelled += 1;
-                } else if is_terminal_limit {
-                    pruned_limits += 1;
-                } else if is_orphaned_dispatch {
-                    pruned_orphans += 1;
                 }
                 removed_titles.push(title);
                 continue;
             }
-            if req.cancel_stale_in_progress && status == "in_progress" && !has_live_worker {
-                let mut cancelled = task.clone();
-                if let Some(obj) = cancelled.as_object_mut() {
-                    obj.insert("status".to_owned(), Value::String("cancelled".to_owned()));
-                    obj.insert(
-                        "reason".to_owned(),
-                        Value::String(
-                            "Cancelled as stale in-progress task without a live Worker".to_owned(),
-                        ),
-                    );
-                    obj.remove("blocker");
+            // `prune_limits` / `prune_orphaned_dispatches` never drop open rows into
+            // `dropped` history: they rewrite the row in place to an accountable
+            // `cancelled` + explicit non-empty reason, kept on the board so a later
+            // `prune_cancelled` archives it with its recorded outcome.
+            if matches!(status, "pending" | "in_progress") {
+                let rewrite_reason = if req.prune_orphaned_dispatches && is_orphaned_dispatch {
+                    let aid_detail = blocker_aid
+                        .map(|aid| format!(" (assignment {aid})"))
+                        .unwrap_or_default();
+                    Some(format!(
+                        "Auto-cancelled orphaned dispatch{aid_detail}: linked Worker assignment is no longer live (missing or terminal)"
+                    ))
+                } else if req.prune_limits && is_terminal_limit {
+                    let limit_detail = task
+                        .pointer("/blocker/limit")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|limit| format!(": {limit} remains unverified"))
+                        .unwrap_or_else(|| {
+                            ": required external resource remains unavailable and unverified"
+                                .to_owned()
+                        });
+                    Some(format!(
+                        "Auto-cancelled terminal external limit{limit_detail}"
+                    ))
+                } else if req.cancel_stale_in_progress
+                    && status == "in_progress"
+                    && !has_live_worker
+                {
+                    Some("Cancelled as stale in-progress task without a live Worker".to_owned())
+                } else {
+                    None
+                };
+                if let Some(reason) = rewrite_reason {
+                    let mut cancelled = task.clone();
+                    if let Some(obj) = cancelled.as_object_mut() {
+                        obj.insert("status".to_owned(), Value::String("cancelled".to_owned()));
+                        obj.insert("reason".to_owned(), Value::String(reason));
+                        obj.remove("blocker");
+                    }
+                    accountable_cancellations += 1;
+                    remaining_tasks.push(cancelled);
+                    continue;
                 }
-                cancelled_stale += 1;
-                remaining_tasks.push(cancelled);
-                continue;
             }
             remaining_tasks.push(task.clone());
         }
@@ -986,7 +1047,7 @@ pub(super) async fn handle_coordination_progress_prune(
         let summary_changed = req.summary.as_deref().is_some_and(|next_sum| {
             old_board.get("summary").and_then(Value::as_str) != Some(next_sum)
         });
-        if removed_titles.is_empty() && cancelled_stale == 0 && !summary_changed {
+        if removed_titles.is_empty() && accountable_cancellations == 0 && !summary_changed {
             return v4_json_response(
                 method,
                 StatusCode::OK,
@@ -994,8 +1055,8 @@ pub(super) async fn handle_coordination_progress_prune(
                     "pruned_count": 0,
                     "pruned_completed": 0,
                     "pruned_cancelled": 0,
-                    "pruned_limits": 0,
-                    "pruned_orphans": 0,
+                    "pruned_limits": pruned_limits,
+                    "pruned_orphans": pruned_orphans,
                     "remaining_count": old_tasks.len(),
                     "revision": old_revision,
                     "removed_titles": [],
@@ -1605,15 +1666,88 @@ mod tests {
         );
         *store.fail_active_jobs.lock().unwrap() = false;
 
-        // 4. Full prune: completed + cancelled + orphaned dispatches + cancel_stale_in_progress
-        //    + attempt to remove_titles a LIVE worker ("Live worker D" must be protected!).
+        // 4. Explicit `remove_titles` on an open in_progress row fails closed (4xx)
+        //    and leaves the board untouched.
+        let reject_body = serde_json::to_vec(&json!({
+            "path": project,
+            "remove_titles": ["Live worker D"],
+        }))
+        .unwrap();
+        let (st, reject) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &reject_body,
+                Some(&auth),
+                "req-remove-open",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "open remove_titles must be 4xx: {reject}"
+        );
+        let reject_text = reject.to_string();
+        assert!(
+            reject_text.contains("remove_titles cannot drop open task"),
+            "error must explain why: {reject_text}"
+        );
+        assert!(
+            reject_text.contains("completed + evidence") && reject_text.contains("cancelled"),
+            "error must name the required accountable outcome: {reject_text}"
+        );
+        // Completed rows from the legacy board lack evidence, so remove_titles also
+        // refuses them instead of silently deleting unclosed terminal rows.
+        let reject_evidence_body = serde_json::to_vec(&json!({
+            "path": project,
+            "remove_titles": ["Done A"],
+        }))
+        .unwrap();
+        let (st, reject_evidence) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &reject_evidence_body,
+                Some(&auth),
+                "req-remove-no-evidence",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "completed row without evidence must not be silently removed: {reject_evidence}"
+        );
+        assert!(reject_evidence
+            .to_string()
+            .contains("without completion evidence"));
+        {
+            let recs = store.records.lock().unwrap();
+            let (_, ver_after_rejects) = recs
+                .get(&(PROGRESS_HEAD_NAMESPACE.to_owned(), head_key.clone()))
+                .expect("head persisted");
+            assert_eq!(
+                *ver_after_rejects, 2,
+                "rejected remove_titles must not mutate the board"
+            );
+        }
+
+        // 5. Full prune: completed + cancelled rows archive; orphaned dispatches and
+        //    stale in-progress rows are rewritten in place to cancelled + explicit
+        //    reason (never dropped off the board as open rows).
         let prune_body = serde_json::to_vec(&json!({
             "path": project,
             "prune_completed": true,
             "prune_cancelled": true,
             "prune_orphaned_dispatches": true,
             "cancel_stale_in_progress": true,
-            "remove_titles": ["Live worker D"],
             "summary": "Owner cleaned board",
         }))
         .unwrap();
@@ -1634,9 +1768,10 @@ mod tests {
         let data = &res["data"];
         assert_eq!(data["pruned_completed"], json!(2));
         assert_eq!(data["pruned_cancelled"], json!(1));
-        assert_eq!(data["pruned_orphans"], json!(2)); // Orphaned zombie E + Dead worker F
-        assert_eq!(data["pruned_count"], json!(5));
-        assert_eq!(data["remaining_count"], json!(3)); // Live worker D, Pending G, Manual stale H (cancelled)
+        assert_eq!(data["pruned_orphans"], json!(0)); // converted in place, not dropped
+        assert_eq!(data["pruned_limits"], json!(0));
+        assert_eq!(data["pruned_count"], json!(3));
+        assert_eq!(data["remaining_count"], json!(5));
         assert_eq!(data["revision"], json!(5));
         let removed: Vec<&str> = data["removed_titles"]
             .as_array()
@@ -1644,51 +1779,134 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
+        assert_eq!(removed.len(), 3);
         assert!(removed.contains(&"Done A"));
         assert!(removed.contains(&"Done B"));
         assert!(removed.contains(&"Cancelled C"));
-        assert!(removed.contains(&"Orphaned zombie E"));
-        assert!(removed.contains(&"Dead worker F"));
+        assert!(!removed.contains(&"Orphaned zombie E"));
+        assert!(!removed.contains(&"Dead worker F"));
         assert!(
             !removed.contains(&"Live worker D"),
             "genuinely live worker must NEVER be dropped"
         );
 
-        // 5. Inspect committed board head + durable task history.
-        let recs = store.records.lock().unwrap();
-        let (head, ver) = recs
-            .get(&(PROGRESS_HEAD_NAMESPACE.to_owned(), head_key))
-            .expect("head persisted");
-        assert_eq!(*ver, 3);
-        let tasks = head["board"]["tasks"].as_array().unwrap();
-        assert_eq!(tasks.len(), 3);
-        assert_eq!(tasks[0]["title"], json!("Live worker D"));
-        assert_eq!(tasks[0]["status"], json!("in_progress"));
-        assert_eq!(tasks[1]["title"], json!("Pending G"));
-        assert_eq!(tasks[2]["title"], json!("Manual stale H"));
-        assert_eq!(tasks[2]["status"], json!("cancelled"));
-
-        // Verify ALL 8 original tasks exist in PROGRESS_HISTORY_NAMESPACE (zero history loss!).
+        // 6. Inspect committed board head + durable task history.
         let prefix = scope_prefix(&scope);
-        let history_titles: HashSet<String> = recs
+        {
+            let recs = store.records.lock().unwrap();
+            let (head, ver) = recs
+                .get(&(PROGRESS_HEAD_NAMESPACE.to_owned(), head_key))
+                .expect("head persisted");
+            assert_eq!(*ver, 3);
+            let tasks = head["board"]["tasks"].as_array().unwrap();
+            assert_eq!(tasks.len(), 5);
+            assert_eq!(tasks[0]["title"], json!("Live worker D"));
+            assert_eq!(tasks[0]["status"], json!("in_progress"));
+            assert_eq!(tasks[1]["title"], json!("Orphaned zombie E"));
+            assert_eq!(tasks[1]["status"], json!("cancelled"));
+            assert!(tasks[1].get("blocker").is_none());
+            assert!(tasks[1]["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()));
+            assert_eq!(tasks[2]["title"], json!("Dead worker F"));
+            assert_eq!(tasks[2]["status"], json!("cancelled"));
+            assert!(tasks[2].get("blocker").is_none());
+            assert!(tasks[2]["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()));
+            assert_eq!(tasks[3]["title"], json!("Pending G"));
+            assert_eq!(tasks[3]["status"], json!("pending"));
+            assert_eq!(tasks[4]["title"], json!("Manual stale H"));
+            assert_eq!(tasks[4]["status"], json!("cancelled"));
+            assert!(tasks[4]["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()));
+
+            // Verify ALL 8 original tasks exist in PROGRESS_HISTORY_NAMESPACE (zero history loss!).
+            let history_titles: HashSet<String> = recs
+                .iter()
+                .filter(|((ns, k), _)| ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix))
+                .filter_map(|(_, (v, _))| v["title"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(history_titles.len(), 8);
+            for expected in [
+                "Done A",
+                "Done B",
+                "Cancelled C",
+                "Live worker D",
+                "Orphaned zombie E",
+                "Dead worker F",
+                "Pending G",
+                "Manual stale H",
+            ] {
+                assert!(
+                    history_titles.contains(expected),
+                    "missing durable history for {expected}"
+                );
+            }
+            // Converted rows must be recorded as accountable cancelled entries
+            // (never `dropped: true` without a reason).
+            for converted in ["Orphaned zombie E", "Dead worker F", "Manual stale H"] {
+                let rec = recs
+                    .iter()
+                    .filter(|((ns, k), _)| {
+                        ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix)
+                    })
+                    .map(|(_, (v, _))| v)
+                    .find(|v| v["title"] == json!(converted))
+                    .unwrap_or_else(|| panic!("missing history record for {converted}"));
+                assert_eq!(rec["status"], json!("cancelled"), "{converted}");
+                assert_ne!(rec["dropped"], json!(true), "{converted}");
+            }
+        }
+
+        // 7. A later `prune_cancelled` archives the rewritten accountable rows cleanly.
+        let followup_body = serde_json::to_vec(&json!({
+            "path": project,
+            "prune_cancelled": true,
+        }))
+        .unwrap();
+        let (st, followup) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &followup_body,
+                Some(&auth),
+                "req-prune-cancelled-followup",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "follow-up prune failed: {followup}");
+        let data = &followup["data"];
+        assert_eq!(data["pruned_cancelled"], json!(3));
+        assert_eq!(data["pruned_count"], json!(3));
+        assert_eq!(data["remaining_count"], json!(2));
+        let removed: Vec<&str> = data["removed_titles"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|((ns, k), _)| ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix))
-            .filter_map(|(_, (v, _))| v["title"].as_str().map(str::to_owned))
+            .filter_map(Value::as_str)
             .collect();
-        assert_eq!(history_titles.len(), 8);
-        for expected in [
-            "Done A",
-            "Done B",
-            "Cancelled C",
-            "Live worker D",
-            "Orphaned zombie E",
-            "Dead worker F",
-            "Pending G",
-            "Manual stale H",
-        ] {
+        assert_eq!(removed.len(), 3);
+        assert!(removed.contains(&"Orphaned zombie E"));
+        assert!(removed.contains(&"Dead worker F"));
+        assert!(removed.contains(&"Manual stale H"));
+        let recs = store.records.lock().unwrap();
+        for title in ["Orphaned zombie E", "Dead worker F", "Manual stale H"] {
+            let rec = recs
+                .iter()
+                .filter(|((ns, k), _)| ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix))
+                .map(|(_, (v, _))| v)
+                .find(|v| v["title"] == json!(title))
+                .unwrap_or_else(|| panic!("missing history record for {title}"));
+            assert_eq!(rec["status"], json!("cancelled"), "{title}");
+            assert_ne!(rec["dropped"], json!(true), "{title}");
             assert!(
-                history_titles.contains(expected),
-                "missing durable history for {expected}"
+                rec["reason"].as_str().is_some_and(|r| !r.trim().is_empty()),
+                "archived history for {title} must keep the recorded reason: {rec}"
             );
         }
     }
@@ -1830,20 +2048,272 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "prune_limits failed: {res}");
         let data = &res["data"];
-        assert_eq!(data["pruned_limits"], json!(1));
-        assert_eq!(data["pruned_orphans"], json!(1));
-        assert_eq!(data["pruned_count"], json!(2));
-        assert_eq!(data["remaining_count"], json!(2));
-        let removed: Vec<&str> = data["removed_titles"]
-            .as_array()
-            .unwrap()
+        assert_eq!(data["pruned_limits"], json!(0)); // rewritten to cancelled+reason, not dropped
+        assert_eq!(data["pruned_orphans"], json!(0)); // rewritten to cancelled+reason, not dropped
+        assert_eq!(data["pruned_count"], json!(0));
+        assert!(data["removed_titles"].as_array().unwrap().is_empty());
+        assert_eq!(data["remaining_count"], json!(4));
+        assert_eq!(data["revision"], json!(3));
+
+        let prefix = scope_prefix(&scope);
+        {
+            let recs = store.records.lock().unwrap();
+            let (head, _) = recs
+                .get(&(PROGRESS_HEAD_NAMESPACE.to_owned(), head_key))
+                .expect("head persisted");
+            let tasks = head["board"]["tasks"].as_array().unwrap();
+            assert_eq!(tasks.len(), 4);
+            assert_eq!(tasks[0]["title"], json!("Terminal GPU cluster limit"));
+            assert_eq!(tasks[0]["status"], json!("cancelled"));
+            assert!(tasks[0].get("blocker").is_none());
+            let limit_reason = tasks[0]["reason"].as_str().unwrap_or("");
+            assert!(
+                !limit_reason.trim().is_empty() && limit_reason.contains("terminal external limit"),
+                "limit rewrite must record an explicit reason: {limit_reason:?}"
+            );
+            assert_eq!(tasks[1]["title"], json!("Actionable GPU wait"));
+            assert_eq!(tasks[1]["status"], json!("pending"));
+            assert_eq!(tasks[2]["title"], json!("Pending zombie dispatch"));
+            assert_eq!(tasks[2]["status"], json!("cancelled"));
+            assert!(tasks[2].get("blocker").is_none());
+            let orphan_reason = tasks[2]["reason"].as_str().unwrap_or("");
+            assert!(
+                !orphan_reason.trim().is_empty() && orphan_reason.contains("orphaned dispatch"),
+                "orphan rewrite must record an explicit reason: {orphan_reason:?}"
+            );
+            assert_eq!(tasks[3]["title"], json!("Pending live dispatch"));
+            assert_eq!(tasks[3]["status"], json!("pending"));
+
+            // History must not mark any converted open row as `dropped: true`.
+            for title in ["Terminal GPU cluster limit", "Pending zombie dispatch"] {
+                let rec = recs
+                    .iter()
+                    .filter(|((ns, k), _)| {
+                        ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix)
+                    })
+                    .map(|(_, (v, _))| v)
+                    .find(|v| v["title"] == json!(title))
+                    .unwrap_or_else(|| panic!("missing history record for {title}"));
+                assert_eq!(rec["status"], json!("cancelled"), "{title}");
+                assert_ne!(rec["dropped"], json!(true), "{title}");
+            }
+        }
+
+        // A follow-up prune_cancelled archives those accountable rows with their reasons.
+        let followup = serde_json::to_vec(&json!({
+            "path": project,
+            "prune_cancelled": true,
+        }))
+        .unwrap();
+        let (st, res2) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                "/api/v4/project/coordination/progress/prune",
+                &headers,
+                &followup,
+                Some(&auth),
+                "req-limits-2",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "follow-up prune_cancelled failed: {res2}"
+        );
+        assert_eq!(res2["data"]["pruned_cancelled"], json!(2));
+        assert_eq!(res2["data"]["pruned_count"], json!(2));
+        assert_eq!(res2["data"]["remaining_count"], json!(2));
+        let recs = store.records.lock().unwrap();
+        for title in ["Terminal GPU cluster limit", "Pending zombie dispatch"] {
+            let rec = recs
+                .iter()
+                .filter(|((ns, k), _)| ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix))
+                .map(|(_, (v, _))| v)
+                .find(|v| v["title"] == json!(title))
+                .unwrap_or_else(|| panic!("missing history record for {title}"));
+            assert_eq!(rec["status"], json!("cancelled"), "{title}");
+            assert_ne!(rec["dropped"], json!(true), "{title}");
+            assert!(
+                rec["reason"].as_str().is_some_and(|r| !r.trim().is_empty()),
+                "archived history for {title} must keep the recorded reason: {rec}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_prune_remove_titles_and_cancel_stale_enforce_accountable_terminal_reasons() {
+        let owner = 99i64;
+        let store = Arc::new(MockPruneStore::new());
+        let project = normalize_project_path("/repo/accountable-exit");
+        let (_, bkey) = coordination_identity(owner, &project).ok().expect("id");
+        store.insert_conv("coord-acc", &project);
+        store.insert_record(
+            COORDINATION_NAMESPACE,
+            &bkey,
+            json!({
+                "owner": owner,
+                "user_id": owner,
+                "projectPath": project,
+                "conversationId": "coord-acc",
+                "availability": "available",
+            }),
+            1,
+        );
+        let scope = json!({
+            "owner": owner,
+            "projectPath": project,
+            "coordinatorId": "coord-acc",
+            "bindingRevision": 1,
+        });
+        let board = json!({
+            "summary": "Accountable exit board",
+            "revision": 1,
+            "updatedAt": 1_750_000_000_000i64,
+            "tasks": [
+                {"title": "Verified done", "status": "completed", "evidence": "cargo test -p foo passed; commit abc123"},
+                {"title": "Unverified done", "status": "completed"},
+                {"title": "Explained cancel", "status": "cancelled", "reason": "owner dropped scope"},
+                {"title": "Bare cancel", "status": "cancelled"},
+                {"title": "Still pending", "status": "pending"},
+                {"title": "Stale running", "status": "in_progress", "progress": "left over"}
+            ]
+        });
+        let mut indexed = Map::new();
+        let keys = plan_transition_in_memory(&Value::Null, &[], &board, &indexed, true);
+        let changed =
+            apply_board(&mut indexed, &scope, &Value::Null, &[], &board, &keys, None).unwrap();
+        let prefix = scope_prefix(&scope);
+        for key in &changed {
+            store.insert_record(
+                PROGRESS_HISTORY_NAMESPACE,
+                &format!("{prefix}{key}"),
+                indexed[key].clone(),
+                1,
+            );
+        }
+        let head_key = canonical_head_key(owner as u64, &project);
+        store.insert_record(
+            PROGRESS_HEAD_NAMESPACE,
+            &head_key,
+            json!({
+                "scope": scope,
+                "board": board,
+                "taskKeys": keys,
+                "historyDelta": changed.iter().map(|k| indexed[k].clone()).collect::<Vec<_>>(),
+                "commitments": [],
+            }),
+            1,
+        );
+
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        let auth = owner_principal(owner, &["conversations"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let route_path = "/api/v4/project/coordination/progress/prune";
+
+        // 1. remove_titles refuses open, unevidenced completed, and reasonless cancelled rows.
+        for (title, needle) in [
+            ("Still pending", "remove_titles cannot drop open task"),
+            ("Stale running", "remove_titles cannot drop open task"),
+            ("Unverified done", "without completion evidence"),
+            ("Bare cancel", "without a reason"),
+        ] {
+            let body =
+                serde_json::to_vec(&json!({"path": project, "remove_titles": [title]})).unwrap();
+            let (st, res) = read_json(
+                handle_coordination_progress_prune(
+                    &routes,
+                    &Method::POST,
+                    route_path,
+                    &headers,
+                    &body,
+                    Some(&auth),
+                    &format!("req-acc-{title}"),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{title}: {res}");
+            assert!(
+                res.to_string().contains(needle),
+                "{title}: expected {needle:?} in {res}"
+            );
+        }
+
+        // 2. remove_titles succeeds for accountable terminal rows only.
+        let body = serde_json::to_vec(&json!({
+            "path": project,
+            "remove_titles": ["Verified done", "Explained cancel"],
+        }))
+        .unwrap();
+        let (st, res) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &body,
+                Some(&auth),
+                "req-acc-terminal",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "terminal remove failed: {res}");
+        assert_eq!(res["data"]["pruned_completed"], json!(1));
+        assert_eq!(res["data"]["pruned_cancelled"], json!(1));
+        assert_eq!(res["data"]["pruned_count"], json!(2));
+        assert_eq!(res["data"]["remaining_count"], json!(4));
+
+        // 3. cancel_stale_in_progress keeps a non-empty explicit reason.
+        let body = serde_json::to_vec(&json!({
+            "path": project,
+            "cancel_stale_in_progress": true,
+        }))
+        .unwrap();
+        let (st, res) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &body,
+                Some(&auth),
+                "req-acc-stale",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cancel_stale failed: {res}");
+        assert_eq!(res["data"]["pruned_count"], json!(0));
+        assert_eq!(res["data"]["remaining_count"], json!(4));
+        let recs = store.records.lock().unwrap();
+        let (head, _) = recs
+            .get(&(PROGRESS_HEAD_NAMESPACE.to_owned(), head_key))
+            .expect("head persisted");
+        let tasks = head["board"]["tasks"].as_array().unwrap();
+        let stale = tasks
             .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(removed.contains(&"Terminal GPU cluster limit"));
-        assert!(removed.contains(&"Pending zombie dispatch"));
-        assert!(!removed.contains(&"Actionable GPU wait"));
-        assert!(!removed.contains(&"Pending live dispatch"));
+            .find(|t| t["title"] == json!("Stale running"))
+            .expect("stale row kept");
+        assert_eq!(stale["status"], json!("cancelled"));
+        let reason = stale["reason"].as_str().unwrap_or("");
+        assert!(
+            !reason.trim().is_empty() && reason.contains("stale"),
+            "stale cancellation must record explicit reason: {reason:?}"
+        );
+        // Completed rows are never rewritten or stripped of their evidence requirement.
+        let unverified = tasks
+            .iter()
+            .find(|t| t["title"] == json!("Unverified done"))
+            .expect("unverified completed kept");
+        assert_eq!(unverified["status"], json!("completed"));
     }
 
     fn is_lower_hex_of_len(s: &str, len: usize) -> bool {

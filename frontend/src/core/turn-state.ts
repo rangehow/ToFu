@@ -496,7 +496,12 @@ function reduceEvent(
     updated.status = turnStatus(payload.status, updated.status);
   } else if (event.type === 'terminal_settlement') {
     updated.status = turnStatus(payload.status, updated.status);
-    updated.settlement = payload.settlement ?? {};
+    // A terminal frame without a settlement body (legacy logs or a slimmer
+    // producer) must not erase the last settled envelope carried by the
+    // snapshot; an explicit settlement object still replaces it.
+    if (payload.settlement !== undefined && payload.settlement !== null) {
+      updated.settlement = payload.settlement;
+    }
   } else if (event.type === 'projection_updated'
       || event.type === 'interaction_request') {
     updated.status = 'running';

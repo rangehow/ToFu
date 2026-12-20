@@ -627,6 +627,101 @@
     }
 
     #[test]
+    fn terminal_event_publishes_settlement_error_to_live_clients() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        append_settled(
+            &database,
+            &mut seed,
+            &AppendSettledRequest {
+                conversation_id: "settlement-live-conversation".to_owned(),
+                actor: "assistant".to_owned(),
+                status: "pending".to_owned(),
+                projection_json: serde_json::to_vec(&json!({"content": ""})).unwrap(),
+                projection_timestamp: None,
+                settlement_json: b"{}".to_vec(),
+                lane_id: "main".to_owned(),
+                command_id: "settlement-live-seed".to_owned(),
+                kind: "reply".to_owned(),
+                run_id: String::new(),
+                turn_id: "settlement-live-turn".to_owned(),
+                attempt_id: Some("settlement-live-attempt".to_owned()),
+                created_at_ms: 1_000,
+                committed_at_ms: 1_000,
+                defaults: TurnDefaults {
+                    allow_create: true,
+                    title: "Settlement live".to_owned(),
+                    settings_json: b"{}".to_vec(),
+                    created_at_ms: 1_000,
+                },
+            },
+        )
+        .unwrap();
+        database.commit(seed).unwrap();
+        let mut bind = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        attempt_bind(
+            &database,
+            &mut bind,
+            "settlement-live-attempt",
+            "settlement-live-task",
+            "",
+            1_100,
+        )
+        .unwrap();
+        database.commit(bind).unwrap();
+        let error = json!({
+            "kind": "internal",
+            "code": "internal",
+            "message": "Provider request delivery is unknown.",
+            "detail": "h2 response head failed: peer closed connection",
+            "retryable": false,
+            "source": "tofu-engine",
+        });
+        let settlement = json!({
+            "outcome": "failed",
+            "cause": "ingested",
+            "evidence": "generation_error",
+            "finishReason": "error",
+            "error": error,
+            "resumeOptions": [{"operation": "regenerate", "anchor": {"type": "turn_start"}}],
+            "usage": {"inputTokens": 12, "outputTokens": 3, "totalTokens": 15},
+        });
+        let mut request = live_projection_request("settlement-live-attempt", "final", 1_200);
+        request.terminal = true;
+        request.status = "failed".to_owned();
+        request.settlement = settlement.as_object().unwrap().clone();
+        request.error = error.as_object().unwrap().clone();
+        let mut terminal = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        event_record(&database, &mut terminal, &request).unwrap();
+        database.commit(terminal).unwrap();
+
+        let mut read = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let events: Value = serde_json::from_slice(
+            &events_list(
+                &database,
+                &mut read,
+                "settlement-live-attempt",
+                0,
+                20,
+                false,
+                &mut || false,
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        let last = events.as_array().unwrap().last().unwrap();
+        assert_eq!(last["type"], "terminal_settlement");
+        assert_eq!(last["payload"]["settlement"], settlement);
+        assert_eq!(last["payload"]["turnState"]["turnId"], "settlement-live-turn");
+        assert_eq!(last["payload"]["turnState"]["status"], "failed");
+        assert_eq!(last["payload"]["turnState"]["currentAttemptId"], "settlement-live-attempt");
+        assert_eq!(last["payload"]["turnState"]["settlement"], settlement);
+        assert_eq!(last["payload"]["turnState"]["updatedAt"], 1_200);
+    }
+
+    #[test]
     fn large_live_projection_uses_bounded_head_and_terminal_materializes_once() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

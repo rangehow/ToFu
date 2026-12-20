@@ -36,7 +36,7 @@ pub(in crate::engine) fn specification() -> &'static Value {
             "type": "function",
             "function": {
                 "name": NAME,
-                "description": "Read or update this Coordinator's durable task board. Use changes for exact-title edits, remove_titles in patch mode to remove obsolete rows, prune_terminal=true to archive all completed/cancelled rows into durable task history in one call, prune_orphaned_dispatches=true to clear verified dead/missing active_dispatch rows, or read={} before replacing tasks.",
+                "description": "Read or update the Coordinator task board: changes exact-title edits; remove_titles drops obsolete rows; prune_terminal=true archives terminal rows; prune_orphaned_dispatches/prune_limits turn dead dispatches or unavailable limits into cancelled+reason rows (next prune archives); read={} before replacing tasks. Open rows need evidence or reason to leave.",
                 "parameters": parameters,
             },
         })
@@ -856,10 +856,18 @@ fn receipt(changed: bool, board: &Value, patch_summary: &progress::BoardPatchSum
         "plan":crate::tools_catalog::todo::render_todo_snapshot(&plan, "Progress"),
         "next_step":"Shown to the human above this chat and kept as your checklist.",
     });
-    if !patch_summary.removed_titles.is_empty() {
+    let has_prune_summary = !patch_summary.removed_titles.is_empty()
+        || patch_summary.pruned_terminal > 0
+        || patch_summary.cancelled_orphaned > 0
+        || patch_summary.cancelled_limits > 0;
+    if has_prune_summary {
+        // pruned_count counts rows archived off the board (removed_titles.len());
+        // in-place cancelled conversions stay on the board and are reported
+        // separately through cancelled_orphaned / cancelled_limits.
         out["pruned_count"] = json!(patch_summary.removed_titles.len());
         out["pruned_terminal"] = json!(patch_summary.pruned_terminal);
-        out["pruned_orphaned"] = json!(patch_summary.pruned_orphaned);
+        out["cancelled_orphaned"] = json!(patch_summary.cancelled_orphaned);
+        out["cancelled_limits"] = json!(patch_summary.cancelled_limits);
         out["removed_titles"] = json!(patch_summary.removed_titles);
     }
     out
@@ -1197,7 +1205,11 @@ mod tests {
         // 250 completed + 40 cancelled + 29 pending + 1 live + 1 ended + 1 zombie + 28 manual in_progress = 350.
         let mut initial_tasks = Vec::with_capacity(350);
         for i in 0..250 {
-            initial_tasks.push(json!({"title": format!("Completed #{i}"), "status": "completed"}));
+            initial_tasks.push(json!({
+                "title": format!("Completed #{i}"),
+                "status": "completed",
+                "evidence": format!("verified step {i}"),
+            }));
         }
         for i in 0..40 {
             initial_tasks.push(json!({
@@ -1264,7 +1276,8 @@ mod tests {
             &port,
             json!({
                 "changes": [
-                    {"title": "Ended dispatch task", "status": "completed"},
+                    {"title": "Ended dispatch task", "status": "completed",
+                     "evidence": "dispatch ended; archive verified"},
                     {"title": "Pending #0", "progress": "still queued"},
                 ],
             }),
@@ -1304,15 +1317,29 @@ mod tests {
             "error must suggest closest board title: {res}"
         );
 
-        // D. Single tiny patch call prunes all 291 terminal rows + 1 verified orphan + 1 explicit
-        //    remove_titles row while keeping the genuinely LIVE worker & all 28 manual rows!
+        // D. Open rows never leave silently: first cancel Pending #28 with a reason,
+        //    then in the next update prune all terminal rows and turn the verified
+        //    orphan into an accountable cancelled row with a generated reason.
+        let (is_err, res) = call_board(
+            &port,
+            json!({
+                "changes": [{
+                    "title": "Pending #28",
+                    "status": "cancelled",
+                    "reason": "obsolete cleanup",
+                }],
+            }),
+        );
+        assert!(
+            !is_err,
+            "cancelling Pending #28 with a reason must succeed: {res}"
+        );
         let (is_err, res) = call_board(
             &port,
             json!({
                 "prune_terminal": true,
                 "prune_orphaned_dispatches": true,
-                "remove_titles": ["Pending #28"],
-                "summary": "Cleaned 350-task board in one call",
+                "summary": "Cleaned 350-task board in one accountable call",
             }),
         );
         assert!(
@@ -1320,12 +1347,15 @@ mod tests {
             "one-call patch prune on 350-task board must succeed: {res}"
         );
         assert_eq!(res["changed"], json!(true));
-        assert_eq!(res["pruned_terminal"], json!(291));
-        assert_eq!(res["pruned_orphaned"], json!(1));
-        assert_eq!(res["pruned_count"], json!(293));
-        assert_eq!(res["task_count"], json!(57)); // 28 pending + 1 live + 28 manual
+        // 250 completed seeded + Ended completed = 251, plus 40 cancelled + Pending #28 cancelled = 292.
+        assert_eq!(res["pruned_terminal"], json!(292));
+        assert_eq!(res["cancelled_orphaned"], json!(1));
+        assert_eq!(res["cancelled_limits"], json!(0));
+        assert_eq!(res["pruned_count"], json!(292));
+        assert_eq!(res["task_count"], json!(58)); // 28 pending + 1 live + 1 converted cancelled + 28 manual
 
-        // Read back the board and verify exact survivors.
+        // Read back the board and verify exact survivors; the orphan is still on
+        // the board as cancelled with a generated reason, not silently removed.
         let (is_err, view) = call_board(&port, json!({"read": {}}));
         assert!(!is_err, "reading cleaned board must succeed: {view}");
         let surviving_titles: HashSet<String> = view["tasks"]
@@ -1334,11 +1364,55 @@ mod tests {
             .iter()
             .filter_map(|t| t["title"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(surviving_titles.len(), 57);
+        assert_eq!(surviving_titles.len(), 58);
         assert!(
             surviving_titles.contains("Live worker task"),
             "genuinely live worker row must NEVER be pruned"
         );
+        assert!(
+            surviving_titles.contains("Zombie dispatch task"),
+            "converted orphan row stays on the board until the next prune"
+        );
+        let zombie_row = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["title"] == "Zombie dispatch task")
+            .expect("converted orphan row");
+        assert_eq!(zombie_row["status"], json!("cancelled"));
+        assert!(
+            zombie_row["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch aid-zombie")),
+            "converted orphan row must carry a generated reason: {zombie_row}"
+        );
+        assert!(!surviving_titles.contains("Ended dispatch task"));
+        assert!(!surviving_titles.contains("Pending #28"));
+        assert!(!surviving_titles.contains("Completed #0"));
+        assert!(!surviving_titles.contains("Cancelled #0"));
+
+        // A later prune archives the converted cancelled row from its terminal state.
+        let (is_err, res) = call_board(
+            &port,
+            json!({"prune_terminal": true, "summary": "Final cleanup"}),
+        );
+        assert!(
+            !is_err,
+            "archiving the converted cancelled row must succeed: {res}"
+        );
+        assert_eq!(res["pruned_terminal"], json!(1));
+        assert_eq!(res["pruned_count"], json!(1));
+        assert_eq!(res["task_count"], json!(57)); // 28 pending + 1 live + 28 manual
+        let (is_err, view) = call_board(&port, json!({"read": {}}));
+        assert!(!is_err, "reading final cleaned board must succeed: {view}");
+        let surviving_titles: HashSet<String> = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(surviving_titles.len(), 57);
+        assert!(surviving_titles.contains("Live worker task"));
         assert!(!surviving_titles.contains("Zombie dispatch task"));
         assert!(!surviving_titles.contains("Ended dispatch task"));
         assert!(!surviving_titles.contains("Pending #28"));
@@ -1853,7 +1927,7 @@ mod tests {
     fn finish_open_task(f: &TerminalFixture) -> Value {
         let (is_err, res) = call_board(
             &f.port,
-            json!({"changes": [{"title": "Finish fix", "status": "completed", "progress": "verified"}]}),
+            json!({"changes": [{"title": "Finish fix", "status": "completed", "progress": "verified", "evidence": "tests passed; fix committed"}]}),
         );
         assert!(!is_err, "completing board task must succeed: {res}");
         res
@@ -1937,16 +2011,193 @@ mod tests {
         assert!(!is_err, "empty board write must succeed: {res}");
         assert!(attention_records(&f.client, owner).is_empty());
         seed_open_task(&f);
+        // An open row cannot leave the board silently; cancel it with a reason first.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "Finish fix", "status": "cancelled", "reason": "cleared"}]}),
+        );
+        assert!(
+            !is_err,
+            "cancelling the open task with a reason must succeed: {res}"
+        );
+        // Cancelling the last open row makes the board all-terminal (non-empty):
+        // that transition records exactly one typed owner-attention row and wakes
+        // the Global Router home once.
+        let attention_after_cancel = attention_records(&f.client, owner);
+        assert_eq!(
+            attention_after_cancel.len(),
+            1,
+            "all-terminal transition must emit one owner-attention row: {attention_after_cancel:?}"
+        );
+        assert_eq!(
+            attention_after_cancel[0]["value"]["kind"],
+            json!(tofu_contracts::router_report_notice::BOARD_TERMINAL_ATTENTION_KIND)
+        );
+        assert_eq!(
+            attention_after_cancel[0]["value"]["coordinatorId"],
+            json!("coord-term")
+        );
+        let turns_after_cancel = router_home_turns(&f.client, owner);
+        assert_eq!(
+            turns_after_cancel.len(),
+            2,
+            "all-terminal transition must start one Router wake Turn (input + reply): {turns_after_cancel:?}"
+        );
+        assert!(
+            turns_after_cancel.iter().any(|t| t["projection"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("board terminal notice"))),
+            "Router wake must carry the typed board-terminal notice: {turns_after_cancel:?}"
+        );
         let (is_err, res) = call_board(
             &f.port,
             json!({"summary": "cleared", "tasks": [], "remove_titles": ["Finish fix"]}),
         );
         assert!(!is_err, "clearing board must succeed: {res}");
-        assert!(
-            attention_records(&f.client, owner).is_empty(),
-            "empty board must not emit owner attention"
+        assert_eq!(
+            attention_records(&f.client, owner).len(),
+            attention_after_cancel.len(),
+            "empty board transition must not emit additional owner attention"
         );
-        assert!(router_home_turns(&f.client, owner).is_empty());
+        assert_eq!(
+            router_home_turns(&f.client, owner).len(),
+            turns_after_cancel.len(),
+            "empty board transition must not wake the Global Router again"
+        );
+    }
+
+    #[test]
+    fn duplicate_title_open_row_renames_via_complete_replacement_and_cannot_drop() {
+        let owner = 706u64;
+        let f = terminal_fixture("duplicate-title", owner);
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "duplicate board",
+                "tasks": [
+                    {"title": "C", "status": "pending",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ],
+            }),
+        );
+        assert!(!is_err, "seeding duplicate-title board must succeed: {res}");
+        let (is_err, view) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading board must succeed: {view}");
+        // changes cannot tell same-title rows apart and now names the executable path.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "C", "status": "cancelled", "reason": "stop"}]}),
+        );
+        assert!(is_err, "ambiguous changes must fail closed");
+        let err = res.to_string();
+        assert!(
+            err.contains("ambiguous")
+                && err.contains("complete replacement")
+                && err.contains("remove_titles"),
+            "error must name the executable recovery path: {err}"
+        );
+        // Dropping the open row without a successor stays refused.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "duplicate board",
+                "tasks": [{"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}],
+                "remove_titles": ["C"],
+            }),
+        );
+        assert!(is_err, "omitting the open row must fail closed: {res}");
+        // Complete replacement renames the open row to a distinct title (listing the
+        // omitted old title in remove_titles); the open obligation survives.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "duplicate board",
+                "tasks": [
+                    {"title": "C renamed", "status": "pending",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ],
+                "remove_titles": ["C"],
+            }),
+        );
+        assert!(!is_err, "complete replacement rename must succeed: {res}");
+        let (is_err, view) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading renamed board must succeed: {view}");
+        let titles: Vec<&str> = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str())
+            .collect();
+        assert_eq!(titles, vec!["C renamed", "C"]);
+        // Now the renamed open row can be closed by exact title.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "C renamed", "status": "cancelled", "reason": "superseded"}]}),
+        );
+        assert!(!is_err, "closing renamed open row must succeed: {res}");
+    }
+
+    #[test]
+    fn prune_limits_flag_alone_converts_in_place_and_next_prune_archives() {
+        let owner = 705u64;
+        let f = terminal_fixture("prune-limits", owner);
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "limit board",
+                "tasks": [{
+                    "title": "GPU boundary",
+                    "status": "pending",
+                    "blocker": {
+                        "kind": "needs_external_resource",
+                        "resource": "GPU quota",
+                        "check": "nvidia-smi",
+                        "unavailable": true,
+                        "limit": "no quota this cycle",
+                    },
+                }],
+            }),
+        );
+        assert!(!is_err, "seeding limit row must succeed: {res}");
+        // prune_limits alone is a valid patch mode and converts the open limit row
+        // in place to cancelled+reason; it stays on the board for the next prune.
+        let (is_err, res) = call_board(&f.port, json!({"prune_limits": true}));
+        assert!(
+            !is_err,
+            "prune_limits=true alone must execute as a patch: {res}"
+        );
+        assert_eq!(res["changed"], json!(true));
+        assert_eq!(res["cancelled_limits"], json!(1));
+        assert_eq!(res["pruned_count"], json!(0));
+        assert_eq!(res["task_count"], json!(1));
+        let (is_err, view) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading board must succeed: {view}");
+        let row = &view["tasks"][0];
+        assert_eq!(row["title"], json!("GPU boundary"));
+        assert_eq!(row["status"], json!("cancelled"));
+        assert!(row["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("auto-cancelled by prune_limits")));
+        assert!(row.get("blocker").is_none());
+        // A later prune_terminal archives the converted terminal row.
+        let (is_err, res) = call_board(&f.port, json!({"prune_terminal": true}));
+        assert!(!is_err, "prune_terminal must archive converted rows: {res}");
+        assert_eq!(res["pruned_terminal"], json!(1));
+        assert_eq!(res["pruned_count"], json!(1));
+        assert_eq!(res["task_count"], json!(0));
+        // Existing patch flags remain accepted by the argument gate.
+        for args in [
+            json!({"prune_terminal": true}),
+            json!({"prune_orphaned_dispatches": true}),
+        ] {
+            let (is_err, res) = call_board(&f.port, args.clone());
+            assert!(
+                !is_err,
+                "existing prune flag must stay accepted {args}: {res}"
+            );
+        }
     }
 
     #[test]
@@ -1959,6 +2210,12 @@ mod tests {
         let turns = router_home_turns(&f.client, owner);
         assert_eq!(records.len(), 1);
         assert!(!turns.is_empty());
+        let receipt = records[0]["value"].clone();
+        assert_eq!(
+            receipt["kind"],
+            json!(tofu_contracts::router_report_notice::BOARD_TERMINAL_ATTENTION_KIND)
+        );
+        assert_eq!(receipt["status"], json!("open"));
         let head = f
             .client
             .query(
@@ -1974,23 +2231,49 @@ mod tests {
             )
             .unwrap();
         let board = head["value"]["board"].clone();
-        let again = super::super::coordination_runtime::emit_board_terminal_owner_attention(
-            &f.client,
-            &f.scope,
-            &board,
-            0,
-            Some(&f.db._root),
+        // Repeated settlements return the same client-visible terminal receipt
+        // without writing a second record or replaying the Router wake.
+        for _ in 0..2 {
+            let again = super::super::coordination_runtime::emit_board_terminal_owner_attention(
+                &f.client,
+                &f.scope,
+                &board,
+                0,
+                Some(&f.db._root),
+            );
+            assert_eq!(
+                again.as_ref(),
+                Some(&receipt),
+                "repeated settlement must idempotently return the stored terminal receipt"
+            );
+        }
+        assert_eq!(
+            attention_records(&f.client, owner),
+            records,
+            "repeated settlement must not change the client-visible attention state"
         );
-        assert!(
-            again.is_none(),
-            "repeated settlement must not emit a second record"
+        assert_eq!(
+            router_home_turns(&f.client, owner),
+            turns,
+            "repeated settlement must not replay the Router wake"
         );
+        // Repeated client polling returns the same terminal board and changes
+        // neither the attention record nor the Router wake state.
+        let (is_err, view1) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading terminal board must succeed: {view1}");
+        let (is_err, view2) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "repeated read must succeed: {view2}");
+        assert_eq!(view1, view2);
+        assert_eq!(attention_records(&f.client, owner), records);
+        assert_eq!(router_home_turns(&f.client, owner), turns);
+        // A later client board poll that edits an already-terminal board stays
+        // terminal and does not replay the completed settlement.
         let (is_err, res) = call_board(
             &f.port,
             json!({"changes": [{"title": "Finish fix", "progress": "verified twice"}]}),
         );
         assert!(!is_err, "all-terminal board edit must succeed: {res}");
-        assert_eq!(attention_records(&f.client, owner).len(), 1);
-        assert_eq!(router_home_turns(&f.client, owner).len(), turns.len());
+        assert_eq!(attention_records(&f.client, owner), records);
+        assert_eq!(router_home_turns(&f.client, owner), turns);
     }
 }

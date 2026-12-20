@@ -313,7 +313,7 @@ pub fn argument_alternatives_rule(tool_name: &str) -> Option<ArgumentAlternative
         "update_task_progress" => Some(ArgumentAlternativesRule {
             names: &["changes", "tasks", "read"],
             exactly_one: true,
-            next_action: "Pass changes/remove_titles/prune_terminal/prune_statuses/prune_orphaned_dispatches for a patch, tasks with summary for replacement, or read={} to inspect without writing.",
+            next_action: "Pass changes/remove_titles/prune_terminal/prune_limits/prune_statuses/prune_orphaned_dispatches for a patch, tasks with summary for replacement, or read={} to inspect without writing.",
         }),
         "browser_preview_page" => Some(ArgumentAlternativesRule {
             names: &["path", "url"],
@@ -444,6 +444,7 @@ pub fn check_argument_alternatives(tool_name: &str, value: &Value) -> ToolsResul
         let has_patch = map.get("changes").is_some_and(|v| !v.is_null())
             || (!has_tasks && map.get("remove_titles").is_some_and(|v| !v.is_null()))
             || map.get("prune_terminal") == Some(&Value::Bool(true))
+            || map.get("prune_limits") == Some(&Value::Bool(true))
             || map.get("prune_statuses").is_some_and(|v| !v.is_null())
             || map.get("prune_orphaned_dispatches") == Some(&Value::Bool(true));
         let mut modes: Vec<&str> = Vec::new();
@@ -459,7 +460,7 @@ pub fn check_argument_alternatives(tool_name: &str, value: &Value) -> ToolsResul
         if modes.is_empty() {
             return Err(ToolsError::contract_error(
                 "missing_required_arguments",
-                "Missing required arguments: exactly one of changes/remove_titles/prune_terminal/prune_orphaned_dispatches, tasks, or read.",
+                "Missing required arguments: exactly one of changes/remove_titles/prune_terminal/prune_limits/prune_statuses/prune_orphaned_dispatches, tasks, or read.",
                 "$",
                 true,
                 rule.next_action,
@@ -1699,6 +1700,38 @@ mod tests {
                 .unwrap()
                 .next_action
         );
+    }
+
+    #[test]
+    fn update_task_progress_argument_modes_accept_prune_limits_and_keep_gates() {
+        for args in [
+            json!({"prune_limits": true}),
+            json!({"prune_terminal": true}),
+            json!({"prune_orphaned_dispatches": true}),
+            json!({"prune_statuses": ["cancelled"]}),
+            json!({"remove_titles": ["A"]}),
+            json!({"changes": []}),
+            json!({"read": {}}),
+        ] {
+            assert!(
+                check_argument_alternatives("update_task_progress", &args).is_ok(),
+                "patch/read mode must be accepted: {args}"
+            );
+        }
+        let missing = check_argument_alternatives("update_task_progress", &json!({})).unwrap_err();
+        assert_eq!(missing.code.as_deref(), Some("missing_required_arguments"));
+        assert!(
+            missing.message.contains("prune_limits"),
+            "{}",
+            missing.message
+        );
+        let both = check_argument_alternatives(
+            "update_task_progress",
+            &json!({"prune_limits": true, "tasks": [], "summary": "S"}),
+        )
+        .unwrap_err();
+        assert_eq!(both.code.as_deref(), Some("invalid_argument_value"));
+        assert!(both.message.contains("prune"), "{}", both.message);
     }
 
     #[test]

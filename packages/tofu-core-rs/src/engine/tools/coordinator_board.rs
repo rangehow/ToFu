@@ -2112,6 +2112,67 @@ mod tests {
     }
 
     #[test]
+    fn prune_limits_flag_alone_converts_in_place_and_next_prune_archives() {
+        let owner = 705u64;
+        let f = terminal_fixture("prune-limits", owner);
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "limit board",
+                "tasks": [{
+                    "title": "GPU boundary",
+                    "status": "pending",
+                    "blocker": {
+                        "kind": "needs_external_resource",
+                        "resource": "GPU quota",
+                        "check": "nvidia-smi",
+                        "unavailable": true,
+                        "limit": "no quota this cycle",
+                    },
+                }],
+            }),
+        );
+        assert!(!is_err, "seeding limit row must succeed: {res}");
+        // prune_limits alone is a valid patch mode and converts the open limit row
+        // in place to cancelled+reason; it stays on the board for the next prune.
+        let (is_err, res) = call_board(&f.port, json!({"prune_limits": true}));
+        assert!(
+            !is_err,
+            "prune_limits=true alone must execute as a patch: {res}"
+        );
+        assert_eq!(res["changed"], json!(true));
+        assert_eq!(res["cancelled_limits"], json!(1));
+        assert_eq!(res["pruned_count"], json!(0));
+        assert_eq!(res["task_count"], json!(1));
+        let (is_err, view) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading board must succeed: {view}");
+        let row = &view["tasks"][0];
+        assert_eq!(row["title"], json!("GPU boundary"));
+        assert_eq!(row["status"], json!("cancelled"));
+        assert!(row["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("auto-cancelled by prune_limits")));
+        assert!(row.get("blocker").is_none());
+        // A later prune_terminal archives the converted terminal row.
+        let (is_err, res) = call_board(&f.port, json!({"prune_terminal": true}));
+        assert!(!is_err, "prune_terminal must archive converted rows: {res}");
+        assert_eq!(res["pruned_terminal"], json!(1));
+        assert_eq!(res["pruned_count"], json!(1));
+        assert_eq!(res["task_count"], json!(0));
+        // Existing patch flags remain accepted by the argument gate.
+        for args in [
+            json!({"prune_terminal": true}),
+            json!({"prune_orphaned_dispatches": true}),
+        ] {
+            let (is_err, res) = call_board(&f.port, args.clone());
+            assert!(
+                !is_err,
+                "existing prune flag must stay accepted {args}: {res}"
+            );
+        }
+    }
+
+    #[test]
     fn repeated_terminal_settlement_is_idempotent() {
         let owner = 704u64;
         let f = terminal_fixture("terminal-idempotent", owner);

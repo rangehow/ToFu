@@ -341,7 +341,7 @@ fn scratch_provider_midstream_disconnect_is_not_retried_or_completed() {
             TransportResponse {
                 status: Some(200),
                 body,
-                failure: Some(TransportFailure::Dropped(
+                failure: Some(TransportFailure::DeliveryUnknown(
                     "Content-Length body truncated".into(),
                 )),
             }
@@ -625,7 +625,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             let bytes = self
                 .body
                 .clone()
-                .ok_or_else(|| TransportFailure::Dropped("socket lost".into()))?;
+                .ok_or_else(|| TransportFailure::NotDelivered("socket lost".into()))?;
             Ok(StreamingHttpBody {
                 status: 200,
                 retry_after_secs: None,
@@ -1914,7 +1914,7 @@ fn lost_reply_after_a_pooled_post_does_not_redial_and_replay() {
         let second = send().err().unwrap();
         server.join().unwrap();
         assert!(
-            matches!(&second, TransportFailure::Dropped(s) if s.contains("response head failed")),
+            matches!(&second, TransportFailure::DeliveryUnknown(s) if s.contains("response head failed")),
             "{second:?}"
         );
     }
@@ -2890,7 +2890,7 @@ fn https_h2_close_after_partial_data_retries_on_fresh_connection() {
 }
 
 #[test]
-fn https_h2_close_after_complete_body_is_retryable_on_a_fresh_dial() {
+fn https_h2_close_after_complete_body_is_delivery_unknown_not_auto_replayed() {
     use std::io::Read;
     use std::sync::atomic::Ordering;
 
@@ -2910,7 +2910,7 @@ fn https_h2_close_after_complete_body_is_retryable_on_a_fresh_dial() {
         Err(err) => err,
     };
     match failure {
-        TransportFailure::Dropped(detail) => assert!(
+        TransportFailure::DeliveryUnknown(detail) => assert!(
             detail.contains("h2 response head failed"),
             "expected retryable dropped response-head failure, got {detail:?}"
         ),
@@ -3730,9 +3730,8 @@ fn route_service_unconfigured_and_all_unhealthy_are_distinguishable_typed_failur
 }
 
 #[test]
-fn resilient_provider_retries_a_lost_response_head_before_any_output() {
+fn resilient_provider_does_not_replay_delivery_unknown_lost_response_head() {
     use std::collections::HashMap;
-    use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest};
@@ -3753,22 +3752,13 @@ fn resilient_provider_retries_a_lost_response_head_before_any_output() {
             _trace_id: &str,
             _cancel: &CancelToken,
         ) -> Result<StreamingHttpBody, TransportFailure> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(TransportFailure::Dropped(
-                    "h2 response head failed: peer closed connection without close_notify".into(),
-                ));
-            }
-            let sse = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n"
-            );
-            Ok(StreamingHttpBody {
-                status: 200,
-                retry_after_secs: None,
-                response_meta: Default::default(),
-                reader: Box::new(Cursor::new(sse.as_bytes().to_vec())),
-            })
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // The full request body was sent but no response head arrived.
+            // Delivery is unknown (provider may have processed/billed), so the
+            // provider must NOT auto-replay.
+            Err(TransportFailure::DeliveryUnknown(
+                "h2 response head failed: peer closed connection without close_notify".into(),
+            ))
         }
     }
     let provider = ResilientStreamingProvider {
@@ -3807,12 +3797,22 @@ fn resilient_provider_retries_a_lost_response_head_before_any_output() {
     );
     let mut items = Vec::new();
     let outcome = provider.stream(&request, &mut |item| items.push(item), &CancelToken::new());
-    assert!(
-        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered"),
-        "{outcome:?}"
+    match outcome {
+        ProviderOutcome::Dropped { detail, .. } => {
+            assert!(
+                detail.contains("Provider request delivery is unknown. Automatic replay stopped."),
+                "must surface delivery uncertainty explicitly: {detail}"
+            );
+            assert!(detail.contains("response head failed"), "{detail}");
+        }
+        other => panic!("expected dropped delivery-unknown outcome, got {other:?}"),
+    }
+    assert_eq!(
+        provider.transport.calls.load(Ordering::SeqCst),
+        1,
+        "delivery-unknown must not be auto-replayed (double-charge risk)"
     );
-    assert_eq!(provider.transport.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(items.len(), 1, "failed first response emitted no output");
+    assert!(items.is_empty(), "no output should be emitted");
 }
 
 #[test]

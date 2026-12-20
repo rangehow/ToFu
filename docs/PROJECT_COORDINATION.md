@@ -191,10 +191,13 @@ duplicate rows have distinct titles, edit or close them by exact title through
 candidate groups must match one-to-one with the needed open rows with no ties
 (for example, two identical new-title rows matching one open row, or one
 candidate matching multiple old rows) — ambiguous groups are refused, never
-guessed. History matching pairs such content-preserving renames only for open
-rows and only when the candidate group is unambiguous, so the renamed row keeps
-its original task key and former title; terminal-row content matches never
-merge history.
+guessed. The rename successor path belongs only to complete replacement
+(`tasks`): patch-mode `changes`/`remove_titles` cannot rename an open duplicate,
+and a converted row removed by `remove_titles` in the same update fails closed
+as ambiguous instead of being offset by a rename deficit. History matching pairs
+such content-preserving renames only for open rows and only when the candidate
+group is unambiguous, so the renamed row keeps its original task key and former
+title; terminal-row content matches never merge history.
 
 `prune_terminal=true` (or `prune_statuses`) archives `completed` and
 `cancelled` rows off the active board into durable task history in one call.

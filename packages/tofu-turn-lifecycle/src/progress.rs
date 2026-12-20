@@ -1392,6 +1392,10 @@ fn validate_open_rows_retained(
             // conversions still present in `next` (same value, with
             // multiplicity) may match an unmatched open occurrence; fail closed
             // otherwise, including converted rows later removed by remove_titles.
+            let conversions_for_title = in_place_conversions
+                .iter()
+                .filter(|row| row.get("title").and_then(Value::as_str) == Some(title.as_str()))
+                .count();
             let mut surviving_converted = 0usize;
             for converted in in_place_conversions
                 .iter()
@@ -1403,6 +1407,13 @@ fn validate_open_rows_retained(
                     next_unmatched[ni] = false;
                     surviving_converted += 1;
                 }
+            }
+            // A converted row removed by remove_titles in the same call is never
+            // accounted for by a rename successor: fail closed directly instead
+            // of letting the deficit be offset by a new-title open clone.
+            if surviving_converted != conversions_for_title {
+                ambiguous.push(title.clone());
+                continue;
             }
             let deficit = unmatched_open.saturating_sub(surviving_converted);
             if deficit > 0 {
@@ -1435,7 +1446,7 @@ fn validate_open_rows_retained(
             })
             .map(|(idx, _)| idx)
             .collect();
-        let mut matched = candidates.len() == deficit && deficit > 0;
+        let mut matched = replacement && candidates.len() == deficit && deficit > 0;
         if matched {
             let mut available_old = vec![true; open_rows.len()];
             for &ci in &candidates {
@@ -3814,6 +3825,62 @@ mod tests {
         assert_eq!(ok["tasks"][0], prev["tasks"][0]);
         assert_eq!(ok["tasks"][1]["progress"], json!("edited"));
         assert_eq!(ok["tasks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn patch_mode_remove_titles_open_duplicate_cannot_be_replaced_by_new_title_clone() {
+        let prev = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "T", "status": "in_progress", "progress": "running"},
+            {"title": "T", "status": "cancelled", "reason": "old cancelled"}
+        ]});
+        // Patch mode remove_titles cannot distinguish the duplicate rows and must
+        // not let a new-title open clone absorb the removed open row's identity;
+        // rename belongs to complete replacement only.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "changes": [{"title": "T clone", "status": "in_progress", "progress": "running"}],
+                "remove_titles": ["T"]
+            }),
+        )
+        .expect_err("patch-mode remove_titles plus new-title clone must fail closed");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("T"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn duplicate_converted_row_removed_by_remove_titles_cannot_be_renamed_around() {
+        let orphans = HashSet::from(["a1".to_owned()]);
+        let prev = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "T", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+            {"title": "T", "status": "cancelled", "reason": "old cancelled"}
+        ]});
+        // The open row is converted in place by prune_orphaned_dispatches, then
+        // remove_titles deletes that converted row in the same call while a new
+        // title clones the original open row's fields. The removed conversion
+        // must fail closed, never be offset by the rename deficit.
+        let err = board_from_update_with_orphans(
+            &prev,
+            &json!({
+                "changes": [{
+                    "title": "T clone", "status": "pending",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}
+                }],
+                "prune_orphaned_dispatches": true,
+                "remove_titles": ["T"]
+            }),
+            Some(&orphans),
+        )
+        .expect_err("removed converted duplicate row must fail closed");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("T"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

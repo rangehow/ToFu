@@ -2717,6 +2717,14 @@ pub(super) fn tool_delegate_project_work(
     let mut opencode_fallback_models: Vec<String> = Vec::new();
     let mut skipped_cooled_free: Vec<String> = Vec::new();
     let mut supply_resolution = "native_owner_route";
+    let mut route_skipped: Vec<Value> = Vec::new();
+    let mut route_chosen_provider: Option<String> = None;
+    let mut route_chosen_tier: Option<&'static str> = None;
+    // Static delegation-time admission precheck mirroring `serve::antigravity::admitted`:
+    // unix + owner 1 + personal host. Unadmitted external CLI runtimes are
+    // skipped here instead of being selected and refused at execution time.
+    let route_external_admitted =
+        delegate_external_runtime_admitted(cc.data_root, cc.storage.owner_user_id);
 
     let settings_vendor_runtime = if settings_codex {
         Some(("codex_app_server", "codex"))
@@ -2752,78 +2760,97 @@ pub(super) fn tool_delegate_project_work(
                 is_error: true,
             };
         }
-        let (healthy, skipped) = cc
-            .data_root
-            .map(|root| {
-                super::resource_brief::select_healthy_opencode_models(
-                    root,
-                    cc.storage.client,
-                    cc.storage.owner_user_id,
-                    explicit_model.as_deref(),
-                    now_ms,
+        if !route_external_admitted {
+            route_skipped.push(opencode_admission_skipped_entry(
+                if requested_opencode_explicit {
+                    "runtime_arg"
+                } else {
+                    "conversation_settings"
+                },
+                work_class,
+            ));
+        } else {
+            let (healthy, skipped) = cc
+                .data_root
+                .map(|root| {
+                    super::resource_brief::select_healthy_opencode_models(
+                        root,
+                        cc.storage.client,
+                        cc.storage.owner_user_id,
+                        explicit_model.as_deref(),
+                        now_ms,
+                    )
+                })
+                .unwrap_or_default();
+            skipped_cooled_free = skipped;
+            let cached_ids: Option<Vec<String>> = cc.data_root.and_then(|root| {
+                let path = root
+                    .join("runtime-catalog-cache")
+                    .join(format!("opencode_u{}.json", cc.storage.owner_user_id));
+                let doc: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+                Some(
+                    doc["models"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .collect(),
                 )
-            })
-            .unwrap_or_default();
-        skipped_cooled_free = skipped;
-        let cached_ids: Option<Vec<String>> = cc.data_root.and_then(|root| {
-            let path = root
-                .join("runtime-catalog-cache")
-                .join(format!("opencode_u{}.json", cc.storage.owner_user_id));
-            let doc: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-            Some(
-                doc["models"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
-                    .collect(),
-            )
-        });
-        if let Some(chosen) = healthy.first().cloned().or_else(|| explicit_model.clone()) {
-            let valid_model = match cached_ids {
-                Some(ref ids) if !ids.is_empty() => ids.iter().any(|id| id == &chosen),
-                _ => chosen.contains('/') && !chosen.starts_with('/') && !chosen.ends_with('/'),
-            };
-            if !valid_model {
+            });
+            if let Some(chosen) = healthy.first().cloned().or_else(|| explicit_model.clone()) {
+                let valid_model = match cached_ids {
+                    Some(ref ids) if !ids.is_empty() => ids.iter().any(|id| id == &chosen),
+                    _ => chosen.contains('/') && !chosen.starts_with('/') && !chosen.ends_with('/'),
+                };
+                if !valid_model {
+                    return ToolRun::Finished {
+                        output: format!(
+                            "Error: OpenCode worker model `{chosen}` is not in the cached OpenCode CLI catalog"
+                        ),
+                        is_error: true,
+                    };
+                }
+                worker_model = chosen.clone();
+                opencode_fallback_models = healthy.into_iter().filter(|id| id != &chosen).collect();
+                use_opencode = true;
+                supply_resolution = "opencode_free_pool";
+                route_chosen_provider = Some("OpenCode CLI".to_owned());
+                route_chosen_tier = Some("free");
+            } else if charter.auto_fallback_on_free_failure && !settings_opencode {
+                supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+            } else {
                 return ToolRun::Finished {
-                    output: format!(
-                        "Error: OpenCode worker model `{chosen}` is not in the cached OpenCode CLI catalog"
-                    ),
+                    output: "Error: no OpenCode model supplied and no healthy free model in the runtime catalog cache; open Settings → Subscription Login → OpenCode to probe the catalog first".into(),
                     is_error: true,
                 };
             }
-            worker_model = chosen.clone();
-            opencode_fallback_models = healthy.into_iter().filter(|id| id != &chosen).collect();
-            use_opencode = true;
-            supply_resolution = "opencode_free_pool";
-        } else if charter.auto_fallback_on_free_failure && !settings_opencode {
-            supply_resolution = "native_fallback_prelaunch_all_free_cooled";
-        } else {
-            return ToolRun::Finished {
-                output: "Error: no OpenCode model supplied and no healthy free model in the runtime catalog cache; open Settings → Subscription Login → OpenCode to probe the catalog first".into(),
-                is_error: true,
-            };
         }
-    } else if charter_prefers_opencode && tofu_oauth::opencode::find_cli().is_some() {
-        let (healthy, skipped) = cc
-            .data_root
-            .map(|root| {
-                super::resource_brief::select_healthy_opencode_models(
-                    root,
-                    cc.storage.client,
-                    cc.storage.owner_user_id,
-                    None,
-                    now_ms,
-                )
-            })
-            .unwrap_or_default();
-        skipped_cooled_free = skipped;
-        if let Some((first, rest)) = healthy.split_first() {
-            worker_model = first.clone();
-            opencode_fallback_models = rest.to_vec();
-            use_opencode = true;
-            supply_resolution = "opencode_free_charter_auto";
-        } else if !skipped_cooled_free.is_empty() {
-            supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+    } else if charter_prefers_opencode {
+        if !route_external_admitted {
+            route_skipped.push(opencode_admission_skipped_entry("charter_auto", work_class));
+        } else if tofu_oauth::opencode::find_cli().is_some() {
+            let (healthy, skipped) = cc
+                .data_root
+                .map(|root| {
+                    super::resource_brief::select_healthy_opencode_models(
+                        root,
+                        cc.storage.client,
+                        cc.storage.owner_user_id,
+                        None,
+                        now_ms,
+                    )
+                })
+                .unwrap_or_default();
+            skipped_cooled_free = skipped;
+            if let Some((first, rest)) = healthy.split_first() {
+                worker_model = first.clone();
+                opencode_fallback_models = rest.to_vec();
+                use_opencode = true;
+                supply_resolution = "opencode_free_charter_auto";
+                route_chosen_provider = Some("OpenCode CLI".to_owned());
+                route_chosen_tier = Some("free");
+            } else if !skipped_cooled_free.is_empty() {
+                supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+            }
         }
     }
 
@@ -2863,7 +2890,7 @@ pub(super) fn tool_delegate_project_work(
                 cc.storage.owner_user_id,
                 None,
             );
-        let (planned_primary, planned_fallbacks) = select_native_supply_models(
+        let planned_choice = select_native_supply_choice(
             &units,
             effective_wc,
             charter.strategy,
@@ -2872,18 +2899,36 @@ pub(super) fn tool_delegate_project_work(
             Some(&known_credentials),
             now_ms,
         );
+        let planned_fallbacks = planned_choice
+            .as_ref()
+            .map(|choice| choice.fallbacks.clone())
+            .unwrap_or_default();
+        if effective_wc == tofu_resource_fabric::supply::WorkClass::LocalPrivate
+            && planned_choice.is_none()
+        {
+            return ToolRun::Finished {
+                output: "Error: work_class=local_private has no admitted local_hosted native model supply (configure a local vLLM/Ollama provider with an enabled offering or change work_class)".into(),
+                is_error: true,
+            };
+        }
+        // `deep_reasoning` always keeps the owner's configured native route;
+        // only cheaper/local/review work classes (or unconfigured workers on
+        // non-deep work) adopt the tiered supply plan's chosen model.
         if matches!(
             effective_wc,
             tofu_resource_fabric::supply::WorkClass::BulkFree
                 | tofu_resource_fabric::supply::WorkClass::LocalPrivate
                 | tofu_resource_fabric::supply::WorkClass::IndependentReview
-        ) || worker_model == "default"
+        ) || (worker_model == "default"
+            && effective_wc != tofu_resource_fabric::supply::WorkClass::DeepReasoning)
         {
-            if let Some(chosen_model) = planned_primary {
-                if chosen_model != worker_model {
+            if let Some(choice) = planned_choice {
+                route_chosen_provider = Some(choice.provider.clone());
+                route_chosen_tier = Some(choice.tier);
+                if choice.model != worker_model {
                     worker_fallback_model =
                         (worker_model != "default").then(|| worker_model.clone());
-                    worker_model = chosen_model;
+                    worker_model = choice.model;
                     supply_resolution = "supply_plan_tiered_cost_optimal";
                 }
             }
@@ -2906,6 +2951,32 @@ pub(super) fn tool_delegate_project_work(
             }
         }
     }
+
+    let route_work_class = infer_worker_work_class(work_class, effective_role_label, effective_tier);
+    let mut route_chosen = serde_json::Map::new();
+    route_chosen.insert("model".into(), json!(worker_model));
+    route_chosen.insert("supply_resolution".into(), json!(supply_resolution));
+    route_chosen.insert(
+        "runtime".into(),
+        json!(if use_opencode {
+            "opencode_acp"
+        } else {
+            external_runtime_driver.unwrap_or("tofu_native")
+        }),
+    );
+    if let Some(ref provider) = route_chosen_provider {
+        route_chosen.insert("provider".into(), json!(provider));
+    }
+    if let Some(tier) = route_chosen_tier {
+        route_chosen.insert("tier".into(), json!(tier));
+    }
+    let route_decision = json!({
+        "work_class": route_work_class.as_str(),
+        "resource_hints": resource_hints,
+        "chosen": Value::Object(route_chosen),
+        "chosen_model": worker_model,
+        "skipped": route_skipped,
+    });
 
     let acceptance = args
         .get("acceptance_criteria")
@@ -2945,6 +3016,7 @@ pub(super) fn tool_delegate_project_work(
             "review_spec": review_spec,
             "review_loop_id": review_loop_id,
             "parent_task_id": cc.storage.task_id,
+            "route_decision": route_decision.clone(),
         });
         let parked_doc = json!({
             "owner": cc.storage.owner_user_id,
@@ -2970,6 +3042,7 @@ pub(super) fn tool_delegate_project_work(
             "board_task_keys": board_task_keys,
             "pending_launch": pending_launch,
             "status": "waiting_dependencies",
+            "route_decision": route_decision.clone(),
             "turn_id": "",
             "attempt_id": "",
             "task_id": "",
@@ -3000,6 +3073,7 @@ pub(super) fn tool_delegate_project_work(
                 "worker_conversation_id": worker_conv_id,
                 "model": worker_model,
                 "supply_resolution": supply_resolution,
+                "route_decision": route_decision,
                 "status": "waiting_dependencies",
                 "dependencies": dependencies,
                 "waiting_on": pending_deps,
@@ -3172,6 +3246,7 @@ pub(super) fn tool_delegate_project_work(
         "read_only": read_only,
         "dependencies": dependencies,
         "board_task_keys": board_task_keys,
+        "route_decision": route_decision.clone(),
         "status": "pending",
         "turn_id": "",
         "attempt_id": "",
@@ -3409,6 +3484,7 @@ pub(super) fn tool_delegate_project_work(
         "branch": branch,
         "model": worker_model,
         "supply_resolution": supply_resolution,
+        "route_decision": route_decision,
         "status": "running",
         "turn_id": turn_id,
         "attempt_id": attempt_id,
@@ -6268,8 +6344,37 @@ fn native_supply_model_id(unit: &tofu_resource_fabric::supply::SupplyUnit) -> Op
     unit.model_id
         .as_deref()
         .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "auto")
+        .filter(|m| {
+            !m.is_empty()
+                && (*m != "auto"
+                    || unit.tier == tofu_resource_fabric::supply::SupplyTier::LocalHosted)
+        })
         .map(str::to_owned)
+}
+
+/// Static delegation-time mirror of `serve::antigravity::admitted`: external CLI
+/// runtimes (OpenCode ACP) only admit on a unix personal host owned by owner 1.
+fn delegate_external_runtime_admitted(
+    data_root: Option<&std::path::Path>,
+    owner_user_id: u64,
+) -> bool {
+    cfg!(unix)
+        && owner_user_id == 1
+        && data_root.is_some_and(tofu_oauth::antigravity::personal_host_enabled)
+}
+
+fn opencode_admission_skipped_entry(
+    source: &str,
+    work_class: Option<tofu_resource_fabric::supply::WorkClass>,
+) -> Value {
+    json!({
+        "runtime": "opencode_acp",
+        "subscription": "opencode",
+        "kind": "external_runtime",
+        "reason": "external_runtime_admission_required",
+        "source": source,
+        "work_class": work_class.map(|w| w.as_str()),
+    })
 }
 
 fn infer_worker_work_class(
@@ -6296,7 +6401,17 @@ fn infer_worker_work_class(
     WorkClass::StandardCoding
 }
 
-fn select_native_supply_models(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeSupplyChoice {
+    model: String,
+    unit_id: String,
+    provider: String,
+    tier: &'static str,
+    runtime: Option<String>,
+    fallbacks: Vec<String>,
+}
+
+fn select_native_supply_choice(
     units: &[tofu_resource_fabric::supply::SupplyUnit],
     work_class: tofu_resource_fabric::supply::WorkClass,
     strategy: tofu_resource_fabric::supply::ResourceStrategy,
@@ -6304,14 +6419,14 @@ fn select_native_supply_models(
     ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
     known_credentials: Option<&std::collections::BTreeMap<String, Vec<String>>>,
     now_ms: i64,
-) -> (Option<String>, Vec<String>) {
+) -> Option<NativeSupplyChoice> {
     let native_units: Vec<_> = units
         .iter()
         .filter(|u| native_supply_model_id(u).is_some())
         .cloned()
         .collect();
     if native_units.is_empty() {
-        return (None, Vec::new());
+        return None;
     }
     let plan = tofu_resource_fabric::supply::plan_supply_with_credentials(
         &native_units,
@@ -6322,13 +6437,46 @@ fn select_native_supply_models(
         known_credentials,
         now_ms,
     );
-    let primary = plan.primary.as_ref().and_then(native_supply_model_id);
+    let primary = plan.primary.as_ref()?;
+    let model = native_supply_model_id(primary)?;
     let fallbacks = plan
         .fallbacks
         .iter()
         .filter_map(native_supply_model_id)
+        .filter(|m| m != &model)
         .collect();
-    (primary, fallbacks)
+    Some(NativeSupplyChoice {
+        model,
+        unit_id: primary.id.clone(),
+        provider: primary.provider.clone(),
+        tier: primary.tier.as_str(),
+        runtime: primary.runtime.clone(),
+        fallbacks,
+    })
+}
+
+#[cfg(test)]
+fn select_native_supply_models(
+    units: &[tofu_resource_fabric::supply::SupplyUnit],
+    work_class: tofu_resource_fabric::supply::WorkClass,
+    strategy: tofu_resource_fabric::supply::ResourceStrategy,
+    exclude_family: Option<&str>,
+    ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
+    known_credentials: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+    now_ms: i64,
+) -> (Option<String>, Vec<String>) {
+    match select_native_supply_choice(
+        units,
+        work_class,
+        strategy,
+        exclude_family,
+        ledger,
+        known_credentials,
+        now_ms,
+    ) {
+        Some(choice) => (Some(choice.model), choice.fallbacks),
+        None => (None, Vec::new()),
+    }
 }
 
 fn merge_enqueued_assignment_doc(
@@ -17732,6 +17880,210 @@ mod supply_and_liveness_tests {
             "settling again with identical facts must not re-enqueue, got {repeat:?}"
         );
         assert_eq!(turn_count(), after_changed);
+    }
+
+    fn seed_local_vllm_routing_authority(client: &StorageV2Client) {
+        let payload = json!({
+            "owner_user_id": OWNER_ID,
+            "tenant_id": "",
+            "expected_revision": 0,
+            "updated_at": 11.0,
+            "document": {
+                "contract_version": "tofu.model-routing/v2",
+                "revision": 1,
+                "creators": [{"creator_id": "alibaba", "name": "Alibaba"}],
+                "models": [{
+                    "creator_id": "alibaba",
+                    "model_id": "qwen2.5-7b-instruct",
+                    "display_name": "Qwen2.5 7B Instruct",
+                    "capabilities": ["text"],
+                    "context_window": 32768,
+                    "quality_rank": 50.0
+                }],
+                "providers": [
+                    {"provider_id": "auto_vllm_8000", "name": "vLLM (auto)", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-vllm", "provider_id": "auto_vllm_8000", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "c-vllm", "provider_access_id": "pa-vllm", "base_url": "http://127.0.0.1:8000/v1", "protocol": "local", "enabled": true, "priority": 1, "extra_headers": {}}
+                ],
+                "credentials": [],
+                "offerings": [{
+                    "offering_id": "off-vllm-qwen",
+                    "provider_access_id": "pa-vllm",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "alibaba", "model_id": "qwen2.5-7b-instruct"},
+                    "capabilities": ["text"],
+                    "context_window": 32768,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 1
+                }],
+                "deployments": [],
+                "revocation_history": []
+            }
+        });
+        client
+            .command(
+                "model_routing.commit",
+                payload.as_object(),
+                Some("seed-local-vllm-routing"),
+                None,
+            )
+            .expect("commit local vLLM routing authority");
+    }
+
+    fn delegate_with_work_class(args_extra: Value, personal_host: bool) -> (Value, Value) {
+        let db = IsolatedDb::start("delegate-route");
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                db.port,
+                SECRET,
+                OWNER_ID,
+                Some(TENANT_ID),
+            ))
+            .expect("storage client"),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let data_root = ScratchDir::new("delegate-route-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        std::fs::create_dir_all(data_root.0.join("config")).expect("config dir");
+        std::fs::write(
+            data_root.0.join("config/auth.json"),
+            json!({"mode": if personal_host { "open" } else { "multi_user" }}).to_string(),
+        )
+        .expect("auth mode");
+        seed_local_vllm_routing_authority(&client);
+        create_conv(&client, "coord-delegate-route", &proj_str, "project_coordinator_l1");
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: "coord-delegate-route",
+            task_id: "task-delegate-route",
+            turn_id: "turn-delegate-route",
+            call_id: "call-delegate-route",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let mut args = json!({
+            "objective": "route decision behavior test",
+            "project_path": proj_str,
+            "use_worktree": false,
+        });
+        if let Value::Object(extra) = args_extra {
+            for (k, v) in extra {
+                args[k] = v;
+            }
+        }
+        let run = super::tool_delegate_project_work(&cc, &args, &crate::engine::cancel::CancelToken::new());
+        let crate::engine::types::ToolRun::Finished { output, is_error } = run else {
+            panic!("expected Finished tool output");
+        };
+        assert!(!is_error, "delegate failed: {output}");
+        let parsed: Value = serde_json::from_str(&output).expect("valid json output");
+        let assignment_id = parsed["assignment_id"].as_str().expect("assignment id");
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, assignment_id)
+            .expect("find assignment")
+            .expect("assignment persisted");
+        (parsed, doc)
+    }
+
+    #[test]
+    fn delegate_local_private_selects_local_hosted_vllm_model_from_supply_plan() {
+        let (output, doc) = delegate_with_work_class(
+            json!({"work_class": "local_private", "resource_hints": ["vk: 1"]}),
+            true,
+        );
+        assert_eq!(output["model"], json!("qwen2.5-7b-instruct"));
+        assert_eq!(output["supply_resolution"], json!("supply_plan_tiered_cost_optimal"));
+        let decision = &output["route_decision"];
+        assert_eq!(decision["work_class"], json!("local_private"));
+        assert_eq!(decision["chosen_model"], json!("qwen2.5-7b-instruct"));
+        assert_eq!(decision["chosen"]["tier"], json!("local_hosted"));
+        assert_eq!(decision["chosen"]["provider"], json!("vLLM (auto)"));
+        assert_eq!(decision["chosen"]["runtime"], json!("tofu_native"));
+        assert_eq!(decision["resource_hints"], json!(["vk: 1"]));
+        assert_eq!(doc["route_decision"]["chosen_model"], json!("qwen2.5-7b-instruct"));
+    }
+
+    #[test]
+    fn delegate_deep_reasoning_keeps_native_owner_route() {
+        let (output, doc) = delegate_with_work_class(json!({"work_class": "deep_reasoning"}), true);
+        assert_eq!(output["model"], json!("test-model"));
+        assert_eq!(output["supply_resolution"], json!("native_owner_route"));
+        let decision = &output["route_decision"];
+        assert_eq!(decision["work_class"], json!("deep_reasoning"));
+        assert_eq!(decision["chosen_model"], json!("test-model"));
+        assert_eq!(decision["chosen"]["supply_resolution"], json!("native_owner_route"));
+        assert_eq!(decision["skipped"], json!([]));
+        assert_eq!(doc["model"], json!("test-model"));
+        assert_eq!(doc["route_decision"]["chosen"]["supply_resolution"], json!("native_owner_route"));
+    }
+
+    #[test]
+    fn delegate_standard_coding_skips_unadmitted_opencode_and_records_admission_required() {
+        let (output, doc) = delegate_with_work_class(
+            json!({"work_class": "standard_coding", "resource_hints": ["paired_node"]}),
+            false,
+        );
+        let decision = &output["route_decision"];
+        assert_eq!(decision["work_class"], json!("standard_coding"));
+        assert_eq!(decision["chosen_model"], json!("test-model"));
+        assert_ne!(decision["chosen"]["runtime"], json!("opencode_acp"));
+        assert_eq!(decision["chosen"]["supply_resolution"], json!("native_owner_route"));
+        let skipped = decision["skipped"].as_array().expect("skipped array");
+        assert!(
+            skipped.iter().any(|entry| entry["reason"] == json!("external_runtime_admission_required")
+                && entry["runtime"] == json!("opencode_acp")),
+            "expected opencode admission skip: {skipped:?}"
+        );
+        assert!(output.get("runtime").is_none(), "unadmitted opencode must not be selected: {output}");
+        assert_eq!(doc["route_decision"]["skipped"][0]["reason"], json!("external_runtime_admission_required"));
+    }
+
+    #[test]
+    fn delegate_bulk_free_skips_unadmitted_opencode_and_fails_over_to_native_route() {
+        let (output, _) = delegate_with_work_class(json!({"work_class": "bulk_free"}), false);
+        let decision = &output["route_decision"];
+        assert_eq!(decision["work_class"], json!("bulk_free"));
+        assert_ne!(decision["chosen"]["runtime"], json!("opencode_acp"));
+        assert_eq!(decision["chosen"]["runtime"], json!("tofu_native"));
+        assert_eq!(decision["chosen_model"], json!("qwen2.5-7b-instruct"));
+        assert_eq!(decision["chosen"]["tier"], json!("local_hosted"));
+        assert_eq!(output["model"], json!("qwen2.5-7b-instruct"));
+        assert_eq!(output["supply_resolution"], json!("supply_plan_tiered_cost_optimal"));
+        let skipped = decision["skipped"].as_array().expect("skipped array");
+        assert!(skipped
+            .iter()
+            .any(|entry| entry["reason"] == json!("external_runtime_admission_required")));
+    }
+
+    #[test]
+    fn delegate_external_runtime_admission_precheck_matches_antigravity_gate() {
+        let tmp = ScratchDir::new("admission-precheck");
+        std::fs::create_dir_all(tmp.0.join("config")).expect("config dir");
+        std::fs::write(tmp.0.join("config/auth.json"), json!({"mode": "open"}).to_string())
+            .expect("auth");
+        assert_eq!(super::delegate_external_runtime_admitted(Some(&tmp.0), 1), cfg!(unix));
+        assert!(!super::delegate_external_runtime_admitted(Some(&tmp.0), 2));
+        std::fs::write(tmp.0.join("config/auth.json"), json!({"mode": "multi_user"}).to_string())
+            .expect("auth");
+        assert!(!super::delegate_external_runtime_admitted(Some(&tmp.0), 1));
     }
 }
 

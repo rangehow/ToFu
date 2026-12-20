@@ -28,6 +28,7 @@
 //!   defaulting to the host clock at the HTTP boundary only).
 
 mod dispatch_events;
+mod empty_retry;
 mod runtime;
 mod worker_stall;
 pub(crate) use runtime::{admit_dag, verify_dag_node};
@@ -6324,6 +6325,15 @@ async fn sweep_owners_tick(
         {
             eprintln!(
                 "tofu-front-host: stalled worker attempt sweep failed for owner {owner_id}: {}",
+                error.message()
+            );
+        }
+        if let Err(error) =
+            empty_retry::sweep_empty_settled_worker_retries(routes, owner_id, port.clone(), now)
+                .await
+        {
+            eprintln!(
+                "tofu-front-host: empty worker settlement retry sweep failed for owner {owner_id}: {}",
                 error.message()
             );
         }

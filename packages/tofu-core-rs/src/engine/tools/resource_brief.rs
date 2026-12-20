@@ -448,6 +448,14 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
                 }
             };
             let sid = format!("provider:{pid}");
+            // Local-hosted providers (vLLM / Ollama / local_serve) are native
+            // `tofu_native` routes; carry their first enabled offering model id
+            // so supply planning does not drop the unit as model-less.
+            let provider_model_id = if provider.is_local_hosted {
+                provider.model_ids.first().cloned()
+            } else {
+                None
+            };
             if seen_ids.insert(sid.clone()) {
                 units.push(SupplyUnit {
                     id: sid,
@@ -455,7 +463,7 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
                     provider: provider.label.clone(),
                     tier,
                     runtime: Some(provider.runtime.into()),
-                    model_id: None,
+                    model_id: provider_model_id,
                     family: provider.linked_subscription.or_else(|| Some(pid.clone())),
                     local_only: provider.is_local_hosted,
                     enabled: true,
@@ -894,6 +902,18 @@ mod tests {
                 "model": {"model_id": "gemini-2.5-flash:free"},
             }),
             json!({
+                "offering_id": "off-vllm-primary",
+                "provider_access_id": "pa-vllm",
+                "enabled": true,
+                "model": {"model_id": "qwen2.5-7b-instruct"},
+            }),
+            json!({
+                "offering_id": "off-vllm-second",
+                "provider_access_id": "pa-vllm",
+                "enabled": true,
+                "model": {"model_id": "qwen2.5-7b-instruct"},
+            }),
+            json!({
                 "offering_id": "off-or-disabled-flag",
                 "provider_access_id": "pa-or",
                 "enabled": false,
@@ -970,6 +990,9 @@ mod tests {
         assert_eq!(vllm.tier, SupplyTier::LocalHosted);
         assert!(vllm.local_only);
         assert_eq!(vllm.runtime.as_deref(), Some("tofu_native"));
+        // vLLM(auto) must not be dropped as a model-less local_hosted unit:
+        // the provider unit carries the first enabled offering model id.
+        assert_eq!(vllm.model_id.as_deref(), Some("qwen2.5-7b-instruct"));
 
         let or_free: Vec<&SupplyUnit> = units
             .iter()

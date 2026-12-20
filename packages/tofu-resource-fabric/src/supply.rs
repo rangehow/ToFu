@@ -1307,6 +1307,10 @@ pub struct ProjectedProviderSupply {
     pub label: String,
     pub base_url: Option<String>,
     pub total_model_count: usize,
+    /// Enabled, non-stale offering model IDs for this provider (deduplicated,
+    /// offering order) so local-hosted provider units can carry a concrete
+    /// native model instead of being dropped by model-id filters.
+    pub model_ids: Vec<String>,
     pub free_models: Vec<String>,
     pub kind: RoutingProviderKind,
     pub linked_subscription: Option<String>,
@@ -1392,6 +1396,8 @@ pub fn project_routing_provider_supply(
     }
 
     let mut total_offerings_by_provider: BTreeMap<String, usize> = BTreeMap::new();
+    let mut model_ids_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_models_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut seen_free_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
@@ -1416,6 +1422,16 @@ pub fn project_routing_provider_supply(
             *total_offerings_by_provider
                 .entry(pid.to_owned())
                 .or_insert(0) += 1;
+            if seen_models_by_provider
+                .entry(pid.to_owned())
+                .or_default()
+                .insert(mid.to_owned())
+            {
+                model_ids_by_provider
+                    .entry(pid.to_owned())
+                    .or_default()
+                    .push(mid.to_owned());
+            }
             let inp = off
                 .get("pricing")
                 .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
@@ -1570,6 +1586,7 @@ pub fn project_routing_provider_supply(
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or_else(|| total_offerings_by_provider.get(pid).copied().unwrap_or(0));
+        let model_ids = model_ids_by_provider.remove(pid).unwrap_or_default();
         let free_models = free_offerings_by_provider.remove(pid).unwrap_or_default();
         let credential_health_keys = credentials_by_provider.remove(pid).unwrap_or_default();
         let pid_lower = pid.to_ascii_lowercase();
@@ -1586,6 +1603,7 @@ pub fn project_routing_provider_supply(
             label,
             base_url,
             total_model_count,
+            model_ids,
             free_models,
             kind,
             linked_subscription,
@@ -2171,5 +2189,39 @@ mod tests {
                 "expected None for malformed supply_id {malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn projected_provider_supply_aggregates_ordered_unique_model_ids() {
+        let doc = serde_json::json!({
+            "providers": [
+                {"provider_id": "auto_vllm_8000", "name": "vLLM (auto)", "enabled": true}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-vllm", "provider_id": "auto_vllm_8000", "enabled": true}
+            ],
+            "connections": [
+                {"connection_id": "c-vllm", "provider_access_id": "pa-vllm", "base_url": "http://127.0.0.1:8000/v1", "enabled": true}
+            ],
+            "offerings": [
+                {"offering_id": "o1", "provider_access_id": "pa-vllm", "enabled": true, "model": {"model_id": "qwen2.5-7b-instruct"}},
+                {"offering_id": "o2", "provider_access_id": "pa-vllm", "enabled": true, "model": {"model_id": "qwen2.5-7b-instruct"}},
+                {"offering_id": "o3", "provider_access_id": "pa-vllm", "enabled": true, "wire_model_id": "llama-3.1-8b"},
+                {"offering_id": "o4", "provider_access_id": "pa-vllm", "enabled": false, "model": {"model_id": "disabled-model"}},
+                {"offering_id": "o5", "provider_access_id": "pa-vllm", "enabled": true, "stale": true, "model": {"model_id": "stale-model"}}
+            ]
+        });
+        let projected =
+            project_routing_provider_supply(&doc, |_| (RoutingProviderKind::Standalone, None));
+        let vllm = projected
+            .iter()
+            .find(|p| p.provider_id == "auto_vllm_8000")
+            .expect("vllm provider projected");
+        assert!(vllm.is_local_hosted);
+        assert_eq!(
+            vllm.model_ids,
+            vec!["qwen2.5-7b-instruct".to_owned(), "llama-3.1-8b".to_owned()]
+        );
+        assert_eq!(vllm.total_model_count, 3);
     }
 }

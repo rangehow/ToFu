@@ -400,20 +400,46 @@ pub(super) fn validate_step(
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptGet {
-            attempt_id, slot, ..
+            attempt_id,
+            command_lookup,
+            slot,
+            ..
         } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
             if *initialized {
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            if attempt_id.is_empty() || attempt_id.chars().count() > 128 {
-                return Err(invalid_input("invalid Turn attempt identity"));
+            match command_lookup {
+                Some((conversation_id, command_id)) => {
+                    if !attempt_id.is_empty()
+                        || conversation_id.is_empty()
+                        || conversation_id.chars().count() > 256
+                        || command_id.is_empty()
+                        || command_id.chars().count() > 256
+                    {
+                        return Err(invalid_input("invalid Turn attempt command lookup"));
+                    }
+                    ctx.literal_bytes = ctx
+                        .literal_bytes
+                        .checked_add(conversation_id.len())
+                        .and_then(|bytes| bytes.checked_add(command_id.len()))
+                        .ok_or_else(|| {
+                            invalid_input("Transaction IR literal byte count overflow")
+                        })?;
+                }
+                None => {
+                    if attempt_id.is_empty() || attempt_id.chars().count() > 128 {
+                        return Err(invalid_input("invalid Turn attempt identity"));
+                    }
+                    ctx.literal_bytes = ctx
+                        .literal_bytes
+                        .checked_add(attempt_id.len())
+                        .ok_or_else(|| {
+                            invalid_input("Transaction IR literal byte count overflow")
+                        })?;
+                }
             }
-            ctx.literal_bytes = ctx
-                .literal_bytes
-                .checked_add(attempt_id.len())
-                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptClaim {
             attempt_id,

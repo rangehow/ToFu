@@ -162,6 +162,65 @@
     }
 
     #[test]
+    fn attempt_get_resolves_committed_command_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let create = request(
+            "turn.create_pair",
+            11,
+            json!({
+                "conversation_id": "command-lookup",
+                "user_id": 11,
+                "command_id": "birth-command-lookup",
+                "input_projection": {"content": "hello"},
+                "config": {},
+                "conversation_defaults": {"allowCreate": true, "title": "Lookup", "settings": {}}
+            }),
+            Some("birth-command-lookup"),
+        );
+        let created = execute(&mut database, &create, 1_000).unwrap();
+        let attempt_id = created["attempt"]["attemptId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let found = execute(
+            &mut database,
+            &request(
+                "turn.attempt.get",
+                11,
+                json!({
+                    "user_id": 11,
+                    "conversation_id": "command-lookup",
+                    "command_id": "birth-command-lookup",
+                }),
+                None,
+            ),
+            1_001,
+        )
+        .unwrap();
+        assert_eq!(found["attemptId"], attempt_id, "{found:?}");
+        assert_eq!(found["commandId"], "birth-command-lookup", "{found:?}");
+
+        let missing = execute(
+            &mut database,
+            &request(
+                "turn.attempt.get",
+                11,
+                json!({
+                    "user_id": 11,
+                    "conversation_id": "command-lookup",
+                    "command_id": "unknown-command",
+                }),
+                None,
+            ),
+            1_002,
+        )
+        .unwrap();
+        assert!(missing.is_null(), "{missing:?}");
+    }
+
+    #[test]
     fn stale_turn_event_patch_rebases_once_for_live_attempt() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

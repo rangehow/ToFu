@@ -362,7 +362,7 @@ fn scratch_provider_midstream_disconnect_is_not_retried_or_completed() {
         ),
         ProviderOutcome::Dropped {
             partial_text: "before fault".into(),
-            detail: "Content-Length body truncated".into()
+            detail: delivery_unknown_outcome_detail("Content-Length body truncated"),
         }
     );
     assert!(items.is_empty());
@@ -1001,8 +1001,16 @@ fn streaming_tcp_reports_midstream_chunked_disconnect_with_partial_text() {
 
     assert_eq!(items, vec![StreamItem::Text("partial chunk".into())]);
     assert!(
-        matches!(outcome, ProviderOutcome::Dropped { ref partial_text, .. } if partial_text == "partial chunk"),
-        "expected Dropped with partial text, got {outcome:?}"
+        matches!(
+            outcome,
+            ProviderOutcome::Dropped { ref partial_text, ref detail }
+                if partial_text == "partial chunk"
+                    && is_delivery_unknown_detail(detail)
+                    && detail.contains(
+                        "Provider request delivery is unknown. Automatic replay stopped.",
+                    )
+        ),
+        "expected delivery-unknown Dropped with partial text, got {outcome:?}"
     );
 }
 
@@ -1748,34 +1756,17 @@ fn http_streaming_transport_sends_basic_proxy_authorization_over_authenticated_p
 }
 
 #[test]
-fn provider_retries_an_accepted_post_after_a_lost_reply_on_a_fresh_connection() {
-    use std::io::Write;
-
+fn provider_does_not_replay_an_accepted_post_after_a_lost_reply() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server_listener = listener.try_clone().unwrap();
     let server = std::thread::spawn(move || {
-        {
-            let (mut first, _) = listener.accept().unwrap();
-            let body = read_http_post_request(&mut first);
-            assert_eq!(body["model"], "gpt-4.1");
-            // Lost reply: close this connection after accepting the POST.
-        }
-        let (mut second, _) = listener.accept().unwrap();
-        let body = read_http_post_request(&mut second);
+        let (mut first, _) = server_listener.accept().unwrap();
+        let body = read_http_post_request(&mut first);
         assert_eq!(body["model"], "gpt-4.1");
-        let sse = format!(
-            "{}{}data: [DONE]\n\n",
-            text_frame("recovered"),
-            finish_frame("stop")
-        );
-        write!(
-            second,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            sse.len(),
-            sse
-        )
-        .unwrap();
-        second.flush().unwrap();
+        // Lost reply: close this connection after accepting the complete POST.
+        // The request was fully sent, so delivery is unknown and the provider
+        // must not replay it on a fresh connection.
     });
     let target = WireEndpointTarget {
         wire_model_id: "gpt-4.1".into(),
@@ -1804,10 +1795,24 @@ fn provider_retries_an_accepted_post_after_a_lost_reply_on_a_fresh_connection() 
     let (outcome, attempts) =
         provider.stream_with_stats(&request(), &mut |_| {}, &CancelToken::new());
     server.join().unwrap();
-    assert_eq!(attempts, 2, "{outcome:?}");
+    assert_eq!(
+        attempts, 1,
+        "delivery-unknown must not be replayed: {outcome:?}"
+    );
+    match outcome {
+        ProviderOutcome::Dropped { detail, .. } => {
+            assert!(
+                detail.contains("Provider request delivery is unknown. Automatic replay stopped."),
+                "must surface delivery uncertainty explicitly: {detail}"
+            );
+            assert!(detail.contains("response head failed"), "{detail}");
+        }
+        other => panic!("expected dropped delivery-unknown outcome, got {other:?}"),
+    }
+    listener.set_nonblocking(true).unwrap();
     assert!(
-        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered"),
-        "{outcome:?}"
+        matches!(listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+        "provider opened a replay connection after delivery was unknown"
     );
 }
 
@@ -2919,11 +2924,11 @@ fn https_h2_close_after_complete_body_is_delivery_unknown_not_auto_replayed() {
     assert_eq!(
         accept_count.load(Ordering::SeqCst),
         1,
-        "the transport itself must not replay; the provider retry owns redial"
+        "the transport itself must not replay after delivery is unknown"
     );
     let opened = transport
-        .open_stream(&request, "h2-retry-after-body", &CancelToken::new())
-        .expect("provider retry must dial a fresh connection after the evicted H2 drop");
+        .open_stream(&request, "h2-fresh-dial-after-body", &CancelToken::new())
+        .expect("an explicit fresh dial after the evicted H2 drop must succeed");
     assert_eq!(opened.status, 200);
     let mut body = Vec::new();
     let mut reader = opened.reader;
@@ -3813,6 +3818,99 @@ fn resilient_provider_does_not_replay_delivery_unknown_lost_response_head() {
         "delivery-unknown must not be auto-replayed (double-charge risk)"
     );
     assert!(items.is_empty(), "no output should be emitted");
+}
+
+#[test]
+fn resilient_provider_replays_not_delivered_failure_on_a_fresh_attempt() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, StreamingHttpBody, StreamingTransportPort,
+        TransportFailure, WireEndpointTarget,
+    };
+    use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role};
+    use tofu_core_rs::wire::{Protocol, SealedRequest};
+
+    struct NotDeliveredOnceTransport {
+        calls: AtomicUsize,
+    }
+    impl StreamingTransportPort for NotDeliveredOnceTransport {
+        fn open_stream(
+            &self,
+            _request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // No request byte reached the provider; replay is safe.
+                return Err(TransportFailure::NotDelivered(
+                    "connect failed: connection refused".into(),
+                ));
+            }
+            let sse = format!(
+                "{}{}data: [DONE]\n\n",
+                text_frame("recovered-not-delivered"),
+                finish_frame("stop")
+            );
+            Ok(StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                response_meta: Default::default(),
+                reader: Box::new(Cursor::new(sse.into_bytes())),
+            })
+        }
+    }
+    let provider = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "not-delivered-model".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "not-delivered-model".into(),
+                base_url: "https://provider.invalid/v1".into(),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport: NotDeliveredOnceTransport {
+            calls: AtomicUsize::new(0),
+        },
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "not-delivered".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+    };
+    let request = ProviderRequest::new(
+        "not-delivered-model".into(),
+        vec![Message::text(Role::User, "ping")],
+        1,
+        false,
+    );
+    let mut items = Vec::new();
+    let (outcome, attempts) =
+        provider.stream_with_stats(&request, &mut |item| items.push(item), &CancelToken::new());
+    assert_eq!(attempts, 2, "{outcome:?}");
+    assert!(
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered-not-delivered"),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        provider.transport.calls.load(Ordering::SeqCst),
+        2,
+        "provably-not-delivered failure must replay once on a fresh attempt"
+    );
+    assert_eq!(items.len(), 1, "only the replayed attempt emits output");
 }
 
 #[test]

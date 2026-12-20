@@ -96,6 +96,31 @@ pub(super) const GEMINI_INLINE_VIDEO_REQUEST_BYTES: u64 = 20_000_000;
 /// mid-stream suffix-repetition detector aborts a degenerate output loop.
 pub const DEGENERATE_REPETITION_PREFIX: &str = "degenerate_stream_repetition";
 
+/// Structured prefix carried in `ProviderOutcome::Dropped::detail` when the
+/// request was already delivered (or its response stream had begun) but the
+/// provider outcome is unknown. Session and fallback policy must treat this
+/// as a terminal non-replayable ambiguity instead of resending the POST.
+pub const DELIVERY_UNKNOWN_PREFIX: &str = "provider_delivery_unknown";
+
+/// Whether a `ProviderOutcome::Dropped` detail carries the structured
+/// delivery-unknown marker (see [`DELIVERY_UNKNOWN_PREFIX`]).
+pub fn is_delivery_unknown_detail(detail: &str) -> bool {
+    detail.trim_start().starts_with(DELIVERY_UNKNOWN_PREFIX)
+}
+
+/// Wrap a delivery-unknown detail with the structured non-replayable marker and
+/// a single canonical message so every layer surfaces identical semantics.
+pub fn delivery_unknown_outcome_detail(detail: impl Into<String>) -> String {
+    let detail = detail.into();
+    let detail = detail.trim();
+    if is_delivery_unknown_detail(detail) {
+        return detail.to_owned();
+    }
+    format!(
+        "{DELIVERY_UNKNOWN_PREFIX}: Provider request delivery is unknown. Automatic replay stopped. {detail}"
+    )
+}
+
 /// Exact evidence of a verbatim runaway suffix-repetition loop caught mid-stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuffixRepetitionHit {
@@ -1573,10 +1598,13 @@ pub fn decode(
     };
     let outcome = match &response.failure {
         Some(TransportFailure::Cancelled) => ProviderOutcome::Cancelled { partial_text },
-        Some(TransportFailure::NotDelivered(detail))
-        | Some(TransportFailure::DeliveryUnknown(detail)) => ProviderOutcome::Dropped {
+        Some(TransportFailure::NotDelivered(detail)) => ProviderOutcome::Dropped {
             partial_text,
             detail: detail.clone(),
+        },
+        Some(TransportFailure::DeliveryUnknown(detail)) => ProviderOutcome::Dropped {
+            partial_text,
+            detail: delivery_unknown_outcome_detail(detail.clone()),
         },
         Some(TransportFailure::Internal(detail)) => ProviderOutcome::Internal {
             detail: detail.clone(),
@@ -5193,7 +5221,7 @@ pub fn stream_decode(
                     return ProviderReport {
                         outcome: ProviderOutcome::Dropped {
                             partial_text: String::new(),
-                            detail: detail.clone(),
+                            detail: delivery_unknown_outcome_detail(detail.clone()),
                         },
                         parsed: None,
                         response: TransportResponse {
@@ -5404,7 +5432,7 @@ pub fn stream_decode(
                 return ProviderReport {
                     outcome: ProviderOutcome::Dropped {
                         partial_text,
-                        detail: detail.clone(),
+                        detail: delivery_unknown_outcome_detail(detail.clone()),
                     },
                     parsed: None,
                     response: TransportResponse {
@@ -5569,10 +5597,13 @@ impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
                     TransportFailure::Cancelled => ProviderOutcome::Cancelled {
                         partial_text: String::new(),
                     },
-                    TransportFailure::NotDelivered(detail)
-                    | TransportFailure::DeliveryUnknown(detail) => ProviderOutcome::Dropped {
+                    TransportFailure::NotDelivered(detail) => ProviderOutcome::Dropped {
                         partial_text: String::new(),
                         detail: detail.clone(),
+                    },
+                    TransportFailure::DeliveryUnknown(detail) => ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: delivery_unknown_outcome_detail(detail.clone()),
                     },
                     TransportFailure::Internal(detail) => ProviderOutcome::Internal {
                         detail: detail.clone(),
@@ -8065,9 +8096,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             return (
                                 ProviderOutcome::Dropped {
                                     partial_text: String::new(),
-                                    detail: format!(
-                                        "Provider request delivery is unknown. Automatic replay stopped. {detail}"
-                                    ),
+                                    detail: delivery_unknown_outcome_detail(detail),
                                 },
                                 total_attempts,
                             );
@@ -12069,6 +12098,22 @@ mod delivery_safety_tests {
 
         let route = TransportFailure::RouteUnavailable(RouteAvailabilityFailure::AllUnhealthy);
         assert!(!route.safe_to_replay_without_delivery());
+    }
+
+    #[test]
+    fn delivery_unknown_outcome_detail_is_structured_idempotent_and_distinct_from_not_delivered() {
+        let detail = delivery_unknown_outcome_detail("response head failed: unexpected EOF");
+        assert!(is_delivery_unknown_detail(&detail), "{detail}");
+        assert!(
+            detail.contains("Provider request delivery is unknown. Automatic replay stopped."),
+            "{detail}"
+        );
+        assert_eq!(delivery_unknown_outcome_detail(&detail), detail);
+        assert!(!is_delivery_unknown_detail(
+            "connect failed: connection refused"
+        ));
+        assert!(!is_delivery_unknown_detail("premature_close"));
+        assert!(!is_delivery_unknown_detail(DEGENERATE_REPETITION_PREFIX));
     }
 
     #[test]

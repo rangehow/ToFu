@@ -3182,10 +3182,8 @@ impl Engine {
             })?;
         let retired_reference = current.segments[position];
         self.blocks.verify_payload_segment(&retired_reference)?;
-        let retired_segment = self
-            .blocks
-            .payload_segment_store()?
-            .open_segment_cached(segment_id)?;
+        let store = self.blocks.payload_segment_store()?;
+        let retired_segment = store.open_segment_cached(segment_id)?;
         let all_block_ids = retired_segment.block_ids().collect::<Vec<_>>();
         let mut retained_ids = live_block_ids.to_vec();
         retained_ids.sort_unstable();
@@ -3216,12 +3214,14 @@ impl Engine {
                 .blocks
                 .payload_segment_store()?
                 .create_verified(replacement_id, retained_ids.clone(), |block_id| {
-                    retired_segment.get(block_id)?.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "payload segment GC source block is missing",
-                        )
-                    })
+                    store
+                        .get_with_handle(&retired_segment, block_id)?
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "payload segment GC source block is missing",
+                            )
+                        })
                 })?;
             let replacement_file_bytes = replacement.metadata().file_bytes;
             self.blocks

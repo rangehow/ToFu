@@ -7040,14 +7040,33 @@ fn build_failed_source_entry(
     Value::Object(obj)
 }
 
+/// A Codex ChatGPT-account capability boundary: the provider rejects the
+/// requested model as not in its accessible catalog. This is a deterministic
+/// provider-wide fact (all linked accounts share the same ChatGPT-account
+/// catalog), never a transient fault to retry.
+pub(super) fn is_codex_chatgpt_account_unsupported_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("not supported when using codex with a chatgpt account")
+        || lower.contains("model_not_in_accessible_catalog")
+}
+
+pub(super) fn is_codex_chatgpt_account_endpoint(target: &WireEndpointTarget) -> bool {
+    target.provider_id.eq_ignore_ascii_case("oauth_codex")
+        || target
+            .base_url
+            .to_ascii_lowercase()
+            .contains("chatgpt.com/backend-api/codex")
+}
+
 fn is_model_not_found_detail(detail: &str) -> bool {
-    extract_provider_error_envelope(detail).is_some_and(|env| {
-        env.has_any_code(&[
-            "model_not_found",
-            "deployment_not_found",
-            "upstream_model_not_found",
-        ])
-    })
+    is_codex_chatgpt_account_unsupported_detail(detail)
+        || extract_provider_error_envelope(detail).is_some_and(|env| {
+            env.has_any_code(&[
+                "model_not_found",
+                "deployment_not_found",
+                "upstream_model_not_found",
+            ])
+        })
 }
 
 fn enrich_multi_source_error_detail(
@@ -7725,6 +7744,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let mut last_outcome: Option<ProviderOutcome> = None;
         let mut failed_sources: Vec<Value> = Vec::new();
         let mut skipped_endpoint_keys: HashSet<String> = HashSet::new();
+        // Set once the ChatGPT-account Codex endpoint rejects this model as not
+        // in its accessible catalog: sibling accounts on the same provider
+        // share that catalog, so skip them without issuing redundant 400s.
+        let mut codex_chatgpt_model_unsupported = false;
         let mut first_failed_provider: Option<(String, &'static str)> = None;
         let max_backoff_secs = self.retry.max_backoff.as_secs();
         let max_backoff_ms = u64::try_from(self.retry.max_backoff.as_millis()).unwrap_or(u64::MAX);
@@ -7809,6 +7832,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         },
                         total_attempts,
                     );
+                }
+                if codex_chatgpt_model_unsupported && is_codex_chatgpt_account_endpoint(base_target)
+                {
+                    skipped_endpoint_keys.insert(base_target.endpoint_key());
+                    continue;
                 }
                 if total_attempts >= max_total {
                     break;
@@ -8502,6 +8530,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     } else {
                                         "permission"
                                     };
+                                    if is_codex_chatgpt_account_unsupported_detail(detail)
+                                        && is_codex_chatgpt_account_endpoint(target)
+                                    {
+                                        codex_chatgpt_model_unsupported = true;
+                                    }
                                     failed_sources.push(build_failed_source_entry(
                                         target, *status, skip_kind, now_ms, None,
                                     ));
@@ -11783,5 +11816,161 @@ mod bounded_body_tests {
         assert_eq!(read, small_len);
         assert!(dropped);
         assert!(rewritten.contains("cachedContents/small"), "{rewritten}");
+    }
+
+    #[test]
+    fn codex_chatgpt_account_model_boundary_skips_sibling_accounts_and_falls_to_api_key() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CodexBoundaryTransport {
+            hits: Arc<Vec<AtomicUsize>>,
+        }
+
+        impl StreamingTransportPort for CodexBoundaryTransport {
+            fn heal_geo_blocked(&self, _url: &str) -> bool {
+                false
+            }
+
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let body = if request.url.contains("chatgpt.com/backend-api/codex") {
+                    self.hits[0].fetch_add(1, Ordering::SeqCst);
+                    r#"{"error":{"code":"model_not_found","type":"invalid_request_error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#.to_owned()
+                } else if request.url.contains("secondary.example") {
+                    self.hits[1].fetch_add(1, Ordering::SeqCst);
+                    r#"{"error":{"code":"model_not_found","type":"invalid_request_error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#.to_owned()
+                } else {
+                    self.hits[2].fetch_add(1, Ordering::SeqCst);
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"from-api-key\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned()
+                };
+                let status = if request.url.contains("chatgpt.com/backend-api/codex")
+                    || request.url.contains("secondary.example")
+                {
+                    400
+                } else {
+                    200
+                };
+                Ok(StreamingHttpBody {
+                    status,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(body.into_bytes())),
+                })
+            }
+        }
+
+        let run_case = |with_api_key: bool| {
+            let hits = Arc::new(vec![
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ]);
+            let t0 = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                api_key: "oauth-1".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                provider_id: "oauth_codex".into(),
+                credential_id: "cred_2faac".into(),
+                account_id: "account_1".into(),
+                max_tokens: 128,
+                ..WireEndpointTarget::default()
+            };
+            let t1 = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                api_key: "oauth-2".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                provider_id: "oauth_codex".into(),
+                credential_id: "cred_2faac".into(),
+                account_id: "account_2".into(),
+                max_tokens: 128,
+                ..WireEndpointTarget::default()
+            };
+            let t2 = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-credit".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                provider_id: "sub_credit_codex".into(),
+                credential_id: "cred_credit".into(),
+                max_tokens: 128,
+                ..WireEndpointTarget::default()
+            };
+            let mut routes = HashMap::new();
+            routes.insert(
+                "gpt-6.3-astra".into(),
+                if with_api_key {
+                    vec![t0.clone(), t1.clone(), t2]
+                } else {
+                    // A distinct base_url gives the second account its own
+                    // sealed entry while still being a Codex ChatGPT endpoint
+                    // (the skip rule matches both base_url and provider_id).
+                    let mut t1b = t1.clone();
+                    t1b.base_url = "https://secondary.example/backend-api/codex".into();
+                    t1b.provider_id = "oauth_codex".into();
+                    vec![t0, t1b]
+                },
+            );
+            let provider = ResilientStreamingProvider {
+                routes,
+                transport: CodexBoundaryTransport {
+                    hits: Arc::clone(&hits),
+                },
+                retry: RetryBackoffConfig::default(),
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: String::new(),
+                working_dir: String::new(),
+                trace_id: "t-codex-boundary".into(),
+                sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+                circuit_breaker: None,
+                wire_extras: None,
+                oauth_manager: None,
+                owner_user_id: 0,
+            };
+            let req = ProviderRequest::new(
+                "gpt-6.3-astra".into(),
+                vec![Message::text(super::super::types::Role::User, "hi")],
+                1,
+                false,
+            );
+            let (out, attempts) =
+                provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+            let observed: Vec<usize> = hits.iter().map(|h| h.load(Ordering::SeqCst)).collect();
+            (out, attempts, observed)
+        };
+
+        // With API-key route: first oauth account fails fast 400 model_not_found,
+        // second oauth account is skipped, API-key route completes. No retry.
+        let (out, attempts, observed) = run_case(true);
+        assert!(
+            matches!(out, ProviderOutcome::Completed { ref text, .. } if text == "from-api-key"),
+            "expected API-key completion, got {out:?}"
+        );
+        assert_eq!((attempts, observed.as_slice()), (2, [1, 0, 1].as_slice()));
+
+        // Only oauth_codex accounts: first reports the permanent capability
+        // boundary, second sibling account is skipped (no second 400 probe), and
+        // the final error classifies as not_found/model_not_found.
+        let (out, attempts, observed) = run_case(false);
+        assert_eq!((attempts, observed.as_slice()), (1, [1, 0, 0].as_slice()));
+        let ProviderOutcome::HttpError { status, detail, .. } = out else {
+            panic!("expected HttpError, got {out:?}");
+        };
+        assert_eq!(status, 400);
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["error"]["code"], "model_not_found");
+        let msg = parsed["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("not supported when using Codex"), "{msg}");
+        assert!(
+            msg.contains("failed sources") || parsed["error"]["sources"].is_array(),
+            "{detail}"
+        );
     }
 }

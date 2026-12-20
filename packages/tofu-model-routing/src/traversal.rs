@@ -211,10 +211,66 @@ pub fn credential_authorization_for_offering_val(
         }
         return Ok((None, Vec::new()));
     };
+    let kind = py_text_or_empty(cred_obj.get("kind"));
     let models = auth
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| RoutingError::value_error("missing authorization.models"))?;
+    // Scoped OAuth Codex credentials (`codex_account_grants`) are governed by
+    // the account-scoped accessible catalog. A flat `authorization.models`
+    // grant (accumulated by catalog reconciliation) must never widen a scoped
+    // credential beyond the models actually present in its account grants —
+    // otherwise models rejected by the Codex ChatGPT-account endpoint (e.g.
+    // `gpt-6.3-astra`, subreason `model_not_in_accessible_catalog`) get routed
+    // to every linked account and fail with 400 model_not_found.
+    if account_grants_truthy && kind == "oauth" {
+        let credential_id = py_text_or_empty(cred_obj.get("credential_id"));
+        if let Some(revoked) =
+            revoked_grants.get(&(credential_id, creator_id.to_owned(), model_id.to_owned()))
+        {
+            if let Some(robj) = as_plain_object(revoked) {
+                if py_truthy(robj.get("model_revoked")) {
+                    return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
+                }
+                if contains_str(robj.get("excluded_wire_model_ids"), wire_model_id) {
+                    return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
+                }
+            }
+        }
+        let mut accounts = Vec::new();
+        if let Some(acct_map) = account_grants.and_then(as_plain_object) {
+            for (account, grants_val) in acct_map {
+                if let Some(grants) = grants_val.as_array() {
+                    let matched = grants.iter().any(|g| {
+                        as_plain_object(g).is_some_and(|gobj| {
+                            py_text_or_empty(gobj.get("creator_id")) == creator_id
+                                && py_text_or_empty(gobj.get("model_id")) == model_id
+                                && py_text_or_empty(gobj.get("wire_model_id")) == wire_model_id
+                        })
+                    });
+                    if matched {
+                        accounts.push(account.clone());
+                    }
+                }
+            }
+        }
+        // A flat grant's `excluded_wire_model_ids` still narrows account grants.
+        for grant in models {
+            if let Some(gobj) = as_plain_object(grant) {
+                if py_text_or_empty(gobj.get("creator_id")) == creator_id
+                    && py_text_or_empty(gobj.get("model_id")) == model_id
+                    && contains_str(gobj.get("excluded_wire_model_ids"), wire_model_id)
+                {
+                    return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
+                }
+            }
+        }
+        if accounts.is_empty() {
+            return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
+        }
+        accounts.sort();
+        return Ok((None, accounts));
+    }
     for grant in models {
         if let Some(gobj) = as_plain_object(grant) {
             if py_text_or_empty(gobj.get("creator_id")) == creator_id
@@ -227,45 +283,7 @@ pub fn credential_authorization_for_offering_val(
             }
         }
     }
-    let kind = py_text_or_empty(cred_obj.get("kind"));
-    if !account_grants_truthy || kind != "oauth" {
-        return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
-    }
-    let credential_id = py_text_or_empty(cred_obj.get("credential_id"));
-    if let Some(revoked) =
-        revoked_grants.get(&(credential_id, creator_id.to_owned(), model_id.to_owned()))
-    {
-        if let Some(robj) = as_plain_object(revoked) {
-            if py_truthy(robj.get("model_revoked")) {
-                return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
-            }
-            if contains_str(robj.get("excluded_wire_model_ids"), wire_model_id) {
-                return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
-            }
-        }
-    }
-    let mut accounts = Vec::new();
-    if let Some(acct_map) = account_grants.and_then(as_plain_object) {
-        for (account, grants_val) in acct_map {
-            if let Some(grants) = grants_val.as_array() {
-                let matched = grants.iter().any(|g| {
-                    as_plain_object(g).is_some_and(|gobj| {
-                        py_text_or_empty(gobj.get("creator_id")) == creator_id
-                            && py_text_or_empty(gobj.get("model_id")) == model_id
-                            && py_text_or_empty(gobj.get("wire_model_id")) == wire_model_id
-                    })
-                });
-                if matched {
-                    accounts.push(account.clone());
-                }
-            }
-        }
-    }
-    if accounts.is_empty() {
-        return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
-    }
-    accounts.sort();
-    Ok((None, accounts))
+    Ok((Some("credential_model_denied".to_owned()), Vec::new()))
 }
 
 /// Candidate score tuple matching Python's 15-element lexicographic comparison exactly.
@@ -536,6 +554,27 @@ pub fn traverse_candidates(
         let Some(provider) = authority.providers.get(&provider_id) else {
             continue;
         };
+        let offering_model_id = off_obj
+            .get("model")
+            .and_then(|m| m.get("model_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if crate::provider_capabilities::is_codex_chatgpt_account_provider(&provider_id)
+            && !crate::provider_capabilities::codex_chatgpt_account_supports_model(
+                if offering_model_id.is_empty() {
+                    selection
+                        .model
+                        .as_ref()
+                        .map(|m| m.model_id.as_str())
+                        .unwrap_or("")
+                } else {
+                    offering_model_id
+                },
+            )
+        {
+            inc_rejection(&mut rejections, "capability_unsupported");
+            continue;
+        }
         let offering_identity = py_text_or_empty(off_obj.get("identity_state"));
         if provider_id == "oauth_codex" && offering_identity != "confirmed" {
             inc_rejection(&mut rejections, "model_identity_pending");
@@ -1772,5 +1811,162 @@ mod tests {
                 "bailian_token_plan:qwen-b",
             ]
         );
+    }
+
+    #[test]
+    fn oauth_codex_capability_boundary_skips_unsupported_models_and_scoped_accounts_govern_grants()
+    {
+        let empty_rev: BTreeMap<(String, String, String), Value> = BTreeMap::new();
+        // A flat authorization.models grant must NOT widen a scoped OAuth Codex
+        // credential beyond its codex_account_grants (the live accessible catalog).
+        let scoped_without_astra = json!({
+            "credential_id": "k-codex",
+            "kind": "oauth",
+            "authorization": {
+                "connection_ids": ["c-codex"],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                    {"creator_id": "openai", "model_id": "gpt-6-luna"}
+                ],
+                "codex_account_grants": {
+                    "fp-account": [
+                        {"creator_id": "openai", "model_id": "gpt-6-luna", "wire_model_id": "gpt-6-luna"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            credential_authorization_val(
+                &scoped_without_astra,
+                "c-codex",
+                Some(("openai", "gpt-6.3-astra")),
+                "gpt-6.3-astra",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_model_denied".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            credential_authorization_val(
+                &scoped_without_astra,
+                "c-codex",
+                Some(("openai", "gpt-6-luna")),
+                "gpt-6-luna",
+                &empty_rev
+            )
+            .unwrap(),
+            (None, vec!["fp-account".to_owned()])
+        );
+
+        // Even an explicit account grant cannot route a model the Codex
+        // ChatGPT-account endpoint rejects; the API-key route of the same
+        // canonical model remains eligible and wins.
+        let authority = CompiledAuthority::from_normalized(json!({
+            "revision": 5,
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-6.3-astra", "capabilities": ["text"], "context_window": 1050000, "quality_rank": 90},
+                {"creator_id": "openai", "model_id": "gpt-6-luna", "capabilities": ["text"], "context_window": 1050000, "quality_rank": 80}
+            ],
+            "providers": [
+                {"provider_id": "oauth_codex", "name": "ChatGPT (Codex subscription)", "scope": "owner"},
+                {"provider_id": "sub_credit_codex", "name": "ChatGPT (Codex) API", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-codex", "provider_id": "oauth_codex", "enabled": true},
+                {"provider_access_id": "pa-credit", "provider_id": "sub_credit_codex", "enabled": true}
+            ],
+            "connections": [
+                {"connection_id": "c-codex", "provider_access_id": "pa-codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "priority": 10, "enabled": true},
+                {"connection_id": "c-credit", "provider_access_id": "pa-credit", "base_url": "https://api.openai.com/v1", "protocol": "openai_responses", "priority": 10, "enabled": true}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-codex",
+                    "provider_access_id": "pa-codex",
+                    "kind": "oauth",
+                    "enabled": true,
+                    "secret_reference": "oauth_codex",
+                    "authorization": {
+                        "connection_ids": ["c-codex"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}],
+                        "codex_account_grants": {
+                            "fp-account": [
+                                {"creator_id": "openai", "model_id": "gpt-6.3-astra", "wire_model_id": "gpt-6.3-astra"},
+                                {"creator_id": "openai", "model_id": "gpt-6-luna", "wire_model_id": "gpt-6-luna"}
+                            ]
+                        }
+                    }
+                },
+                {
+                    "credential_id": "k-credit",
+                    "provider_access_id": "pa-credit",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "mrs_credit",
+                    "authorization": {
+                        "connection_ids": ["c-credit"],
+                        "models": [
+                            {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                            {"creator_id": "openai", "model_id": "gpt-6-luna"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-codex-astra", "provider_access_id": "pa-codex", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text"], "context_window": 1050000, "enabled": true, "stale": false, "priority": 100},
+                {"offering_id": "off-codex-luna", "provider_access_id": "pa-codex", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6-luna"}, "capabilities": ["text"], "context_window": 1050000, "enabled": true, "stale": false, "priority": 100},
+                {"offering_id": "off-credit-astra", "provider_access_id": "pa-credit", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text"], "context_window": 1050000, "enabled": true, "stale": false, "priority": 100}
+            ],
+            "subscription_accounts": [
+                {"account_id": "acct-luna", "provider": "codex", "subject_fingerprint": "fp-account", "is_default": true, "expires_at": 1900000000.0}
+            ],
+            "deployments": [
+                {"deployment_id": "d-codex-astra", "offering_id": "off-codex-astra", "connection_id": "c-codex", "wire_model_id": "gpt-6.3-astra", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-codex-luna", "offering_id": "off-codex-luna", "connection_id": "c-codex", "wire_model_id": "gpt-6-luna", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-credit-astra", "offering_id": "off-credit-astra", "connection_id": "c-credit", "wire_model_id": "gpt-6.3-astra", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"}
+            ]
+        })).expect("compiled authority");
+        let opts = CompileOptions {
+            required_capabilities: vec!["text".into()],
+            now: 1_800_000_000.0,
+            ..Default::default()
+        };
+        let astra_sel = NativeModelSelection {
+            model: Some(crate::domain::ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.3-astra".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let out = traverse_candidates(&authority, &astra_sel, &opts, None).unwrap();
+        assert_eq!(
+            out.rejections.get("capability_unsupported").copied(),
+            Some(1)
+        );
+        assert_eq!(out.candidates.len(), 1, "{:?}", out.candidates);
+        assert_eq!(out.candidates[0].score.provider_id, "sub_credit_codex");
+        assert_eq!(
+            out.candidates[0]
+                .credential
+                .get("credential_id")
+                .and_then(Value::as_str),
+            Some("k-credit")
+        );
+
+        let luna_sel = NativeModelSelection {
+            model: Some(crate::domain::ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-6-luna".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let luna = traverse_candidates(&authority, &luna_sel, &opts, None).unwrap();
+        assert_eq!(luna.candidates.len(), 1);
+        assert_eq!(luna.candidates[0].score.provider_id, "oauth_codex");
+        assert_eq!(luna.candidates[0].score.account_id, "acct-luna");
     }
 }

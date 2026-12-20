@@ -872,7 +872,9 @@ impl CatalogLocationStores {
         let due: Vec<_> = [self.authority.upgrade(), self.search.upgrade()]
             .into_iter()
             .flatten()
-            .filter(|blocks| blocks.catalog_location_derivation_due())
+            .filter(|blocks| {
+                !blocks.online_gc_epoch_active() && blocks.catalog_location_derivation_due()
+            })
             .collect();
         if due.is_empty() {
             return false;

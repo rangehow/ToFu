@@ -495,3 +495,124 @@ fn victims_a_stopped_scan_unlinked_never_confirm_from_the_older_suspects() {
     );
     assert_eq!(unlinked(&guard, &victims).len(), victims.len() - 1);
 }
+
+/// Two catalogued segments, each holding one live block and one dead block.
+/// After the first epoch marks them, the second epoch confirms both as
+/// segment-rewrite victims.
+fn two_rewrite_victims(database: &Arc<Mutex<AuthorityDatabase>>) -> Vec<(BlockId, BlockId)> {
+    let mut guard = database.lock().unwrap();
+    let mut pairs = Vec::new();
+    for batch in 0..2_u8 {
+        let live = guard.commit_block_payload_for_test(&[b'l', batch]).unwrap();
+        let dead = guard.write_orphan_block_for_test(&[b'd', batch]).unwrap();
+        guard
+            .compact_payload_blocks_for_test(&[live, dead])
+            .unwrap();
+        pairs.push((live, dead));
+    }
+    pairs
+}
+
+/// A queued foreground admission waiter at a victim boundary ends this
+/// round: the victim already built and published goes, the remaining victim
+/// is left for a later epoch, and two-mark confirmation is unchanged so that
+/// later epoch rewrites it. Before the change the collector processed every
+/// victim in one uninterrupted build+fsync+publish train.
+#[test]
+fn foreground_waiter_at_a_victim_boundary_leaves_remaining_victims_for_a_later_epoch() {
+    let (vfs, database) = fixture();
+    let pairs = two_rewrite_victims(&database);
+    let mut collector =
+        OnlineGarbageCollector::with_min_epoch_interval(test_budget(), Duration::from_millis(1));
+    run_epoch(&mut collector, &database);
+    assert_eq!(metrics(&collector).total_segments_rewritten, 0);
+
+    let admission = database.lock().unwrap().authority_admission();
+    let waiter: Arc<Mutex<Option<crate::authority_admission::QueuedAdmission>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let admission = Arc::clone(&admission);
+        let waiter = Arc::clone(&waiter);
+        *vfs.before_segment_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            let mut slot = waiter.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(admission.queue_waiter_for_test());
+            }
+        }));
+    }
+    run_epoch(&mut collector, &database);
+    assert_eq!(
+        metrics(&collector).total_segments_rewritten,
+        1,
+        "the foreground waiter must stop the round after the first victim"
+    );
+    {
+        let guard = database.lock().unwrap();
+        let remaining_dead: Vec<BlockId> = pairs
+            .iter()
+            .filter(|(_, dead)| guard.read_block_for_test(*dead).is_ok())
+            .map(|(_, dead)| *dead)
+            .collect();
+        assert_eq!(
+            remaining_dead.len(),
+            1,
+            "the remaining victim must stay until a later epoch"
+        );
+    }
+    drop(waiter.lock().unwrap().take());
+    run_epoch(&mut collector, &database);
+    assert_eq!(metrics(&collector).total_segments_rewritten, 2);
+    let guard = database.lock().unwrap();
+    for (live, dead) in &pairs {
+        assert!(guard.read_block_for_test(*live).is_ok());
+        assert!(guard.read_block_for_test(*dead).is_err());
+    }
+}
+
+/// While a GC epoch is active, catalog publication wakes are coalesced; one
+/// wake rings after the epoch ends so maintenance derives the final installed
+/// catalog once. Before the change every GC publication woke the whole-table
+/// location derivation.
+#[test]
+fn catalog_location_wake_is_coalesced_while_a_gc_epoch_is_active() {
+    let (vfs, database) = fixture();
+    let blocks = database.lock().unwrap().block_store_shared();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wakes);
+    blocks.set_catalog_location_wake(Some(Arc::new(move || {
+        wake_counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    *vfs.before_segment_listing.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    }));
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(collector.handle());
+    let runner = Arc::clone(&database);
+    let epoch = std::thread::spawn(move || {
+        collector
+            .run_epoch(&runner, &AtomicBool::new(false))
+            .unwrap()
+    });
+    entered_rx.recv().unwrap();
+    blocks.notify_catalog_location_wake();
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "a wake during the active GC epoch must be coalesced"
+    );
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        epoch.join().unwrap(),
+        OnlineGarbageCollectionOutcome::EpochComplete
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "one catalog wake must ring at epoch end"
+    );
+}

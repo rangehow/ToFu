@@ -69,6 +69,25 @@ impl AuthorityAdmission {
         self.waiting.lock().unwrap().len()
     }
 
+    /// Whether any foreground request is currently queued on the FIFO. The
+    /// queue lock is held only for the length check; background drivers use
+    /// this to give way at safe boundaries without taking the authority.
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiting
+            .lock()
+            .map(|waiting| !waiting.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Registers a queued FIFO waiter for a specification that needs a real
+    /// admission signal without parking a second thread. Drop the returned
+    /// registration to release the position.
+    #[cfg(test)]
+    pub(crate) fn queue_waiter_for_test(self: &Arc<Self>) -> QueuedAdmission {
+        self.enqueue(Waker::noop().clone())
+            .expect("authority admission queue lock is not poisoned in tests")
+    }
+
     pub(crate) fn acquire(
         &self,
         deadline: Instant,

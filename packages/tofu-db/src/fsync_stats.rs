@@ -1018,6 +1018,13 @@ pub fn note_foreground_request() {
 
 static FOREGROUND_WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic total nanoseconds foreground requests spent waiting for authority
+/// admission or the authority mutex. Background drivers snapshot this at safe
+/// boundaries: growth between two snapshots means the foreground is waiting.
+pub(crate) fn foreground_wait_nanos() -> u64 {
+    FOREGROUND_WAIT_NANOS.load(Ordering::Relaxed)
+}
+
 /// Dispatch admission latency, separate from request and commit activity.
 pub(crate) struct ForegroundWait(std::time::Instant);
 impl ForegroundWait {

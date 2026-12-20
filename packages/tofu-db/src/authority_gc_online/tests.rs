@@ -2087,3 +2087,27 @@ fn idle_gc_driver_sleeps_until_deadline_and_wakes_immediately_on_expedite() {
     );
     driver.stop_and_join().unwrap();
 }
+
+#[test]
+fn foreground_yield_observes_foreground_wait_growth() {
+    let mut signal = ForegroundYield::new(None);
+    signal.observed_wait_nanos = crate::fsync_stats::foreground_wait_nanos();
+    let wait = crate::fsync_stats::ForegroundWait::start();
+    std::thread::sleep(Duration::from_millis(2));
+    drop(wait);
+    assert!(
+        signal.pressure(),
+        "foreground wait growth must make the collector yield"
+    );
+}
+
+#[test]
+fn foreground_yield_observes_authority_admission_waiters() {
+    let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
+    signal.observed_wait_nanos = crate::fsync_stats::foreground_wait_nanos();
+    assert!(!admission.has_waiters());
+    let waiter = admission.queue_waiter_for_test();
+    assert!(signal.pressure());
+    drop(waiter);
+}

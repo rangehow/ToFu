@@ -167,6 +167,7 @@ pub(crate) struct OnlineGcStateChangeSignal {
     generation: Arc<AtomicU64>,
     quiescent: Arc<AtomicBool>,
     driver_thread: Arc<Mutex<Option<std::thread::Thread>>>,
+    epoch_active: Arc<AtomicBool>,
 }
 
 impl OnlineGcStateChangeSignal {
@@ -183,6 +184,10 @@ impl OnlineGcStateChangeSignal {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn epoch_active(&self) -> bool {
+        self.epoch_active.load(Ordering::Acquire)
     }
 }
 
@@ -637,6 +642,8 @@ pub enum OnlineGarbageCollectionOutcome {
 struct Epoch {
     started: Instant,
     capture: OnlineGcCapture,
+    authority_admission: Option<Arc<crate::authority_admission::AuthorityAdmission>>,
+    deferred_foreground: bool,
     marks: Option<EpochMarks>,
     suspects_directory: PathBuf,
     suspects_next: Option<SpillMarkSet>,
@@ -827,6 +834,44 @@ struct PreviousEpoch {
     /// `(instance_id, epoch_seq)` of `SubtreeMarkStore` at the last completed
     /// epoch; mismatches after any aborted/failed epoch fall back to full scan.
     subtree_state: Option<(Uuid, u64)>,
+}
+
+/// Existing foreground signals sampled at safe GC boundaries: a queued
+/// `AuthorityAdmission` FIFO waiter, or growth of the foreground admission
+/// wait total (`fsync_stats::ForegroundWait`) since the previous boundary.
+/// No timer, threshold or tuning knob is introduced.
+struct ForegroundYield {
+    admission: Option<Arc<crate::authority_admission::AuthorityAdmission>>,
+    observed_wait_nanos: u64,
+}
+
+impl ForegroundYield {
+    fn new(admission: Option<Arc<crate::authority_admission::AuthorityAdmission>>) -> Self {
+        Self {
+            admission,
+            observed_wait_nanos: crate::fsync_stats::foreground_wait_nanos(),
+        }
+    }
+
+    fn pressure(&mut self) -> bool {
+        let waiters = self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.has_waiters());
+        let waited = crate::fsync_stats::foreground_wait_nanos();
+        let grew = waited > self.observed_wait_nanos;
+        self.observed_wait_nanos = waited;
+        waiters || grew
+    }
+
+    fn yield_to_foreground(&mut self) -> bool {
+        if self.pressure() {
+            std::thread::yield_now();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// One run of single-file deletion holds (docs/TOFUDB_ONLINE_GC.md, "One
@@ -1034,6 +1079,8 @@ pub struct OnlineGarbageCollector {
     driver_thread: Arc<Mutex<Option<std::thread::Thread>>>,
     state_change_generation: Arc<AtomicU64>,
     quiescent: Arc<AtomicBool>,
+    epoch_active: Arc<AtomicBool>,
+    catalog_wake_blocks: Option<std::sync::Weak<BlockStore>>,
     previous: PreviousEpoch,
     /// Persistent, BLAKE3-verified cross-epoch Merkle subtree mark cache.
     subtree_store: Arc<Mutex<Option<SubtreeMarkStore>>>,
@@ -1076,6 +1123,7 @@ pub struct OnlineGarbageCollectionHandle {
     driver_thread: Arc<Mutex<Option<std::thread::Thread>>>,
     state_change_generation: Arc<AtomicU64>,
     quiescent: Arc<AtomicBool>,
+    epoch_active: Arc<AtomicBool>,
 }
 
 impl OnlineGarbageCollectionHandle {
@@ -1105,6 +1153,7 @@ impl OnlineGarbageCollectionHandle {
             generation: Arc::clone(&self.state_change_generation),
             quiescent: Arc::clone(&self.quiescent),
             driver_thread: Arc::clone(&self.driver_thread),
+            epoch_active: Arc::clone(&self.epoch_active),
         }
     }
 
@@ -1134,6 +1183,8 @@ impl OnlineGarbageCollector {
             driver_thread: Arc::new(Mutex::new(None)),
             state_change_generation: Arc::new(AtomicU64::new(0)),
             quiescent: Arc::new(AtomicBool::new(false)),
+            epoch_active: Arc::new(AtomicBool::new(false)),
+            catalog_wake_blocks: None,
             previous: PreviousEpoch {
                 suspects: None,
                 unlinked_loose: Vec::new(),
@@ -1183,6 +1234,7 @@ impl OnlineGarbageCollector {
             driver_thread: Arc::clone(&self.driver_thread),
             state_change_generation: Arc::clone(&self.state_change_generation),
             quiescent: Arc::clone(&self.quiescent),
+            epoch_active: Arc::clone(&self.epoch_active),
         }
     }
 
@@ -1191,6 +1243,7 @@ impl OnlineGarbageCollector {
             generation: Arc::clone(&self.state_change_generation),
             quiescent: Arc::clone(&self.quiescent),
             driver_thread: Arc::clone(&self.driver_thread),
+            epoch_active: Arc::clone(&self.epoch_active),
         }
     }
 
@@ -1275,6 +1328,7 @@ impl OnlineGarbageCollector {
     }
 
     fn set_in_progress(&self, in_progress: bool) {
+        self.epoch_active.store(in_progress, Ordering::Release);
         if let Ok(mut metrics) = self.metrics.write() {
             metrics.epoch_in_progress = in_progress;
         }
@@ -1484,6 +1538,15 @@ impl OnlineGarbageCollector {
             self.next_epoch_not_before = duty_floor;
         }
         self.set_in_progress(false);
+        // One wake after the active window: catalog derivations suppressed
+        // during the epoch now catch up to the latest installed catalog.
+        if let Some(blocks) = self
+            .catalog_wake_blocks
+            .take()
+            .and_then(|blocks| blocks.upgrade())
+        {
+            blocks.notify_catalog_location_wake();
+        }
         // Return freed epoch scratch arenas back to the OS promptly after every
         // executed epoch (skip on O(1) IdleSkip which allocates nothing).
         if !matches!(
@@ -1523,6 +1586,7 @@ impl OnlineGarbageCollector {
                     (BTreeSet<Uuid>, bool),
                     SettledStateFingerprint,
                     bool,
+                    Arc<crate::authority_admission::AuthorityAdmission>,
                 )>,
             ),
         }
@@ -1548,6 +1612,8 @@ impl OnlineGarbageCollector {
                 let (capture_fingerprint, catalog_segments_len, has_pinned_roots) =
                     database.online_gc_state_fingerprint()?;
                 let blocks_shared = database.block_store_shared();
+                self.catalog_wake_blocks = Some(Arc::downgrade(&blocks_shared));
+                let authority_admission = database.authority_admission();
                 let has_parked = blocks_shared.has_parked_segment_retirements();
                 if self.settled_state.as_ref() == Some(&capture_fingerprint)
                     && !self.catalog_pressure_expedited(catalog_segments_len)
@@ -1565,6 +1631,7 @@ impl OnlineGarbageCollector {
                     orphan_observation_inputs,
                     capture_fingerprint,
                     has_pinned_roots,
+                    authority_admission,
                 ))))
             });
             drop(database_guard);
@@ -1577,23 +1644,28 @@ impl OnlineGarbageCollector {
                 }
             }
         };
-        let (capture, orphan_observation_inputs, capture_fingerprint, has_pinned_roots) =
-            match decision {
-                CaptureDecision::IdleSkip {
-                    sweep_parked,
-                    blocks,
-                } => {
-                    if sweep_parked {
-                        let _ = blocks.sweep_deferred_segment_retirements(
-                            crate::payload_segment::segment_retirement_delay(),
-                        );
-                    }
-                    self.settled_mutation_generation = mutation_gen_at_capture;
-                    self.note_idle_epoch_skipped(capture_requested.elapsed());
-                    return Ok((OnlineGarbageCollectionOutcome::EpochComplete, false));
+        let (
+            capture,
+            orphan_observation_inputs,
+            capture_fingerprint,
+            has_pinned_roots,
+            authority_admission,
+        ) = match decision {
+            CaptureDecision::IdleSkip {
+                sweep_parked,
+                blocks,
+            } => {
+                if sweep_parked {
+                    let _ = blocks.sweep_deferred_segment_retirements(
+                        crate::payload_segment::segment_retirement_delay(),
+                    );
                 }
-                CaptureDecision::Run(boxed) => *boxed,
-            };
+                self.settled_mutation_generation = mutation_gen_at_capture;
+                self.note_idle_epoch_skipped(capture_requested.elapsed());
+                return Ok((OnlineGarbageCollectionOutcome::EpochComplete, false));
+            }
+            CaptureDecision::Run(boxed) => *boxed,
+        };
         // State changed or pending work remains; clear settled gate until this
         // epoch finishes cleanly.
         self.settled_state = None;
@@ -1605,6 +1677,8 @@ impl OnlineGarbageCollector {
         let mut epoch = Epoch {
             started: Instant::now(),
             capture,
+            authority_admission: Some(authority_admission),
+            deferred_foreground: false,
             marks: None,
             suspects_directory,
             suspects_next: None,
@@ -1763,6 +1837,7 @@ impl OnlineGarbageCollector {
             || segment_reclaim.newly_observed_orphans > 0
             || has_unconfirmed_temp
             || epoch.has_confirmable_segment_work
+            || epoch.deferred_foreground
             || segment_reclaim.failure.is_some();
         let found_work = catalog_expedited || made_reclaim_progress || has_pending_confirmation;
 
@@ -3164,7 +3239,7 @@ impl OnlineGarbageCollector {
 
         // Loose compaction: the scan packed every segment the format limits
         // closed; the trailing one packs here.
-        if !epoch.compaction_ids.is_empty() {
+        if !epoch.deferred_foreground && !epoch.compaction_ids.is_empty() {
             self.pack_compaction_segment(database, epoch, &blocks, stop)?;
         }
         Ok(())
@@ -3186,7 +3261,8 @@ impl OnlineGarbageCollector {
         // multi-wave pressure draining keeps the 50% authority-mutex duty rule
         // while draining past a single `MAX_DEFERRED_RETIREMENTS` window.
         let mut consolidation_holds = SingleFileHolds::new(blocks, Duration::ZERO, stop);
-        loop {
+        let mut foreground = ForegroundYield::new(epoch.authority_admission.clone());
+        'waves: loop {
             let planned_consolidations = std::mem::take(&mut epoch.consolidations_planned);
             if planned_consolidations.is_empty() {
                 break;
@@ -3196,8 +3272,16 @@ impl OnlineGarbageCollector {
                 if stop.load(Ordering::Acquire) {
                     return Err(would_block("online GC epoch stopped"));
                 }
+                if foreground.yield_to_foreground() {
+                    epoch.deferred_foreground = true;
+                    break 'waves;
+                }
                 let mut retained_per_victim = Vec::with_capacity(plan.victims.len());
                 for victim in &plan.victims {
+                    if foreground.yield_to_foreground() {
+                        epoch.deferred_foreground = true;
+                        break 'waves;
+                    }
                     retained_per_victim
                         .push(self.retained_ids_for_victim(epoch, blocks, marks, victim, stop)?);
                 }
@@ -3252,6 +3336,9 @@ impl OnlineGarbageCollector {
             }
             self.plan_consolidation(epoch, current_segments);
         }
+        if epoch.deferred_foreground {
+            return Ok(());
+        }
         epoch.pressure_candidates.clear();
         let rewrite_ids: HashSet<Uuid> = epoch
             .rewrite_victims
@@ -3266,6 +3353,10 @@ impl OnlineGarbageCollector {
         for reference in &victims {
             if stop.load(Ordering::Acquire) {
                 return Err(would_block("online GC epoch stopped"));
+            }
+            if foreground.yield_to_foreground() {
+                epoch.deferred_foreground = true;
+                return Ok(());
             }
             let confirmed_retained_ids =
                 self.retained_ids_for_victim(epoch, blocks, marks, reference, stop)?;

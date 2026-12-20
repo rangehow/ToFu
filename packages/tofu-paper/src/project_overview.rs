@@ -9854,7 +9854,7 @@ This paper reports readiness checks.
 
         let broken = broken_copy_tex();
         write_paper_fixture(tmp.path(), "paper/main.tex", &broken);
-        write_paper_fixture(tmp.path(), "paper/main.pdf", &sample_pdf_bytes(4));
+        write_paper_fixture(tmp.path(), "paper/main.pdf", sample_pdf_bytes(4));
         write_paper_fixture(tmp.path(), "paper/anonymous_submission/main.tex", &broken);
         write_paper_fixture(
             tmp.path(),
@@ -9918,7 +9918,7 @@ This paper reports readiness checks.
         write_paper_fixture(tmp.path(), "paper/acl2027/main.tex", &broken);
         write_paper_fixture(tmp.path(), "paper/acl2027/refs.bib", "");
         write_paper_fixture(tmp.path(), "paper/main.tex", CLEAN_ICML_TEX);
-        write_paper_fixture(tmp.path(), "paper/main.pdf", &sample_pdf_bytes(4));
+        write_paper_fixture(tmp.path(), "paper/main.pdf", sample_pdf_bytes(4));
         let canon = fs::canonicalize(tmp.path()).expect("canon");
         let overview = analyze_paper_project(&test_overview_input("declared-red", &canon));
         let ms = overview
@@ -9960,7 +9960,7 @@ This paper reports readiness checks.
         write_paper_fixture(tmp.path(), "c4l/paper/main.tex", &third);
         write_paper_fixture(tmp.path(), "c4l/paper/refs.bib", "");
         write_paper_fixture(tmp.path(), "paper/main.tex", CLEAN_ICML_TEX);
-        write_paper_fixture(tmp.path(), "paper/main.pdf", &sample_pdf_bytes(5));
+        write_paper_fixture(tmp.path(), "paper/main.pdf", sample_pdf_bytes(5));
         let canon = fs::canonicalize(tmp.path()).expect("canon");
         let overview = analyze_paper_project(&test_overview_input("multi-declared", &canon));
         let paths: BTreeSet<&str> = overview

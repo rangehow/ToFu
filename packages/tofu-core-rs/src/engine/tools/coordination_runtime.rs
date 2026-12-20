@@ -5549,18 +5549,24 @@ pub fn settle_delegated_worker_attempt(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let caller_is_unrecorded_successor = !caller_is_current
+            let current_is_terminal = is_terminal_assignment_status(current_status);
+            // Lineage only proves ownership while the row is still live: once
+            // the assignment is terminal (including coordinator-cancelled rows
+            // whose `settled_attempt_id` was cleared), an unrecorded restart
+            // successor must never overwrite the terminal outcome or wake the
+            // parent. Terminal replay/retry is limited to `current == caller`
+            // or `settled == caller`.
+            let caller_is_unrecorded_successor = !current_is_terminal
+                && !caller_is_current
                 && restart_resumed_from != Some(caller_attempt)
                 && current_attempt.is_some_and(|active| {
                     attempt_resumed_from(client, owner, caller_attempt, active)
                 });
             let caller_owns_row = caller_is_current
                 || caller_is_unrecorded_successor
-                || (caller_already_settled_row && is_terminal_assignment_status(current_status));
+                || (caller_already_settled_row && current_is_terminal);
             let stale_against_current = !caller_owns_row;
-            if stale_against_current
-                || (is_terminal_assignment_status(current_status) && stale_against_settled)
-            {
+            if stale_against_current || (current_is_terminal && stale_against_settled) {
                 return;
             }
         }
@@ -16815,6 +16821,126 @@ mod supply_and_liveness_tests {
         assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
         assert_eq!(doc["settled_attempt_id"], json!("att-old"), "{doc}");
         assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn coordinator_cancelled_terminal_row_rejects_unrecorded_successor_settlement() {
+        let db = IsolatedDb::start("terminal-rejects-unrecorded-succ");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("terminal-rejects-unrecorded-succ-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-term-succ",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-term-succ", &proj_str, "task_worker_l2");
+        let now = now_unix_ms();
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "worker-term-succ",
+                    "user_id": OWNER_ID,
+                    "command_id": "create-terminal-successor",
+                    "lane_id": "main",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": false,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_new_conversation": false,
+                    "require_lane_idle": false,
+                    "reject_if_human_queued": false,
+                    "input_projection": {"role": "user", "content": "resume", "timestamp": now},
+                    "conversation_defaults": {"allowCreate": true, "title": "worker", "createdAt": now, "settings": {"model": "test-model"}},
+                    "config": {
+                        "model": "test-model",
+                        "_resumeSource": {
+                            "attemptId": "att-old",
+                            "taskId": "conversation-attempt:att-old",
+                            "status": "interrupted",
+                            "cause": "planned_restart",
+                        },
+                    },
+                })
+                .as_object(),
+                Some("create-terminal-successor"),
+                None,
+            )
+            .expect("create successor attempt");
+        let successor_attempt = created["attempt"]["attemptId"]
+            .as_str()
+            .expect("successor attempt id")
+            .to_owned();
+
+        for terminal in ["cancelled", "failed", "completed"] {
+            let aid = format!("asgn-term-reject-{terminal}");
+            let conv = format!("worker-term-reject-{terminal}");
+            create_conv(&client, &conv, &proj_str, "task_worker_l2");
+            seed_assignment(
+                &client,
+                &worker_assignment_key(OWNER_ID, &aid),
+                json!({
+                    "owner": OWNER_ID,
+                    "assignment_id": aid,
+                    "parent_conversation_id": "coord-term-succ",
+                    "worker_conversation_id": conv,
+                    "project_path": proj_str,
+                    "workspace": proj_str,
+                    "title": "Terminal rejects unrecorded successor",
+                    "status": terminal,
+                    "attempt_id": "att-old",
+                    "task_id": "conversation-attempt:att-old",
+                }),
+            );
+            let scope = json!({
+                "assignmentId": aid,
+                "parentConversationId": "coord-term-succ",
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "title": "Terminal rejects unrecorded successor",
+            });
+            let (_, _, ver_before) = find_assignment(&client, OWNER_ID, &aid).unwrap().unwrap();
+            proxy.take_recorded();
+            settle_delegated_worker_attempt(
+                &client,
+                OWNER_ID,
+                &conv,
+                Some(&successor_attempt),
+                &scope,
+                "completed",
+                "unrecorded successor finished",
+                None,
+                &data_root.0,
+                None,
+            );
+            let recorded = proxy.take_recorded();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+                "{terminal}: unrecorded successor must not overwrite terminal row or wake: {recorded:?}"
+            );
+            let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, &aid).unwrap().unwrap();
+            assert_eq!(doc["status"], json!(terminal), "{terminal}: {doc}");
+            assert_eq!(doc["attempt_id"], json!("att-old"), "{terminal}: {doc}");
+            assert!(doc.get("settled_attempt_id").is_none(), "{terminal}: {doc}");
+            assert!(
+                doc.get("parent_notified_status").is_none(),
+                "{terminal}: {doc}"
+            );
+            assert_eq!(ver_after, ver_before, "{terminal}: {doc}");
+        }
+        assert!(
+            coord_turn_text(&client, "coord-term-succ").is_empty(),
+            "terminal rows must not wake the parent coordinator"
+        );
     }
 
     #[test]

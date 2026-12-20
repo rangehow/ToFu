@@ -589,9 +589,12 @@ classification).
   skipped `task_id` / `restart_resumed_from` convergence.
 - **Decision:** `settle_delegated_worker_attempt` accepts an explicit attempt
   when it is the current attempt, the row's already-settled attempt on a
-  terminal row (idempotent parent-wake retry), or a storage-issued successor
-  whose `turn.attempt.get` config carries `_resumeSource.attemptId` naming the
-  record's current attempt; otherwise it ignores the settlement. The handoff
+  terminal row (idempotent parent-wake retry), or — only while the row is
+  non-terminal — a storage-issued successor whose `turn.attempt.get` config
+  carries `_resumeSource.attemptId` naming the record's current attempt;
+  otherwise it ignores the settlement (so an unrecorded successor can never
+  overwrite a coordinator-cancelled or other terminal row whose
+  `settled_attempt_id` was cleared). The handoff
   clears `settled_attempt_id`, `settled_empty`, `parent_notified_status`, and
   `parent_notified_attempt_id` when it moves to a new successor and converges
   missing/drifted `task_id` / `restart_resumed_from` instead of short-circuiting

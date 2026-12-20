@@ -2606,6 +2606,20 @@ impl LiveProjection {
                         {"operation": "checkpoint_resume", "anchor": {}},
                     ]),
                 );
+            } else if status == "failed" {
+                // A failed Attempt had no resumable checkpoint committed, so
+                // `continue` would fabricate one. It still owes the owner
+                // the turn-start retry (`regenerate`): without it the turn
+                // footer offers no way to keep generating after a terminal
+                // provider failure (the resume action is driven solely by
+                // `settlement.resumeOptions`). Mirror of
+                // `build_settlement_payload`'s unconditional regenerate.
+                settlement_map.insert(
+                    "resumeOptions".into(),
+                    json!([
+                        {"operation": "regenerate", "anchor": {"type": "turn_start"}},
+                    ]),
+                );
             }
             (
                 status.to_owned(),
@@ -5632,6 +5646,23 @@ mod checkpoint_projection_tests {
             .filter_map(|s| s["text"].as_str())
             .collect();
         assert_eq!(seg_texts, vec!["Waiting on your choice."]);
+
+        // A terminal provider failure still owes the owner a way back in:
+        // the settlement carries the turn-start `regenerate` option (no
+        // fabricated `continue` — a failed Attempt committed no checkpoint).
+        let failed_proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());
+        let failed = failed_proj
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "error", "error": {"kind": "ratelimit", "detail": "rate limit"}}),
+                Some(&json!({"status": "error"})),
+            )
+            .unwrap();
+        assert_eq!(failed.settlement["outcome"], "failed");
+        assert_eq!(
+            failed.settlement["resumeOptions"],
+            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+        );
 
         // 2. Bare `[SILENT]` is stripped completely and recorded as `settlement.silent = true`.
         let silent_proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());

@@ -147,9 +147,11 @@ replies also stacked vertically with heavy per-image disclosure chrome.
 `TurnProjection.evidenceLedger` (`contracts/conversation_sync_v3.yaml`:
 `sources[]` with `S1..`, `media[]` with `M1..`) before the model streams prose.
 `frontend/src/rich-response/evidence-presenter.ts` projects `[S#]` handles into
-streaming inline domain pills (backed by native `<dialog>` excerpt previews with
-zero remote favicon/preview fetches), renders a Turn-level Sources bar opening a
-native right-docked `createDrawer` Sources panel, and renders inline
+streaming numbered superscript citation chips (backed by native `<dialog>`
+excerpt previews with zero remote favicon/preview fetches), renders a Turn-level
+Sources section whose header trigger opens a native right-docked `createDrawer`
+Sources panel and whose horizontally scrolling source cards show the domain
+monogram, domain and title (card click opens the same excerpt preview), and renders inline
 `![[M1,M2]]`, unembedded Turn media, `image_gallery` blocks, and multi-image
 Markdown paragraphs (`p.md-image-only[data-image-count]`) as responsive
 side-by-side grids or horizontal snap strips with shared Lightbox zoom.

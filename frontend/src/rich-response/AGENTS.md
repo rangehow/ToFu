@@ -28,7 +28,8 @@ Dynamic surfaces extend `contracts/rich_response_v1.schema.json`; regenerate via
 `resource-client.ts` owns scoped, visible resource reads; `guidance-form.ts`
 uses the existing Turn guidance adapter; `evidence-signature.ts` (eager) and
 `evidence-presenter.ts` (lazy-loaded on evidence-bearing turns) own streaming
-`[S#]` citation pills, inline `![[M1,M2]]` / automatic Turn media strips, and
-the right-docked Sources drawer backed by `TurnProjection.evidenceLedger`. Run
+`[S#]` numbered citation chips, the Turn-level source-card strip and
+right-docked Sources drawer backed by `TurnProjection.evidenceLedger`, and
+inline `![[M1,M2]]` / automatic Turn media strips. Run
 `surfaces.test.ts` and `evidence-presenter.test.ts` (`npm run test:unit`) and
 `npm run check:frontend`.

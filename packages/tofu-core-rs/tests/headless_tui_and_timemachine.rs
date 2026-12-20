@@ -1076,3 +1076,199 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn tofu_chat_persists_layer4_meta_before_user_in_wire_order_and_resume_keeps_prefix() {
+    use tofu_memory::project_memory::{ActorClass, ProjectMemoryStore, UpdateStateRequest};
+
+    let ws = unique_temp_dir("chat-layer4-order");
+    let session_path = ws.join("chat-layer4.jsonl");
+    let pm = ProjectMemoryStore::new(&ws);
+    pm.update_state(
+        UpdateStateRequest {
+            expected_revision: None,
+            objective: Some("keep CHAT_TURN1_STATE marker".into()),
+            active_focus: None,
+            open_threads: None,
+            blockers: None,
+            recent_milestones: None,
+            compaction_snapshot: None,
+        },
+        ActorClass::Owner,
+    )
+    .unwrap();
+
+    let (base_url, captured, server) = spawn_mock_http_server(
+        move |step, _, _| match step {
+            0 => (200, "text/event-stream", openai_text_sse("Chat reply 1.")),
+            1 => (200, "text/event-stream", openai_text_sse("Chat reply 2.")),
+            _ => (200, "text/event-stream", openai_text_sse("Chat reply 3.")),
+        },
+        3,
+    );
+    std::env::set_var("TOFU_TEST_CHAT_LAYER4_KEY", "sk-test-chat-layer4");
+    let chat_args = || -> Vec<String> {
+        vec![
+            "--cwd".into(),
+            ws.to_string_lossy().into_owned(),
+            "--model".into(),
+            "mock-coder".into(),
+            "--provider-url".into(),
+            format!("{base_url}/v1"),
+            "--api-key-env".into(),
+            "TOFU_TEST_CHAT_LAYER4_KEY".into(),
+            "--profile".into(),
+            "coding".into(),
+            "--no-hooks".into(),
+            "--resume".into(),
+            session_path.to_string_lossy().into_owned(),
+        ]
+    };
+
+    let mut cursor1 = Cursor::new(b"First chat prompt\nSecond chat prompt\n/exit\n".as_slice());
+    let code1 = run_chat_cli_with_reader(&chat_args(), &mut cursor1, false);
+    assert_eq!(code1, 0, "chat turn 1/2 session exits 0");
+
+    let after_two = JsonlTreeSession::load(session_path.clone())
+        .expect("reload session after chat turns")
+        .active_branch_messages();
+    let shape2: Vec<(bool, String)> = after_two
+        .iter()
+        .map(|m| (m.is_meta, m.content.clone()))
+        .collect();
+    assert_eq!(
+        after_two.len(),
+        6,
+        "chat session must persist [meta,user,assistant] per turn in wire order: {shape2:?}"
+    );
+    assert!(
+        after_two[0].is_meta
+            && after_two[0].role == Role::User
+            && after_two[0].content.starts_with("<system_turn_context")
+            && after_two[0].content.contains("CHAT_TURN1_STATE"),
+        "turn 1 meta must be persisted BEFORE its user prompt: {:?}",
+        after_two[0]
+    );
+    assert!(!after_two[1].is_meta && after_two[1].content == "First chat prompt");
+    assert!(!after_two[2].is_meta && after_two[2].content == "Chat reply 1.");
+    assert!(
+        after_two[3].is_meta
+            && after_two[3].content.starts_with("<system_turn_context")
+            && after_two[3].content.contains("CHAT_TURN1_STATE"),
+        "turn 2 meta must precede its user prompt: {:?}",
+        after_two[3]
+    );
+    assert!(!after_two[4].is_meta && after_two[4].content == "Second chat prompt");
+    assert!(!after_two[5].is_meta && after_two[5].content == "Chat reply 2.");
+    assert_eq!(
+        after_two
+            .iter()
+            .filter(|m| m.content == "First chat prompt")
+            .count(),
+        1,
+        "first user prompt must not be duplicated: {shape2:?}"
+    );
+    assert_eq!(
+        after_two
+            .iter()
+            .filter(|m| m.content == "Second chat prompt")
+            .count(),
+        1,
+        "second user prompt must not be duplicated: {shape2:?}"
+    );
+
+    // Advance project state and resume the JSONL session for a third turn.
+    let rev = pm.read_state().unwrap().revision;
+    pm.update_state(
+        UpdateStateRequest {
+            expected_revision: Some(rev),
+            objective: Some("keep CHAT_TURN3_STATE marker".into()),
+            active_focus: None,
+            open_threads: None,
+            blockers: None,
+            recent_milestones: None,
+            compaction_snapshot: None,
+        },
+        ActorClass::Owner,
+    )
+    .unwrap();
+    let mut cursor2 = Cursor::new(b"Third chat prompt\n/exit\n".as_slice());
+    let code2 = run_chat_cli_with_reader(&chat_args(), &mut cursor2, false);
+    server.join().expect("mock provider finished");
+    assert_eq!(code2, 0, "resumed chat turn exits 0");
+
+    let after_three = JsonlTreeSession::load(session_path.clone())
+        .expect("reload session after resume")
+        .active_branch_messages();
+    let shape3: Vec<(bool, String)> = after_three
+        .iter()
+        .map(|m| (m.is_meta, m.content.clone()))
+        .collect();
+    assert_eq!(
+        after_three.len(),
+        9,
+        "resumed chat session must append [meta,user,assistant] after prior 6: {shape3:?}"
+    );
+    assert!(
+        after_three[6].is_meta
+            && after_three[6].role == Role::User
+            && after_three[6].content.starts_with("<system_turn_context")
+            && after_three[6].content.contains("CHAT_TURN3_STATE"),
+        "resumed fresh meta must precede third user prompt: {:?}",
+        after_three[6]
+    );
+    assert!(!after_three[7].is_meta && after_three[7].content == "Third chat prompt");
+    assert!(!after_three[8].is_meta && after_three[8].content == "Chat reply 3.");
+    let shape3_again: Vec<(bool, String)> = after_three
+        .iter()
+        .map(|m| (m.is_meta, m.content.clone()))
+        .collect();
+    assert_eq!(shape3, shape3_again);
+    assert_eq!(
+        after_three
+            .iter()
+            .filter(|m| !m.is_meta && m.content == "Third chat prompt")
+            .count(),
+        1,
+        "third prompt must appear once: {shape3_again:?}"
+    );
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "expected 3 provider requests");
+    let m1 = reqs[0]["messages"].as_array().unwrap();
+    let m2 = reqs[1]["messages"].as_array().unwrap();
+    let m3 = reqs[2]["messages"].as_array().unwrap();
+    // Turn wire order is meta+user coalesced before assistant; resume replays it.
+    assert_eq!(
+        m2.len(),
+        4,
+        "Turn 2 wire must be [system, meta1+u1, a1, meta2+u2]: {m2:?}"
+    );
+    assert_eq!(
+        m2[..m1.len()],
+        m1[..],
+        "Turn 2 wire must extend Turn 1's exact prefix"
+    );
+    assert_eq!(
+        m3.len(),
+        6,
+        "Resumed Turn 3 wire must replay ordered meta+user prefix: {m3:?}"
+    );
+    assert_eq!(
+        m3[..m2.len()],
+        m2[..],
+        "resumed Turn 3 wire must extend Turn 2's exact sent prefix"
+    );
+    let wire3 = serde_json::to_string(m3).unwrap();
+    assert!(
+        wire3.contains("CHAT_TURN1_STATE") && wire3.contains("CHAT_TURN3_STATE"),
+        "resumed wire must replay old meta and append fresh meta: {wire3}"
+    );
+    let last_user = m3.last().and_then(|m| m["content"].as_str()).unwrap();
+    assert!(
+        last_user.starts_with("<system_turn_context") && last_user.ends_with("Third chat prompt"),
+        "resumed Turn 3 tail must be fresh layer4 + current prompt: {last_user}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

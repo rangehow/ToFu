@@ -2491,3 +2491,162 @@ return {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_user_and_resumes_prefix(
+) {
+    let ws = unique_temp_dir("run-session-layer4");
+    let session_path = ws.join("session.jsonl");
+    let pm = ProjectMemoryStore::new(&ws);
+    pm.update_state(
+        UpdateStateRequest {
+            expected_revision: None,
+            objective: Some("keep TURN1_RUN_STATE marker".into()),
+            active_focus: None,
+            open_threads: None,
+            blockers: None,
+            recent_milestones: None,
+            compaction_snapshot: None,
+        },
+        ActorClass::Owner,
+    )
+    .unwrap();
+
+    let (base_url, captured, server) = spawn_mock_openai_server(vec![
+        openai_text_sse("First run reply."),
+        openai_text_sse("Second run reply."),
+    ]);
+    std::env::set_var("TOFU_TEST_RUN_SESSION_KEY", "sk-test-run-session");
+    let run_turn = |prompt: &str| {
+        run_headless_cli_code(&[
+            "-p".into(),
+            prompt.into(),
+            "--cwd".into(),
+            ws.to_string_lossy().into_owned(),
+            "--model".into(),
+            "mock-coder".into(),
+            "--provider-url".into(),
+            format!("{base_url}/v1"),
+            "--api-key-env".into(),
+            "TOFU_TEST_RUN_SESSION_KEY".into(),
+            "--profile".into(),
+            "coding".into(),
+            "--no-hooks".into(),
+            "--session".into(),
+            session_path.to_string_lossy().into_owned(),
+        ])
+    };
+    assert_eq!(run_turn("First run prompt"), 0, "turn 1 exits 0");
+
+    let after_turn1 = JsonlTreeSession::load(session_path.clone())
+        .expect("reload session after turn 1")
+        .active_branch_messages();
+    assert_eq!(
+        after_turn1.len(),
+        3,
+        "session must hold [layer4 meta, user, assistant]: {:?}",
+        after_turn1
+    );
+    assert!(
+        after_turn1[0].role == Role::User
+            && after_turn1[0].is_meta
+            && after_turn1[0].content.starts_with("<system_turn_context")
+            && after_turn1[0].content.contains("TURN1_RUN_STATE"),
+        "Layer-4 meta must be persisted FIRST: {:?}",
+        after_turn1[0]
+    );
+    assert_eq!(after_turn1[1].role, Role::User);
+    assert!(!after_turn1[1].is_meta);
+    assert_eq!(after_turn1[1].content, "First run prompt");
+    assert_eq!(after_turn1[2].role, Role::Assistant);
+    assert_eq!(after_turn1[2].content, "First run reply.");
+    assert_eq!(
+        after_turn1
+            .iter()
+            .filter(|m| !m.is_meta && m.content == "First run prompt")
+            .count(),
+        1,
+        "user prompt must be persisted exactly once (no duplicate): {:?}",
+        after_turn1
+    );
+    let meta1_content = after_turn1[0].content.clone();
+
+    // Fresh state for Turn 2; resume the same JSONL session.
+    let rev = pm.read_state().unwrap().revision;
+    pm.update_state(
+        UpdateStateRequest {
+            expected_revision: Some(rev),
+            objective: Some("keep TURN2_RUN_STATE marker".into()),
+            active_focus: None,
+            open_threads: None,
+            blockers: None,
+            recent_milestones: None,
+            compaction_snapshot: None,
+        },
+        ActorClass::Owner,
+    )
+    .unwrap();
+    assert_eq!(run_turn("Second run prompt"), 0, "turn 2 exits 0");
+    server.join().expect("mock provider finished");
+
+    let after_turn2 = JsonlTreeSession::load(session_path.clone())
+        .expect("reload session after turn 2")
+        .active_branch_messages();
+    let shape: Vec<(bool, String)> = after_turn2
+        .iter()
+        .map(|m| (m.is_meta, m.content.clone()))
+        .collect();
+    assert_eq!(
+        after_turn2.len(),
+        6,
+        "session must hold turn1 [meta,user,assistant] + turn2 [meta,user,assistant]: {shape:?}"
+    );
+    assert!(after_turn2[0].is_meta && after_turn2[0].content == meta1_content);
+    assert!(!after_turn2[1].is_meta && after_turn2[1].content == "First run prompt");
+    assert!(!after_turn2[2].is_meta && after_turn2[2].content == "First run reply.");
+    assert!(
+        after_turn2[3].is_meta
+            && after_turn2[3].content.starts_with("<system_turn_context")
+            && after_turn2[3].content.contains("TURN2_RUN_STATE"),
+        "turn 2 fresh Layer-4 meta must precede its user message: {:?}",
+        after_turn2[3]
+    );
+    assert!(!after_turn2[4].is_meta && after_turn2[4].content == "Second run prompt");
+    assert!(!after_turn2[5].is_meta && after_turn2[5].content == "Second run reply.");
+    assert_eq!(
+        after_turn2
+            .iter()
+            .filter(|m| !m.is_meta && m.content == "Second run prompt")
+            .count(),
+        1,
+        "second prompt must appear once: {shape:?}"
+    );
+
+    // Wire requests match the persisted order: meta+user coalesced at the tail,
+    // and Turn 2's request extends Turn 1's exact sent prefix.
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected one provider request per turn");
+    let m1 = reqs[0]["messages"].as_array().unwrap();
+    let m2 = reqs[1]["messages"].as_array().unwrap();
+    let turn1_user = m1.last().and_then(|m| m["content"].as_str()).unwrap();
+    assert!(
+        turn1_user.starts_with("<system_turn_context") && turn1_user.ends_with("First run prompt"),
+        "Turn 1 wire user must carry layer4 before prompt: {turn1_user}"
+    );
+    assert!(
+        m2.len() > m1.len() && m2[..m1.len()] == m1[..],
+        "Turn 2 wire prompt must extend Turn 1's exact sent prefix: m1={m1:?} m2={m2:?}"
+    );
+    let turn2_wire = serde_json::to_string(m2).unwrap();
+    assert!(
+        turn2_wire.contains("TURN1_RUN_STATE") && turn2_wire.contains("TURN2_RUN_STATE"),
+        "Turn 2 wire must replay Turn 1 meta and append latest meta: {turn2_wire}"
+    );
+    let m2_user = m2.last().and_then(|m| m["content"].as_str()).unwrap();
+    assert!(
+        m2_user.starts_with("<system_turn_context") && m2_user.ends_with("Second run prompt"),
+        "Turn 2 wire tail must be fresh layer4 + current prompt: {m2_user}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -270,6 +270,14 @@ pub fn compile_view_readonly(
             (CompileMode::ColdHandoff, SpanRenderMode::L0Verbatim) => SpanRenderMode::L1Stub,
             (_, resolved) => resolved,
         };
+        // A legacy `LineageKey::TurnContext` span that was tombstoned by an
+        // earlier release (or its persisted pinned tombstone) stays omitted
+        // with 0 bytes on upgrade, matching the pre-upgrade compiled prefix.
+        if matches!(render_mode, SpanRenderMode::Tombstone { .. })
+            && span.lineage_key == super::span_ledger::LineageKey::TurnContext
+        {
+            continue;
+        }
         let is_verbatim = render_mode == SpanRenderMode::L0Verbatim;
 
         let rendered_body = match render_mode {

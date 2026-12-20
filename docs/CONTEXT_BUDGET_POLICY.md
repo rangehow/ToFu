@@ -1321,12 +1321,19 @@ strips the meta message from `outcome.messages`, and headless `tofu chat`
 persists the inserted meta block once in its JSONL session without duplicating
 the already-recorded user message. `tofu-compaction` keeps meta spans out of
 term indexing / passive recall / fallback episode narrative but no longer
-auto-tombstones or omits superseded turn contexts (`LineageKey::TurnContext`
-remains only for deserializing older span records); ordinary compaction seals
-and archives them together with the rest of an old turn group. Verified by
+auto-tombstones or omits superseded turn contexts (new spans use
+`LineageKey::None`, while legacy persisted `LineageKey::TurnContext` spans and
+their pinned tombstones keep the pre-upgrade 0-byte compiled omission); ordinary
+compaction seals and archives them together with the rest of an old turn group.
+`tofu run --session` and `tofu chat` persist each turn in exact wire order
+(`<system_turn_context>` meta before user, then assistant/tool/recovery), so
+resumed JSONL sessions replay the same ordered prefix. Verified by
 `session::streaming_delta_tests::system_turn_context_is_retained_as_ordered_meta_prefix_across_turns`,
 `agent_runner::tests::agent_runner_multi_turn_wire_prefix_stays_byte_identical_with_fresh_layer4_context`,
-and `turn_context_meta_spans_stay_in_the_l0_prefix_for_kv_cache_continuity`.
+`turn_context_meta_spans_stay_in_the_l0_prefix_for_kv_cache_continuity`,
+`legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_stay_verbatim`,
+`headless_run_session_persists_layer4_meta_before_user_without_duplicating_user_and_resumes_prefix`,
+and `tofu_chat_persists_layer4_meta_before_user_in_wire_order_and_resume_keeps_prefix`.
 
 **Alternatives rejected.** Stripping Layer-4 before durable history keeps token
 counts slightly lower but breaks the sent prefix every turn (all previous-turn

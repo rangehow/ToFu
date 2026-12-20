@@ -1301,6 +1301,7 @@ fn validate_open_rows_retained(
     previous: &Value,
     next: &[Value],
     replacement: bool,
+    in_place_conversions: &HashMap<String, usize>,
 ) -> Result<(), RpcError> {
     let Some(prev_tasks) = previous.get("tasks").and_then(Value::as_array) else {
         return Ok(());
@@ -1325,6 +1326,7 @@ fn validate_open_rows_retained(
             .push(task);
     }
     let mut offenders: Vec<String> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
     for (title, prev_rows) in &prev_by_title {
         if !prev_rows.iter().any(|row| is_open(row)) {
             continue;
@@ -1342,15 +1344,36 @@ fn validate_open_rows_retained(
                 next_unmatched[ni] = false;
             }
         }
-        let remaining_open = prev_rows
+        let unmatched_open = prev_rows
             .iter()
             .enumerate()
             .filter(|(pi, row)| prev_unmatched[*pi] && is_open(row))
             .count();
+        if prev_rows.len() > 1 {
+            // Same-title rows cannot be identified by title alone: an edited
+            // namesake could silently absorb the open row's key. Fail closed
+            // whenever any open occurrence is not retained unchanged.
+            let converted = in_place_conversions.get(title).copied().unwrap_or(0);
+            if unmatched_open > converted {
+                ambiguous.push(title.clone());
+            }
+            continue;
+        }
         let remaining_next = next_unmatched.iter().filter(|&&kept| kept).count();
-        if remaining_open > remaining_next {
+        if unmatched_open > remaining_next {
             offenders.push(title.clone());
         }
+    }
+    if !ambiguous.is_empty() {
+        ambiguous.sort();
+        let listed = ambiguous
+            .iter()
+            .map(|title| py_repr_str(title))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(crate::error::value(format!(
+            "ambiguous duplicate-title task(s) {listed}: an update cannot tell which same-title row is being edited, so an open row could be lost; give each task a distinct title (or keep the open row unchanged), then write completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason and prune or remove it in the next update"
+        )));
     }
     if offenders.is_empty() {
         return Ok(());
@@ -1409,7 +1432,7 @@ pub fn board_from_update_with_orphans(
             .ok_or_else(|| crate::error::value("tasks must be an array"))?;
         validate_completion_evidence(previous, task_rows)?;
         validate_cancelled_reasons(previous, task_rows)?;
-        validate_open_rows_retained(previous, task_rows, true)?;
+        validate_open_rows_retained(previous, task_rows, true, &HashMap::new())?;
         return Ok((
             json!({"summary": summary, "tasks": tasks}),
             BoardPatchSummary::default(),
@@ -1525,6 +1548,7 @@ pub fn board_from_update_with_orphans(
     validate_cancelled_reasons(previous, &tasks)?;
 
     let mut patch_summary = BoardPatchSummary::default();
+    let mut in_place_conversions: HashMap<String, usize> = HashMap::new();
 
     // 2. Optional prune_terminal / prune_statuses: archive completed/cancelled rows
     //    off the active board in one call while preserving 100% of task_history.
@@ -1607,6 +1631,9 @@ pub fn board_from_update_with_orphans(
                         obj.remove("evidence");
                     }
                     patch_summary.cancelled_orphaned += 1;
+                    if let Some(title) = task.get("title").and_then(Value::as_str) {
+                        *in_place_conversions.entry(title.to_owned()).or_insert(0) += 1;
+                    }
                 }
                 kept.push(task);
             }
@@ -1647,6 +1674,9 @@ pub fn board_from_update_with_orphans(
                     obj.remove("evidence");
                 }
                 patch_summary.cancelled_limits += 1;
+                if let Some(title) = task.get("title").and_then(Value::as_str) {
+                    *in_place_conversions.entry(title.to_owned()).or_insert(0) += 1;
+                }
             }
             kept.push(task);
         }
@@ -1710,7 +1740,7 @@ pub fn board_from_update_with_orphans(
         }
     }
 
-    validate_open_rows_retained(previous, &tasks, false)?;
+    validate_open_rows_retained(previous, &tasks, false, &in_place_conversions)?;
 
     let summary = match args.get("summary") {
         Some(s) => s.clone(),
@@ -1873,7 +1903,7 @@ pub fn board_from_plan(
         }
         tasks.push(Value::Object(task));
     }
-    validate_open_rows_retained(previous, &tasks, true)?;
+    validate_open_rows_retained(previous, &tasks, true, &HashMap::new())?;
     if !previous.is_null() {
         let summary = previous.get("summary").cloned().unwrap_or(Value::Null);
         return Ok(Some(json!({"summary": summary, "tasks": tasks})));
@@ -3623,6 +3653,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn duplicate_title_edit_cannot_drop_open_row_by_swapping_identity() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [
+                {"title": "C", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "run check"}},
+                {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+            ]
+        });
+        let before = prev.clone();
+        // Editing the cancelled namesake while omitting the pending namesake must
+        // fail closed: title counting alone cannot prove which same-title row
+        // survived, and task_history would otherwise transfer the open row's key.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [{"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}]
+            }),
+        )
+        .expect_err("duplicate-title edit dropping the open row must be refused");
+        assert!(
+            err.message.contains("ambiguous")
+                && err.message.contains("C")
+                && err.message.contains("completed")
+                && err.message.contains("cancelled")
+                && err.message.contains("reason"),
+            "{}",
+            err.message
+        );
+        // Same refusal on an unchanged-count replacement that edits the open
+        // namesake itself: matching by title is ambiguous.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    {"title": "C", "status": "pending", "progress": "edited",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ]
+            }),
+        )
+        .expect_err("ambiguous duplicate-title open edit must be refused");
+        assert!(err.message.contains("ambiguous") && err.message.contains("C"));
+        // Original board is unchanged because the update was refused.
+        assert_eq!(prev, before);
+        // Keeping the open row byte-identical while editing the terminal namesake
+        // is unambiguous and allowed; the open row identity survives.
+        let ok = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    before["tasks"][0].clone(),
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["tasks"][0], before["tasks"][0]);
     }
 
     #[test]

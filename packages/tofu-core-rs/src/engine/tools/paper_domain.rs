@@ -57,6 +57,29 @@ fn workspace_from_payload(payload: &Value) -> Result<PathBuf, DomainCliError> {
     Ok(p)
 }
 
+fn declared_entry_in_meta_dir(workspace: &Path, meta_dir: &Path) -> Option<PathBuf> {
+    let canon_root = std::fs::canonicalize(workspace).ok()?;
+    let canon_meta_dir = std::fs::canonicalize(meta_dir).ok()?;
+    let meta_path = canon_meta_dir.join(".tofu_paper_meta.json");
+    let bytes = std::fs::read(&meta_path).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    tofu_paper::tex_diagnostics::resolve_declared_entry_tex(&canon_root, &canon_meta_dir, &val)
+        .map(|(path, _)| path)
+}
+
+fn resolve_declared_entry_for_dir(workspace: &Path, dir: &Path) -> Option<PathBuf> {
+    if let Some(entry) = declared_entry_in_meta_dir(workspace, dir) {
+        return Some(entry);
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    if let Some(entry) = declared_entry_in_meta_dir(workspace, workspace) {
+        if entry.starts_with(&canon_dir) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 fn resolve_paper_root_and_main(
     workspace: &Path,
     path_arg: Option<&str>,
@@ -72,6 +95,15 @@ fn resolve_paper_root_and_main(
             return Ok((parent, file_name));
         }
         if resolved.is_dir() {
+            if let Some(entry) = resolve_declared_entry_for_dir(workspace, &resolved) {
+                return Ok((
+                    entry.parent().unwrap_or(&resolved).to_path_buf(),
+                    entry
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "main.tex".to_owned()),
+                ));
+            }
             let found =
                 tofu_paper::tex_diagnostics::find_compile_root_in_dir(&resolved.to_string_lossy())
                     .map_err(|e| paper_err(e.to_string()))?;
@@ -92,6 +124,15 @@ fn resolve_paper_root_and_main(
             "paper path does not exist: {}",
             resolved.display()
         )));
+    }
+    if let Some(entry) = declared_entry_in_meta_dir(workspace, workspace) {
+        return Ok((
+            entry.parent().unwrap_or(workspace).to_path_buf(),
+            entry
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "main.tex".to_owned()),
+        ));
     }
     let found = tofu_paper::tex_diagnostics::find_compile_root_in_dir(&workspace.to_string_lossy())
         .map_err(|e| paper_err(e.to_string()))?;
@@ -1684,6 +1725,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                             let scanned =
                                 tofu_paper::tex_diagnostics::scan_tex_sources_dir(&json!({
                                     "root": root.to_string_lossy(),
+                                    "main_file": main_file,
                                 }))
                                 .map_err(|e| paper_err(e.to_string()))?;
                             let to_pairs = |key: &str| -> Vec<(String, String)> {

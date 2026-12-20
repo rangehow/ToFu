@@ -4649,6 +4649,309 @@ pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
 
 type ScannedSourceTriple = (String, String, String);
 
+/// Normalize a declared `entry_tex` metadata path. The value must be a
+/// non-empty, normalized relative `.tex`/`.ltx` path using `/` separators and
+/// never contain `.`/`..` segments, a leading slash, or a drive prefix.
+pub fn normalize_entry_tex_rel(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let last = parts.last()?;
+    let lower = last.to_ascii_lowercase();
+    if !(lower.ends_with(".tex") || lower.ends_with(".ltx")) {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Read the `entry_tex` declaration from a parsed `.tofu_paper_meta.json`.
+pub fn declared_entry_tex(meta: &Value) -> Option<String> {
+    let raw = meta.get("entry_tex")?.as_str()?;
+    normalize_entry_tex_rel(raw)
+}
+
+fn safe_entry_regular_file(canon_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let rel = candidate
+        .strip_prefix(canon_root)
+        .ok()?
+        .components()
+        .map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_os_string()),
+            Component::CurDir => None,
+            _ => return None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if rel.is_empty() {
+        return None;
+    }
+    let mut cursor = canon_root.to_path_buf();
+    let mut last = None;
+    for seg in rel {
+        cursor.push(seg);
+        let meta = std::fs::symlink_metadata(&cursor).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        last = Some(meta);
+    }
+    let meta = last?;
+    meta.file_type().is_file().then_some(cursor)
+}
+
+/// Resolve a `entry_tex` declaration found in `meta_dir/.tofu_paper_meta.json`.
+/// The path is relative to `meta_dir` and must resolve inside `canon_root`.
+pub fn resolve_declared_entry_tex(
+    canon_root: &Path,
+    meta_dir: &Path,
+    meta: &Value,
+) -> Option<(PathBuf, String)> {
+    let rel = declared_entry_tex(meta)?;
+    let resolved = safe_entry_regular_file(canon_root, &meta_dir.join(&rel))?;
+    let rel_from_root = resolved
+        .strip_prefix(canon_root)
+        .ok()?
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    (!rel_from_root.is_empty()).then_some((resolved, rel_from_root))
+}
+
+fn entry_input_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\\(?:input|include|subfile|import\{[^}]*\})\s*\{([^}]+)\}")
+            .expect("valid entry input regex")
+    })
+}
+
+fn entry_bib_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\\(?:bibliography|addbibresource)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+            .expect("valid entry bib regex")
+    })
+}
+
+fn resolve_entry_child(canon_root: &Path, bases: &[&Path], raw: &str) -> Option<PathBuf> {
+    let cleaned = raw.trim().trim_matches('"');
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains("..")
+        || cleaned.contains('\\')
+    {
+        return None;
+    }
+    let has_ext = cleaned.to_ascii_lowercase().ends_with(".tex")
+        || cleaned.to_ascii_lowercase().ends_with(".ltx");
+    let mut names = vec![cleaned.to_owned()];
+    if !has_ext {
+        names.push(format!("{cleaned}.tex"));
+        names.push(format!("{cleaned}.ltx"));
+    }
+    for base in bases {
+        for name in &names {
+            if let Some(found) = safe_entry_regular_file(canon_root, &base.join(name)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn rel_posix_under(canon_root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(canon_root).ok()?;
+    let parts = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Collect the declared entry's `\input`/`\include`/`\subfile` tree in reading
+/// order, plus only bibliography files referenced by that tree (or sibling
+/// `.bib` files in the entry's own directory when none are referenced).
+fn collect_entry_sources(
+    canon_root: &Path,
+    main_rel: &str,
+    budget_bytes: usize,
+) -> PaperResult<(Vec<ScannedSourceTriple>, Vec<ScannedSourceTriple>)> {
+    let normalized = normalize_entry_tex_rel(main_rel)
+        .ok_or_else(|| PaperError::build_error("source_path", "Invalid entry_tex path"))?;
+    let main_path =
+        safe_entry_regular_file(canon_root, &canon_root.join(&normalized)).ok_or_else(|| {
+            PaperError::build_error(
+                "source_path",
+                format!("Declared entry_tex {normalized:?} is missing or unsafe"),
+            )
+        })?;
+    let main_dir = main_path.parent().unwrap_or(canon_root).to_path_buf();
+    let main_rel_root = rel_posix_under(canon_root, &main_path).unwrap_or(normalized);
+    let mut tex: Vec<ScannedSourceTriple> = Vec::new();
+    let mut bib_refs: Vec<String> = Vec::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut used_bytes = 0usize;
+
+    fn walk(
+        canon_root: &Path,
+        main_dir: &Path,
+        path: &Path,
+        budget_bytes: usize,
+        used_bytes: &mut usize,
+        visited: &mut HashSet<PathBuf>,
+        tex: &mut Vec<ScannedSourceTriple>,
+        bib_refs: &mut Vec<String>,
+    ) {
+        if tex.len() >= CHECK_MAX_SOURCE_FILES || !visited.insert(path.to_path_buf()) {
+            return;
+        }
+        let remaining = budget_bytes.saturating_sub(*used_bytes).saturating_add(1);
+        let Ok(data) = crate::build_runner::read_regular_nofollow_bounded(path, remaining as u64)
+        else {
+            return;
+        };
+        if data.len() > remaining || *used_bytes > budget_bytes {
+            return;
+        }
+        *used_bytes += data.len();
+        let raw = String::from_utf8_lossy(&data).into_owned();
+        let stripped = crate::bib_citations::strip_tex_comments(&raw);
+        let rel = rel_posix_under(canon_root, path).unwrap_or_default();
+        for cap in entry_bib_re().captures_iter(&stripped) {
+            if let Some(m) = cap.get(1) {
+                for b in m.as_str().split(',') {
+                    let clean = b.trim();
+                    if !clean.is_empty() && !clean.contains("..") {
+                        bib_refs.push(clean.to_owned());
+                    }
+                }
+            }
+        }
+        let mut children = Vec::new();
+        for cap in entry_input_re().captures_iter(&stripped) {
+            if let Some(m) = cap.get(1) {
+                children.push(m.as_str().to_owned());
+            }
+        }
+        tex.push((rel, raw, stripped));
+        let cur_dir = path.parent().unwrap_or(main_dir);
+        for child in children {
+            if let Some(found) =
+                resolve_entry_child(canon_root, &[cur_dir, main_dir, canon_root], &child)
+            {
+                walk(
+                    canon_root,
+                    main_dir,
+                    &found,
+                    budget_bytes,
+                    used_bytes,
+                    visited,
+                    tex,
+                    bib_refs,
+                );
+            }
+        }
+    }
+
+    walk(
+        canon_root,
+        &main_dir,
+        &main_path,
+        budget_bytes,
+        &mut used_bytes,
+        &mut visited,
+        &mut tex,
+        &mut bib_refs,
+    );
+
+    let mut bibs: Vec<ScannedSourceTriple> = Vec::new();
+    let mut seen_bibs: HashSet<PathBuf> = HashSet::new();
+    for raw_bib in &bib_refs {
+        let with_ext = if raw_bib.to_ascii_lowercase().ends_with(".bib") {
+            raw_bib.clone()
+        } else {
+            format!("{raw_bib}.bib")
+        };
+        if let Some(found) = resolve_entry_child(canon_root, &[&main_dir, canon_root], &with_ext) {
+            if seen_bibs.insert(found.clone()) {
+                if let Ok(data) = crate::build_runner::read_regular_nofollow_bounded(
+                    &found,
+                    budget_bytes.saturating_add(1) as u64,
+                ) {
+                    if let Some(rel) = rel_posix_under(canon_root, &found) {
+                        let raw = String::from_utf8_lossy(&data).into_owned();
+                        bibs.push((rel, raw.clone(), raw));
+                    }
+                }
+            }
+        }
+    }
+    if bibs.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(&main_dir) {
+            let mut direct: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("bib"))
+                        .unwrap_or(false)
+                })
+                .filter_map(|p| safe_entry_regular_file(canon_root, &p))
+                .collect();
+            direct.sort();
+            for found in direct {
+                if let Ok(data) = crate::build_runner::read_regular_nofollow_bounded(
+                    &found,
+                    budget_bytes.saturating_add(1) as u64,
+                ) {
+                    if let Some(rel) = rel_posix_under(canon_root, &found) {
+                        let raw = String::from_utf8_lossy(&data).into_owned();
+                        bibs.push((rel, raw.clone(), raw));
+                    }
+                }
+            }
+        }
+    }
+    let _ = main_rel_root;
+    Ok((tex, bibs))
+}
+
+/// Resolve an explicit `entry_tex` declaration from `<root>/.tofu_paper_meta.json`.
+fn declared_entry_in_root(root: &Path) -> PaperResult<Option<(PathBuf, String)>> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|_| PaperError::build_error("source_path", "Source root is unavailable"))?;
+    let meta_path = canon_root.join(".tofu_paper_meta.json");
+    let Ok(bytes) = crate::build_runner::read_regular_nofollow_bounded(&meta_path, 1 << 20) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    Ok(resolve_declared_entry_tex(&canon_root, &canon_root, &val))
+}
+
 fn scan_tex_sources_dir_inner(
     root: &std::path::Path,
     budget_bytes: usize,
@@ -4770,12 +5073,25 @@ fn scan_tex_sources_dir_inner(
 /// Op: `scan_tex_sources_dir`
 pub fn scan_tex_sources_dir(payload: &Value) -> PaperResult<Value> {
     let root = payload.get("root").and_then(Value::as_str).unwrap_or("");
+    let main_file = payload
+        .get("main_file")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let budget_bytes = payload
         .get("budget_bytes")
         .and_then(Value::as_u64)
         .map(|u| u as usize)
         .unwrap_or(CHECK_SOURCE_BUDGET_BYTES);
-    let (tex, bibs) = scan_tex_sources_dir_inner(std::path::Path::new(root), budget_bytes)?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|_| PaperError::build_error("source_path", "Source root is unavailable"))?;
+    let (tex, bibs) = if !main_file.trim().is_empty() {
+        collect_entry_sources(&canon_root, main_file.trim(), budget_bytes)?
+    } else if let Some((entry_path, entry_rel)) = declared_entry_in_root(&canon_root)? {
+        let _ = entry_path;
+        collect_entry_sources(&canon_root, &entry_rel, budget_bytes)?
+    } else {
+        scan_tex_sources_dir_inner(&canon_root, budget_bytes)?
+    };
     let tex_json: Vec<Value> = tex
         .into_iter()
         .map(|(path, raw, text)| json!({"path": path, "raw": raw, "text": text}))
@@ -4818,7 +5134,9 @@ pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
     let main_file = payload
         .get("main_file")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim();
+
     let budget_bytes = payload
         .get("budget_bytes")
         .and_then(Value::as_u64)
@@ -4827,18 +5145,42 @@ pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
 
     let root =
         std::fs::canonicalize(root_str).unwrap_or_else(|_| std::path::PathBuf::from(root_str));
-    let (tex, bibs) = scan_tex_sources_dir_inner(&root, budget_bytes)?;
+    let resolved_entry: String = if !main_file.is_empty() {
+        main_file.to_owned()
+    } else if let Some((_, rel)) = declared_entry_in_root(&root)? {
+        rel
+    } else if let Some(found) = root
+        .read_dir()
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("tex"))
+                .unwrap_or(false)
+        })
+        .find(|p| {
+            std::fs::read_to_string(p)
+                .map(|t| t.contains("\\documentclass"))
+                .unwrap_or(false)
+        })
+    {
+        rel_posix_under(&root, &found).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (tex, bibs) = if resolved_entry.is_empty() {
+        // No entry could be resolved: never merge arbitrary sibling trees by
+        // scanning an entire project root.
+        (Vec::new(), Vec::new())
+    } else {
+        collect_entry_sources(&root, &resolved_entry, budget_bytes)?
+    };
 
-    let mut tex_pairs: Vec<(String, String)> =
+    let tex_pairs: Vec<(String, String)> =
         tex.iter().map(|(p, r, _)| (p.clone(), r.clone())).collect();
-    if !main_file.is_empty() {
-        if let Some(pos) = tex_pairs.iter().position(|(p, _)| p == main_file) {
-            if pos > 0 {
-                let main_entry = tex_pairs.remove(pos);
-                tex_pairs.insert(0, main_entry);
-            }
-        }
-    }
     let bib_pairs: Vec<(String, String)> = bibs
         .iter()
         .map(|(p, r, _)| (p.clone(), r.clone()))
@@ -4858,19 +5200,23 @@ pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
 
     let res = run_pure_source_checks(&tex_pairs, &extra_rows);
 
-    let mut dirs: Vec<std::path::PathBuf> = vec![root.clone()];
-    if let Some(mp) = root.join(main_file).parent() {
-        let mpb = mp.to_path_buf();
-        if !dirs.contains(&mpb) {
-            dirs.push(mpb);
-        }
+    let main_dir = root
+        .join(&resolved_entry)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| root.clone());
+    let mut dirs: Vec<std::path::PathBuf> = vec![main_dir.clone()];
+    if main_dir != root {
+        dirs.push(root.clone());
     }
     if let Some(gp_dirs) = res.get("graphicspath_dirs").and_then(Value::as_array) {
         for d in gp_dirs {
             if let Some(ds) = d.as_str() {
-                if let Ok(cand) = std::fs::canonicalize(root.join(ds)) {
-                    if cand.is_dir() && cand.starts_with(&root) && !dirs.contains(&cand) {
-                        dirs.push(cand);
+                for base in [&main_dir, &root] {
+                    if let Ok(cand) = std::fs::canonicalize(base.join(ds)) {
+                        if cand.is_dir() && cand.starts_with(&root) && !dirs.contains(&cand) {
+                            dirs.push(cand);
+                        }
                     }
                 }
             }

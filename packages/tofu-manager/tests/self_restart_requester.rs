@@ -198,14 +198,11 @@ fn real_in_flight_work_still_holds_the_gate_while_the_requester_is_excluded() {
         Duration::from_millis(5),
         || Server::observe_sources_with_requester(true, front, &record, Some(4242)),
     );
-    assert_eq!(decision.outcome, "deadline", "{decision:?}");
+    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
     assert_eq!(decision.in_flight_at_start, Some(1), "{decision:?}");
     assert_eq!(decision.in_flight_at_release, Some(1), "{decision:?}");
-    assert_eq!(decision.settlement(), "live_attempts_force_settled");
-    assert_eq!(
-        decision.proceed_reason(),
-        "deadline-live-attempts-force-settled"
-    );
+    assert_eq!(decision.settlement(), "planned_restart_cooperative_handoff");
+    assert_eq!(decision.proceed_reason(), "cooperative-restart-handoff");
     assert!(
         decision.probes > 1,
         "the gate polled for the remaining real work: {decision:?}"

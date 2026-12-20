@@ -673,22 +673,22 @@ mod restart_preparation_state_tests {
             mgr.save_logged(&mut s);
         }
         mgr.record_restart_quiescence(json!({
-            "outcome": "deadline",
+            "outcome": "cooperative-handoff",
             "observed": true,
             "inFlightAtRelease": 2,
-            "settlement": "live_attempts_force_settled",
-            "proceedReason": "deadline-live-attempts-force-settled",
+            "settlement": "planned_restart_cooperative_handoff",
+            "proceedReason": "cooperative-restart-handoff",
         }));
         let persisted: Value =
             serde_json::from_str(&std::fs::read_to_string(&mgr.state_path).unwrap()).unwrap();
         assert_eq!(
             persisted["lastRestart"]["triggerQuiesce"]["settlement"],
-            json!("live_attempts_force_settled"),
+            json!("planned_restart_cooperative_handoff"),
             "{persisted}"
         );
         assert_eq!(
             persisted["lastRestart"]["triggerQuiesce"]["proceedReason"],
-            json!("deadline-live-attempts-force-settled")
+            json!("cooperative-restart-handoff")
         );
         assert_eq!(
             persisted["lastRestart"]["triggerQuiesce"]["inFlightAtRelease"],

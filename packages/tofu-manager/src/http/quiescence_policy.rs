@@ -553,13 +553,10 @@ impl RestartTriggerDecision {
             "deadline-unobserved" => "planned_restart_engine_unobserved",
             "unobserved" => "engine_unobservable_restart_proceeded",
             "not-waited" => "planned_restart_without_waiting",
-            // A deadline that fires while the engine still reports live attempts
-            // is an explicit override, never the generic planned restart: the
-            // drain force-settles work that was still running, and the record
-            // names that fact next to the count.
-            "deadline" if self.in_flight_at_release.is_some_and(|count| count > 0) => {
-                "live_attempts_force_settled"
-            }
+            // The budget elapsed while the engine still reported live attempts:
+            // proceed with cooperative restart handoff (drain) instead of
+            // force-settling. The record names the observed count.
+            "cooperative-handoff" => "planned_restart_cooperative_handoff",
             _ => "planned_restart",
         }
     }
@@ -577,9 +574,7 @@ impl RestartTriggerDecision {
             "not-serving" => "no-serving-worker",
             "engine-not-ready" => "engine-record-not-serving",
             "disabled" => "hold-disabled",
-            "deadline" if self.in_flight_at_release.is_some_and(|count| count > 0) => {
-                "deadline-live-attempts-force-settled"
-            }
+            "cooperative-handoff" => "cooperative-restart-handoff",
             "deadline" => "deadline-observed",
             "deadline-unobserved" => "deadline-attempt-count-unobserved",
             "unobserved" => "engine-attempt-count-unobserved",

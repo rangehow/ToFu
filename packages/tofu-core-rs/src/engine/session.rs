@@ -1423,19 +1423,73 @@ impl Loop<'_> {
         }
         if tickets.sync_fallback_episodes > 0 || tickets.sync_fallback_eras > 0 {
             self.ports.tools.on_context_compacted();
+            let conv_id = frame.conversation_id.clone();
+            let archive_id = format!("ledger-sync:{}:{}", conv_id, group_token);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let model = self.fallback.model_for_request(false).to_owned();
+            let reason = "ledger_sync_fallback".to_string();
+            // Sync-fallback sealing is ledger-internal; token/msg counts are not
+            // measured on this path, so we report zeros honestly.
+            let tokens_before: i64 = 0;
+            let tokens_after: i64 = 0;
+            let msgs_before: i64 = 0;
+            let msgs_after: i64 = 0;
             self.emit(
                 "compaction",
                 json!({
-                    "conversationId": frame.conversation_id,
+                    "archiveId": archive_id.clone(),
+                    "convId": conv_id.clone(),
+                    "trigger": "reactive",
+                    "roundNum": 0_i64,
+                    "tokensBefore": tokens_before,
+                    "tokensAfter": tokens_after,
+                    "tokenCountKind": "estimated",
+                    "msgsBefore": msgs_before,
+                    "msgsAfter": msgs_after,
+                    "model": model.clone(),
+                    "taskModel": model.clone(),
+                    "reason": reason,
+                    "snapshotKind": "pre_compaction_transcript",
+                    "ts": ts,
+                    "conversationId": conv_id.clone(),
                     "origin": "ledger_sync_fallback",
                     "episodesSealed": tickets.sync_fallback_episodes,
                     "erasSealed": tickets.sync_fallback_eras,
                 }),
             );
+            let receipt = json!({
+                "format": "tofu.compaction-receipt/v1",
+                "trigger": "reactive",
+                "status": "completed",
+                "strategy": "ledger_sync_fallback",
+                "implementation": "native",
+                "mode": "ledger_sync_fallback",
+                "model": model.clone(),
+                "summaryGenerated": false,
+                "tokensBefore": tokens_before,
+                "tokensAfter": tokens_after,
+                "msgsBefore": msgs_before,
+                "msgsAfter": msgs_after,
+            });
             self.emit(
                 "compaction_done",
                 json!({
-                    "conversationId": frame.conversation_id,
+                    "archiveId": archive_id,
+                    "convId": conv_id.clone(),
+                    "trigger": "reactive",
+                    "tokensBefore": tokens_before,
+                    "tokensAfter": tokens_after,
+                    "tokenCountKind": "estimated",
+                    "msgsBefore": msgs_before,
+                    "msgsAfter": msgs_after,
+                    "reductionPct": 0.0_f64,
+                    "roundNum": 0_i64,
+                    "receipt": receipt,
+                    "taskModel": model,
+                    "conversationId": conv_id,
                     "origin": "ledger_sync_fallback",
                     "episodesSealed": tickets.sync_fallback_episodes,
                     "erasSealed": tickets.sync_fallback_eras,
@@ -2481,6 +2535,7 @@ impl Loop<'_> {
         }
         let base_messages = self.request_messages.as_ref().unwrap_or(&self.history);
         let tokens_before = super::context::estimate_messages_tokens(base_messages);
+        let msgs_before = base_messages.len() as i64;
 
         // 1. If a unified context ledger is bound, try emergency ledger
         //    alignment/compaction first (adopting any sealed episodes/eras and
@@ -2497,27 +2552,80 @@ impl Loop<'_> {
                     let next_view = messages_from_compiled_view(&compiled, &self.history);
                     let tokens_after = super::context::estimate_messages_tokens(&next_view);
                     if tokens_after < tokens_before {
+                        let msgs_after = next_view.len() as i64;
                         self.request_messages = Some(next_view);
                         self.cached_ledger_watermark = None;
                         self.ledger_unmarked_tail = None;
                         self.ledger_last_msg_is_l0 = false;
                         self.ports.tools.on_context_compacted();
+                        let conv_id = frame.conversation_id.clone();
+                        let archive_id = format!(
+                            "ledger-overflow:{}:{}:{}",
+                            conv_id, round, self.config.attempt_id
+                        );
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let reason = "context_overflow_ledger".to_string();
                         self.emit(
                             "compaction",
                             json!({
-                                "conversationId": frame.conversation_id,
-                                "origin": "context_overflow_ledger",
+                                "archiveId": archive_id.clone(),
+                                "convId": conv_id.clone(),
+                                "trigger": "reactive",
+                                "roundNum": round as i64,
                                 "tokensBefore": tokens_before as i64,
                                 "tokensAfter": tokens_after as i64,
+                                "tokenCountKind": "estimated",
+                                "msgsBefore": msgs_before,
+                                "msgsAfter": msgs_after,
+                                "model": model,
+                                "taskModel": model,
+                                "reason": reason,
+                                "snapshotKind": "pre_compaction_transcript",
+                                "ts": ts,
+                                "conversationId": conv_id.clone(),
+                                "origin": "context_overflow_ledger",
                             }),
                         );
+                        let reduction_pct = if tokens_before > 0 {
+                            ((tokens_before as f64 - tokens_after as f64) / tokens_before as f64)
+                                * 100.0
+                        } else {
+                            0.0_f64
+                        };
+                        let receipt = json!({
+                            "format": "tofu.compaction-receipt/v1",
+                            "trigger": "reactive",
+                            "status": "completed",
+                            "strategy": "context_overflow_ledger",
+                            "implementation": "native",
+                            "mode": "context_overflow_ledger",
+                            "model": model,
+                            "summaryGenerated": false,
+                            "tokensBefore": tokens_before as i64,
+                            "tokensAfter": tokens_after as i64,
+                            "msgsBefore": msgs_before,
+                            "msgsAfter": msgs_after,
+                        });
                         self.emit(
                             "compaction_done",
                             json!({
-                                "conversationId": frame.conversation_id,
-                                "origin": "context_overflow_ledger",
+                                "archiveId": archive_id,
+                                "convId": conv_id.clone(),
+                                "trigger": "reactive",
                                 "tokensBefore": tokens_before as i64,
                                 "tokensAfter": tokens_after as i64,
+                                "tokenCountKind": "estimated",
+                                "msgsBefore": msgs_before,
+                                "msgsAfter": msgs_after,
+                                "reductionPct": reduction_pct,
+                                "roundNum": round as i64,
+                                "receipt": receipt,
+                                "taskModel": model,
+                                "conversationId": conv_id,
+                                "origin": "context_overflow_ledger",
                             }),
                         );
                         self.flush_events();
@@ -4341,7 +4449,10 @@ impl Loop<'_> {
         let event = match self.emitter.emit(event_type, fields) {
             Ok(event) => event,
             Err(refused) => {
-                eprintln!(
+                use std::io::Write;
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
                     "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
                 );
                 return;
@@ -5580,7 +5691,10 @@ impl StreamingDeltaShared {
                         admitted
                     }
                     Err(refused) => {
-                        eprintln!(
+                        use std::io::Write;
+                        let mut stderr = std::io::stderr().lock();
+                        let _ = writeln!(
+                            stderr,
                             "tofu-core-rs session: skipped non-contract event type=\"delta\": {refused:?}"
                         );
                         continue;

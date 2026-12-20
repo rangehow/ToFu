@@ -66,4 +66,13 @@ describe('toast timer hygiene and accessibility', () => {
     expect(onJump).toHaveBeenCalledTimes(1);
     expect(handle.el.isConnected).toBe(false);
   });
+
+  it('keeps icon, message and close vertically centered (no top-aligned drift)', () => {
+    const handle = toast('已插入当前回复,将在下一个工具调用边界注入', { variant: 'success', duration: 0 });
+    expect(handle.el.classList.contains('ui-toast--success')).toBe(true);
+    expect(handle.el.querySelector('.ui-toast__message')?.textContent).toContain('已插入当前回复');
+    expect(handle.el.querySelector('.ui-toast__icon')).not.toBeNull();
+    expect(handle.el.querySelector('.ui-toast__close')).not.toBeNull();
+    expect(handle.el.querySelector('.ui-toast__body')?.parentElement).toBe(handle.el);
+  });
 });

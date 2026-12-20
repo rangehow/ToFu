@@ -1,10 +1,12 @@
-/** Turn-level grounded evidence presentation: streaming inline [S#] source pills,
+/** Turn-level grounded evidence presentation: streaming inline [S#] numbered
+ * citation chips, source cards in the Turn Sources section,
  * inline ![[M1,M2]] side-by-side media strips, automatic unembedded media strips,
  * and a right-docked Sources Drawer driven solely by TurnProjection.evidenceLedger
  * (zero remote metadata/favicon fetches; owner-scoped asset delivery only).
  */
 import '../styles/application/03-rich-citations.css';
 import { createButton, createDialog, createDrawer } from '../ui';
+import { iconHtml } from '../icons';
 import { request } from '../api/transport';
 import type {
   TurnEvidenceLedger,
@@ -32,7 +34,6 @@ const IMAGE_MIME_TYPES = new Set([
   'image/webp',
   'image/gif',
 ]);
-const SOURCE_TOKEN_RE = /\[S([1-9][0-9]{0,5})\]/g;
 const MEDIA_TOKEN_RE = /!\[\[(M[1-9][0-9]{0,5}(?:\s*,\s*M[1-9][0-9]{0,5})*)\]\]/g;
 const COMBINED_TOKEN_RE = /!\[\[(M[1-9][0-9]{0,5}(?:\s*,\s*M[1-9][0-9]{0,5})*)\]\]|\[S([1-9][0-9]{0,5})\]/g;
 const SKIP_ANCESTORS = 'pre,code,a,button,script,style,textarea,svg,math,.rich-evidence-pill,.rich-media-strip,.rich-response';
@@ -63,10 +64,9 @@ function cleanDomain(url: string, supplied?: string): string {
   }
 }
 
-function shortDomainLabel(domain: string, fallbackTitle: string): string {
-  const base = domain || fallbackTitle;
-  const chars = Array.from(base);
-  return chars.length > 22 ? chars.slice(0, 21).join('') + '…' : base;
+function sourceIndexLabel(sourceId: string): string {
+  const match = /^S([1-9][0-9]{0,5})$/.exec(sourceId);
+  return match ? match[1] : sourceId;
 }
 
 function domainMonogram(domain: string, title: string): string {
@@ -581,17 +581,7 @@ export function mountTurnEvidence(
               `${ports.text?.('rich.citationPreview', 'Source preview') ?? 'Source preview'}: ${source.title} (${sourceId})`,
             );
             button.title = `${source.title} — ${domain || safeUrl}`;
-
-            const dot = doc.createElement('span');
-            dot.className = 'rich-evidence-pill-dot';
-            dot.setAttribute('aria-hidden', 'true');
-            dot.textContent = domainMonogram(domain, source.title);
-
-            const label = doc.createElement('span');
-            label.className = 'rich-evidence-pill-label';
-            label.textContent = shortDomainLabel(domain, source.title);
-
-            button.append(dot, label);
+            button.textContent = sourceIndexLabel(sourceId);
             const onClick = () => openSourceDialog(doc, source, button, state, ports);
             button.addEventListener('click', onClick);
             state.inlineCleanups.push(() => button.removeEventListener('click', onClick));
@@ -655,48 +645,100 @@ export function mountTurnEvidence(
 
     const validSources = ledger.sources.filter((s) => Boolean(safeCitationUrl(s.url)));
     if (validSources.length > 0) {
+      const text = (key: string, fallback: string) => ports.text?.(key, fallback) ?? fallback;
+      const sourcesWord = text('rich.evidence.sources', 'Sources');
+      const openAllLabel = `${text('rich.evidence.openAll', 'Open all sources')} · ${sourcesWord} (${validSources.length})`;
+
       const bar = doc.createElement('div');
       bar.className = 'rich-sources-bar';
+
+      const head = doc.createElement('div');
+      head.className = 'rich-sources-head';
+
       const trigger = doc.createElement('button');
       trigger.type = 'button';
       trigger.className = 'rich-sources-trigger';
       trigger.setAttribute('aria-haspopup', 'dialog');
       trigger.setAttribute('aria-expanded', 'false');
+      trigger.setAttribute('aria-label', openAllLabel);
+      trigger.title = openAllLabel;
 
-      const stack = doc.createElement('span');
-      stack.className = 'rich-sources-stack';
-      stack.setAttribute('aria-hidden', 'true');
-      const seenDomains = new Set<string>();
-      for (const source of validSources) {
-        const domain = cleanDomain(source.url, source.domain);
-        const key = domain || source.id;
-        if (seenDomains.has(key)) continue;
-        seenDomains.add(key);
-        const badge = doc.createElement('span');
-        badge.className = 'rich-evidence-monogram';
-        badge.textContent = domainMonogram(domain, source.title);
-        stack.append(badge);
-        if (seenDomains.size >= 4) break;
-      }
+      const triggerIcon = doc.createElement('span');
+      triggerIcon.className = 'rich-sources-trigger-icon';
+      triggerIcon.setAttribute('aria-hidden', 'true');
+      triggerIcon.innerHTML = iconHtml('globe', 14);
 
       const label = doc.createElement('span');
       label.className = 'rich-sources-label';
-      const sourcesWord = ports.text?.('rich.evidence.sources', 'Sources') ?? 'Sources';
-      label.textContent = `${sourcesWord} · ${validSources.length}`;
+      label.textContent = sourcesWord;
 
-      trigger.append(stack, label);
+      const count = doc.createElement('span');
+      count.className = 'rich-sources-count';
+      count.textContent = String(validSources.length);
+
+      trigger.append(triggerIcon, label, count);
+      head.append(trigger);
+
       if (state.citedIds.size > 0) {
         const citedMeta = doc.createElement('span');
         citedMeta.className = 'rich-sources-cited-count';
-        const citedWord = ports.text?.('rich.evidence.cited', 'Cited') ?? 'Cited';
-        citedMeta.textContent = `${state.citedIds.size} ${citedWord.toLowerCase()}`;
-        trigger.append(citedMeta);
+        citedMeta.textContent = text('rich.evidence.citedCount', '{n} cited')
+          .replace('{n}', String(state.citedIds.size));
+        head.append(citedMeta);
+      }
+
+      const strip = doc.createElement('div');
+      strip.className = 'rich-sources-strip';
+      strip.setAttribute('role', 'group');
+      strip.setAttribute('aria-label', sourcesWord);
+      for (const source of validSources) {
+        const safeUrl = safeCitationUrl(source.url);
+        if (!safeUrl) continue;
+        const domain = cleanDomain(safeUrl, source.domain);
+        const card = doc.createElement('button');
+        card.type = 'button';
+        card.className = 'rich-sources-card';
+        card.dataset.evidenceSource = source.id;
+        if (state.citedIds.has(source.id)) card.dataset.cited = 'true';
+        card.setAttribute('aria-haspopup', 'dialog');
+        card.setAttribute('aria-expanded', 'false');
+        card.setAttribute('aria-label', `${text('rich.citationPreview', 'Source preview')}: ${source.title} (${source.id})`);
+        card.title = `${source.title} — ${domain || safeUrl}`;
+
+        const top = doc.createElement('span');
+        top.className = 'rich-sources-card-top';
+
+        const monogram = doc.createElement('span');
+        monogram.className = 'rich-evidence-monogram';
+        monogram.setAttribute('aria-hidden', 'true');
+        monogram.textContent = domainMonogram(domain, source.title);
+
+        const domainEl = doc.createElement('span');
+        domainEl.className = 'rich-sources-card-domain';
+        domainEl.textContent = domain || source.publisher || source.title;
+
+        const indexEl = doc.createElement('span');
+        indexEl.className = 'rich-sources-card-index';
+        indexEl.setAttribute('aria-hidden', 'true');
+        indexEl.textContent = sourceIndexLabel(source.id);
+
+        top.append(monogram, domainEl, indexEl);
+
+        const titleEl = doc.createElement('span');
+        titleEl.className = 'rich-sources-card-title';
+        titleEl.textContent = source.title;
+
+        card.append(top, titleEl);
+        const onOpenCard = () => openSourceDialog(doc, source, card, state, ports);
+        card.addEventListener('click', onOpenCard);
+        state.footerCleanups.push(() => card.removeEventListener('click', onOpenCard));
+        strip.append(card);
       }
 
       const onOpenDrawer = () => openSourcesDrawer(doc, validSources, state.citedIds, trigger, state, ports);
       trigger.addEventListener('click', onOpenDrawer);
       state.footerCleanups.push(() => trigger.removeEventListener('click', onOpenDrawer));
-      bar.append(trigger);
+      bar.append(head, strip);
       blockNode.insertBefore(bar, insertAnchor);
     }
   }

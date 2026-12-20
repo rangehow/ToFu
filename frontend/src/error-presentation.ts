@@ -31,6 +31,7 @@ export const ERROR_KIND_LABELS: Readonly<Record<string, string>> = Object.freeze
   tool_timeout: 'Tool timeout',
   tool_loop: 'Tool-call loop',
   premature_close: 'Stream cut off',
+  delivery_unknown: 'Delivery outcome unknown',
   abnormal_stop: 'Abnormal stop',
   aborted: 'Stopped',
   server_offline: 'Server offline',

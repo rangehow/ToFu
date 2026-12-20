@@ -1105,9 +1105,15 @@ values:
 > terminal `done` frame carries it. Always inspect the envelope before
 > treating a 200 as success.
 
-The enum is the single source of truth in
-packages/tofu-core-utils/src/error.rs (`KINDS`); a drift
-test keeps it honest.
+The closed enum is authored in the hand-written OpenAPI component registry
+`packages/tofu-api-contracts/src/openapi_components.rs`
+(`TypedErrorEnvelope.properties.kind.enum`). `tofu-xtask contracts` renders it
+into `contracts/api_v1.yaml` (`components.schemas.TypedErrorEnvelope`) and
+generates `TypedErrorEnvelopeKind` in
+`packages/tofu-api-contracts/src/generated_api_v1.rs`; do not restate the list
+anywhere else. `delivery_unknown` (not retryable) means the provider accepted
+the request but its outcome is unknown, so neither retry nor fallback may
+resend it.
 
 > The envelope's `context` field is a free-form diagnostic tag (not a
 > closed enum). One value worth recognising: `context:

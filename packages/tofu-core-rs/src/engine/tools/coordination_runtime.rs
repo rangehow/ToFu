@@ -18231,7 +18231,7 @@ pub(super) fn emit_board_terminal_owner_attention(
     );
     let key = format!("{owner}:{id}");
     let ns = tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE;
-    if let Some(existing) = record_get(client, owner, ns, &key).ok() {
+    if let Ok(existing) = record_get(client, owner, ns, &key) {
         if existing["value"].is_object() {
             return Some(existing["value"].clone());
         }

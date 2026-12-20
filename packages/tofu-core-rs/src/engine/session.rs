@@ -2346,29 +2346,13 @@ impl Loop<'_> {
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.discard_announced_tools(round, &announced);
                     self.reset_live_text(round, &streamed, &streamed_thinking);
-                    // A same-model 429 resend is only honest when the provider
-                    // named its reset time: wait exactly that long (the pause
-                    // is cancellable) instead of failing fast merely because
-                    // the wait exceeds the generic local backoff cap, and
-                    // instead of blindly resending into a still-closed window
-                    // when no reset time was given.
-                    let is_http_ratelimit =
-                        matches!(&outcome, ProviderOutcome::HttpError { status: 429, .. });
-                    if is_http_ratelimit && upstream_wait_s.is_none() {
-                        let raw_detail = match &outcome {
-                            ProviderOutcome::HttpError { detail, .. } => detail.as_str(),
-                            _ => "",
-                        };
-                        return RoundEnd::Failed {
-                            finish_reason: "error".to_owned(),
-                            kind: "ratelimit".to_owned(),
-                            detail: format_exhausted_sources_detail(
-                                &failed_sources,
-                                raw_detail,
-                                "ratelimit",
-                            ),
-                        };
-                    }
+                    // A same-model 429 resend waits exactly the provider's
+                    // named reset (the pause is cancellable) instead of
+                    // failing fast merely because that wait exceeds the
+                    // generic local backoff cap. With no named reset, keep
+                    // the pre-existing short-backoff resend: the provider
+                    // may have reset instantly, and the bounded 429 budget
+                    // still stops a persistently closed window honestly.
                     let effective_backoff = upstream_wait_s
                         .filter(|wait| *wait > backoff_s)
                         .unwrap_or(backoff_s);

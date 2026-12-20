@@ -174,6 +174,43 @@ keys first, then pair remaining rows in board order. This keeps a live task's
 key and Worker history intact when a failed assignment with the same task
 title is pruned.
 
+Open rows never leave the board silently. `remove_titles` and complete
+replacement (`tasks`) refuse to drop a `pending` or `in_progress` row until the
+same row is written terminal first: `completed` with non-blank single-line
+`evidence` (or `verified-free: <reason>`) or `cancelled` with a non-empty
+`reason`. Legacy terminal rows without the new fields stay accepted unchanged.
+
+Duplicate-title open rows fail closed for ambiguous edits: `changes` requires
+a unique title, and a same-title edit or replacement that cannot prove which
+open occurrence survived is refused as ambiguous (an edited namesake never
+silently absorbs the open row's key). The executable recovery path is an
+explicit rename in a complete replacement: keep the open row's fields under a
+distinct new title and list the omitted old title in `remove_titles`. After the
+duplicate rows have distinct titles, edit or close them by exact title through
+`changes`; the open obligation is never dropped without a successor. Rename
+candidate groups must match one-to-one with the needed open rows with no ties
+(for example, two identical new-title rows matching one open row, or one
+candidate matching multiple old rows) — ambiguous groups are refused, never
+guessed. The rename successor path belongs only to complete replacement
+(`tasks`): patch-mode `changes`/`remove_titles` cannot rename an open duplicate,
+so removing an open duplicate row together with adding a new-title open clone
+(including a converted row deleted by `remove_titles`) fails closed as ambiguous
+instead of being offset by a rename deficit. History matching pairs
+such content-preserving renames only for open rows and only when the candidate
+group is unambiguous, so the renamed row keeps its original task key and former
+title; terminal-row content matches never merge history.
+
+`prune_terminal=true` (or `prune_statuses`) archives `completed` and
+`cancelled` rows off the active board into durable task history in one call.
+`prune_limits=true` and `prune_orphaned_dispatches=true` do not remove rows
+directly: they convert matching open rows in place to `cancelled` with a
+generated reason left on the board (terminal external limits with
+`needs_external_resource` and `unavailable: true`, or `active_dispatch` rows
+whose assignment is verified missing/terminal; live workers are never
+touched). A later `prune_terminal`/`prune_statuses` archives those converted
+rows from their terminal state. A same-call conversion plus `remove_titles` on
+duplicate-title rows fails closed. 100% of durable task history is preserved.
+
 Task history cursors belong to one search and status group. Changing either
 clears the previous rows, counts and cursor together so a failed search cannot
 page through unrelated results. A board refresh keeps the current results

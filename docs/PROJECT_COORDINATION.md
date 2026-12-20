@@ -193,8 +193,9 @@ candidate groups must match one-to-one with the needed open rows with no ties
 candidate matching multiple old rows) — ambiguous groups are refused, never
 guessed. The rename successor path belongs only to complete replacement
 (`tasks`): patch-mode `changes`/`remove_titles` cannot rename an open duplicate,
-and a converted row removed by `remove_titles` in the same update fails closed
-as ambiguous instead of being offset by a rename deficit. History matching pairs
+so removing an open duplicate row together with adding a new-title open clone
+(including a converted row deleted by `remove_titles`) fails closed as ambiguous
+instead of being offset by a rename deficit. History matching pairs
 such content-preserving renames only for open rows and only when the candidate
 group is unambiguous, so the renamed row keeps its original task key and former
 title; terminal-row content matches never merge history.

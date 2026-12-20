@@ -1392,10 +1392,6 @@ fn validate_open_rows_retained(
             // conversions still present in `next` (same value, with
             // multiplicity) may match an unmatched open occurrence; fail closed
             // otherwise, including converted rows later removed by remove_titles.
-            let conversions_for_title = in_place_conversions
-                .iter()
-                .filter(|row| row.get("title").and_then(Value::as_str) == Some(title.as_str()))
-                .count();
             let mut surviving_converted = 0usize;
             for converted in in_place_conversions
                 .iter()
@@ -1407,13 +1403,6 @@ fn validate_open_rows_retained(
                     next_unmatched[ni] = false;
                     surviving_converted += 1;
                 }
-            }
-            // A converted row removed by remove_titles in the same call is never
-            // accounted for by a rename successor: fail closed directly instead
-            // of letting the deficit be offset by a new-title open clone.
-            if surviving_converted != conversions_for_title {
-                ambiguous.push(title.clone());
-                continue;
             }
             let deficit = unmatched_open.saturating_sub(surviving_converted);
             if deficit > 0 {
@@ -3853,34 +3842,34 @@ mod tests {
 
     #[test]
     fn duplicate_converted_row_removed_by_remove_titles_cannot_be_renamed_around() {
-        let orphans = HashSet::from(["a1".to_owned()]);
-        let prev = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+        let prev = json!({"summary": "S", "tasks": [
             {"title": "T", "status": "pending",
              "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
             {"title": "T", "status": "cancelled", "reason": "old cancelled"}
         ]});
-        // The open row is converted in place by prune_orphaned_dispatches, then
-        // remove_titles deletes that converted row in the same call while a new
-        // title clones the original open row's fields. The removed conversion
-        // must fail closed, never be offset by the rename deficit.
-        let err = board_from_update_with_orphans(
-            &prev,
-            &json!({
-                "changes": [{
-                    "title": "T clone", "status": "pending",
-                    "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}
-                }],
-                "prune_orphaned_dispatches": true,
-                "remove_titles": ["T"]
-            }),
-            Some(&orphans),
-        )
-        .expect_err("removed converted duplicate row must fail closed");
+        // The open row was converted in place by prune_orphaned_dispatches, then
+        // the converted row was deleted by remove_titles; only the terminal
+        // namesake and a new-title open clone remain in `next`.
+        let converted = json!({
+            "title": "T", "status": "cancelled",
+            "reason": "orphaned dispatch a1: auto-cancelled by prune_orphaned_dispatches"
+        });
+        let next = vec![
+            prev["tasks"][1].clone(),
+            json!({"title": "T clone", "status": "pending",
+                   "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}}),
+        ];
+        // Patch mode: the rename successor path belongs only to complete
+        // replacement, so the removed conversion cannot be masked by T clone.
+        let err = validate_open_rows_retained(&prev, &next, false, &[converted])
+            .expect_err("removed converted duplicate row must fail closed");
         assert!(
             err.message.contains("ambiguous") && err.message.contains("T"),
             "{}",
             err.message
         );
+        // Complete replacement keeps the explicit rename path for the open row.
+        assert!(validate_open_rows_retained(&prev, &next, true, &[]).is_ok());
     }
 
     #[test]

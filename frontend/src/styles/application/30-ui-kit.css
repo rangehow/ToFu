@@ -588,7 +588,7 @@ dialog.ui-slide-dialog::backdrop{
 .ui-toast{
   --ui-toast-accent:var(--toast-accent-info);
   pointer-events:auto;
-  display:flex;align-items:flex-start;gap:var(--space-3);
+  display:flex;align-items:center;gap:var(--space-3);
   min-width:260px;
   padding:var(--space-3) var(--space-3-5);
   background:var(--surface-elevated);
@@ -607,12 +607,13 @@ dialog.ui-slide-dialog::backdrop{
   .ui-toast{animation:none}
 }
 .ui-toast__icon{
-  width:24px;height:24px;border-radius:var(--radius-pill);flex-shrink:0;
+  width:var(--control-h-sm);height:var(--control-h-sm);border-radius:var(--radius-pill);flex-shrink:0;
   display:inline-flex;align-items:center;justify-content:center;
   color:var(--ui-toast-accent);
   background:color-mix(in srgb,var(--ui-toast-accent) 14%,transparent);
 }
-.ui-toast__body{display:flex;flex-direction:column;gap:var(--space-1);flex:1;min-width:0}
+.ui-toast__body{display:flex;flex-direction:column;justify-content:center;gap:var(--space-1);flex:1;min-width:0}
+.ui-toast__close{align-self:center;flex-shrink:0}
 .ui-toast__title{font-weight:var(--weight-semibold);color:var(--text-primary);word-break:break-word}
 .ui-toast__message{color:var(--text-primary);word-break:break-word}
 .ui-toast__detail{font-size:var(--font-size-sm);color:var(--text-secondary);word-break:break-word}

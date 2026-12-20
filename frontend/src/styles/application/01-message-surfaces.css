@@ -47,6 +47,8 @@
 .msg-image-grid.sw-inject-img-grid{margin:0 0 var(--space-2)}
 .msg-image-grid.sw-inject-img-grid .msg-img-thumb{cursor:zoom-in;transition:border-color .2s,transform .15s}
 .msg-image-grid.sw-inject-img-grid .msg-img-thumb:hover{border-color:var(--accent);transform:translateY(-1px)}
+.msg-image-grid.sw-inject-img-grid .msg-img-thumb.placeholder{cursor:default}
+.msg-image-grid.sw-inject-img-grid .msg-img-thumb.placeholder:hover{border-color:var(--border);transform:none}
 .msg-video-list{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-bottom:var(--space-2-5)}
 .msg-video-card{display:flex;align-items:center;gap:var(--space-2-5);padding:var(--space-1-5) var(--space-3) var(--space-1-5) var(--space-1-5);border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;max-width:300px;transition:border-color .2s}
 .msg-video-card:hover{border-color:var(--accent)}

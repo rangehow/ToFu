@@ -2213,16 +2213,12 @@ fn build_span(
         &incoming.content_text,
         &content_sha256,
     );
+    // Previously sent `<system_turn_context>` meta spans keep `LineageKey::None`:
+    // they are ordered prefix messages, not repeatable resources, so they must
+    // never be deduplicated/tombstoned away (that would rewrite an already sent
+    // provider prefix). `is_meta` still excludes them from term indexing and
+    // passive recall.
     let lineage_key = match &incoming.role {
-        SpanRole::User
-            if incoming.is_meta
-                && incoming
-                    .content_text
-                    .trim_start()
-                    .starts_with("<system_turn_context") =>
-        {
-            LineageKey::TurnContext
-        }
         SpanRole::ToolResult {
             tool_call_id,
             tool_name,

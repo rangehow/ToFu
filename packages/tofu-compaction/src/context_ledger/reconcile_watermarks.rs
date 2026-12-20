@@ -466,8 +466,10 @@ pub fn reconcile_watermarks_on_commit(
         meta.saved_l0_start_group = all_unprojected_groups[0].group_id;
     }
 
-    // 0. Ephemeral `<system_turn_context>` spans are tombstoned immediately
-    //    when a newer turn context arrives so they never accumulate in L0/L1.
+    // 0. Legacy persisted `LineageKey::TurnContext` spans are tombstoned when a
+    //    newer legacy context arrives so upgraded frames compile identically to
+    //    the pre-upgrade view (new `<system_turn_context>` spans use
+    //    `LineageKey::None` and are never matched here).
     tombstone_superseded_turn_contexts(meta, all_unprojected_groups);
 
     // 1. A single oversized latest group degrades its largest spans in place.

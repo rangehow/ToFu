@@ -380,14 +380,6 @@ struct Loop<'a> {
     /// the `Arc` list (refcounts) instead of deep-cloning every message.
     /// Materialized into `trace.messages` once at return.
     history: Vec<std::sync::Arc<Message>>,
-    /// Request-only transient `<system_turn_context>` block for the current
-    /// turn. Injected right before the turn's opening user message on every
-    /// round of this turn without ever being persisted to the Context Ledger.
-    ephemeral_turn_context: Option<std::sync::Arc<Message>>,
-    /// Content of the opening non-meta user message of this turn so transient
-    /// `<system_turn_context>` injection stays anchored at the exact same
-    /// position across all tool rounds and mid-turn steers (100% KV-cache hit).
-    turn_opening_user_content: Option<String>,
     turn_retries: u32,
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
@@ -472,18 +464,6 @@ pub fn consolidate_system_messages(messages: &mut Vec<Message>) {
     messages.insert(0, merged);
 }
 
-/// Returns `true` when `message` is an ephemeral per-turn `<system_turn_context>`
-/// meta block that must be injected at request time only and never persisted
-/// into the durable L0 Context Ledger.
-pub(crate) fn is_ephemeral_turn_context(message: &Message) -> bool {
-    message.role == Role::User
-        && message.is_meta
-        && message
-            .content
-            .trim_start()
-            .starts_with("<system_turn_context")
-}
-
 /// Run an accepted Turn attempt with production [`RuntimeOptions`] (automatic
 /// context compaction, artifact offloading, tool-input repair, concurrent
 /// streaming read-only tool execution, `round_usage` accounting, and human
@@ -497,21 +477,6 @@ pub fn run_with_runtime(
     cancel: &CancelToken,
 ) -> SessionOutcome {
     consolidate_system_messages(&mut messages);
-    let mut ephemeral_parts: Vec<Message> = Vec::new();
-    messages.retain(|m| {
-        if is_ephemeral_turn_context(m) {
-            ephemeral_parts.push(m.clone());
-            false
-        } else {
-            true
-        }
-    });
-    let ephemeral_turn_context = ephemeral_parts.pop().map(std::sync::Arc::new);
-    let turn_opening_user_content = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::User && !m.is_meta)
-        .map(|m| m.content.clone());
     let primary = config
         .resumed_accepted_model
         .as_ref()
@@ -546,8 +511,6 @@ pub fn run_with_runtime(
         ledger_unmarked_tail: None,
         checkpoint_cache: CheckpointMessageCache::new(),
         history: messages.into_iter().map(std::sync::Arc::new).collect(),
-        ephemeral_turn_context,
-        turn_opening_user_content,
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
@@ -1276,7 +1239,7 @@ impl Loop<'_> {
             let mut group: Vec<std::sync::Arc<Message>> = Vec::new();
             let mut group_idx: u32 = 0;
             for message in non_system {
-                if message.role == Role::User && !group.is_empty() {
+                if message.role == Role::User && !message.is_meta && !group.is_empty() {
                     if let Err(error) = self.append_ledger_messages_tagged(
                         &group,
                         &format!("{}:bootstrap:{group_idx}", self.config.attempt_id),
@@ -1649,31 +1612,6 @@ impl Loop<'_> {
                 .clone()
                 .unwrap_or_else(|| self.history.clone());
             self.ports.tools.project_tool_results(&mut request_msgs);
-            if let Some(ephemeral) = &self.ephemeral_turn_context {
-                let already = request_msgs.iter().any(|m| is_ephemeral_turn_context(m));
-                if !already {
-                    let insert_at = self
-                        .turn_opening_user_content
-                        .as_deref()
-                        .and_then(|anchor| {
-                            request_msgs.iter().rposition(|m| {
-                                m.role == Role::User
-                                    && !m.is_meta
-                                    && (m.content == anchor
-                                        || m.content.strip_prefix(anchor).is_some_and(|rest| {
-                                            rest.starts_with("\n\n<recalled_archive_evidence")
-                                        }))
-                            })
-                        })
-                        .or_else(|| {
-                            request_msgs
-                                .iter()
-                                .rposition(|m| m.role == Role::User && !m.is_meta)
-                        })
-                        .unwrap_or(request_msgs.len());
-                    request_msgs.insert(insert_at, std::sync::Arc::clone(ephemeral));
-                }
-            }
             let mut request = ProviderRequest {
                 allow_tools: !planner_text_only,
                 model,
@@ -6399,8 +6337,6 @@ mod streaming_delta_tests {
             ledger_last_msg_is_l0: false,
             ledger_unmarked_tail: None,
             checkpoint_cache: CheckpointMessageCache::new(),
-            ephemeral_turn_context: None,
-            turn_opening_user_content: None,
             history: vec![Arc::new(assistant), Arc::new(tool_msg.clone())],
             turn_retries: 0,
             stall_nudges: 0,
@@ -6564,8 +6500,6 @@ mod streaming_delta_tests {
             ledger_last_msg_is_l0: false,
             ledger_unmarked_tail: None,
             checkpoint_cache: CheckpointMessageCache::new(),
-            ephemeral_turn_context: None,
-            turn_opening_user_content: None,
             history: Vec::new(),
             turn_retries: 0,
             stall_nudges: 0,
@@ -6714,7 +6648,7 @@ mod streaming_delta_tests {
     }
 
     #[test]
-    fn ephemeral_system_turn_context_is_injected_transiently_and_never_persisted_to_history() {
+    fn system_turn_context_is_retained_as_ordered_meta_prefix_across_turns() {
         use std::sync::Mutex;
 
         use crate::engine::memory_store::MemoryStore;
@@ -6803,7 +6737,7 @@ mod streaming_delta_tests {
         let out1 = run(&cfg, initial_turn1, &ports1, &cancel);
         assert_eq!(out1.kind, TerminalKind::Done);
 
-        // 1. Provider request on Turn 1 DID receive consolidated single System message AND ephemeral `<system_turn_context>`.
+        // 1. Provider request on Turn 1 DID receive consolidated single System message AND `<system_turn_context>`.
         let reqs1 = provider1.seen_requests.lock().unwrap();
         assert_eq!(reqs1.len(), 1);
         let sys_count = reqs1[0].iter().filter(|m| m.role == Role::System).count();
@@ -6814,22 +6748,33 @@ mod streaming_delta_tests {
         assert!(
             reqs1[0]
                 .iter()
-                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
-            "Turn 1 provider request must transiently include <system_turn_context>"
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER") && m.is_meta),
+            "Turn 1 provider request must include <system_turn_context> as meta"
         );
 
-        // 2. Persisted Turn 1 outcome history MUST NOT retain `<system_turn_context>`!
+        // 2. Turn 1 durable outcome keeps the exact sent prefix including the meta turn context,
+        // so Turn 2 can replay it byte-identically for KV-cache continuity.
         assert!(
-            !out1
-                .messages
+            out1.messages
                 .iter()
-                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
-            "ephemeral <system_turn_context> leaked into durable outcome history: {:?}",
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER") && m.is_meta),
+            "sent <system_turn_context> must remain in ordered history: {:?}",
             out1.messages
         );
+        let turn1_sent: Vec<(String, String, bool)> = reqs1[0]
+            .iter()
+            .map(|m| (m.role.as_str().to_owned(), m.content.clone(), m.is_meta))
+            .collect();
 
-        // 3. Turn 2 replaying Turn 1's persisted messages + a new user message sees ZERO Turn-1 turn context.
+        // 3. Turn 2 replays Turn 1's ordered messages verbatim, appending a fresh turn context
+        // before the new user message; Turn 1's sent prefix must remain a strict prefix.
         let mut initial_turn2 = out1.messages.clone();
+        let mut fresh_ctx = Message::text(
+            Role::User,
+            "<system_turn_context authority=\"passive_reference_only\">\nTURN2_FRESH_MARKER\n</system_turn_context>",
+        );
+        fresh_ctx.is_meta = true;
+        initial_turn2.push(fresh_ctx);
         initial_turn2.push(Message::text(Role::User, "Hello turn 2"));
         let provider2 = RecordingProvider {
             seen_requests: Mutex::new(Vec::new()),
@@ -6847,11 +6792,26 @@ mod streaming_delta_tests {
         let out2 = run(&cfg, initial_turn2, &ports2, &cancel);
         assert_eq!(out2.kind, TerminalKind::Done);
         let reqs2 = provider2.seen_requests.lock().unwrap();
+        let turn2_sent: Vec<(String, String, bool)> = reqs2[0]
+            .iter()
+            .map(|m| (m.role.as_str().to_owned(), m.content.clone(), m.is_meta))
+            .collect();
         assert!(
-            !reqs2[0]
+            turn2_sent.len() > turn1_sent.len()
+                && turn2_sent[..turn1_sent.len()] == turn1_sent[..],
+            "Turn 1 sent prefix must remain unchanged at Turn 2 for KV-cache reuse:\nTurn1={turn1_sent:?}\nTurn2={turn2_sent:?}"
+        );
+        assert!(
+            reqs2[0]
                 .iter()
-                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
-            "Turn 2 must NOT replay Turn 1's ephemeral <system_turn_context>"
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER") && m.is_meta),
+            "Turn 2 must replay Turn 1's <system_turn_context> verbatim"
+        );
+        assert!(
+            reqs2[0]
+                .iter()
+                .any(|m| m.content.contains("TURN2_FRESH_MARKER") && m.is_meta),
+            "Turn 2 must still include the fresh <system_turn_context>"
         );
     }
 

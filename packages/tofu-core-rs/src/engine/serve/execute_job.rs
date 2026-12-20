@@ -1037,6 +1037,148 @@ fn handle_non_pending_attempt(
     }
 }
 
+/// Result of evaluating external-runtime admission for one claimed attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExternalAdmissionFailover {
+    Admitted,
+    ContinueNative { model: String, trail: Vec<Value> },
+    Refused { error_code: &'static str },
+}
+
+impl ExternalAdmissionFailover {
+    /// Terminal error code to settle; `None` means the attempt continues on a
+    /// native route instead of producing an `external_runtime_admission_required`
+    /// terminal state.
+    fn terminal_error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Admitted | Self::ContinueNative { .. } => None,
+            Self::Refused { error_code } => Some(*error_code),
+        }
+    }
+}
+
+/// Ordered native models that can take over this attempt when a selected
+/// external runtime is refused at admission. Never returns external/local-CLI
+/// models (`opencode/...`) as native candidates.
+fn external_runtime_native_fallback_candidates(config: &Map<String, Value>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push = |raw: Option<&str>| {
+        let Some(model) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let lower = model.to_ascii_lowercase();
+        if lower.starts_with("opencode/") || lower.starts_with("opencode:") {
+            return;
+        }
+        if !candidates.iter().any(|existing: &String| existing == model) {
+            candidates.push(model.to_owned());
+        }
+    };
+    push(config.get("nativeFallbackModel").and_then(Value::as_str));
+    push(config.get("native_fallback_model").and_then(Value::as_str));
+    if let Some(list) = config
+        .get("nativeFallbackModels")
+        .or_else(|| config.get("native_fallback_models"))
+        .and_then(Value::as_array)
+    {
+        for entry in list {
+            push(entry.as_str());
+        }
+    }
+    push(config.get("fallbackModel").and_then(Value::as_str));
+    push(config.get("fallback_model").and_then(Value::as_str));
+    candidates
+}
+
+fn external_runtime_admission_failover(
+    config: &Map<String, Value>,
+    admitted: bool,
+) -> ExternalAdmissionFailover {
+    if admitted {
+        return ExternalAdmissionFailover::Admitted;
+    }
+    let Some(model) = external_runtime_native_fallback_candidates(config)
+        .into_iter()
+        .next()
+    else {
+        return ExternalAdmissionFailover::Refused {
+            error_code: "external_runtime_admission_required",
+        };
+    };
+    let runtime = config
+        .get("externalRuntime")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or("external_runtime");
+    let subscription = config
+        .get("externalRuntime")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("subscription"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let attempted_model = config.get("model").and_then(Value::as_str).unwrap_or("");
+    let trail = vec![json!({
+        "runtime": runtime,
+        "subscription": subscription,
+        "model": attempted_model,
+        "failure_class": "auth_or_policy",
+        "code": "external_runtime_admission_required",
+        "detail": format!(
+            "External runtime `{runtime}:{subscription}` was refused at admission; continued on admitted native model `{model}`."
+        ),
+    })];
+    ExternalAdmissionFailover::ContinueNative { model, trail }
+}
+
+fn apply_native_supply_failover(
+    attempt_config: &mut Map<String, Value>,
+    native_model: String,
+    trail: Vec<Value>,
+    worktree_status: &str,
+) -> String {
+    attempt_config.remove("externalRuntime");
+    attempt_config.remove(tofu_oauth::antigravity::ATTEMPT_ACCOUNT);
+    for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
+        attempt_config.remove(stale_pin);
+    }
+    for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
+        if attempt_config
+            .get(provider_key)
+            .and_then(Value::as_str)
+            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+        {
+            attempt_config.remove(provider_key);
+        }
+    }
+    let stale_model_ref = attempt_config
+        .get("modelRef")
+        .and_then(Value::as_object)
+        .is_some_and(|mr| {
+            mr.get("provider_id")
+                .or_else(|| mr.get("providerId"))
+                .and_then(Value::as_str)
+                .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+                || mr
+                    .get("model_id")
+                    .or_else(|| mr.get("modelId"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|mid| !mid.is_empty() && mid != native_model)
+        });
+    if stale_model_ref {
+        attempt_config.remove("modelRef");
+    }
+    attempt_config.insert("model".into(), json!(native_model));
+    attempt_config.insert(
+        "_freeSupplyFailover".into(),
+        json!({
+            "trail": trail,
+            "worktreeStatus": worktree_status,
+        }),
+    );
+    native_model
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_conversation_attempt(
     ctx: &ServeContext,
@@ -1086,7 +1228,8 @@ fn execute_conversation_attempt(
         }
         return;
     }
-    let external_runtime = antigravity::selected(&attempt["config"]);
+    let mut external_runtime = antigravity::selected(&attempt["config"]);
+    let mut external_admission_failover: Option<(String, Vec<Value>)> = None;
     if external_runtime {
         let identity = StorageIdentity {
             owner_user_id: ctx.owner_user_id,
@@ -1095,13 +1238,16 @@ fn execute_conversation_attempt(
             turn_id: turn_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
         };
-        if !antigravity::admitted(
+        let admitted = antigravity::admitted(
             ctx,
             &identity,
             &attempt["config"],
             &job["payload"]["principal"],
-        ) {
-            settle_pending("external_runtime_admission_required");
+        );
+        let config_map = attempt["config"].as_object().cloned().unwrap_or_default();
+        let failover = external_runtime_admission_failover(&config_map, admitted);
+        if let Some(error_code) = failover.terminal_error_code() {
+            settle_pending(error_code);
             // A delegated ACP worker refused at admission still owes its
             // lead a settled assignment outcome.
             if let Some(worker_scope) = attempt["config"]
@@ -1115,12 +1261,23 @@ fn execute_conversation_attempt(
                     worker_scope,
                     "failed",
                     "",
-                    Some("external_runtime_admission_required"),
+                    Some(error_code),
                     &ctx.data_root,
                     None,
                 );
             }
             return;
+        }
+        match failover {
+            ExternalAdmissionFailover::Admitted => {}
+            ExternalAdmissionFailover::ContinueNative { model, trail } => {
+                eprintln!(
+                    "tofu-engine serve: external runtime admission failed for {attempt_id}; failing over to native model `{model}`"
+                );
+                external_runtime = false;
+                external_admission_failover = Some((model, trail));
+            }
+            ExternalAdmissionFailover::Refused { .. } => unreachable!("refusal settled above"),
         }
     }
 
@@ -1362,6 +1519,9 @@ fn execute_conversation_attempt(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    if let Some((native_model, trail)) = external_admission_failover.take() {
+        apply_native_supply_failover(&mut attempt_config, native_model, trail, "");
+    }
     let attempt_tenant_id = match resolve_attempt_tenant_id(
         &attempt_config,
         ctx.owner_user_id,
@@ -1614,44 +1774,11 @@ fn execute_conversation_attempt(
                     "tofu-engine serve: free external runtime failed over to native model `{native_model}` for {attempt_id} after {} attempt(s)",
                     trail.len()
                 );
-                attempt_config.remove("externalRuntime");
-                for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
-                    attempt_config.remove(stale_pin);
-                }
-                for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
-                    if attempt_config
-                        .get(provider_key)
-                        .and_then(Value::as_str)
-                        .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-                    {
-                        attempt_config.remove(provider_key);
-                    }
-                }
-                let stale_model_ref = attempt_config
-                    .get("modelRef")
-                    .and_then(Value::as_object)
-                    .is_some_and(|mr| {
-                        mr.get("provider_id")
-                            .or_else(|| mr.get("providerId"))
-                            .and_then(Value::as_str)
-                            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-                            || mr
-                                .get("model_id")
-                                .or_else(|| mr.get("modelId"))
-                                .and_then(Value::as_str)
-                                .is_some_and(|mid| !mid.is_empty() && mid != native_model)
-                    });
-                if stale_model_ref {
-                    attempt_config.remove("modelRef");
-                }
-                attempt_config.insert("model".into(), json!(native_model));
-                model = native_model;
-                attempt_config.insert(
-                    "_freeSupplyFailover".into(),
-                    json!({
-                        "trail": trail,
-                        "worktreeStatus": worktree_status,
-                    }),
+                model = apply_native_supply_failover(
+                    &mut attempt_config,
+                    native_model,
+                    trail,
+                    &worktree_status,
                 );
                 // Fall through cleanly into the native Rust Turn execution loop
                 // on the same attempt with zero lost worktree progress.
@@ -10076,5 +10203,110 @@ mod dag_worker_checkpoint_tests {
         );
         assert!(mock.calls("turn.projection.update").is_empty());
         assert!(mock.calls("record.put").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod external_runtime_admission_failover_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn opencode_worker_config(extra: Value) -> Map<String, Value> {
+        let mut config = Map::new();
+        config.insert("model".into(), json!("opencode/minimax-m2.5-free"));
+        config.insert("sessionRole".into(), json!("task_worker_l2"));
+        config.insert(
+            "externalRuntime".into(),
+            json!({"runtime": "opencode_acp", "subscription": "opencode"}),
+        );
+        config.insert(
+            "_delegatedWorkerScope".into(),
+            json!({
+                "owner": 1,
+                "assignmentId": "asgn-test",
+                "parentConversationId": "parent-conv",
+                "readOnly": false,
+            }),
+        );
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+        config
+    }
+
+    #[test]
+    fn unadmitted_opencode_selection_fails_over_to_admitted_native_route_without_admission_terminal(
+    ) {
+        let config = opencode_worker_config(json!({
+            "nativeFallbackModel": "deepseek-v4.1-flash-1214",
+            "workClass": "standard_coding",
+            "autoFallbackOnFreeFailure": true,
+        }));
+        let config_value = Value::Object(config.clone());
+        assert!(
+            antigravity::selected(&config_value),
+            "fixture must select OpenCode ACP"
+        );
+
+        let outcome = external_runtime_admission_failover(&config, false);
+        assert_eq!(
+            outcome.terminal_error_code(),
+            None,
+            "admission failure with an available native candidate must not settle external_runtime_admission_required"
+        );
+        let ExternalAdmissionFailover::ContinueNative { model, trail } = outcome else {
+            panic!("expected ContinueNative failover, got {outcome:?}");
+        };
+        assert_eq!(model, "deepseek-v4.1-flash-1214");
+        assert!(trail
+            .iter()
+            .any(|entry| entry["code"] == json!("external_runtime_admission_required")));
+
+        let mut attempt_config = config;
+        let chosen = apply_native_supply_failover(&mut attempt_config, model, trail, "");
+        let rewritten = Value::Object(attempt_config);
+        assert_eq!(chosen, "deepseek-v4.1-flash-1214");
+        assert_eq!(rewritten["model"], json!("deepseek-v4.1-flash-1214"));
+        assert!(
+            rewritten.get("externalRuntime").is_none(),
+            "native continuation must clear externalRuntime: {rewritten}"
+        );
+        assert!(
+            !antigravity::selected(&rewritten),
+            "rewritten config must execute through the native route, not the unadmitted external runtime"
+        );
+        assert_eq!(
+            rewritten["_freeSupplyFailover"]["trail"][0]["code"],
+            json!("external_runtime_admission_required")
+        );
+    }
+
+    #[test]
+    fn unadmitted_opencode_selection_without_native_candidate_fails_explicitly() {
+        let config = opencode_worker_config(json!({}));
+        let outcome = external_runtime_admission_failover(&config, false);
+        assert_eq!(
+            outcome,
+            ExternalAdmissionFailover::Refused {
+                error_code: "external_runtime_admission_required"
+            }
+        );
+        assert_eq!(
+            outcome.terminal_error_code(),
+            Some("external_runtime_admission_required")
+        );
+    }
+
+    #[test]
+    fn admitted_external_runtime_is_left_unchanged() {
+        let config = opencode_worker_config(json!({
+            "nativeFallbackModel": "deepseek-v4.1-flash-1214",
+        }));
+        assert_eq!(
+            external_runtime_admission_failover(&config, true),
+            ExternalAdmissionFailover::Admitted
+        );
     }
 }

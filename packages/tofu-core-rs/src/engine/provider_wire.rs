@@ -9,7 +9,8 @@
 //!
 //! Transport is explicitly injected: production bindings must supply route and
 //! proxy selection from the shared network authority (`docs/NETWORK.md`); this
-//! module never performs ambient env-var route selection or blind retries.
+//! module never performs ambient env-var route selection, and its retries stay
+//! bounded to the provider policy before any response output is observed.
 //! `Http1LoopbackTransport` enforces loopback-only socket addresses for local
 //! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
 //! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
@@ -1096,8 +1097,8 @@ pub trait TransportPort: Send + Sync {
 /// Typed pre-dispatch outbound route availability failure.
 ///
 /// Produced before any request byte is written, so it is distinct from
-/// `TransportFailure::Dropped` / `delivery_unknown` and safe to retry without
-/// replaying a delivered body.
+/// `TransportFailure::Dropped` and safe to retry without replaying a delivered
+/// body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAvailabilityFailure {
     /// No route is configured for this destination/scope.
@@ -1146,13 +1147,13 @@ pub enum TransportFailure {
 }
 
 impl TransportFailure {
-    // Only pre-dispatch failures may enter the provider's connection retry
-    // loop. Like the native reqwest adapter, surface ambiguous delivery as a
-    // terminal error so session recovery cannot silently submit the POST again.
-    fn delivery_unknown(detail: String) -> Self {
-        Self::Internal(format!(
-            "Provider request delivery is unknown. Automatic replay stopped. {detail}"
-        ))
+    /// A request was written or its response head was lost before any
+    /// provider response bytes arrived. The provider retry layer owns the
+    /// bounded, no-output replay (evict the failed connection and redial).
+    /// Once response headers or streamed output are observed, the partial
+    /// result is never replayed by this path.
+    fn response_head_lost(detail: String) -> Self {
+        Self::Dropped(detail)
     }
 }
 
@@ -1999,7 +2000,8 @@ pub struct StreamingHttpBody {
 
 /// Streaming transport port: opens one live response body without buffering to
 /// EOF. Production callers inject the shared network authority (`docs/NETWORK.md`);
-/// ambiguous delivery/read failures must never cause a blind resend.
+/// failures before a response head are retryable by the provider policy, while
+/// response/read failures after a head must never cause a blind resend.
 pub trait StreamingTransportPort: Send + Sync {
     /// Whether provider policy may issue a new request after a transient HTTP response.
     fn allows_response_retry(&self) -> bool {
@@ -2151,7 +2153,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
         return Err(if cancel.is_cancelled() {
             TransportFailure::Cancelled
         } else {
-            TransportFailure::delivery_unknown(format!("request write failed: {err}"))
+            TransportFailure::response_head_lost(format!("request write failed: {err}"))
         });
     }
     let mut reader = BufReader::new(stream);
@@ -2161,7 +2163,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
             return Err(if cancel.is_cancelled() {
                 TransportFailure::Cancelled
             } else {
-                TransportFailure::delivery_unknown(format!("response head failed: {err}"))
+                TransportFailure::response_head_lost(format!("response head failed: {err}"))
             });
         }
     };
@@ -3435,6 +3437,9 @@ enum H2SendError {
     /// incomplete request, so the POST may be retried on a fresh connection.
     ClosedBeforeBodyComplete(String),
     Cancelled,
+    /// The connection or stream closed after the request body was sent but
+    /// before any response head arrived. The provider may evict the pooled
+    /// connection and reissue the identical request before any output exists.
     Dropped(String),
     Internal(String),
 }
@@ -3737,8 +3742,9 @@ fn send_on_h2(
             Ok(resp) => resp,
             Err(err) => {
                 let _ = head_tx.send(Err(if body_complete {
-                    // The full request body (END_STREAM) reached the peer, so
-                    // the server may have dispatched the POST: never replay.
+                    // The full request body was buffered/sent, but no response
+                    // head or provider output arrived. Evict this connection and
+                    // let the provider retry policy reissue on a fresh one.
                     H2SendError::Dropped(format!("h2 response head failed: {err}"))
                 } else {
                     H2SendError::ClosedBeforeBodyComplete(format!(
@@ -4228,7 +4234,7 @@ impl HttpStreamingTransport {
             return Err(if cancel.is_cancelled() {
                 TransportFailure::Cancelled
             } else {
-                TransportFailure::delivery_unknown(format!("request write failed: {err}"))
+                TransportFailure::response_head_lost(format!("request write failed: {err}"))
             });
         }
         let mut reader = BufReader::new(stream);
@@ -4238,7 +4244,7 @@ impl HttpStreamingTransport {
                 return Err(if cancel.is_cancelled() {
                     TransportFailure::Cancelled
                 } else {
-                    TransportFailure::delivery_unknown(format!("response head failed: {err}"))
+                    TransportFailure::response_head_lost(format!("response head failed: {err}"))
                 });
             }
         };
@@ -4300,7 +4306,8 @@ impl HttpStreamingTransport {
                             }
                             Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
                             Err(H2SendError::Dropped(detail)) => {
-                                return Err(TransportFailure::delivery_unknown(detail));
+                                self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                return Err(TransportFailure::response_head_lost(detail));
                             }
                             Err(H2SendError::Internal(detail)) => {
                                 return Err(TransportFailure::Internal(detail));
@@ -4332,7 +4339,8 @@ impl HttpStreamingTransport {
                                         return Err(TransportFailure::Cancelled);
                                     }
                                     Err(H2SendError::Dropped(detail)) => {
-                                        return Err(TransportFailure::delivery_unknown(detail));
+                                        self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                        return Err(TransportFailure::response_head_lost(detail));
                                     }
                                     Err(H2SendError::Internal(detail)) => {
                                         return Err(TransportFailure::Internal(detail));
@@ -4694,8 +4702,9 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     return Err(TransportFailure::Cancelled);
                                 }
                                 Err(H2SendError::Dropped(detail)) => {
-                                    report(Some("midstream"));
-                                    return Err(TransportFailure::delivery_unknown(detail));
+                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                    report(Some("network"));
+                                    return Err(TransportFailure::response_head_lost(detail));
                                 }
                                 Err(H2SendError::Internal(detail)) => {
                                     return Err(TransportFailure::Internal(detail));
@@ -4739,8 +4748,11 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                             return Err(TransportFailure::Cancelled);
                                         }
                                         Err(H2SendError::Dropped(detail)) => {
-                                            report(Some("midstream"));
-                                            return Err(TransportFailure::delivery_unknown(detail));
+                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                            report(Some("network"));
+                                            return Err(TransportFailure::response_head_lost(
+                                                detail,
+                                            ));
                                         }
                                         Err(H2SendError::Internal(detail)) => {
                                             return Err(TransportFailure::Internal(detail));
@@ -4805,7 +4817,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 return Err(TransportFailure::Cancelled);
                             }
                             Err(error) => {
-                                report(Some("midstream"));
+                                report(Some("network"));
                                 return Err(error);
                             }
                         }
@@ -4859,7 +4871,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                 }
                 Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
                 Err(err) => {
-                    report(Some("midstream"));
+                    report(Some("network"));
                     return Err(err);
                 }
             }
@@ -7951,8 +7963,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             return (ProviderOutcome::Internal { detail }, total_attempts);
                         }
                         Err(TransportFailure::Dropped(detail)) => {
-                            // Connection setup failed before dispatch. Post-write
-                            // failures are terminal even if no headers arrived.
+                            // Connection setup, an incomplete write, or a lost
+                            // response head before any provider output. Retry on
+                            // a fresh connection/route within the bounded budget
+                            // (OpenCode pre-output network parity).
                             if let Some(ref cb) = self.circuit_breaker {
                                 cb.record_transient_failure_for_owner(self.owner_user_id, &ep_key);
                             }

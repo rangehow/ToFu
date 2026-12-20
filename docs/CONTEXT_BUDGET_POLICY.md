@@ -1251,10 +1251,17 @@ causes:
     never offers a forwarded input as a router
     `route_to_project(source_turn_id=...)` target.
   - Layer-1 static context is frozen once per `(owner, conversation_id,
-    compaction_epoch, profile)` in `session_layer1_prefix_v1` (removing live
-    node online-state flapping) and consolidated into ONE canonical
-    `Role::System` message (`consolidate_system_messages`) across both ledger
-    and non-ledger paths.
+    profile)` in `session_layer1_prefix_v1` (removing live node online-state
+    flapping) and reused verbatim across compaction (only history spans are
+    rewritten; the stable system/tools header is preserved) and consolidated
+    into ONE canonical `Role::System` message (`consolidate_system_messages`)
+    across both ledger and non-ledger paths. The canonical snapshot key is
+    compaction-invariant; legacy `:ep{compaction_epoch}:` keys are read-only
+    fallbacks. No durable writer advances `_compactionEpoch` today (turn paths
+    only read it, always `0`), so durable snapshots are already epoch-stable;
+    the standalone `AgentRunner` ledger-generation path is the live compaction
+    trigger, and `compact_history` preserves the frozen Layer-1 snapshot while
+    explicit `/clear` `/rewind` `/tree` `/fork` resets refresh it.
   - `<system_turn_context>` is an ordered `Role::User { is_meta: true }` prefix
     message: inserted once before the turn's opening user message and retained
     verbatim in durable history and `turn.ledger.append_group`, so every later
@@ -1262,7 +1269,10 @@ causes:
     continuity). `tofu-compaction` keeps `SpanRecord.is_meta` out of term
     indexing, passive recall, and fallback episode narrative while retaining the
     meta span in the L0 prefix until ordinary compaction seals/archives the turn
-    group (no per-turn auto-tombstoning, which would rewrite a sent prefix).
+    group (new spans use `LineageKey::None`; legacy persisted
+    `LineageKey::TurnContext` spans and their pinned tombstones keep the
+    pre-upgrade 0-byte compiled omission; no per-turn auto-tombstoning of new
+    spans, which would rewrite a sent prefix).
   - The 5× repeated 436 B passive disclaimer collapses to ONE outer 1-line
     `PASSIVE_BACKGROUND_NOTICE` (162 B).
 - **Clean tool outputs, scratch `read_file` offload, parallel read-only MCP, & Gemini cache memoization**:

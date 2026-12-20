@@ -1090,16 +1090,49 @@ fn external_runtime_native_fallback_candidates(config: &Map<String, Value>) -> V
     candidates
 }
 
-fn external_runtime_admission_failover(
+fn native_model_all_routes_cooled(ctx: &ServeContext, model: &str) -> bool {
+    // Fail-open: when routes cannot be resolved, do not block the candidate.
+    let resolver = super::super::provider_routing::StorageProviderResolver::for_storage_client(
+        Arc::clone(&ctx.client),
+        ctx.data_root.clone(),
+    );
+    let lookup = super::super::provider_routing::RouteLookup::for_model(ctx.owner_user_id, model);
+    let routes = match resolver.resolve_all(&lookup) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if routes.is_empty() {
+        return false;
+    }
+    let cooldowns = ctx
+        .circuit_breaker
+        .active_credential_cooldowns_for_owner(ctx.owner_user_id);
+    if cooldowns.is_empty() {
+        return false;
+    }
+    let now_ms = ctx.circuit_breaker.now_ms();
+    routes.iter().all(|r| {
+        let cred_key = format!("cred:{}", r.credential_id);
+        cooldowns
+            .iter()
+            .any(|(id, until_ms, _is_quota, _detail)| id == &cred_key && *until_ms > now_ms)
+    })
+}
+
+fn external_runtime_admission_failover<F>(
     config: &Map<String, Value>,
     admitted: bool,
-) -> ExternalAdmissionFailover {
+    is_available: F,
+) -> ExternalAdmissionFailover
+where
+    F: Fn(&str) -> bool,
+{
     if admitted {
         return ExternalAdmissionFailover::Admitted;
     }
     let Some(model) = external_runtime_native_fallback_candidates(config)
         .into_iter()
-        .next()
+        .find(|m| is_available(m))
     else {
         return ExternalAdmissionFailover::Refused {
             error_code: "external_runtime_admission_required",
@@ -1245,7 +1278,9 @@ fn execute_conversation_attempt(
             &job["payload"]["principal"],
         );
         let config_map = attempt["config"].as_object().cloned().unwrap_or_default();
-        let failover = external_runtime_admission_failover(&config_map, admitted);
+        let failover = external_runtime_admission_failover(&config_map, admitted, |m| {
+            !native_model_all_routes_cooled(ctx, m)
+        });
         if let Some(error_code) = failover.terminal_error_code() {
             settle_pending(error_code);
             // A delegated ACP worker refused at admission still owes its
@@ -10250,7 +10285,7 @@ mod external_runtime_admission_failover_tests {
             "fixture must select OpenCode ACP"
         );
 
-        let outcome = external_runtime_admission_failover(&config, false);
+        let outcome = external_runtime_admission_failover(&config, false, |_| true);
         assert_eq!(
             outcome.terminal_error_code(),
             None,
@@ -10284,9 +10319,28 @@ mod external_runtime_admission_failover_tests {
     }
 
     #[test]
+    fn unadmitted_external_runtime_skips_cooled_native_fallback_candidate() {
+        let config = opencode_worker_config(json!({
+            "nativeFallbackModel": "cooled-model",
+            "nativeFallbackModels": ["cooled-model", "healthy-model"],
+        }));
+        let outcome = external_runtime_admission_failover(&config, false, |m| m != "cooled-model");
+        let ExternalAdmissionFailover::ContinueNative { model, trail } = outcome else {
+            panic!("expected ContinueNative, got {outcome:?}");
+        };
+        assert_eq!(
+            model, "healthy-model",
+            "must not fall over to a cooled/rate-limited model"
+        );
+        assert!(trail
+            .iter()
+            .any(|entry| entry["code"] == json!("external_runtime_admission_required")));
+    }
+
+    #[test]
     fn unadmitted_opencode_selection_without_native_candidate_fails_explicitly() {
         let config = opencode_worker_config(json!({}));
-        let outcome = external_runtime_admission_failover(&config, false);
+        let outcome = external_runtime_admission_failover(&config, false, |_| true);
         assert_eq!(
             outcome,
             ExternalAdmissionFailover::Refused {
@@ -10305,7 +10359,7 @@ mod external_runtime_admission_failover_tests {
             "nativeFallbackModel": "deepseek-v4.1-flash-1214",
         }));
         assert_eq!(
-            external_runtime_admission_failover(&config, true),
+            external_runtime_admission_failover(&config, true, |_| true),
             ExternalAdmissionFailover::Admitted
         );
     }

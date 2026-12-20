@@ -2453,8 +2453,13 @@ impl Loop<'_> {
                     {
                         detail = format_exhausted_sources_detail(&failed_sources, &detail, &kind);
                     }
-                    let skip_turn_retry =
-                        kind == "ratelimit" && self.fallback.fallback_429_attempts() > 0;
+                    // A provider-named reset (Retry-After / resets_at) is
+                    // protocol-sourced: honor it with a turn-level retry
+                    // instead of settling failed. Same-model 429 fallback
+                    // attempts do not suppress a named-reset retry.
+                    let skip_turn_retry = kind == "ratelimit"
+                        && self.fallback.fallback_429_attempts() > 0
+                        && !has_named_reset;
                     if !skip_turn_retry {
                         if let Some(backoff_s) = self.turn_retry(&kind) {
                             let wait_s = upstream_wait_s.filter(|wait| *wait > backoff_s);
@@ -8616,6 +8621,94 @@ mod smart_429_failover_tests {
             .map(|(_, m)| m.clone())
             .collect();
         assert_eq!(models_tried, vec!["model-a"]);
+    }
+
+    #[test]
+    fn ratelimit_429_with_named_reset_retries_turn_instead_of_settling_failed() {
+        // Regression: a provider 429 with a protocol retry_after must not settle
+        // failed/ratelimit when the turn can wait and retry. Same-model 429
+        // fallback attempts must not suppress a named-reset turn retry.
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_h = Arc::clone(&calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                handler: Box::new(move |_url, _| {
+                    let n = calls_h.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (429, Some(45), "rate limit".into())
+                    } else {
+                        (200, None, sse_ok("recovered-after-reset"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let clock_p = Arc::clone(&clock);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+            clock_p.store(now_ms + 50_000, Ordering::SeqCst);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.content, "recovered-after-reset");
+        let pauses = pauses.lock().unwrap();
+        assert!(
+            !pauses.is_empty(),
+            "must wait for provider retry_after before retry"
+        );
     }
 
     #[test]

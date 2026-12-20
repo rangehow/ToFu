@@ -44,6 +44,80 @@ fn owner_prefix(owner: i64, tenant: &str) -> String {
 }
 
 #[test]
+fn terminal_event_payload_carries_settlement_and_turn_state_for_live_clients() {
+    let harness = Harness::new();
+    let now = Harness::now_ms();
+    let created_raw = harness.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": "conv-settlement-live",
+            "user_id": 11,
+            "command_id": "cmd-settlement-live",
+            "dispatch_mode": "conversation_executor",
+            "input_projection": {"content": "hello"},
+            "conversation_defaults": {"allowCreate": true, "title": "Settlement Live"},
+            "now": now,
+        }),
+    );
+    let created = commit_value(&created_raw);
+    let turn_id = created["turn"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = created["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    harness.command(
+        "turn.attempt.bind",
+        json!({"attempt_id": attempt_id, "task_id": "task-settlement-live", "user_id": 11}),
+    );
+    harness.command(
+        "turn.attempt.start",
+        json!({"attempt_id": attempt_id, "task_id": "task-settlement-live", "user_id": 11}),
+    );
+    let error = json!({
+        "kind": "internal",
+        "code": "internal",
+        "message": "Provider request delivery is unknown.",
+        "detail": "h2 response head failed: peer closed connection",
+        "retryable": false,
+        "source": "tofu-engine",
+    });
+    let settlement = json!({
+        "outcome": "failed",
+        "cause": "ingested",
+        "evidence": "generation_error",
+        "finishReason": "error",
+        "error": error,
+        "resumeOptions": [{"operation": "regenerate", "anchor": {"type": "turn_start"}}],
+        "usage": {"inputTokens": 12, "outputTokens": 3, "totalTokens": 15},
+    });
+    let settled_raw = harness.command(
+        "turn.event.record",
+        json!({
+            "attempt_id": attempt_id,
+            "user_id": 11,
+            "task_id": "task-settlement-live",
+            "terminal": true,
+            "status": "failed",
+            "content": "",
+            "projection": {"content": ""},
+            "settlement": settlement.clone(),
+            "error": error.clone(),
+            "event_type": "failed",
+            "event_payload": {},
+            "now": now + 20,
+        }),
+    );
+    let settled = commit_value(&settled_raw);
+    assert_eq!(settled["applied"], true);
+    let events =
+        harness.query("turn.events.list", json!({"attempt_id": attempt_id, "user_id": 11, "after": 0, "limit": 100}));
+    let last = events.as_array().unwrap().iter().rev().find(|event| event["type"] == "terminal_settlement").unwrap();
+    assert_eq!(last["payload"]["settlement"], settlement);
+    assert_eq!(last["payload"]["turnState"]["turnId"], turn_id.as_str());
+    assert_eq!(last["payload"]["turnState"]["status"], "failed");
+    assert_eq!(last["payload"]["turnState"]["currentAttemptId"], attempt_id.as_str());
+    assert_eq!(last["payload"]["turnState"]["settlement"], settlement);
+    assert_eq!(last["payload"]["turnState"]["updatedAt"], now + 20);
+}
+
+#[test]
 fn turns_lifecycle_terminal_fence_and_contradictory_settlement_normalization() {
     let harness = Harness::new();
     let now = Harness::now_ms();

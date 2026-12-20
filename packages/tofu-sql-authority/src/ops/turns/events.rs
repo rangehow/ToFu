@@ -731,6 +731,23 @@ fn record_with_scope(
     }
     if terminal {
         event_payload.insert("modelContinuationStatus".into(), continuation_status.clone());
+        // Live clients fold the terminal Turn from this payload; the stored
+        // settlement is otherwise only seen on the next full snapshot. Publish
+        // the authoritative settlement (typed error envelope, usage, resume
+        // options) and runtime state with the terminal frame.
+        event_payload.insert("settlement".into(), settlement.clone());
+        event_payload.insert(
+            "turnState".into(),
+            json!({
+                "turnId": turn_id,
+                "status": status.clone(),
+                "actor": text_or(&turn.get("actor").to_json()?, "assistant"),
+                "kind": turn.get("kind").to_json()?,
+                "currentAttemptId": turn.get("current_attempt_id").to_json()?,
+                "settlement": settlement.clone(),
+                "updatedAt": now,
+            }),
+        );
     }
     event_payload.shift_remove("projection");
     event_payload.insert("projectionPatch".into(), replay);

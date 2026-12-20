@@ -1496,6 +1496,25 @@ pub(super) fn publish_event_record(
             "modelContinuationStatus".to_owned(),
             json!(continuation_status),
         );
+        // The Turn row's settlement is part of the snapshot, not the event
+        // stream. Live clients fold terminal frames from this payload; without
+        // it a failed Turn loses its typed error envelope, usage and resume
+        // options until a full resync. Publish the authoritative settlement
+        // and runtime state with the terminal frame.
+        let settlement = Value::Object(request.settlement.clone());
+        event_payload.insert("settlement".to_owned(), settlement.clone());
+        event_payload.insert(
+            "turnState".to_owned(),
+            json!({
+                "turnId": turn_id,
+                "status": request.status.clone(),
+                "actor": publication.turn.get("actor").cloned().unwrap_or_else(|| json!("assistant")),
+                "kind": publication.turn.get("kind").cloned().unwrap_or_else(|| json!("reply")),
+                "currentAttemptId": publication.turn.get("currentAttemptId").cloned().unwrap_or(Value::Null),
+                "settlement": settlement,
+                "updatedAt": request.now_ms,
+            }),
+        );
     }
     event_payload.remove("projection");
     event_payload.insert(

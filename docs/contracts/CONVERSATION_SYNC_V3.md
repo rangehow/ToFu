@@ -1748,6 +1748,13 @@ The reducer applies a patch only when base revision, target revision, operation,
 and path all validate. A missing or invalid patch triggers one authoritative
 snapshot recovery.
 
+A terminal `attempt.event` (`terminal_settlement`) also carries the settled
+`settlement` object (typed `error` envelope, `usage`, `resumeOptions`) and the
+updated `turnState` with its `projectionPatch`. The browser folds those fields
+into the live Turn immediately; a terminal frame without a settlement body
+never erases an already known settlement. Without this evidence a failed
+Turn's error and usage appear only after a snapshot/resync.
+
 Full projections are allowed in snapshots and bounded new-turn events. A
 multi-turn graph rewrite such as compaction emits a small
 `conversation.activity` event with `requiresSnapshot` and re-anchors once.

@@ -1,5 +1,5 @@
 import {describe, it, expect} from 'vitest';
-import {createTurnState, reduceTurnState} from './turn-state';
+import {createTurnState, reduceTurnState, type TurnEvent} from './turn-state';
 import type {ProjectionTurn} from './turn-projection';
 
 const turn = (
@@ -91,6 +91,45 @@ describe('continuous history cursor isolation', () => {
   });
 });
 
+
+describe('terminal settlement evidence', () => {
+  const running = (settlement: Record<string, unknown> = {}) => turn('target', 1, {
+    status: 'running', currentAttemptId: 'attempt', projectionRevision: 1,
+    settlement, projection: { content: 'partial' },
+  });
+  const terminal = (payload: Record<string, unknown>): TurnEvent => ({
+    type: 'terminal_settlement', conversationId: 'conversation',
+    turnId: 'target', attemptId: 'attempt', seq: 2, projectionRevision: 2,
+    payload: {
+      status: 'failed',
+      projectionPatch: { version: 1, baseRevision: 1, targetRevision: 2, operations: [] },
+      ...payload,
+    },
+  });
+  const live = (settlement: Record<string, unknown> = {}) => reduceTurnState(
+    createTurnState('conversation'), { type: 'snapshot', snapshot: {
+      conversationRevision: 1, turns: [running(settlement)],
+      attempts: [{ attemptId: 'attempt', turnId: 'target', status: 'running', lastSeq: 1 }],
+    }});
+
+  it('folds the terminal settlement error onto the live Turn', () => {
+    const settlement = {
+      outcome: 'failed', cause: 'ingested', evidence: 'generation_error',
+      error: { kind: 'internal', message: 'h2 response head failed' },
+      resumeOptions: [],
+    };
+    const next = reduceTurnState(live(), { type: 'event', event: terminal({ settlement }) });
+    expect(next.turnsById.target?.status).toBe('failed');
+    expect(next.turnsById.target?.settlement).toEqual(settlement);
+  });
+
+  it('preserves the known settlement when a legacy terminal frame omits it', () => {
+    const known = { outcome: 'failed', error: { kind: 'internal', detail: 'saved' } };
+    const next = reduceTurnState(live(known), { type: 'event', event: terminal({}) });
+    expect(next.turnsById.target?.status).toBe('failed');
+    expect(next.turnsById.target?.settlement).toEqual(known);
+  });
+});
 
 describe('phase evidence after command acknowledgement', () => {
   const startup = {phase: 'working', detailKey: 'stream.phase.workerStarting'};

@@ -325,10 +325,13 @@ every local range would make the rest of a log unreachable.
 - Stop withdraws new work but lets the entered owner drain accepted evidence.
 - During a planned restart, a resumable checkpoint protects the attempt from
   forced cancellation. The worker still has to settle and release its guard.
-  `restart_drain` waits for turns yielding during quiesce and cancelled turns
-  to unregister within the existing unwind window. A checkpoint that predates
-  quiesce permits immediate handoff. The report retains yielded attempt IDs
-  and counts every guard still registered at the end of the wait.
+  `restart_drain` waits one cooperative window for turns to settle or yield at
+  a resumable boundary, then cancels the remaining unmarked attempts with
+  `planned_restart` and waits for them to unregister within the existing
+  unwind window; each cancelled attempt is named in `forceSettledAttempts`. A
+  checkpoint that predates quiesce permits immediate handoff. The report
+  retains yielded attempt IDs and counts every guard still registered at the
+  end of the wait.
 - A late callback from a retired worker cannot finish a new carrier that
   reuses its id.
 - Content-filter settlement stays the error authority; the parent receives the

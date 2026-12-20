@@ -285,12 +285,9 @@ fn a_worker_that_never_settles_is_released_at_the_deadline_and_the_restart_proce
     );
     let elapsed = started.elapsed();
 
-    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
+    assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert!(!decision.deferred, "{decision:?}");
-    assert!(
-        decision.proceeds(),
-        "a cooperative handoff restart must still restart"
-    );
+    assert!(decision.proceeds(), "a forced restart must still restart");
     assert_eq!(decision.in_flight_at_start, Some(3), "{decision:?}");
     assert_eq!(decision.in_flight_at_release, Some(3), "{decision:?}");
     assert!(decision.probes > 1, "{decision:?}");
@@ -302,27 +299,33 @@ fn a_worker_that_never_settles_is_released_at_the_deadline_and_the_restart_proce
 
     // Nothing is silent: the operator sees how much work was released.
     let line = decision.log_line();
-    assert!(line.contains("outcome=cooperative-handoff"), "{line}");
+    assert!(line.contains("outcome=deadline"), "{line}");
     assert!(line.contains("cause=release-server"), "{line}");
     assert!(line.contains("inFlightAtRelease=3"), "{line}");
-    // Observed live attempts at budget: cooperative handoff, never force-settle.
+    // A deadline with live attempts is an explicit force-settlement, never the
+    // generic planned-restart word: the record names how many attempts the
+    // drain is overriding and why it was allowed to proceed.
     assert!(
-        line.contains("settlement=planned_restart_cooperative_handoff"),
+        line.contains("settlement=live_attempts_force_settled"),
         "{line}"
     );
     assert!(
-        line.contains("proceedReason=cooperative-restart-handoff"),
+        line.contains("proceedReason=deadline-live-attempts-force-settled"),
         "{line}"
     );
     let record = decision.to_json();
-    assert_eq!(record["settlement"], "planned_restart_cooperative_handoff");
-    assert_eq!(record["proceedReason"], "cooperative-restart-handoff");
+    assert_eq!(record["settlement"], "live_attempts_force_settled");
+    assert_eq!(
+        record["proceedReason"],
+        "deadline-live-attempts-force-settled"
+    );
 }
 
-/// (2a) Observed live attempts at budget produce an explicit cooperative
-/// handoff record (never force-settle), naming the count observed at release.
+/// (2a) The deadline-with-attempts decision carries an explicit settlement and
+/// reason, not `planned_restart`: every live attempt that is cancelled is named
+/// together with the count observed at release.
 #[test]
-fn observed_live_attempts_at_budget_record_cooperative_handoff_not_force_settle() {
+fn a_deadline_with_live_attempts_records_its_explicit_settlement_reason() {
     let decision = await_restart_quiescence(
         "release-server",
         "release-server",
@@ -330,20 +333,26 @@ fn observed_live_attempts_at_budget_record_cooperative_handoff_not_force_settle(
         Duration::from_millis(20),
         || RestartProbe::Observed(sources(2, Some(4))),
     );
-    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
+    assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert_eq!(decision.in_flight_at_release, Some(4), "{decision:?}");
-    assert_eq!(decision.settlement(), "planned_restart_cooperative_handoff");
-    assert_eq!(decision.proceed_reason(), "cooperative-restart-handoff");
+    assert_eq!(decision.settlement(), "live_attempts_force_settled");
+    assert_eq!(
+        decision.proceed_reason(),
+        "deadline-live-attempts-force-settled"
+    );
     let record = decision.to_json();
-    assert_eq!(record["settlement"], "planned_restart_cooperative_handoff");
-    assert_eq!(record["proceedReason"], "cooperative-restart-handoff");
+    assert_eq!(record["settlement"], "live_attempts_force_settled");
+    assert_eq!(
+        record["proceedReason"],
+        "deadline-live-attempts-force-settled"
+    );
     assert_eq!(record["inFlightAtRelease"], 4);
     let line = decision.log_line();
     assert!(
-        line.contains("settlement=planned_restart_cooperative_handoff"),
+        line.contains("settlement=live_attempts_force_settled"),
         "{line}"
     );
-    assert!(!line.contains("force_settle"), "{line}");
+    assert!(!line.contains("settlement=planned_restart,"), "{line}");
 }
 
 /// (3) Fail closed when the engine cannot be observed. The front door answers its
@@ -503,11 +512,11 @@ fn a_blind_front_door_cannot_release_a_restart_the_engine_is_still_working() {
     assert!(line.contains("settlement=planned_restart"), "{line}");
 }
 
-/// (5) Observed in-flight at budget: the front door's quiet never turns an
-/// engine that is still working into a clean release — the trigger reports a
-/// cooperative handoff with the engine's count, and the restart proceeds.
+/// (5) Fail closed at the deadline too: the front door's quiet never turns an
+/// engine that is still working into a clean release — the trigger reports
+/// `deadline` with the engine's count, and the restart proceeds.
 #[test]
-fn an_observed_release_reports_the_engine_count_not_the_front_door_zero() {
+fn a_deadline_release_reports_the_engine_count_not_the_front_door_zero() {
     let decision = await_restart_quiescence(
         "release-server",
         "release-server",
@@ -516,7 +525,7 @@ fn an_observed_release_reports_the_engine_count_not_the_front_door_zero() {
         || RestartProbe::Observed(sources(0, Some(3))),
     );
 
-    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
+    assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert_eq!(decision.in_flight_at_release, Some(3), "{decision:?}");
     assert_eq!(
         decision.front_door_at_release,
@@ -603,7 +612,7 @@ fn the_gate_reads_the_engines_own_count_through_the_real_probes() {
         decision.outcome, "quiet-now",
         "the incident: released after one poll while the engine held 8: {decision:?}"
     );
-    assert_eq!(decision.outcome, "cooperative-handoff", "{decision:?}");
+    assert_eq!(decision.outcome, "deadline", "{decision:?}");
     assert_eq!(decision.engine_at_start, Some(8), "{decision:?}");
     assert_eq!(decision.in_flight_at_start, Some(8), "{decision:?}");
     assert_eq!(decision.engine_at_release, Some(8), "{decision:?}");

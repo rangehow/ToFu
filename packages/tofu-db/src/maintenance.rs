@@ -678,38 +678,16 @@ impl MaintenanceScheduler {
                 .lock()
                 .map_err(|_| io::Error::other("maintenance scheduler worker is poisoned"))?,
         );
-        // Bounded join: stop has been signaled, so a worker stuck inside a
-        // long maintenance pass must not hold daemon shutdown hostage (which
-        // made the manager's stop budget expire and forced a SIGKILL). Detach
-        // on timeout; the worker exits at its next stop check and holds no
-        // authority resource the shutdown tail still needs.
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("tofu-maintenance-join".to_owned())
-            .spawn(move || {
-                let mut panicked = false;
-                for worker in workers {
-                    panicked |= worker.join().is_err();
-                }
-                let _ = done_tx.send(panicked);
-            })
-            .map_err(|e| io::Error::other(format!("spawn maintenance join waiter: {e}")))?;
-        match done_rx.recv_timeout(crate::authority_gc_online::DRIVER_STOP_JOIN_BUDGET) {
-            Ok(false) => {
-                self.observer().require_healthy()?;
-                self.observer().metrics()
-            }
-            Ok(true) => Err(io::Error::other("maintenance scheduler worker panicked")),
-            Err(_) => {
-                crate::engine_log::warn(
-                    "maintenance_stop_join_detached",
-                    "reason=stop_join_budget_exceeded detached=true",
-                );
-                // Best-effort metrics; the detached waiter still joins the
-                // workers once they observe the stop signal.
-                self.observer().metrics()
-            }
+        // Join every thread before reporting, so none outlives the call.
+        let mut panicked = false;
+        for worker in workers {
+            panicked |= worker.join().is_err();
         }
+        if panicked {
+            return Err(io::Error::other("maintenance scheduler worker panicked"));
+        }
+        self.observer().require_healthy()?;
+        self.observer().metrics()
     }
 }
 
@@ -3988,6 +3966,55 @@ mod tests {
             scheduler.stop_and_join().unwrap_err().kind(),
             io::ErrorKind::Other
         );
+    }
+
+    #[test]
+    fn stop_and_join_waits_for_workers_and_surfaces_their_panic_without_detaching() {
+        let start_scheduler = || {
+            let directory = tempfile::tempdir().unwrap();
+            let database = Arc::new(Mutex::new(
+                AuthorityDatabase::initialize(directory.path()).unwrap(),
+            ));
+            let scheduler = MaintenanceScheduler::start(
+                database,
+                vec![MaintenanceScope::new(7, 11).unwrap()],
+                MaintenanceSchedulerConfig::for_test(Duration::from_millis(10), 1),
+            )
+            .unwrap();
+            scheduler.signal_stop();
+            let real: Vec<_> = std::mem::take(&mut *scheduler.workers.lock().unwrap());
+            for worker in real {
+                worker.join().unwrap();
+            }
+            (directory, scheduler)
+        };
+
+        let (_directory, scheduler) = start_scheduler();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+        let slow = thread::spawn(move || {
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+        });
+        scheduler.workers.lock().unwrap().push(slow);
+        let joining = thread::spawn(move || scheduler.stop_and_join());
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !joining.is_finished(),
+            "stop_and_join detached a live worker and returned before it exited"
+        );
+        release_tx.send(()).unwrap();
+        joining.join().unwrap().unwrap();
+        assert!(
+            finished_rx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "stop_and_join returned before the worker completed"
+        );
+
+        let (_directory, scheduler) = start_scheduler();
+        let panicked = thread::spawn(|| panic!("intentional maintenance worker panic"));
+        scheduler.workers.lock().unwrap().push(panicked);
+        let error = scheduler.stop_and_join().unwrap_err();
+        assert!(error.to_string().contains("worker panicked"), "{error}");
     }
 
     #[test]

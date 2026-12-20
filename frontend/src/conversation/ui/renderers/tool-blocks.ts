@@ -422,6 +422,38 @@ function subscribeProgramCard(node: HTMLElement, repaint: () => void, ports: Cla
   if (unsubscribeCard) toolBodies.set(node, { materialized: false, unsubscribeCard });
 }
 
+/** An injection thumbnail whose original bytes cannot load (deleted, expired
+ * or corrupted attachment) states so honestly instead of leaving the
+ * browser's broken-image glyph and raw alt text in the row. */
+function degradeFailedInjectionImages(
+  node: HTMLElement,
+  ports: ClassicConversationRendererPorts,
+): void {
+  for (const image of node.querySelectorAll<HTMLImageElement>('.sw-inject-img-thumb img')) {
+    if (image.dataset.injectionImageFallback === 'bound') continue;
+    image.dataset.injectionImageFallback = 'bound';
+    image.addEventListener('error', () => {
+      const tile = image.closest<HTMLElement>('.sw-inject-img-thumb');
+      if (!tile) return;
+      const caption = tile.getAttribute('aria-label') || image.alt || 'Image attachment';
+      const note = `${caption} — ${textFor(ports, 'rich.imageError', 'Image unavailable.')}`;
+      const placeholder = tile.ownerDocument.createElement('span');
+      placeholder.className = 'msg-img-thumb sw-inject-img-thumb placeholder sw-inject-img-placeholder';
+      placeholder.setAttribute('role', 'img');
+      placeholder.title = note;
+      placeholder.setAttribute('aria-label', note);
+      const icon = tile.ownerDocument.createElement('span');
+      icon.className = 'msg-img-placeholder-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = 'IMG';
+      placeholder.append(icon);
+      const size = tile.querySelector('.msg-img-size');
+      if (size) placeholder.append(size);
+      tile.replaceWith(placeholder);
+    }, { once: true });
+  }
+}
+
 export function renderInjectionBlock(
   node: HTMLElement,
   block: Extract<ConversationBlockViewModel, { kind: 'injections' }>,
@@ -434,6 +466,7 @@ export function renderInjectionBlock(
   if (richHtml) {
     node.dataset.rendererMode = 'rich';
     setManagedRichHtml(node, richHtml);
+    degradeFailedInjectionImages(node, ports);
     return;
   }
   if (node.dataset.rendererMode !== 'fallback') {

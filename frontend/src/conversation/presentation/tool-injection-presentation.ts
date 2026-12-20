@@ -312,19 +312,38 @@ export function createToolInjectionPresentation(
    * language a human message bubble uses (msg-image-grid / msg-img-thumb).
    * The thumb emits data-preview-src; the surface bridges that to
    * openImagePreview, so an operator's steer attachment is one click from a
-   * full-size view — identical to clicking a normal bubble image. Bounded:
-   * non-resolvable / excess entries drop out silently. */
+   * full-size view — identical to clicking a normal bubble image.
+   *
+   * Only a display-resolvable source is rendered. An explicit preview/source
+   * URL is tried first; when Rust stored only the opaque `attachmentId`
+   * (turn.steer.commit previews), the fallback is the registered original
+   * route `/api/v4/media/attachments/<id>/source` — never an invented
+   * sub-path, which used to 404 into a broken image icon. Entries with no
+   * safe source at all render an honest IMG placeholder instead of a broken
+   * <img>. Bounded: excess entries drop out. */
   function previewImagesHtml(preview: unknown): string {
     const images = arrayField(preview, 'images');
     const tiles: string[] = [];
     for (const imageValue of images) {
-      const rawUrl = field(imageValue, 'preview') || field(imageValue, 'sourceUrl');
       const attId = boundedText(field(imageValue, 'attachmentId'), 128).value.trim();
-      const candidate = rawUrl || (attId ? `/api/v4/media/attachments/${encodeURIComponent(attId)}/content` : '');
-      const preview = safeImageUrl(candidate);
-      const source = preview && resolveMediaUrl
-        ? safeImageUrl(resolveMediaUrl(preview)) : preview;
-      if (!source) continue;
+      const candidates: unknown[] = [
+        field(imageValue, 'preview'),
+        field(imageValue, 'sourceUrl'),
+        field(imageValue, 'previewUrl'),
+      ];
+      if (attId) {
+        candidates.push(`/api/v4/media/attachments/${encodeURIComponent(attId)}/source`);
+      }
+      let source = '';
+      for (const candidate of candidates) {
+        const safe = safeImageUrl(candidate);
+        if (!safe) continue;
+        const resolved = resolveMediaUrl ? safeImageUrl(resolveMediaUrl(safe)) : safe;
+        if (resolved) {
+          source = resolved;
+          break;
+        }
+      }
       const caption = boundedText(field(imageValue, 'caption'), 200).value;
       const rawSizeKB = boundedText(field(imageValue, 'sizeKB'), 32).value;
       const rawSizeBytes = Number(field(imageValue, 'sizeBytes'));
@@ -334,12 +353,26 @@ export function createToolInjectionPresentation(
           ? `${Math.max(1, Math.round(rawSizeBytes / 1024))}KB`
           : '');
       const alt = escapeHtmlText(caption || 'Image attachment');
+      const sizeHtml = sizeLabel
+        ? `<span class="msg-img-size">${escapeHtmlText(sizeLabel)}</span>`
+        : '';
+      if (!source) {
+        const note = `${caption || 'Image attachment'} — ${translate('rich.imageError')}`;
+        tiles.push(
+          `<span class="msg-img-thumb sw-inject-img-thumb placeholder sw-inject-img-placeholder"`
+          + ` role="img" aria-label="${escapeHtmlText(note)}" title="${escapeHtmlText(note)}">`
+          + `<span class="msg-img-placeholder-icon" aria-hidden="true">IMG</span>`
+          + sizeHtml
+          + `</span>`,
+        );
+        continue;
+      }
       tiles.push(
         `<button type="button" class="msg-img-thumb sw-inject-img-thumb"`
         + ` data-preview-src="${escapeHtmlText(source)}"`
         + ` title="${alt}" aria-label="${alt}">`
         + `<img src="${escapeHtmlText(source)}" alt="${alt}" width="80" height="80" loading="lazy">`
-        + (sizeLabel ? `<span class="msg-img-size">${escapeHtmlText(sizeLabel)}</span>` : '')
+        + sizeHtml
         + `</button>`,
       );
     }

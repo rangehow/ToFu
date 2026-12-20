@@ -15,6 +15,10 @@ crate-type = ["rlib"]
 name = "tofu-research-quality-compare"
 path = "src/bin/research_quality_compare.rs"
 
+[[bin]]
+name = "tofu-figure-render"
+path = "src/bin/figure_render.rs"
+
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }

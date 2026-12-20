@@ -753,6 +753,7 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
     std::fs::write(&main_path, main_tex).map_err(|e| format!("failed to write main.tex: {e}"))?;
     let meta = json!({
         "venue": venue_label,
+        "entry_tex": "main.tex",
         "is_acl_family": is_acl,
         "stage": stage,
         "paper_type": paper_type,

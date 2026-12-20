@@ -39,7 +39,9 @@ planning, and writing-craft quality evaluation (`docs/DOCUMENT_PIPELINE.md`,
     identity across restarts.
 - **Manuscript, venue & quality evaluation**:
   - `document.rs` (longform document structure & sections), `figures.rs`
-    (figure specs & provenance), `venue.rs` + `venue_catalog.json` (pinned
+    (figure specs & provenance), `figure_render.rs` (deterministic HTML/SVG ->
+    vector PDF figure workshop, receipt + house-style audit; CLI
+    `../bin/figure_render.rs`), `venue.rs` + `venue_catalog.json` (pinned
     edition templates & venue conformance rules), `writing_craft.rs`,
     `quality_eval.rs` (plus CLI comparator `../bin/research_quality_compare.rs`).
 

@@ -4,7 +4,17 @@
 //! either a caller-supplied input or an explicit structural requirement of the
 //! role. Missing inputs become `unknowns`, never guesses.
 
+use super::figures::{house_style_constraints, FigureStyleConstraints, PalettePreset};
 use serde::{Deserialize, Serialize};
+
+/// Vertical alignment of side-by-side panels; `Top` is forbidden by house style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelAlignment {
+    Center,
+    Top,
+    Bottom,
+}
 
 /// Purpose of a figure; determines which depth requirements apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +41,7 @@ pub enum Severity {
 }
 
 /// Caller-supplied facts about one figure. Any `None` field is unknown, not false.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FigureAuditInput {
     pub role: FigureRole,
     #[serde(default)]
@@ -47,6 +57,27 @@ pub struct FigureAuditInput {
     pub label_budget_chars: Option<usize>,
     #[serde(default)]
     pub is_decorative_only: bool,
+    /// Total characters of in-figure prose (blocks, callouts, card bodies).
+    #[serde(default)]
+    pub prose_chars: Option<usize>,
+    /// Whether the figure's meaning depends on its caption.
+    #[serde(default)]
+    pub caption_dependent: Option<bool>,
+    /// Width fraction occupied by the narrowest side-by-side panel.
+    #[serde(default)]
+    pub panel_width_fraction: Option<f64>,
+    /// Horizontal and inner gap between panels in centimetres.
+    #[serde(default)]
+    pub panel_gutter_cm: Option<f64>,
+    /// Vertical alignment of panels in a row.
+    #[serde(default)]
+    pub panel_vertical_alignment: Option<PanelAlignment>,
+    /// Smallest font size used in the figure, in points.
+    #[serde(default)]
+    pub font_size_pt: Option<f64>,
+    /// Palette preset used by the figure.
+    #[serde(default)]
+    pub palette: Option<PalettePreset>,
 }
 
 /// One deterministic rule violation.
@@ -71,6 +102,13 @@ const CODE_METHOD_DIAGRAM_NO_BOXES: &str = "method_diagram_no_boxes";
 const CODE_RESULT_CHART_NOT_QUANTITATIVE: &str = "result_chart_not_quantitative";
 const CODE_DECORATIVE_ONLY: &str = "decorative_only";
 const CODE_LABEL_OVER_BUDGET: &str = "label_over_budget";
+const CODE_LARGE_PROSE_BLOCK: &str = "large_prose_block";
+const CODE_CAPTION_DEPENDENT: &str = "caption_dependent_meaning";
+const CODE_NARROW_PANEL: &str = "narrow_panel";
+const CODE_TOP_ALIGNED_PANEL: &str = "top_aligned_panel";
+const CODE_CRAMPED_PANEL: &str = "cramped_panel";
+const CODE_FONT_TOO_SMALL: &str = "font_below_house_style";
+const CODE_PALETTE_NOT_ALLOWED: &str = "palette_not_house_style";
 
 fn finding(code: &str, severity: Severity, detail: String) -> Finding {
     Finding {
@@ -169,6 +207,133 @@ pub fn audit_figure_depth(input: &FigureAuditInput) -> FigureAudit {
     }
 }
 
+/// Audit one figure against the house-style constraints emitted by the figure
+/// workshop (`figures::house_style_constraints`). Presentation rules only fire on
+/// supplied facts; omitted (`None`) fields are never guessed and add no unknowns.
+/// Rules:
+/// - `labels` over `max_label_chars` (when no caller label budget was supplied) are warnings.
+/// - `prose_chars > max_prose_chars` is `large_prose_block`.
+/// - `caption_dependent == Some(true)` is `caption_dependent_meaning`.
+/// - `panel_width_fraction < min_panel_width_fraction` is `narrow_panel`.
+/// - `panel_vertical_alignment == Some(Top)` is `top_aligned_panel`.
+/// - `panel_gutter_cm < min_panel_gutter_cm` is `cramped_panel`.
+/// - `font_size_pt < min_font_pt` is `font_below_house_style`.
+/// - a `palette` outside `allowed_palettes` is `palette_not_house_style`.
+pub fn audit_figure_depth_with_style(
+    input: &FigureAuditInput,
+    style: &FigureStyleConstraints,
+) -> FigureAudit {
+    let mut audit = audit_figure_depth(input);
+    if input.labels.is_empty() {
+        // no label budget applies
+    } else if input.label_budget_chars.is_none() {
+        audit.unknowns.retain(|u| u != "label_budget_chars");
+        for label in &input.labels {
+            let chars = label.chars().count();
+            if chars > style.max_label_chars {
+                audit.findings.push(finding(
+                    CODE_LABEL_OVER_BUDGET,
+                    Severity::Warning,
+                    format!(
+                        "label of {chars} chars exceeds house style budget of {} chars",
+                        style.max_label_chars
+                    ),
+                ));
+            }
+        }
+    }
+    if style.forbid_large_prose_blocks {
+        if let Some(chars) = input.prose_chars {
+            if chars > style.max_prose_chars {
+                audit.findings.push(finding(
+                    CODE_LARGE_PROSE_BLOCK,
+                    Severity::Error,
+                    format!(
+                        "in-figure prose block of {chars} chars exceeds house budget of {} chars",
+                        style.max_prose_chars
+                    ),
+                ));
+            }
+        }
+    }
+    if style.forbid_caption_dependent_meaning && input.caption_dependent == Some(true) {
+        audit.findings.push(finding(
+            CODE_CAPTION_DEPENDENT,
+            Severity::Error,
+            "figure meaning depends on its caption; labels/legend must be self-contained"
+                .to_string(),
+        ));
+    }
+    if style.forbid_narrow_panels {
+        if let Some(frac) = input.panel_width_fraction {
+            if frac < style.min_panel_width_fraction {
+                audit.findings.push(finding(
+                    CODE_NARROW_PANEL,
+                    Severity::Error,
+                    format!(
+                        "panel width fraction {frac} is below the {role:?} house minimum {}",
+                        style.min_panel_width_fraction,
+                        role = input.role
+                    ),
+                ));
+            }
+        }
+    }
+    if style.forbid_top_aligned_panels
+        && input.panel_vertical_alignment == Some(PanelAlignment::Top)
+    {
+        audit.findings.push(finding(
+            CODE_TOP_ALIGNED_PANEL,
+            Severity::Error,
+            "panels are top-aligned; align panels vertically centered".to_string(),
+        ));
+    }
+    if style.forbid_cramped_panels {
+        if let Some(gutter) = input.panel_gutter_cm {
+            if gutter < style.min_panel_gutter_cm {
+                audit.findings.push(finding(
+                    CODE_CRAMPED_PANEL,
+                    Severity::Error,
+                    format!(
+                        "panel gutter {gutter}cm is below the house minimum {}cm",
+                        style.min_panel_gutter_cm
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(pt) = input.font_size_pt {
+        if pt < style.min_font_pt {
+            audit.findings.push(finding(
+                CODE_FONT_TOO_SMALL,
+                Severity::Error,
+                format!(
+                    "font size {pt}pt is below the house floor of {}pt ({} is preferred)",
+                    style.min_font_pt, style.font_command
+                ),
+            ));
+        }
+    }
+    if let Some(palette) = input.palette {
+        if !style.allowed_palettes.contains(&palette) {
+            audit.findings.push(finding(
+                CODE_PALETTE_NOT_ALLOWED,
+                Severity::Error,
+                format!(
+                    "palette {palette:?} is outside the house style palette set (default {:?})",
+                    style.default_palette
+                ),
+            ));
+        }
+    }
+    audit
+}
+
+/// Convenience wrapper: audit a figure against its role's house-style constraints.
+pub fn audit_figure_style(input: &FigureAuditInput) -> FigureAudit {
+    audit_figure_depth_with_style(input, &house_style_constraints(input.role))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +347,13 @@ mod tests {
             labels: Vec::new(),
             label_budget_chars: None,
             is_decorative_only: false,
+            prose_chars: None,
+            caption_dependent: None,
+            panel_width_fraction: None,
+            panel_gutter_cm: None,
+            panel_vertical_alignment: None,
+            font_size_pt: None,
+            palette: None,
         }
     }
 
@@ -303,5 +475,90 @@ mod tests {
         let audit = audit_figure_depth(&other);
         assert!(audit.findings.is_empty(), "{:?}", audit.findings);
         assert!(audit.unknowns.is_empty(), "{:?}", audit.unknowns);
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+
+    fn styled(role: FigureRole) -> FigureAuditInput {
+        FigureAuditInput {
+            role,
+            box_count: Some(4),
+            concrete_examples: Some(1),
+            has_quantitative_values: Some(true),
+            labels: vec!["encoder".to_string()],
+            label_budget_chars: None,
+            is_decorative_only: false,
+            prose_chars: Some(24),
+            caption_dependent: Some(false),
+            panel_width_fraction: Some(1.0),
+            panel_gutter_cm: Some(0.4),
+            panel_vertical_alignment: Some(PanelAlignment::Center),
+            font_size_pt: Some(8.0),
+            palette: Some(PalettePreset::Editorial),
+        }
+    }
+
+    #[test]
+    fn clean_figure_passes_house_style_audit() {
+        let audit = audit_figure_style(&styled(FigureRole::ResultChart));
+        assert!(audit.findings.is_empty(), "{:?}", audit.findings);
+        assert!(audit.unknowns.is_empty(), "{:?}", audit.unknowns);
+    }
+
+    #[test]
+    fn house_style_forbids_prose_caption_dependence_narrow_top_aligned_cramped_panels() {
+        let mut bad = styled(FigureRole::ResultChart);
+        bad.prose_chars = Some(400);
+        bad.caption_dependent = Some(true);
+        bad.panel_width_fraction = Some(0.10);
+        bad.panel_gutter_cm = Some(0.02);
+        bad.panel_vertical_alignment = Some(PanelAlignment::Top);
+        bad.font_size_pt = Some(5.0);
+        let audit = audit_figure_style(&bad);
+        for code in [
+            CODE_LARGE_PROSE_BLOCK,
+            CODE_CAPTION_DEPENDENT,
+            CODE_NARROW_PANEL,
+            CODE_TOP_ALIGNED_PANEL,
+            CODE_CRAMPED_PANEL,
+            CODE_FONT_TOO_SMALL,
+        ] {
+            assert!(
+                audit.findings.iter().any(|f| f.code == code),
+                "missing {code}: {:?}",
+                audit.findings
+            );
+        }
+        assert!(audit.unknowns.is_empty(), "{:?}", audit.unknowns);
+    }
+
+    #[test]
+    fn styled_audit_uses_house_label_budget_when_caller_omits_one() {
+        let mut input = styled(FigureRole::MethodDiagram);
+        input.labels = vec!["a very long method label that breaks the house budget".to_string()];
+        let audit = audit_figure_style(&input);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|f| f.code == CODE_LABEL_OVER_BUDGET),
+            "{:?}",
+            audit.findings
+        );
+        assert!(audit.unknowns.is_empty(), "{:?}", audit.unknowns);
+    }
+
+    #[test]
+    fn style_constraints_are_caller_supplied_and_tunable() {
+        let mut style = house_style_constraints(FigureRole::ResultChart);
+        style.min_panel_width_fraction = 0.05;
+        let mut input = styled(FigureRole::ResultChart);
+        input.panel_width_fraction = Some(0.10);
+        assert!(audit_figure_depth_with_style(&input, &style)
+            .findings
+            .is_empty());
     }
 }

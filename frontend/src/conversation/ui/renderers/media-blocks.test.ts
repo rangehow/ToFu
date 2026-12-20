@@ -49,7 +49,7 @@ describe('media attachment presentation', () => {
       source: {},
       images: [
         {
-          preview: '/api/v4/media/attachments/img_rust_1/content',
+          preview: '/api/v4/media/attachments/img_rust_1/source',
           sizeBytes: 262_144,
           caption: 'Rust uploaded screenshot',
         },
@@ -58,7 +58,7 @@ describe('media attachment presentation', () => {
         {
           attachmentId: 'vid_rust_1',
           name: 'demo.mp4',
-          sourceUrl: '/api/v4/media/attachments/vid_rust_1/content',
+          sourceUrl: '/api/v4/media/attachments/vid_rust_1/source',
           previewUrl: '/api/v4/media/attachments/vid_rust_1/preview',
           durationSeconds: 12,
           sizeBytes: 4_194_304,
@@ -74,7 +74,7 @@ describe('media attachment presentation', () => {
           status: 'ready',
           mimeType: 'image/png',
           sizeBytes: 16_384,
-          sourceUrl: '/api/v4/media/attachments/img_att_1/content',
+          sourceUrl: '/api/v4/media/attachments/img_att_1/source',
         },
       ],
       conversationReferences: [],
@@ -89,7 +89,7 @@ describe('media attachment presentation', () => {
     // Canonical `kind: "image"` in `projection.attachments` renders as thumbnail.
     const unifiedImg = node.querySelector<HTMLButtonElement>('.msg-img-thumb[data-operation="img_att_1"]');
     expect(unifiedImg).not.toBeNull();
-    expect(unifiedImg?.querySelector('img')?.getAttribute('src')).toBe('/api/v4/media/attachments/img_att_1/content');
+    expect(unifiedImg?.querySelector('img')?.getAttribute('src')).toBe('/api/v4/media/attachments/img_att_1/source');
 
     // Rust camelCase `projection.videos` renders enabled, clickable, with duration and size (not disabled / "0 frames").
     const videoCard = node.querySelector<HTMLButtonElement>('.msg-video-card');

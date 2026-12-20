@@ -680,6 +680,7 @@ fn a_serving_worker_with_a_silent_engine_is_never_released_as_quiet() {
             front_door: FrontDoorProof::Counted(0),
             engine_in_flight: Some(2),
             engine_record: Some(EngineRecordState::Serving),
+            requester: None,
         })
     );
 }

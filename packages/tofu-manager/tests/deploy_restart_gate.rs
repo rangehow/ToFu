@@ -125,6 +125,11 @@ fn the_restart_request_pins_the_expected_server_digest() {
         serde_json::json!("release-server"),
         "the restart must keep its release-server provenance: {payload}"
     );
+    assert!(
+        payload["requesterPid"].as_u64().is_some_and(|pid| pid > 1),
+        "the restart must name its caller process so a self-referential session \
+         attempt is excluded from the hold and spared by the drain: {payload}"
+    );
 }
 
 /// (1) The 2026-12-12 failure: curl read `200` off the supervisor, then failed

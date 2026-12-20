@@ -19,6 +19,61 @@ pub struct LiveAttempt {
     pub at_resumable_boundary: bool,
 }
 
+/// The active attempt or background command a restart request came from.
+///
+/// A restart requested from inside one of this host's own command sessions
+/// (`ship` launched by a server-managed session, for example) is a
+/// self-referential request: that attempt is blocked waiting for the restart
+/// answer, so holding the restart for it deadlocks until the deadline and the
+/// stop's drain then kills the requester's process group before it can finish
+/// the deploy's smoke/probe/receipt closure. The requester is resolved from the
+/// process session id of the caller-supplied `requesterPid` against the command
+/// sessions this registry tracks — never guessed from a bare count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartRequester {
+    /// The process the restart caller named.
+    pub pid: u32,
+    /// Its isolated command session leader (`setsid` pid == pgid == sid).
+    pub session_id: u32,
+    /// The owning task, when the session belongs to one this registry knows.
+    pub task_id: Option<String>,
+    /// The owning active attempt, when its turn is still registered.
+    pub attempt_id: Option<String>,
+    /// The tracked background command whose session this is, if any.
+    pub background_command_id: Option<String>,
+    /// The requester's attempt is still in the active-turn registry and was
+    /// therefore excluded from the restart hold's in-flight count.
+    pub active_attempt: bool,
+}
+
+impl RestartRequester {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "pid": self.pid,
+            "sessionId": self.session_id,
+            "taskId": self.task_id,
+            "attemptId": self.attempt_id,
+            "backgroundCommandId": self.background_command_id,
+            "activeAttempt": self.active_attempt,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_session_id(pid: u32) -> Option<u32> {
+    if pid <= 1 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close_paren = stat.rfind(')')?;
+    let mut fields = stat[close_paren + 1..].split_ascii_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let _pgrp = fields.next()?;
+    let session = fields.next()?.parse::<u32>().ok()?;
+    (session > 1).then_some(session)
+}
+
 /// Registration descriptor for a live Turn executing in this resident process.
 #[derive(Clone)]
 pub struct ActiveTurnRegistration {
@@ -390,11 +445,25 @@ impl ActiveTurnRegistry {
         &self,
         attribution: &super::super::stop_attribution::StopAttribution,
     ) -> Vec<String> {
+        self.cancel_unmarked_for_stop_excluding(attribution, None)
+    }
+
+    /// [`Self::cancel_unmarked_for_stop`], sparing the attempt identified by
+    /// `preserved_task_id`: the restart requester's own attempt is still waiting
+    /// on the restart answer and must not be settled by the stop it asked for.
+    pub fn cancel_unmarked_for_stop_excluding(
+        &self,
+        attribution: &super::super::stop_attribution::StopAttribution,
+        preserved_task_id: Option<&str>,
+    ) -> Vec<String> {
         let (mut unmarked_attempts, tokens): (Vec<String>, Vec<CancelToken>) = {
             let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             let mut unmarked = Vec::new();
             let mut tokens = Vec::new();
             for entry in guard.values_mut() {
+                if preserved_task_id.is_some_and(|task| entry.task_id == task) {
+                    continue;
+                }
                 if entry.at_resumable_boundary {
                     continue;
                 }
@@ -885,16 +954,113 @@ impl ActiveTurnRegistry {
 
     /// Reap all tracked background commands during host shutdown.
     pub fn shutdown_background_commands(&self) {
+        self.shutdown_background_commands_preserving(None);
+    }
+
+    /// Reap all tracked background commands during host shutdown, sparing
+    /// `preserved_command_id`: that command's process session is the restart
+    /// requester (e.g. `ship`) and must survive the old engine so it can finish
+    /// the deploy's smoke/probe/receipt closure after the restart answers.
+    pub fn shutdown_background_commands_preserving(&self, preserved_command_id: Option<&str>) {
         let handles: Vec<Arc<BackgroundCommandHandle>> = {
             let mut bg = self
                 .background_commands
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            bg.drain().map(|(_, h)| h).collect()
+            if let Some(preserved) = preserved_command_id {
+                let handles = bg
+                    .iter()
+                    .filter(|(id, _)| id.as_str() != preserved)
+                    .map(|(_, handle)| Arc::clone(handle))
+                    .collect();
+                bg.retain(|id, _| id == preserved);
+                handles
+            } else {
+                bg.drain().map(|(_, h)| h).collect()
+            }
         };
         for handle in handles {
             handle.terminate_and_join();
         }
+    }
+
+    /// Resolve a restart requester process to the command session and owning
+    /// attempt/background command this registry tracks.
+    ///
+    /// Returns `None` when `pid` is not inside any tracked command session —
+    /// an operator shell or unrelated process, which must not exempt any work.
+    pub fn restart_requester(&self, pid: u32) -> Option<RestartRequester> {
+        #[cfg(target_os = "linux")]
+        {
+            let session_id = process_session_id(pid)?;
+            let (background_command_id, background_task_id) = {
+                let commands = self
+                    .background_commands
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                commands
+                    .values()
+                    .find_map(|handle| {
+                        (handle.is_running() && handle.pid == session_id).then(|| {
+                            (
+                                Some(handle.command_id.clone()),
+                                (!handle.task_id.is_empty()).then(|| handle.task_id.clone()),
+                            )
+                        })
+                    })
+                    .unwrap_or((None, None))
+            };
+            let (task_id, attempt_id) = {
+                let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+                let foreground = turns.values().find(|entry| {
+                    entry.pid == Some(session_id)
+                        || entry
+                            .foreground_commands
+                            .iter()
+                            .any(|slot| slot.pid == session_id)
+                });
+                if let Some(entry) = foreground {
+                    (Some(entry.task_id.clone()), Some(entry.attempt_id.clone()))
+                } else if let Some(task) = background_task_id.as_deref() {
+                    match turns.get(task) {
+                        Some(entry) => {
+                            (Some(entry.task_id.clone()), Some(entry.attempt_id.clone()))
+                        }
+                        None => (Some(task.to_owned()), None),
+                    }
+                } else {
+                    (None, None)
+                }
+            };
+            if task_id.is_none() && background_command_id.is_none() {
+                return None;
+            }
+            let active_attempt = attempt_id.is_some();
+            Some(RestartRequester {
+                pid,
+                session_id,
+                task_id,
+                attempt_id,
+                background_command_id,
+                active_attempt,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    /// Live attempt count for the restart gate, excluding the requester's own
+    /// active attempt (it is waiting on the answer this gate holds).
+    pub fn active_count_excluding(&self, requester: Option<&RestartRequester>) -> usize {
+        let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let excluded = requester
+            .filter(|requester| requester.active_attempt)
+            .and_then(|requester| requester.task_id.as_deref())
+            .is_some_and(|task| turns.contains_key(task));
+        turns.len().saturating_sub(usize::from(excluded))
     }
 
     /// Owner-scoped `background` handoff: transfers an active foreground
@@ -1055,23 +1221,43 @@ impl ActiveTurnRegistry {
     /// at a resumable boundary) or `timeout` elapses, returning the remaining
     /// live attempts.
     pub fn wait_until_drained_for(&self, timeout: Duration) -> Vec<LiveAttempt> {
+        self.wait_until_drained_for_excluding(timeout, None)
+    }
+
+    /// [`Self::wait_until_drained_for`], ignoring the requester's own attempt:
+    /// it is waiting for this restart and cannot reach a checkpoint until the
+    /// restart answers, so waiting for it is the self-deadlock the gate fixes.
+    pub fn wait_until_drained_for_excluding(
+        &self,
+        timeout: Duration,
+        preserved_task_id: Option<&str>,
+    ) -> Vec<LiveAttempt> {
         self.wait_for_turns(timeout, |turns| {
-            turns.values().all(|entry| entry.at_resumable_boundary)
+            turns.values().all(|entry| {
+                entry.at_resumable_boundary
+                    || preserved_task_id.is_some_and(|task| entry.task_id == task)
+            })
         })
     }
 
     /// A checkpoint reported during quiesce precedes terminal settlement and
     /// guard drop. Only attempts already resumable before quiesce may remain
     /// registered without waiting for them to unwind.
-    pub(in crate::engine) fn wait_until_unwound_for(&self, timeout: Duration) -> Vec<LiveAttempt> {
+    /// [`Self::wait_until_unwound_for`], sparing the requester's own attempt.
+    pub(in crate::engine) fn wait_until_unwound_for_excluding(
+        &self,
+        timeout: Duration,
+        preserved_task_id: Option<&str>,
+    ) -> Vec<LiveAttempt> {
         self.wait_for_turns(timeout, |turns| {
             let yielding = self
                 .quiesce_resumable
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            turns
-                .values()
-                .all(|entry| entry.at_resumable_boundary && !yielding.contains(&entry.attempt_id))
+            turns.values().all(|entry| {
+                (entry.at_resumable_boundary && !yielding.contains(&entry.attempt_id))
+                    || preserved_task_id.is_some_and(|task| entry.task_id == task)
+            })
         })
     }
 

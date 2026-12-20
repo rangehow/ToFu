@@ -211,7 +211,7 @@ impl Endpoint {
 
     /// One `command_control_v1` round trip: one loopback connection, one
     /// length-prefixed JSON request, one length-prefixed JSON reply, no retry.
-    fn call_health(&self, timeout: Duration) -> Option<Value> {
+    fn call_health(&self, timeout: Duration, requester_pid: Option<u32>) -> Option<Value> {
         let address: SocketAddr = format!("{}:{}", self.host, self.port).parse().ok()?;
         if !address.ip().is_loopback() {
             return None;
@@ -224,6 +224,10 @@ impl Endpoint {
             std::process::id(),
             now_unix_ms()
         );
+        let params = match requester_pid {
+            Some(pid) => json!({"requesterPid": pid}),
+            None => json!({}),
+        };
         let payload = json!({
             "format": CONTROL_FORMAT,
             "serviceId": self.service_id,
@@ -232,7 +236,7 @@ impl Endpoint {
             "ownerId": request_owner_id(),
             "method": HEALTH_METHOD,
             "taskId": "",
-            "params": {},
+            "params": params,
             "deadlineUnixMs": now_unix_ms().saturating_add(ACKNOWLEDGEMENT_MS),
         });
         // Pin the envelope to the contract: the engine's `validate_request`
@@ -275,6 +279,17 @@ impl Endpoint {
     }
 }
 
+/// What the engine reported in flight for one restart-gate observation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineLiveAttempts {
+    /// Attempts in flight, excluding the requester's own active attempt when
+    /// the engine resolved `requester_pid` against a tracked command session.
+    pub active_turns: usize,
+    /// The engine's `restartRequester` record when `requester_pid` matched a
+    /// tracked command session/attempt/background command.
+    pub requester: Option<Value>,
+}
+
 /// Attempts the engine reports in flight right now, or `None` when the engine
 /// cannot be observed (no record, not ready, stale incarnation, connection or
 /// framing failure, no `activeTurns`).
@@ -282,10 +297,35 @@ impl Endpoint {
 /// `record` is the engine's published `tofu.execution-service/v1` record
 /// (`ResidentService::record`), so the caller decides which incarnation it asks.
 pub fn live_attempts(record: &Object, timeout: Duration) -> Option<usize> {
+    live_attempts_observation(record, timeout, None).map(|observed| observed.active_turns)
+}
+
+/// [`live_attempts`] with the restart requester's pid, so the engine can
+/// resolve and exclude the requester's own active attempt from the hold count
+/// and report the excluded session/attempt. An older engine that refuses the
+/// optional `requesterPid` parameter falls back to the plain read (fail closed:
+/// the count is then unfiltered and the requester stays unverified).
+pub fn live_attempts_observation(
+    record: &Object,
+    timeout: Duration,
+    requester_pid: Option<u32>,
+) -> Option<EngineLiveAttempts> {
     let endpoint = Endpoint::from_record(record)?;
-    let result = endpoint.call_health(timeout)?;
+    let result = match requester_pid {
+        Some(pid) => match endpoint.call_health(timeout, Some(pid)) {
+            Some(result) => result,
+            None => endpoint.call_health(timeout, None)?,
+        },
+        None => endpoint.call_health(timeout, None)?,
+    };
     let turns = result.get("activeTurns").and_then(Value::as_u64)?;
-    Some(usize::try_from(turns).unwrap_or(usize::MAX))
+    Some(EngineLiveAttempts {
+        active_turns: usize::try_from(turns).unwrap_or(usize::MAX),
+        requester: result
+            .get("restartRequester")
+            .filter(|value| value.is_object())
+            .cloned(),
+    })
 }
 
 #[cfg(test)]
@@ -469,5 +509,126 @@ mod tests {
             "a stale record describes no engine, so it is not evidence of anything"
         );
         assert_eq!(EngineRecordState::from_record(&Object::new()), None);
+    }
+
+    fn write_reply(stream: &mut TcpStream, request_id: Value, result: Value, error: Value) {
+        let reply = json!({
+            "format": CONTROL_FORMAT,
+            "requestId": request_id,
+            "result": result,
+            "error": error,
+        });
+        let encoded = reply.to_string();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        frame.extend_from_slice(encoded.as_bytes());
+        let _ = stream.write_all(&frame);
+        let _ = stream.flush();
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<Value> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).ok()?;
+        let len = u32::from_be_bytes(header) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    /// The gate asks the engine to resolve the requester's own attempt: the
+    /// request carries `requesterPid`, the engine answers the reduced
+    /// `activeTurns` plus `restartRequester`, and the manager parses both.
+    #[test]
+    fn live_attempts_observation_asks_the_engine_to_exclude_the_requester() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let Some(request) = read_request(&mut stream) else {
+                return;
+            };
+            write_reply(
+                &mut stream,
+                request["requestId"].clone(),
+                json!({
+                    "ok": true,
+                    "activeTurns": 1,
+                    "activeConnections": 1,
+                    "restartRequester": {
+                        "pid": 4242u64,
+                        "sessionId": 4243u64,
+                        "taskId": "task-ship",
+                        "attemptId": "attempt-ship",
+                        "backgroundCommandId": "bg_ship",
+                        "activeAttempt": true,
+                    },
+                }),
+                Value::Null,
+            );
+            let _ = tx.send(request);
+        });
+        let (pid, ticks) = own_identity();
+        let observed = live_attempts_observation(
+            &record(pid, ticks, port, "ready"),
+            PROBE_TIMEOUT,
+            Some(4242),
+        )
+        .expect("the engine answered");
+        assert_eq!(observed.active_turns, 1);
+        assert_eq!(
+            observed
+                .requester
+                .as_ref()
+                .and_then(|r| r["attemptId"].as_str()),
+            Some("attempt-ship")
+        );
+        let request = rx.recv_timeout(Duration::from_secs(2)).expect("request");
+        assert_eq!(request["params"], json!({"requesterPid": 4242u64}));
+    }
+
+    /// An older engine that refuses the optional `requesterPid` parameter is
+    /// read with the plain health request: the count stays unfiltered and the
+    /// requester stays unverified (fail closed), never guessed.
+    #[test]
+    fn a_health_request_refused_for_requester_pid_falls_back_to_the_plain_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                if request["params"].get("requesterPid").is_some() {
+                    write_reply(
+                        &mut stream,
+                        request["requestId"].clone(),
+                        Value::Null,
+                        json!("control_refused"),
+                    );
+                } else {
+                    write_reply(
+                        &mut stream,
+                        request["requestId"].clone(),
+                        json!({"ok": true, "activeTurns": 2, "activeConnections": 1}),
+                        Value::Null,
+                    );
+                }
+            }
+        });
+        let (pid, ticks) = own_identity();
+        let observed = live_attempts_observation(
+            &record(pid, ticks, port, "ready"),
+            PROBE_TIMEOUT,
+            Some(4242),
+        )
+        .expect("fallback health answered");
+        assert_eq!(observed.active_turns, 2);
+        assert!(observed.requester.is_none());
     }
 }

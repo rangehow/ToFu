@@ -101,6 +101,11 @@ pub struct RestartIdentity {
     pub cause: String,
     /// Where this identity was read from ([`PASSED_BY_SUPERVISOR_RECORD`]).
     pub passed_by: &'static str,
+    /// The caller process the restart request named (`requesterPid` in the
+    /// supervisor's trigger-quiescence record), when it named one. The engine
+    /// uses it at the stop to spare the requester's own command session and
+    /// attempt from the planned-restart drain.
+    pub requester_pid: Option<u32>,
 }
 
 impl RestartIdentity {
@@ -137,6 +142,16 @@ impl RestartIdentity {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
+        let requester_pid = restart
+            .get("requesterPid")
+            .or_else(|| {
+                restart
+                    .get("triggerQuiesce")
+                    .and_then(|quiesce| quiesce.get("requesterPid"))
+            })
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1);
         Some(Self {
             restart_id: restart_id.to_owned(),
             actor: if actor.is_empty() {
@@ -150,6 +165,7 @@ impl RestartIdentity {
                 cause.to_owned()
             },
             passed_by: PASSED_BY_SUPERVISOR_RECORD,
+            requester_pid,
         })
     }
 
@@ -160,6 +176,7 @@ impl RestartIdentity {
             "actor": self.actor,
             "cause": self.cause,
             "passedBy": self.passed_by,
+            "requesterPid": self.requester_pid,
         })
     }
 
@@ -182,6 +199,11 @@ impl RestartIdentity {
                 .unwrap_or("unnamed")
                 .to_owned(),
             passed_by: PASSED_BY_SUPERVISOR_RECORD,
+            requester_pid: value
+                .get("requesterPid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 1),
         })
     }
 
@@ -521,6 +543,25 @@ mod tests {
         assert_eq!(identity.actor, "restart");
         assert_eq!(identity.cause, "restart");
         assert_eq!(identity.passed_by, PASSED_BY_SUPERVISOR_RECORD);
+        assert_eq!(identity.requester_pid, None);
+        let with_requester = RestartIdentity::from_supervisor_record(
+            &supervisor_record(
+                4242,
+                json!({
+                    "restartId": "restart-8",
+                    "source": "release-server",
+                    "cause": "restart",
+                    "triggerQuiesce": {"requesterPid": 232052u64},
+                }),
+            ),
+            Some(4242),
+        )
+        .expect("named restart");
+        assert_eq!(with_requester.requester_pid, Some(232052));
+        assert_eq!(
+            RestartIdentity::from_json(&with_requester.to_json()),
+            Some(with_requester)
+        );
         assert_eq!(
             identity.render(),
             "restart=restart-7 actor=restart cause=restart passed-by=supervisor_record"

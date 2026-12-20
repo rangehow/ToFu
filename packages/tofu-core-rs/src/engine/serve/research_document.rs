@@ -44,6 +44,54 @@ const BLIND_MAX_OUTPUT: u64 = 6_144;
 /// checklist items, transition lists, or formatting rubrics.
 const BLIND_PAIR_SYSTEM_PROMPT: &str = "You are a strict reviewer comparing two drafts of the same paper. Return JSON only: {\"winner\":\"A\"|\"B\"} deciding which draft is stronger overall (soundness, novelty clarity, evidence discipline).";
 
+fn merge_graphic_audit_into_visual_geometry(
+    visual_geometry_audit: &mut Value,
+    graphic_audit: Value,
+) {
+    if let Some(obj) = visual_geometry_audit.as_object_mut() {
+        obj.insert("graphic_geometry_audit".to_string(), graphic_audit.clone());
+        if let Some(gb) = graphic_audit.get("blocking_errors").and_then(Value::as_array) {
+            let mut merged = obj
+                .get("blocking_errors")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for e in gb {
+                if let Some(s) = e.as_str() {
+                    if !s.is_empty() {
+                        merged.push(Value::String(s.to_string()));
+                    }
+                }
+            }
+            obj.insert("blocking_errors".to_string(), Value::Array(merged));
+        }
+        if graphic_audit.get("passed").and_then(Value::as_bool) == Some(false) {
+            obj.insert("passed".to_string(), Value::Bool(false));
+        }
+    }
+}
+
+fn mark_graphic_geometry_unverified(
+    visual_geometry_audit: &mut Value,
+    reason: &str,
+) {
+    let blocker = format!("[pdf_graphic_geometry_unverified] {reason}");
+    let graphic_audit = document_engine::unverified_graphic_geometry_audit(reason);
+    if let Some(obj) = visual_geometry_audit.as_object_mut() {
+        obj.insert("graphic_geometry_audit".to_string(), graphic_audit);
+        let mut merged = obj
+            .get("blocking_errors")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        merged.push(Value::String(blocker));
+        obj.insert("blocking_errors".to_string(), Value::Array(merged));
+        obj.insert("passed".to_string(), Value::Bool(false));
+        obj.insert("graphics_unverified".to_string(), Value::Bool(true));
+    }
+}
+
+
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
     let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
@@ -1104,6 +1152,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                         .arg(&pdf_path)
                                         .arg("-")
                                         .stdin(std::process::Stdio::null());
+                                    let mut bbox_xml: Option<String> = None;
                                     let unverified_reason = match run_paper_subprocess(
                                         &mut bbox_cmd,
                                         toolchain::helper_subprocess_timeout(),
@@ -1117,7 +1166,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                             )
                                         }
                                         Ok(out) if out.status.success() => {
-                                            let xml = String::from_utf8_lossy(&out.stdout);
+                                            let xml = String::from_utf8_lossy(&out.stdout).to_string();
                                             if xml.trim().is_empty() {
                                                 Some(
                                                     "pdftotext -bbox-layout returned empty XML"
@@ -1134,6 +1183,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                                             is_acl_review: is_acl_rev,
                                                         },
                                                     );
+                                                bbox_xml = Some(xml);
                                                 None
                                             }
                                         }
@@ -1165,6 +1215,48 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                             "error": reason,
                                             "blocking_errors": [blocker],
                                         });
+                                    } else if let Some(xml) = bbox_xml.as_deref() {
+                                        // Deterministic graphic overlap gate: extract page graphics via mutool SVG.
+                                        let mut svg_cmd = std::process::Command::new("mutool");
+                                        svg_cmd
+                                            .args(["draw", "-q", "-F", "svg", "-o", "-"])
+                                            .arg(&pdf_path)
+                                            .stdin(std::process::Stdio::null());
+                                        let graphic_reason = match run_paper_subprocess(
+                                            &mut svg_cmd,
+                                            toolchain::helper_subprocess_timeout(),
+                                            toolchain::bbox_xml_max_bytes(),
+                                            "research_document_mutool_svg",
+                                        ) {
+                                            Ok(out) if out.status.success() && out.stdout_truncated => {
+                                                Some("mutool draw -F svg output exceeded the byte limit".to_string())
+                                            }
+                                            Ok(out) if out.status.success() => {
+                                                let svg = String::from_utf8_lossy(&out.stdout);
+                                                match document_engine::parse_mutool_svg_graphics(&svg) {
+                                                    Ok(svg_pages) => {
+                                                        let graphic_audit = document_engine::audit_pdf_graphic_overlaps(xml, &svg_pages);
+                                                        merge_graphic_audit_into_visual_geometry(&mut visual_geometry_audit, graphic_audit);
+                                                        None
+                                                    }
+                                                    Err(err) => Some(format!("mutool draw -F svg output could not be parsed: {err}")),
+                                                }
+                                            }
+                                            Ok(out) => {
+                                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                                let detail = stderr.trim();
+                                                Some(if detail.is_empty() {
+                                                    format!("mutool draw -F svg exited with status {}", out.status)
+                                                } else {
+                                                    format!("mutool draw -F svg exited with status {}: {detail}", out.status)
+                                                })
+                                            }
+                                            Err(err) => Some(format!("mutool draw -F svg failed to execute: {err}")),
+                                        };
+                                        if let Some(reason) = graphic_reason {
+                                            geometry_unverified = true;
+                                            mark_graphic_geometry_unverified(&mut visual_geometry_audit, &reason);
+                                        }
                                     }
                                     preview_pngs = render_pdf_previews(
                                         &pdf_path,
@@ -4999,5 +5091,44 @@ mod tests {
             ),
             "hung pdflatex binary must fail closed on timeout"
         );
+    }
+
+    #[test]
+    fn graphic_geometry_unverified_marks_visual_audit_blocking_and_not_green() {
+        let mut visual = json!({
+            "passed": true,
+            "blocking_errors": [],
+            "total_text_overlaps": 0
+        });
+        mark_graphic_geometry_unverified(&mut visual, "mutool draw -F svg failed to execute: No such file");
+        assert_eq!(visual["passed"], false);
+        assert_eq!(visual["graphics_unverified"], true);
+        let errs = visual["blocking_errors"].as_array().unwrap();
+        assert!(errs.iter().any(|v| v.as_str().unwrap().contains("[pdf_graphic_geometry_unverified]")));
+        assert!(errs.iter().any(|v| v.as_str().unwrap().contains("mutool draw -F svg failed to execute")));
+        let g = &visual["graphic_geometry_audit"];
+        assert_eq!(g["passed"], false);
+        assert_eq!(g["unverified"], true);
+        assert!(g["blocking_errors"][0].as_str().unwrap().starts_with("[pdf_graphic_geometry_unverified]"), "{g}");
+    }
+
+    #[test]
+    fn graphic_overlap_audit_merge_propagates_blocking_errors_and_fails_gate() {
+        let mut visual = json!({
+            "passed": true,
+            "blocking_errors": [],
+            "total_text_overlaps": 0
+        });
+        let xml = r#"<doc><page width="200" height="100">
+  <line><word xMin="20" yMin="30" xMax="60" yMax="40">Hello</word></line>
+</page></doc>"#;
+        let svg = r#"<svg width="200pt" height="100pt"><image x="10" y="20" width="80" height="30" /></svg>"#;
+        let pages = document_engine::parse_mutool_svg_graphics(svg).expect("svg");
+        let graphic_audit = document_engine::audit_pdf_graphic_overlaps(xml, &pages);
+        merge_graphic_audit_into_visual_geometry(&mut visual, graphic_audit);
+        assert_eq!(visual["passed"], false, "{visual}");
+        let errs = visual["blocking_errors"].as_array().unwrap();
+        assert!(errs.iter().any(|v| v.as_str().unwrap().starts_with("[graphic_text_overlaps]")), "{errs:?}");
+        assert_eq!(visual["graphic_geometry_audit"]["passed"], false);
     }
 }

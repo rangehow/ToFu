@@ -6,7 +6,7 @@
 //! 3. Standalone headless CLI (`tofu run` / `tofu chat`) & `/api/v4/agent/run`
 //!
 //! All three paths share one Layer-1 KV-cache-immutable system prompt builder
-//! (with per-compaction-epoch snapshot freeze), one Layer-4 ephemeral
+//! (with per-compaction-epoch snapshot freeze), one Layer-4 meta
 //! `<system_turn_context>` builder, one `ToolProfile` + `tool_lifecycle`
 //! surface resolver, one session-scoped `read_before_edit` policy, and one
 //! `AgentRunner` over `ProviderPort` / `ToolPort` / `DurableStore` / `EventSink`.
@@ -552,9 +552,10 @@ pub fn discover_standalone_mcp_configs(
     Ok((sources, servers))
 }
 
-/// Inputs for assembling Layer-4 ephemeral `<system_turn_context>` tail notes
-/// injected right before the current turn's opening user message (and NEVER
-/// persisted to durable L0 history).
+/// Inputs for assembling Layer-4 `<system_turn_context>` tail notes injected
+/// right before the current turn's opening user message. The message is a
+/// passive-reference `is_meta` prefix message; once sent it stays in the
+/// ordered history so later turns extend the previously sent prefix.
 pub struct Layer4TailInput<'a> {
     pub storage_client: Option<&'a StorageV2Client>,
     pub data_root: Option<&'a Path>,
@@ -573,7 +574,7 @@ pub struct Layer4TailInput<'a> {
     pub mailbox_blocks: Vec<String>,
 }
 
-/// Assemble the single Layer-4 ephemeral `<system_turn_context>` message
+/// Assemble the single Layer-4 `<system_turn_context>` meta message
 /// combining volatile per-turn coordination lines, tool catalog deltas,
 /// disclosed tools, passive memory/state recall, watchdog/mailbox advisories,
 /// and free-supply failover notes — wrapped ONCE with the concise 1-line
@@ -2286,12 +2287,6 @@ struct FrozenLayer1Snapshot {
     prompt: Option<String>,
 }
 
-fn is_ephemeral_layer4_meta_message(msg: &Message) -> bool {
-    msg.role == Role::User
-        && msg.is_meta
-        && msg.content.trim_start().starts_with("<system_turn_context")
-}
-
 /// Single authoritative headless/standalone agent execution engine.
 ///
 /// Reuses the exact `engine::session::run_with_runtime`, `ResilientStreamingProvider`,
@@ -3018,13 +3013,16 @@ impl AgentRunner {
         messages.extend(history.iter().cloned());
         consolidate_system_messages(&mut messages);
 
-        // Compute warm-prefix digests BEFORE injecting ephemeral Layer-4 `<system_turn_context>`.
+        // Compute warm-prefix digests BEFORE appending this turn's Layer-4 `<system_turn_context>`.
+        // Previously sent turn contexts are already in `history` and must remain byte-identical.
         let incoming_digests = non_system_message_digests(&messages);
         let history_non_system_len = messages.iter().filter(|m| m.role != Role::System).count();
 
-        // Layer-4 ephemeral `<system_turn_context>`: auto-activated skills + repo
+        // Layer-4 `<system_turn_context>`: auto-activated skills + repo
         // `.tofu/memory/` retrieval in CodingWithSearch & Full profiles (100% skipped
-        // in hermetic MinimalCoding; NEVER mutates Layer 1..3 KV-cache prefix!).
+        // in hermetic MinimalCoding). It is inserted before the current turn's
+        // opening user message and retained verbatim in history so every later
+        // turn replays the exact previously sent prefix (KV-cache stability).
         if self.config.profile != ToolProfile::MinimalCoding {
             let last_user_text = messages
                 .iter()
@@ -3337,7 +3335,7 @@ impl AgentRunner {
             pause: &pause,
         };
 
-        let mut outcome = run_with_runtime(
+        let outcome = run_with_runtime(
             &session_cfg,
             messages,
             String::new(),
@@ -3345,12 +3343,6 @@ impl AgentRunner {
             &runtime,
             cancel,
         );
-
-        // Strip ephemeral Layer-4 `<system_turn_context>` meta messages before
-        // committing digests or returning durable history.
-        outcome
-            .messages
-            .retain(|m| !is_ephemeral_layer4_meta_message(m));
 
         {
             let mut prev = self
@@ -4176,6 +4168,164 @@ mod tests {
         assert!(
             turn3_tail.contains("<relevant_memories") && turn3_tail.contains("--locked --offline"),
             "Turn 3 Layer-4 must surface newly distilled memory: {turn3_tail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn agent_runner_multi_turn_wire_prefix_stays_byte_identical_with_fresh_layer4_context() {
+        let ws = temp_workspace("layer4-prefix-stable");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/engine.rs"), "pub fn run() {}\n").unwrap();
+        {
+            use tofu_memory::project_memory::{ActorClass, ProjectMemoryStore, UpdateStateRequest};
+            let pm = ProjectMemoryStore::new(&ws);
+            pm.update_state(
+                UpdateStateRequest {
+                    expected_revision: None,
+                    objective: Some("keep Turn1 state marker TURN1_STATE_MARKER".into()),
+                    active_focus: None,
+                    open_threads: None,
+                    blockers: None,
+                    recent_milestones: None,
+                    compaction_snapshot: None,
+                },
+                ActorClass::Owner,
+            )
+            .unwrap();
+        }
+
+        let (base_url, captured, server) = spawn_mock_openai(vec![
+            // Turn 1 round 1: tool call (makes the turn span multiple rounds).
+            sse_tool_call(
+                "call_read_engine",
+                "read_file",
+                &json!({"path": "src/engine.rs"}),
+            ),
+            // Turn 1 round 2: final answer.
+            sse_final_text("Turn 1 done."),
+            // Turn 2 round 1: final answer.
+            sse_final_text("Turn 2 done."),
+        ]);
+
+        let mut cfg =
+            StandaloneRunConfig::new(ws.clone(), "gpt-5.4".into(), base_url, "sk-test".into());
+        cfg.profile = ToolProfile::CodingWithSearch;
+        cfg.auto_checkpoint = false;
+        let runner = AgentRunner::new(cfg);
+        let cancel = CancelToken::new();
+
+        let res1 = runner
+            .run_turn(
+                &[Message::text(Role::User, "Read src/engine.rs for me")],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("turn 1 succeeds");
+        assert_eq!(res1.output, "Turn 1 done.");
+
+        // Between turns, project state and skills change so the fresh Layer-4 context differs.
+        {
+            use tofu_memory::project_memory::{ActorClass, ProjectMemoryStore, UpdateStateRequest};
+            let pm = ProjectMemoryStore::new(&ws);
+            let rev = pm.read_state().unwrap().revision;
+            pm.update_state(
+                UpdateStateRequest {
+                    expected_revision: Some(rev),
+                    objective: Some("keep Turn2 state marker TURN2_STATE_MARKER".into()),
+                    active_focus: None,
+                    open_threads: None,
+                    blockers: None,
+                    recent_milestones: None,
+                    compaction_snapshot: None,
+                },
+                ActorClass::Owner,
+            )
+            .unwrap();
+        }
+        let skill_dir = ws.join(".tofu").join("skills").join("fresh-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\n\
+             name: Fresh Skill\n\
+             description: Triggered on fresh-skill-marker\n\
+             triggers: [fresh-skill-marker]\n\
+             ---\n\
+             FRESH_SKILL_INSTRUCTIONS_MARKER\n",
+        )
+        .unwrap();
+
+        let mut h2: Vec<Message> = res1
+            .outcome
+            .messages
+            .into_iter()
+            .filter(|m| m.role != Role::System)
+            .collect();
+        h2.push(Message::text(
+            Role::User,
+            "Run fresh-skill-marker on src/engine.rs now",
+        ));
+        let res2 = runner
+            .run_turn(&h2, None, None, &cancel)
+            .expect("turn 2 succeeds");
+        assert_eq!(res2.output, "Turn 2 done.");
+        server.join().unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected 2 rounds in Turn 1 + 1 round in Turn 2"
+        );
+        let turn1_round1 = reqs[0]["messages"]
+            .as_array()
+            .expect("turn1 round1 messages");
+        let turn1_sent = reqs[1]["messages"]
+            .as_array()
+            .expect("turn1 round2 messages");
+        let turn2_sent = reqs[2]["messages"].as_array().expect("turn2 messages");
+
+        // Within Turn 1: round 2 extends round 1's exact sent prefix.
+        assert!(
+            turn1_sent.len() > turn1_round1.len()
+                && turn1_sent[..turn1_round1.len()] == turn1_round1[..],
+            "Turn 1 round 2 must keep round 1's sent prefix byte-identical"
+        );
+        // Across Turns: Turn 1's last sent prompt MUST remain the strict prefix of Turn 2.
+        assert!(
+            turn2_sent.len() > turn1_sent.len() && turn2_sent[..turn1_sent.len()] == turn1_sent[..],
+            "Turn 2 wire prompt must extend Turn 1's exact sent prefix; prefix diverged at {:?}",
+            (0..turn1_sent.len()).find(|i| turn2_sent.get(*i) != Some(&turn1_sent[*i]))
+        );
+
+        let wire_turn1 = serde_json::to_string(turn1_sent).unwrap();
+        let wire_turn2 = serde_json::to_string(turn2_sent).unwrap();
+        assert!(
+            wire_turn1.contains("<system_turn_context")
+                && wire_turn1.contains("TURN1_STATE_MARKER")
+                && !wire_turn1.contains("TURN2_STATE_MARKER"),
+            "Turn 1 Layer-4 must carry Turn 1 state only: {wire_turn1}"
+        );
+        assert!(
+            wire_turn2.contains("TURN1_STATE_MARKER"),
+            "Turn 2 must replay Turn 1's exact <system_turn_context> in the stable prefix: {wire_turn2}"
+        );
+        assert!(
+            wire_turn2.contains("TURN2_STATE_MARKER")
+                && wire_turn2.contains("FRESH_SKILL_INSTRUCTIONS_MARKER"),
+            "Turn 2 must append a fresh <system_turn_context> with latest state and skill: {wire_turn2}"
+        );
+        let turn2_tail = turn2_sent
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .expect("Turn 2 tail message");
+        assert!(
+            turn2_tail.starts_with("<system_turn_context")
+                && turn2_tail.ends_with("Run fresh-skill-marker on src/engine.rs now"),
+            "Turn 2 tuple must place the fresh <system_turn_context> right before the current user prompt: {turn2_tail}"
         );
 
         let _ = std::fs::remove_dir_all(&ws);

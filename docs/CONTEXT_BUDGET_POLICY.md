@@ -1241,7 +1241,7 @@ causes:
     `BTreeMap` for deterministic wire ordering, deduplicates `web_search.depth`
     and `resource_brief`, and reduces attended workspace Turn-1 tools from 31
     (~21.4 KB) to 17 (**6,704 B / ~1,676 tok**).
-- **Strictly immutable Layer-1 `Role::System` & ephemeral `<system_turn_context>`**:
+- **Strictly immutable Layer-1 `Role::System` & ordered-prefix `<system_turn_context>`**:
   - Volatile `coordination_request_lines` move to Layer-4 `tail_notes`
     (`compose_coordination_turn_note`); the note resolves the owner request
     source in provenance order — a pending or delivered human steer on the
@@ -1255,11 +1255,14 @@ causes:
     node online-state flapping) and consolidated into ONE canonical
     `Role::System` message (`consolidate_system_messages`) across both ledger
     and non-ledger paths.
-  - `Session` extracts `<system_turn_context>` as request-time-only (never
-    persisted to durable history or `turn.ledger.append_group`); defense-in-depth
-    in `tofu-compaction` adds `SpanRecord.is_meta` + `LineageKey::TurnContext`,
-    skips term indexing / passive recall, and immediately tombstones superseded
-    meta contexts to 0 compiled bytes.
+  - `<system_turn_context>` is an ordered `Role::User { is_meta: true }` prefix
+    message: inserted once before the turn's opening user message and retained
+    verbatim in durable history and `turn.ledger.append_group`, so every later
+    turn extends the exact previously sent provider prefix (cross-turn KV-cache
+    continuity). `tofu-compaction` keeps `SpanRecord.is_meta` out of term
+    indexing, passive recall, and fallback episode narrative while retaining the
+    meta span in the L0 prefix until ordinary compaction seals/archives the turn
+    group (no per-turn auto-tombstoning, which would rewrite a sent prefix).
   - The 5× repeated 436 B passive disclaimer collapses to ONE outer 1-line
     `PASSIVE_BACKGROUND_NOTICE` (162 B).
 - **Clean tool outputs, scratch `read_file` offload, parallel read-only MCP, & Gemini cache memoization**:
@@ -1289,8 +1292,46 @@ causes:
 
 **Alternatives rejected.** Keeping an unconditional 272K clamp penalizes flat
 1M models without economic justification; relying on `read_artifact` when it is
-absent from minimal/coding wire toolsets creates a dead pointer; leaving
-`<system_turn_context>` in L0 history causes monotonic multi-turn token bloat.
+absent from minimal/coding wire toolsets creates a dead pointer. Retaining
+`<system_turn_context>` in the ordered prefix is bounded by ordinary context
+compaction (which seals/archives old turn groups as an explicit prefix epoch)
+rather than by per-turn stripping, which rewrites an already sent provider
+prefix on every turn.
 Verified by `packages/tofu-core-rs/tests/context_cleanliness_headless.rs`,
 `packages/tofu-compaction/tests/context_ledger_behavior.rs`, and
 `packages/tofu-server/src/native_execution/headless_test.rs`.
+
+## Cross-Turn Layer-4 `<system_turn_context>` Prefix Stability (2026-12-20)
+
+**Problem.** Empirical 7-day usage (2026-12-15..2026-12-21: 33,801 apiRounds,
+4,126,532,114 cache-read tokens vs 203,592,395 uncached, 95.30% hit, $64.31)
+showed missing per-round cache attribution and a structural cross-turn prefix
+break: `agent_runner::insert_layer4_turn_context` places `<system_turn_context>`
+before the turn's last non-meta user message, `session` extracted it into a
+request-time-only block, and durable history/ledger dropped it before the next
+turn. The next turn's prompt therefore put the previous turn's user message at
+the position where the previous turn's Layer-4 block had been sent, invalidating
+the cached prefix from that point onward (the whole previous turn's rounds).
+
+**Decision.** Treat `<system_turn_context>` as append-only ordered history: keep
+the message (`Role::User { is_meta: true }`) in `Session` history and the
+Context Ledger at the exact position it was sent, and append each new turn's
+fresh block before that turn's opening user message. `AgentRunner` no longer
+strips the meta message from `outcome.messages`, and headless `tofu chat`
+persists the inserted meta block once in its JSONL session without duplicating
+the already-recorded user message. `tofu-compaction` keeps meta spans out of
+term indexing / passive recall / fallback episode narrative but no longer
+auto-tombstones or omits superseded turn contexts (`LineageKey::TurnContext`
+remains only for deserializing older span records); ordinary compaction seals
+and archives them together with the rest of an old turn group. Verified by
+`session::streaming_delta_tests::system_turn_context_is_retained_as_ordered_meta_prefix_across_turns`,
+`agent_runner::tests::agent_runner_multi_turn_wire_prefix_stays_byte_identical_with_fresh_layer4_context`,
+and `turn_context_meta_spans_stay_in_the_l0_prefix_for_kv_cache_continuity`.
+
+**Alternatives rejected.** Stripping Layer-4 before durable history keeps token
+counts slightly lower but breaks the sent prefix every turn (all previous-turn
+tokens re-sent uncached); auto-tombstoning superseded contexts compiles them to
+0 bytes and causes the same break; embedding Layer-4 into the user message
+mutates user-turn content and loses the `is_meta` non-indexing boundary. All
+previously sent messages must stay byte-identical; compaction is the only
+sanctioned prefix rewrite.

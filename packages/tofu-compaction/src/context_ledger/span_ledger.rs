@@ -52,9 +52,10 @@ pub enum LineageKey {
     StatusPoll {
         target_id: String,
     },
-    /// Ephemeral per-turn system context (`<system_turn_context>`) injected on
-    /// `Role::User { is_meta: true }`; automatically tombstoned and omitted on
-    /// subsequent turns so turn context never snowballs in L0/L1.
+    /// Legacy marker for per-turn system context (`<system_turn_context>`) spans.
+    /// New spans keep [`LineageKey::None`] so an already sent turn context stays
+    /// verbatim in the ordered prefix for KV-cache continuity; the variant is
+    /// retained only to deserialize earlier persisted span records.
     TurnContext,
 }
 

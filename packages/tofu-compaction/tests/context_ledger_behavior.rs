@@ -4966,11 +4966,11 @@ fn ops_mirror_subframe_receipt_large_preview_and_edge_payload_guards() {
 }
 
 #[test]
-fn turn_context_meta_spans_are_tombstoned_and_never_pollute_l0_or_recall() {
+fn turn_context_meta_spans_stay_in_the_l0_prefix_for_kv_cache_continuity() {
     let mut store = MemoryLedgerStore::new("tenant-a");
     let conv = "conv-meta-turn-context";
 
-    // Turn 1 appends an ephemeral `<system_turn_context>` meta span alongside real user/assistant turns.
+    // Turn 1 appends a `<system_turn_context>` meta span alongside real user/assistant turns.
     let turn1 = exec_op(
         &mut store,
         "turn.ledger.append_group",
@@ -4998,9 +4998,44 @@ fn turn_context_meta_spans_are_tombstoned_and_never_pollute_l0_or_recall() {
     );
     assert_eq!(turn1["seq_start"], 1);
     assert_eq!(turn1["seq_end"], 3);
+    let turn1_span = read_span(&mut store, &owner(conv, 0), 1)
+        .expect("read span 1")
+        .expect("span 1 exists");
+    assert!(turn1_span.is_meta, "turn context stays a meta span");
+    assert_eq!(
+        turn1_span.lineage_key,
+        LineageKey::None,
+        "turn context is ordered prefix history, never deduplicated/tombstoned"
+    );
+    let before_turn2 = exec_op(
+        &mut store,
+        "turn.ledger.compile_view",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": conv,
+            "b_hist_tokens": 50_000
+        }),
+    );
+    let message_key = |m: &Value| -> (String, String, bool) {
+        (
+            m["kind"].as_str().unwrap_or("").to_owned(),
+            m["content"].as_str().unwrap_or("").to_owned(),
+            m["is_meta"].as_bool().unwrap_or(false),
+        )
+    };
+    let before_msgs = before_turn2["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let prefix: Vec<(String, String, bool)> = before_msgs.iter().map(message_key).collect();
+    assert!(
+        prefix.iter().any(|(_, content, is_meta)| {
+            *is_meta && content.contains("Turn1UniqueSecretTokenXYZ")
+        }),
+        "Turn 1 <system_turn_context> must be sent in the ordered prefix: {prefix:?}"
+    );
 
-    // Turn 2 appends a new `<system_turn_context>` meta span; Turn 1's meta span
-    // MUST be tombstoned immediately and emit 0 bytes on compile.
+    // Turn 2 appends a fresh `<system_turn_context>` meta span + user message.
     let turn2 = exec_op(
         &mut store,
         "turn.ledger.append_group",
@@ -5030,18 +5065,27 @@ fn turn_context_meta_spans_are_tombstoned_and_never_pollute_l0_or_recall() {
         json!({
             "user_id": AUTH_OWNER,
             "conversation_id": conv,
-            "b_hist_tokens": 50_000,
-            "query_text": "Turn1UniqueSecretTokenXYZ"
+            "b_hist_tokens": 50_000
         }),
     );
     let rendered = compiled["messages"].to_string();
+    let after_msgs = compiled["messages"].as_array().cloned().unwrap_or_default();
+    let after_prefix: Vec<(String, String, bool)> = after_msgs
+        .iter()
+        .take(prefix.len())
+        .map(message_key)
+        .collect();
+    assert_eq!(
+        after_prefix, prefix,
+        "already sent messages (including Turn 1 <system_turn_context>) must remain byte-identical at Turn 2"
+    );
     assert!(
-        !rendered.contains("Turn1UniqueSecretTokenXYZ"),
-        "superseded <system_turn_context> must compile to 0 bytes and never be recalled: {rendered}"
+        rendered.contains("Turn1UniqueSecretTokenXYZ"),
+        "Turn 1 <system_turn_context> must stay verbatim in the prefix: {rendered}"
     );
     assert!(
         rendered.contains("Turn2FreshContextABC"),
-        "latest turn context should still be present when active: {rendered}"
+        "latest turn context must be present: {rendered}"
     );
     assert!(
         rendered.contains("Please inspect auth.rs") && rendered.contains("Now run the test suite"),

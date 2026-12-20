@@ -5890,7 +5890,28 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                     .into_iter()
                     .filter(|m| m.role != Role::System)
                     .collect();
-                let new_msgs: Vec<&Message> = non_system.iter().skip(prior_len).collect();
+                // The turn's fresh `<system_turn_context>` meta block is inserted
+                // before the opening user message, which `session.append_message`
+                // above already persisted. Emit the inserted meta block + the new
+                // assistant/recovery messages exactly once, preserving the ordered
+                // wire prefix in the JSONL session.
+                let mut skipped_user = false;
+                let new_msgs: Vec<&Message> = non_system
+                    .iter()
+                    .skip(prior_len.saturating_sub(1))
+                    .filter(|msg| {
+                        if !skipped_user
+                            && msg.role == Role::User
+                            && !msg.is_meta
+                            && msg.content == user_msg.content
+                        {
+                            skipped_user = true;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
                 let last_idx = new_msgs.len().saturating_sub(1);
                 let post_cp_id = result.workspace_checkpoint.as_ref().map(|c| c.id.clone());
                 for (idx, msg) in new_msgs.into_iter().enumerate() {

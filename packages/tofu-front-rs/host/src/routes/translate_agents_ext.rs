@@ -610,10 +610,16 @@ impl TranslateError {
     }
 }
 
+/// Translate-scoped provider rejection key inside the shared owner health
+/// table. It uses its own scope (never the canonical `credential` scope queried
+/// by model-routing traversal with real `credential_id`s), so a provider name
+/// can neither collide with a credential id nor influence other routes.
+const TRANSLATE_PROVIDER_HEALTH_SCOPE: &str = "translate_provider_credential";
+
 fn translate_credential_health_target(
     provider_id: &str,
 ) -> tofu_model_routing::health::HealthTarget {
-    tofu_model_routing::health::HealthTarget::new("credential", provider_id, "")
+    tofu_model_routing::health::HealthTarget::new(TRANSLATE_PROVIDER_HEALTH_SCOPE, provider_id, "")
 }
 
 fn translate_credential_rejected_detail(provider_id: &str) -> String {
@@ -2832,12 +2838,14 @@ mod tests {
 
     struct DummyStore {
         records: Mutex<BTreeMap<(String, String), Value>>,
+        routing_doc: Mutex<Option<Value>>,
     }
 
     impl DummyStore {
         fn new() -> Self {
             Self {
                 records: Mutex::new(BTreeMap::new()),
+                routing_doc: Mutex::new(None),
             }
         }
     }
@@ -2858,6 +2866,13 @@ mod tests {
                         .map(|v| json!({ "value": v, "version": 1 }))
                         .unwrap_or(Value::Null))
                 }
+                "model_routing.get" => Ok(self
+                    .routing_doc
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|doc| json!({ "document": doc, "revision": 1 }))
+                    .unwrap_or(Value::Null)),
                 _ => Ok(Value::Null),
             }
         }
@@ -3105,6 +3120,36 @@ mod tests {
             &translate_credential_health_target("sub_credit_antigravity"),
             now_seconds()
         ));
+        // The translate rejection is provider-scoped in its own namespace and
+        // must not masquerade as canonical credential/deployment health used by
+        // other routes (even when a real credential id equals the provider id).
+        for other in [
+            tofu_model_routing::health::HealthTarget::new(
+                "credential",
+                "sub_credit_antigravity",
+                "",
+            ),
+            tofu_model_routing::health::HealthTarget::new("deployment", "dep_bad", ""),
+            tofu_model_routing::health::HealthTarget::new("connection", "conn_bad", ""),
+        ] {
+            assert!(
+                !health.target_unavailable(&other, now_seconds()),
+                "translate rejection polluted canonical health target {other:?}"
+            );
+        }
+        let mut routing_health = health.clone();
+        let (unavailable, _, reasons) = routing_health.candidate_state(
+            "sub_credit_antigravity",
+            "dep_bad",
+            "conn_bad",
+            "sub_credit_antigravity",
+            "",
+            now_seconds(),
+        );
+        assert!(
+            !unavailable,
+            "canonical routing must not consume the translate pseudo-key: {reasons:?}"
+        );
 
         let calls_before = port.calls().len();
         let err = execute_translate_candidates(
@@ -3181,6 +3226,142 @@ mod tests {
         let detail = value["detail"].as_str().unwrap_or("");
         assert!(detail.contains("sub_credit_antigravity"), "{detail}");
         assert!(!detail.contains("sk-test"), "{detail}");
+    }
+
+    fn translate_routing_doc() -> Value {
+        json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "providers": [
+                {"provider_id": "healthy_provider", "name": "Healthy", "scope": "owner"},
+                {"provider_id": "sub_credit_antigravity", "name": "Bad", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_healthy", "provider_id": "healthy_provider", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_bad", "provider_id": "sub_credit_antigravity", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "conn_healthy", "provider_access_id": "pa_healthy", "provider_id": "healthy_provider", "base_url": "http://127.0.0.1:9/v1", "protocol": "openai", "enabled": true, "priority": 1},
+                {"connection_id": "conn_bad", "provider_access_id": "pa_bad", "provider_id": "sub_credit_antigravity", "base_url": "http://127.0.0.1:10/v1", "protocol": "openai", "enabled": true, "priority": 1}
+            ],
+            "credentials": [],
+            "offerings": [
+                {"offering_id": "off_healthy", "provider_access_id": "pa_healthy", "enabled": true, "identity_state": "confirmed",
+                 "model": {"creator_id": "local", "model_id": "healthy-model"}, "capabilities": ["text"], "priority": 1,
+                 "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+                {"offering_id": "off_bad", "provider_access_id": "pa_bad", "enabled": true, "identity_state": "confirmed",
+                 "model": {"creator_id": "google", "model_id": "gemini-3.6-flash"}, "capabilities": ["text", "cheap"], "priority": 2,
+                 "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}
+            ],
+            "deployments": [
+                {"deployment_id": "dep_healthy", "offering_id": "off_healthy", "connection_id": "conn_healthy", "wire_model_id": "healthy-model", "priority": 1, "enabled": true},
+                {"deployment_id": "dep_bad", "offering_id": "off_bad", "connection_id": "conn_bad", "wire_model_id": "gemini-3.6-flash", "priority": 1, "enabled": true}
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn background_translate_credential_rejection_is_shared_with_sync_requests() {
+        let store = Arc::new(DummyStore::new());
+        *store.routing_doc.lock().unwrap() = Some(translate_routing_doc());
+        let port = Arc::new(ScriptedTranslatePort::new(
+            Some("sub_credit_antigravity"),
+            false,
+        ));
+        let routes = NativeRoutes::with_store(store.clone() as Arc<dyn ApiStoragePort>)
+            .with_task_execution(port.clone());
+        let owner = 9601;
+        let tenant = "tenant-translate-bg-health";
+        let principal = test_principal(owner, tenant, &["agents:translate"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+        let start_body = serde_json::to_vec(&json!({
+            "text": "hello from background translation",
+            "targetLang": "English",
+        }))
+        .unwrap();
+        let started = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/translate/start",
+            &headers,
+            &start_body,
+            Some(&principal),
+            "req-translate-bg-start",
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: Value =
+            serde_json::from_slice(&started.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let task_id = started["data"]["taskId"].as_str().unwrap().to_owned();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(record) = load_translate_task_record(&routes, owner, tenant, &task_id).await
+            {
+                if record.status == "done" {
+                    break;
+                }
+                assert_ne!(record.status, "error", "{:?}", record.error);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background translate task did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Background cheap tier was rejected, its route health was recorded in
+        // the shared owner table, and the healthy chat candidate succeeded.
+        assert_eq!(
+            port.calls(),
+            vec![
+                "sub_credit_antigravity".to_owned(),
+                "healthy_provider".to_owned()
+            ]
+        );
+        let health = routes.route_health_for_owner(owner, tenant).await;
+        assert!(health.target_unavailable(
+            &translate_credential_health_target("sub_credit_antigravity"),
+            now_seconds()
+        ));
+
+        // A foreground sync request resolves the same cheap tier, skips the
+        // background-marked provider without touching the port, and succeeds
+        // on the healthy candidate.
+        let sync_body = serde_json::to_vec(&json!({
+            "text": "hello from foreground translation",
+            "targetLang": "English",
+        }))
+        .unwrap();
+        let synced = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/translate",
+            &headers,
+            &sync_body,
+            Some(&principal),
+            "req-translate-sync-after-bg",
+        )
+        .await
+        .unwrap();
+        assert_eq!(synced.status(), StatusCode::OK);
+        let synced: Value =
+            serde_json::from_slice(&synced.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(synced["data"]["model"], "healthy-model");
+        assert_eq!(
+            port.calls(),
+            vec![
+                "sub_credit_antigravity".to_owned(),
+                "healthy_provider".to_owned(),
+                "healthy_provider".to_owned()
+            ],
+            "foreground request must not call the provider marked rejected by background work"
+        );
     }
 
     #[tokio::test]

@@ -420,22 +420,12 @@ fn decode_response_body(
 /// Typed failure for a non-success upstream provider response.
 ///
 /// A rejected credential (Google `400 INVALID_ARGUMENT: Please pass a valid API
-/// key`, OpenAI `401 invalid_api_key`, ...) is a non-retryable configuration
-/// error; it carries its own code so callers stop retrying and mark the
-/// provider unhealthy. Ordinary 400 request/payload errors remain gateway
-/// errors and never trigger a provider cooldown.
+/// key`, OpenAI `401 invalid_api_key`, ...) carries the structured
+/// `headless_text_credential_rejected` code so the translate route can stop
+/// retrying and mark the provider unhealthy. Every caller keeps the shared
+/// executor's existing HTTP status, title, and detail semantics; ordinary 400
+/// request/payload errors are never classified as credential rejections.
 fn upstream_failure(status: StatusCode, detail: &str) -> TaskExecutionFailure {
-    if tofu_model_routing::health::is_credential_rejection_http_error(status.as_u16(), detail) {
-        return TaskExecutionFailure::new(
-            StatusCode::PRECONDITION_FAILED,
-            "headless_text_credential_rejected",
-            "Provider credential rejected",
-            format!(
-                "Upstream provider rejected the configured credential (HTTP {})",
-                status.as_u16()
-            ),
-        );
-    }
     let mapped = if status == StatusCode::TOO_MANY_REQUESTS
         || status == StatusCode::PAYMENT_REQUIRED
         || status == StatusCode::SERVICE_UNAVAILABLE
@@ -444,9 +434,17 @@ fn upstream_failure(status: StatusCode, detail: &str) -> TaskExecutionFailure {
     } else {
         StatusCode::BAD_GATEWAY
     };
+    let code = if tofu_model_routing::health::is_credential_rejection_http_error(
+        status.as_u16(),
+        detail,
+    ) {
+        "headless_text_credential_rejected"
+    } else {
+        "headless_text_upstream_error"
+    };
     TaskExecutionFailure::new(
         mapped,
-        "headless_text_upstream_error",
+        code,
         "Upstream provider error",
         format!("Upstream provider HTTP {}: {detail}", status.as_u16()),
     )
@@ -678,18 +676,14 @@ mod tests {
     use http::StatusCode;
 
     #[test]
-    fn upstream_failure_types_credential_rejection_without_leaking_or_flagging_payload_400() {
+    fn upstream_failure_tags_credential_rejection_without_changing_shared_status_semantics() {
         let rejected = super::upstream_failure(
             StatusCode::BAD_REQUEST,
             r#"[{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}]"#,
         );
         assert_eq!(rejected.code, "headless_text_credential_rejected");
-        assert_eq!(rejected.status, StatusCode::PRECONDITION_FAILED);
-        assert!(
-            !rejected.detail.contains("valid API key"),
-            "{}",
-            rejected.detail
-        );
+        assert_eq!(rejected.status, StatusCode::BAD_GATEWAY);
+        assert!(rejected.detail.contains("Upstream provider HTTP 400:"));
 
         let payload_bug = super::upstream_failure(
             StatusCode::BAD_REQUEST,

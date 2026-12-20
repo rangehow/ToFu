@@ -583,14 +583,25 @@ task deadline. `force=true` requests fresh slices; an explicit `model` is
 strictly pinned. A task becomes `done` only after every validated slice is
 confirmed in the owner-scoped artifact repository.
 
-Translation treats a rejected provider credential (HTTP 401, or a
-provider-specific 400 such as Google's `INVALID_ARGUMENT` "Please pass a valid
-API key") as a non-retryable configuration error: the owner route-health table
-marks that provider unhealthy, later chunks and requests skip it and try the
-next candidate, and the route returns HTTP 503 problem code
-`provider_unavailable` when no healthy candidate remains. Ordinary 400 request
-or payload validation errors remain upstream errors and never mark a provider
-unhealthy.
+Provider credential rejection detection covers HTTP `401`, or a `400`/`403`/
+`422` response whose structured error identifies an invalid/expired API key or
+credential (for example Google's `400 INVALID_ARGUMENT` "Please pass a valid
+API key"); `402`, `429`, `5xx`, redirects and ordinary `400 INVALID_ARGUMENT`
+payload validation errors are excluded. On the synchronous
+`POST /api/v4/translate` route, such a rejection records a translate-scoped
+provider entry in the owner route-health table, continues to the next candidate
+within the same request, skips that provider on later synchronous or
+asynchronous chunks/requests, and returns HTTP 503 problem code
+`provider_unavailable` only when no healthy candidate remains. The asynchronous
+`POST /api/v4/translate/start` and `POST /api/v4/agents/translate` routes share
+that owner route-health table with synchronous requests, so a provider rejected
+in either path is skipped by both, but they still acknowledge work with HTTP
+200 and report terminal failure through the durable task record rather than
+returning the synchronous 503 problem. `POST /api/v4/agents/paper/translate`
+(the paper pipeline) does not share this translate-route rejection/health
+contract. The translate entry uses an independent translate-only health scope,
+not the canonical `credential` scope, so other routing consumers are
+unaffected.
 
 ### 3.5 Webhooks — `/api/v4/webhooks/*`
 

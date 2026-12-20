@@ -528,7 +528,7 @@ fn foreground_waiter_at_a_victim_boundary_leaves_remaining_victims_for_a_later_e
     assert_eq!(metrics(&collector).total_segments_rewritten, 0);
 
     let admission = database.lock().unwrap().authority_admission();
-    let waiter: Arc<Mutex<Option<crate::authority_admission::QueuedAdmission>>> =
+    let waiter: Arc<Mutex<Option<crate::authority_admission::TestQueuedForeground>>> =
         Arc::new(Mutex::new(None));
     {
         let admission = Arc::clone(&admission);

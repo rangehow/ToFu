@@ -837,9 +837,13 @@ struct PreviousEpoch {
 }
 
 /// Existing foreground signals sampled at safe GC boundaries: a queued
-/// `AuthorityAdmission` FIFO waiter, or growth of the foreground admission
-/// wait total (`fsync_stats::ForegroundWait`) since the previous boundary.
-/// No timer, threshold or tuning knob is introduced.
+/// `AuthorityAdmission` FIFO waiter, or growth of this authority's admitted
+/// foreground wait total since the previous boundary. That counter is owned by
+/// the authority's `AuthorityAdmission` and advances only when a foreground
+/// request genuinely queued behind another claimant or blocked on the authority
+/// mutex — never on the uncontended fast path, replica construction, another
+/// authority's contention, or collector publication holds. No timer, threshold
+/// or tuning knob is introduced.
 struct ForegroundYield {
     admission: Option<Arc<crate::authority_admission::AuthorityAdmission>>,
     observed_wait_nanos: u64,
@@ -847,21 +851,23 @@ struct ForegroundYield {
 
 impl ForegroundYield {
     fn new(admission: Option<Arc<crate::authority_admission::AuthorityAdmission>>) -> Self {
+        let observed_wait_nanos = admission
+            .as_ref()
+            .map_or(0, |admission| admission.foreground_wait_nanos());
         Self {
             admission,
-            observed_wait_nanos: crate::fsync_stats::foreground_wait_nanos(),
+            observed_wait_nanos,
         }
     }
 
     fn pressure(&mut self) -> bool {
-        let waiters = self
-            .admission
-            .as_ref()
-            .is_some_and(|admission| admission.has_waiters());
-        let waited = crate::fsync_stats::foreground_wait_nanos();
+        let Some(admission) = self.admission.as_ref() else {
+            return false;
+        };
+        let waited = admission.foreground_wait_nanos();
         let grew = waited > self.observed_wait_nanos;
         self.observed_wait_nanos = waited;
-        waiters || grew
+        admission.has_waiters() || grew
     }
 
     fn yield_to_foreground(&mut self) -> bool {

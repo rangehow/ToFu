@@ -2448,15 +2448,19 @@ Decision. Reuse the existing foreground signals, adding no timer, threshold or
 tuning knob:
 
 - `reclaim_planned_segments` samples a `ForegroundYield` at each consolidation
-  plan, consolidation victim, wave boundary and rewrite victim: a queued
-  `AuthorityAdmission` FIFO waiter (`has_waiters`) or growth of
-  `fsync_stats::foreground_wait_nanos()` since the previous boundary. When
-  pressure is observed it yields the scheduling turn and ends the current
-  round, leaving the remaining victims for a later epoch. The epoch still
-  records its marks and dead bitsets, so two-mark confirmation is unchanged:
-  remaining victims must be confirmed again by the next mark before rewrite.
-  `delete_confirmed` skips trailing compaction on that path, and the epoch
-  reports pending work so it cannot settle.
+  plan, consolidation victim, wave boundary and rewrite victim: a foreground
+  request actively queued behind another `AuthorityAdmission` FIFO claimant or
+  blocked on the authority mutex (`has_waiters`), or growth of that authority's
+  admission `foreground_wait_nanos()` since the previous boundary. The counter
+  is owned by the authority's `AuthorityAdmission`, advances only after a real
+  contested wait (never the uncontended fast path, replica construction, another
+  authority, or a lone active holder), and no process-global timing or threshold
+  feeds the GC decision. When pressure is observed it yields the scheduling turn
+  and ends the current round, leaving the remaining victims for a later epoch.
+  The epoch still records its marks and dead bitsets, so two-mark confirmation
+  is unchanged: remaining victims must be confirmed again by the next mark
+  before rewrite. `delete_confirmed` skips trailing compaction on that path,
+  and the epoch reports pending work so it cannot settle.
 - While a collector epoch is active, `OnlineGcStateChangeSignal` exposes the
   active flag to its `BlockStore`: `notify_catalog_location_wake` coalesces
   wakes and `CatalogLocationStores::advance` skips derivation. At epoch end
@@ -2474,6 +2478,13 @@ Verification (`authority_gc_online/tests_reclaim_throughput.rs` and
 (one confirmed victim goes, the other waits for a later epoch, then both are
 reclaimed), `catalog_location_wake_is_coalesced_while_a_gc_epoch_is_active`
 (no wake during the active epoch, one wake at epoch end),
-`foreground_yield_observes_foreground_wait_growth` and
-`foreground_yield_observes_authority_admission_waiters`. The first two fail on
-the previous code (it processed every victim and woke per publication).
+`foreground_yield_ignores_uncontended_acquisition_timing`,
+`foreground_yield_follows_only_its_own_authority_contended_wait`,
+`foreground_yield_observes_authority_admission_waiters`,
+`genuine_fifo_queueing_records_contended_wait_and_yields`,
+`uncontended_foreground_acquisition_and_replica_build_record_no_wait_pressure`
+and `blocked_foreground_authority_acquisition_records_contended_wait`. The
+first two fail on the previous code (it processed every victim and woke per
+publication); the foreground-yield specifications fail on the prior
+process-global wait-total signal (uncontended traffic yielded and other
+authorities cross-talked).

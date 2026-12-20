@@ -2089,15 +2089,48 @@ fn idle_gc_driver_sleeps_until_deadline_and_wakes_immediately_on_expedite() {
 }
 
 #[test]
-fn foreground_yield_observes_foreground_wait_growth() {
-    let mut signal = ForegroundYield::new(None);
-    signal.observed_wait_nanos = crate::fsync_stats::foreground_wait_nanos();
-    let wait = crate::fsync_stats::ForegroundWait::start();
-    std::thread::sleep(Duration::from_millis(2));
-    drop(wait);
+fn foreground_yield_ignores_uncontended_acquisition_timing() {
+    let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
+    for _ in 0..1000 {
+        let permit = match admission
+            .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+            .unwrap()
+        {
+            crate::authority_admission::Admission::Entered(permit) => permit,
+            _ => panic!("uncontended admission must enter immediately"),
+        };
+        // Zero-contention foreground acquisitions commonly run under timing
+        // wrappers (legacy `ForegroundWait`); those timings must not count.
+        let _timing = crate::fsync_stats::ForegroundWait::start();
+        drop(_timing);
+        drop(permit);
+    }
+    assert_eq!(admission.foreground_wait_nanos(), 0);
+    assert!(
+        !signal.pressure(),
+        "uncontended foreground traffic must not make the collector yield"
+    );
+}
+
+#[test]
+fn foreground_yield_follows_only_its_own_authority_contended_wait() {
+    let observed = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let other = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&observed)));
+    other.note_contended_foreground_wait(Duration::from_millis(5));
+    assert!(
+        !signal.pressure(),
+        "another authority's contention must not trigger this collector yield"
+    );
+    observed.note_contended_foreground_wait(Duration::from_millis(5));
     assert!(
         signal.pressure(),
-        "foreground wait growth must make the collector yield"
+        "this authority's contested wait must make the collector yield"
+    );
+    assert!(
+        !signal.pressure(),
+        "one recorded wait is consumed by one boundary observation"
     );
 }
 
@@ -2105,9 +2138,58 @@ fn foreground_yield_observes_foreground_wait_growth() {
 fn foreground_yield_observes_authority_admission_waiters() {
     let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
     let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
-    signal.observed_wait_nanos = crate::fsync_stats::foreground_wait_nanos();
-    assert!(!admission.has_waiters());
+    let holder = match admission
+        .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+        .unwrap()
+    {
+        crate::authority_admission::Admission::Entered(permit) => permit,
+        _ => panic!("uncontended holder must enter"),
+    };
+    assert!(
+        !signal.pressure(),
+        "a lone uncontended holder is not a queued foreground waiter"
+    );
     let waiter = admission.queue_waiter_for_test();
     assert!(signal.pressure());
     drop(waiter);
+    drop(holder);
+}
+
+#[test]
+fn genuine_fifo_queueing_records_contended_wait_and_yields() {
+    let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
+    let first = match admission
+        .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+        .unwrap()
+    {
+        crate::authority_admission::Admission::Entered(permit) => permit,
+        _ => panic!("first uncontended holder must enter"),
+    };
+    let wait_admission = Arc::clone(&admission);
+    let queued = std::thread::spawn(move || {
+        let permit = match wait_admission
+            .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+            .unwrap()
+        {
+            crate::authority_admission::Admission::Entered(permit) => permit,
+            _ => panic!("queued waiter must enter once released"),
+        };
+        drop(permit);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !admission.has_waiters() {
+        assert!(Instant::now() < deadline, "foreground waiter never queued");
+        std::thread::yield_now();
+    }
+    assert!(
+        signal.pressure(),
+        "a genuinely queued foreground waiter must make the collector yield"
+    );
+    drop(first);
+    queued.join().unwrap();
+    assert!(
+        admission.foreground_wait_nanos() > 0,
+        "queueing behind a claimant must record its contended wait"
+    );
 }

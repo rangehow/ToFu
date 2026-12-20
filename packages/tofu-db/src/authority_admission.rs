@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 #[cfg(test)]
 use std::task::Wake;
@@ -27,6 +28,15 @@ pub(crate) struct AuthorityAdmission {
     /// `database.try_lock()` returning `WouldBlock` and `Condvar::wait_timeout`.
     release_generation: Mutex<u64>,
     released: Condvar,
+    /// Monotonic nanoseconds foreground requests waited on this authority
+    /// behind an earlier FIFO claimant or on its authority mutex. The
+    /// uncontended fast path and replica construction never advance it, and
+    /// it lives with this authority's admission so drivers never cross-talk.
+    foreground_wait_nanos: AtomicU64,
+    /// Number of foreground requests currently measuring a contested wait on
+    /// this authority (queued behind another claimant or blocked on the
+    /// authority mutex). A lone uncontended holder is not counted.
+    contended_waiters: AtomicUsize,
 }
 
 pub(crate) struct Permit<'a> {
@@ -40,10 +50,71 @@ impl Permit<'_> {
     }
 }
 
+/// Measures only the contested part of one foreground authority acquisition:
+/// queueing behind an earlier FIFO claimant, or blocking on the authority
+/// mutex after `try_lock` returned `WouldBlock`. Call [`Self::start`] when the
+/// wait actually begins so the uncontended fast path records nothing.
+pub(crate) struct ContendedForegroundWait<'a> {
+    admission: &'a AuthorityAdmission,
+    started: Option<Instant>,
+}
+
+impl<'a> ContendedForegroundWait<'a> {
+    pub(crate) fn new(admission: &'a AuthorityAdmission) -> Self {
+        Self {
+            admission,
+            started: None,
+        }
+    }
+
+    pub(crate) fn start(&mut self) {
+        if self.started.is_none() {
+            self.admission
+                .contended_waiters
+                .fetch_add(1, Ordering::Relaxed);
+            self.started = Some(Instant::now());
+        }
+    }
+
+    fn record(&mut self) {
+        if let Some(started) = self.started.take() {
+            self.admission
+                .contended_waiters
+                .fetch_sub(1, Ordering::Relaxed);
+            self.admission
+                .note_contended_foreground_wait(started.elapsed());
+        }
+    }
+}
+
+impl Drop for ContendedForegroundWait<'_> {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
 pub(crate) enum Admission<'a> {
     Entered(Permit<'a>),
     DeadlineElapsed,
     ConnectionClosed,
+}
+
+/// Test fixture for one foreground request genuinely queued behind another
+/// claimant without parking a second thread: counts as an active contested
+/// waiter until dropped.
+#[cfg(test)]
+pub(crate) struct TestQueuedForeground {
+    _queued: QueuedAdmission,
+    admission: Arc<AuthorityAdmission>,
+}
+
+#[cfg(test)]
+impl Drop for TestQueuedForeground {
+    fn drop(&mut self) {
+        self.admission
+            .contended_waiters
+            .fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl AuthorityAdmission {
@@ -69,23 +140,46 @@ impl AuthorityAdmission {
         self.waiting.lock().unwrap().len()
     }
 
-    /// Whether any foreground request is currently queued on the FIFO. The
-    /// queue lock is held only for the length check; background drivers use
-    /// this to give way at safe boundaries without taking the authority.
+    /// Whether a foreground request is currently waiting on this authority:
+    /// queued behind an earlier FIFO claimant or blocked on its authority
+    /// mutex. A single uncontended foreground holder is not waiting and does
+    /// not count as pressure.
     pub(crate) fn has_waiters(&self) -> bool {
-        self.waiting
-            .lock()
-            .map(|waiting| !waiting.is_empty())
-            .unwrap_or(false)
+        self.contended_waiters.load(Ordering::Relaxed) > 0
+    }
+
+    /// Nanoseconds foreground requests spent genuinely waiting on this
+    /// authority: queued in its FIFO behind another claimant or blocked on its
+    /// authority mutex. Never the uncontended fast path.
+    pub(crate) fn foreground_wait_nanos(&self) -> u64 {
+        self.foreground_wait_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Records one measured contested foreground wait on this authority and
+    /// in the process-wide foreground sampler wait window.
+    pub(crate) fn note_contended_foreground_wait(&self, elapsed: Duration) {
+        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        if nanos == 0 {
+            return;
+        }
+        self.foreground_wait_nanos
+            .fetch_add(nanos, Ordering::Relaxed);
+        crate::fsync_stats::note_contended_foreground_wait(nanos);
     }
 
     /// Registers a queued FIFO waiter for a specification that needs a real
     /// admission signal without parking a second thread. Drop the returned
     /// registration to release the position.
     #[cfg(test)]
-    pub(crate) fn queue_waiter_for_test(self: &Arc<Self>) -> QueuedAdmission {
-        self.enqueue(Waker::noop().clone())
-            .expect("authority admission queue lock is not poisoned in tests")
+    pub(crate) fn queue_waiter_for_test(self: &Arc<Self>) -> TestQueuedForeground {
+        let queued = self
+            .enqueue(Waker::noop().clone())
+            .expect("authority admission queue lock is not poisoned in tests");
+        self.contended_waiters.fetch_add(1, Ordering::Relaxed);
+        TestQueuedForeground {
+            _queued: queued,
+            admission: Arc::clone(self),
+        }
     }
 
     pub(crate) fn acquire(
@@ -94,10 +188,17 @@ impl AuthorityAdmission {
         alive: &mut impl FnMut() -> bool,
     ) -> io::Result<Admission<'_>> {
         let waiter = Arc::new(Waiter::Thread(thread::current()));
-        self.waiting
-            .lock()
-            .map_err(|_| io::Error::other("authority admission poisoned"))?
-            .push_back(Arc::clone(&waiter));
+        let mut contended = ContendedForegroundWait::new(self);
+        {
+            let mut waiting = self
+                .waiting
+                .lock()
+                .map_err(|_| io::Error::other("authority admission poisoned"))?;
+            if !waiting.is_empty() {
+                contended.start();
+            }
+            waiting.push_back(Arc::clone(&waiter));
+        }
         let permit = Permit {
             admission: self,
             waiter,

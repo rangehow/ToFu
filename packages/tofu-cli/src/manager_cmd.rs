@@ -240,8 +240,7 @@ fn parse_args(sub_args: &[String]) -> Result<Option<ParsedArgs>, String> {
 }
 
 fn bind_listener(host: &str, port: u16) -> Result<std::net::TcpListener, String> {
-    std::net::TcpListener::bind((host, port))
-        .map_err(|error| format!("cannot bind {host}:{port}: {error}"))
+    tofu_manager::http::bind_supervisor_listener(host, port)
 }
 
 /// Run `tofu manager` in-process.

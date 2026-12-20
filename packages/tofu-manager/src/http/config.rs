@@ -5,6 +5,30 @@ use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_PORT: u16 = 15001;
 
+/// Bind the supervisor listener, failing closed with an attributable owner when
+/// the loopback address is already held. A second manager must never start
+/// beside the live one: name the listener's PID(s) so the caller can tell a
+/// still-running supervisor apart from an unrelated process on the port.
+pub fn bind_supervisor_listener(host: &str, port: u16) -> Result<std::net::TcpListener, String> {
+    std::net::TcpListener::bind((host, port)).map_err(|error| {
+        let owners = if error.kind() == std::io::ErrorKind::AddrInUse {
+            crate::lockstatus::listener_pids(port)
+        } else {
+            Vec::new()
+        };
+        if owners.is_empty() {
+            format!("cannot bind {host}:{port}: {error}")
+        } else {
+            let owners = owners
+                .iter()
+                .map(|pid| pid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("cannot bind {host}:{port}: {error} (port is already owned by pid {owners})")
+        }
+    })
+}
+
 pub struct Config {
     pub host: String,
     pub port: u16,
@@ -146,5 +170,26 @@ mod tests {
         assert!(is_allowed(&canonical, &allowlist));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn bind_conflict_names_the_listener_owner_and_starts_nothing() {
+        let held = bind_supervisor_listener("127.0.0.1", 0).expect("bind ephemeral port");
+        let port = held.local_addr().expect("local addr").port();
+        let error = bind_supervisor_listener("127.0.0.1", port)
+            .expect_err("second bind on an owned port must refuse");
+        assert!(
+            error.starts_with(&format!("cannot bind 127.0.0.1:{port}:")),
+            "unexpected bind error: {error}"
+        );
+        assert!(
+            error.contains(&format!("pid {}", std::process::id())),
+            "bind refusal must name the listening owner pid: {error}"
+        );
     }
 }

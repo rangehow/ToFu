@@ -363,6 +363,23 @@ export function cleanString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+/* Failure/summary bridge ids and ledger-internal synthetic markers never
+ * resolve through the archive endpoint; UI must not offer a snapshot action. */
+const SYNTHETIC_COMPACTION_ARCHIVE_PREFIXES = [
+  'summary-failed:', 'summary-declined:', 'summary-aborted:', 'summary-cancelled:',
+  'summary-rejected:', 'failed:', 'ledger-synthetic:', 'ledger-sync:', 'ledger-overflow:',
+] as const;
+
+export function isSyntheticCompactionArchiveId(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return SYNTHETIC_COMPACTION_ARCHIVE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+export function isUnmeasuredCompactionCountKind(value: unknown): boolean {
+  return cleanString(value).toLowerCase() === 'synthetic_zero';
+}
+
 export function positiveInt(value: unknown): number {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
@@ -644,7 +661,11 @@ export function computeCompactionTokenImpact(source: Message | null | undefined)
   const afterBarPct = before > 0 && after > 0
     ? Math.max(4, Math.min(100, Math.round((after / before) * 100)))
     : (after > 0 ? 100 : 0);
-  const estimated = cleanString(breakdown.countKind || record.tokenCountKind) !== 'exact';
+  const countKind = cleanString(breakdown.countKind || record.tokenCountKind);
+  if (isUnmeasuredCompactionCountKind(countKind)) {
+    return { before: 0, after: 0, saved: 0, reductionPct: null, afterBarPct: 0, estimated: false };
+  }
+  const estimated = countKind !== 'exact';
 
   return { before, after, saved, reductionPct, afterBarPct, estimated };
 }

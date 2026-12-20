@@ -7,6 +7,8 @@ import {
   CANONICAL_COMPACTION_REASON_CODES,
   computeCompactionTokenImpact,
   computeSnapshotTokenComposition,
+  isSyntheticCompactionArchiveId,
+  isUnmeasuredCompactionCountKind,
   describeCompactionMessageRole,
   describeCompactionPhase,
   describeCompactionReason,
@@ -290,5 +292,93 @@ describe('canonical compaction localization & presentation authority', () => {
     expect(coreComputeCompactionTokenImpact(sample)).toEqual(summaryComputeCompactionTokenImpact(sample));
     expect(coreFormatTokenCompact(50_000)).toBe('50.0K');
     expect(summaryFormatTokenCompact(50_000)).toBe('50.0K');
+  });
+});
+
+
+describe('ledger-internal synthetic compaction markers', () => {
+  it('classifies ledger synthetic ids and unmeasured zero counts', () => {
+    for (const id of [
+      'ledger-synthetic:conv:sync:attempt:1',
+      'ledger-synthetic:conv:overflow:2:attempt',
+      'ledger-sync:conv:attempt:1',
+      'ledger-overflow:conv:2:attempt',
+      'summary-failed:legacy:3',
+      '  failed:3  ',
+    ]) {
+      expect(isSyntheticCompactionArchiveId(id)).toBe(true);
+    }
+    expect(isSyntheticCompactionArchiveId('arch-42')).toBe(false);
+    expect(isUnmeasuredCompactionCountKind('synthetic_zero')).toBe(true);
+    expect(isUnmeasuredCompactionCountKind('estimated')).toBe(false);
+    const impact = computeCompactionTokenImpact({
+      tokensBefore: 0, tokensAfter: 0, reductionPercent: 0, tokenCountKind: 'synthetic_zero',
+    });
+    expect(impact).toEqual({
+      before: 0, after: 0, saved: 0, reductionPct: null, afterBarPct: 0, estimated: false,
+    });
+  });
+
+  it.each([
+    'ledger-synthetic:conv:sync:attempt:1',
+    'ledger-synthetic:conv:overflow:2:attempt',
+    'ledger-sync:conv:attempt:1',
+    'ledger-overflow:conv:2:attempt',
+  ])('renders the ledger marker %s without a snapshot action or unmeasured token flow', archiveId => {
+    const host = document.createElement('div');
+    const block: Extract<ConversationBlockViewModel, { kind: 'compaction' }> = {
+      blockId: 'cmp-ledger',
+      kind: 'compaction',
+      identitySource: 'contract',
+      summaryMarkdown: '## Summary\nLedger compaction marker.',
+      source: {} as never,
+      value: {
+        blockId: 'cmp-ledger',
+        archiveId,
+        trigger: 'reactive',
+        tokensBefore: 0,
+        tokensAfter: 0,
+        reductionPercent: 0,
+      },
+    };
+    const translate = loadLocaleTranslator('en');
+    const ports = {
+      localizedText: (key: string, fallback: string, params?: Readonly<Record<string, string | number>>) => (
+        translate(key, params) === key ? fallback : translate(key, params)
+      ),
+      renderSafeMarkdownHtml: (md: string) => `<p>${md}</p>`,
+    } as unknown as ClassicConversationRendererPorts;
+    renderCompactionBlock(host, block, ports);
+    expect(host.querySelector('.compact-card-view')).toBeNull();
+    expect(host.querySelector('[data-conversation-action="open-compaction"]')).toBeNull();
+    expect(host.querySelector('.compaction-token-flow')).toBeNull();
+    expect(host.textContent).not.toContain('0% less');
+  });
+
+  it('keeps the snapshot action for a persisted archive id', () => {
+    const host = document.createElement('div');
+    const block: Extract<ConversationBlockViewModel, { kind: 'compaction' }> = {
+      blockId: 'cmp-real',
+      kind: 'compaction',
+      identitySource: 'contract',
+      summaryMarkdown: '## Summary\nPersisted archive.',
+      source: {} as never,
+      value: {
+        blockId: 'cmp-real',
+        archiveId: 'arch-real',
+        trigger: 'window',
+        tokensBefore: 1000,
+        tokensAfter: 400,
+      },
+    };
+    const translate = loadLocaleTranslator('en');
+    const ports = {
+      localizedText: (key: string, fallback: string, params?: Readonly<Record<string, string | number>>) => (
+        translate(key, params) === key ? fallback : translate(key, params)
+      ),
+      renderSafeMarkdownHtml: (md: string) => `<p>${md}</p>`,
+    } as unknown as ClassicConversationRendererPorts;
+    renderCompactionBlock(host, block, ports);
+    expect(host.querySelector<HTMLButtonElement>('.compact-card-view')?.dataset.operation).toBe('arch-real');
   });
 });

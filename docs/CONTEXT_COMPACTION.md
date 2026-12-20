@@ -203,6 +203,18 @@ independent compaction workers in `tofu-server/src/execution_host/` and `tofu-co
 machine inside `tofu-sql-authority` instead of extracting a shared
 `tofu-compaction::context_ledger` core parameterized over `LedgerStore`.
 
+#### Ledger-internal compaction markers, synthetic archive ids & unmeasured counts (2026-12-21)
+
+**Problem:** `ledger_sync_fallback` and `context_overflow_ledger` emitted `compaction` / `compaction_done` facts with missing required contract fields, and their ad-hoc ids (`ledger-sync:...`, `ledger-overflow:...`) were exposed by Turn/activity UI as openable snapshot archives even though no persisted archive exists (clicking requested `/compactions/{archiveId}` and 404ed). `snapshotKind: pre_compaction_transcript` claimed a stored snapshot that was never written, and the sync-fallback path reported unmeasured zero counts under `tokenCountKind: estimated` with `reductionPct: 0.0` and `status: completed`.
+
+**Decision:**
+- Both ledger-internal paths emit `archiveId` with the single synthetic prefix `ledger-synthetic:` (`ledger-synthetic:<convId>:sync:<token>` / `ledger-synthetic:<convId>:overflow:<round>:<attempt>`). These are event correlation keys only: they are never listed by the compaction archive endpoints, and the contract/type docs define them as non-openable. Legacy `ledger-sync:` / `ledger-overflow:` and the historical failure bridges (`summary-failed:`, `summary-declined:`, `summary-aborted:`, `summary-cancelled:`, `summary-rejected:`, `failed:`) remain filtered.
+- `snapshotKind` is truthful: persisted archives use `pre_compaction_transcript`; ledger-internal markers use `none` because no transcript snapshot is stored.
+- The sync-fallback marker has no measured before/after counts: all four count fields remain schema-required `0`, but `tokenCountKind` is `synthetic_zero` (never `estimated`), `reductionPct` `0.0` is documented as an unmeasured placeholder, and receipt `status` is `fallback` instead of `completed`. Overflow-ledger healing still measures the compiled working view, so it keeps `tokenCountKind: estimated` and its real counts/reduction; only its archive id/snapshot kind are synthetic.
+- Shared Rust classification lives in `tofu-contracts::compaction_archive` and is applied by activity-timeline normalization, Turn compaction normalization, and `tofu-sql-authority` read normalization; the frontend uses `isSyntheticCompactionArchiveId` in its activity, inline, and Turn-context-rail renderers and never renders an `open-compaction` action (or unmeasured zero token flow) for a synthetic marker. Interactive/consumers cannot request a 404 snapshot.
+
+**Alternatives rejected:** persisting a real archive snapshot for ledger sync fallback (duplicates the unified ledger and invents compaction semantics for a sync seal); keeping per-path ad-hoc prefixes (reintroduces unclassified ids); rendering `0 → 0` as estimated savings (misleading zero metrics); accepting a narrow frontend-only fix (stored projections and other clients would still expose the dead archive id).
+
 #### Compaction snapshot retirement and Cold-Horizon span reclamation (2026-12-08)
 
 **Problem:** Automatic working-view compaction previously copied the entire

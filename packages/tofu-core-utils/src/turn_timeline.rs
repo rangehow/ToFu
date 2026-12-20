@@ -119,15 +119,6 @@ fn compaction_secret_re() -> &'static Regex {
     })
 }
 
-fn is_failure_archive_bridge(value: &str) -> bool {
-    value.starts_with("summary-failed:")
-        || value.starts_with("summary-declined:")
-        || value.starts_with("summary-aborted:")
-        || value.starts_with("summary-cancelled:")
-        || value.starts_with("summary-rejected:")
-        || value.starts_with("failed:")
-}
-
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = true;
@@ -325,7 +316,12 @@ fn normalize_entry(raw: &Value) -> Option<Map<String, Value>> {
             continue;
         }
         if let Some(limit) = string_limit(key) {
-            if key == "archiveId" && is_failure_archive_bridge(&text(Some(value), limit)) {
+            if key == "archiveId"
+                && tofu_contracts::compaction_archive::is_synthetic_archive_id(&text(
+                    Some(value),
+                    limit,
+                ))
+            {
                 continue;
             }
             let rendered = if matches!(key.as_str(), "taskId" | "attemptId" | "anchorBlockId") {
@@ -736,5 +732,33 @@ mod tests {
         for i in 0..5 {
             assert!(kept_ids.contains(&format!("big-{i}").as_str()));
         }
+    }
+
+    #[test]
+    fn ledger_synthetic_archive_ids_are_stripped_from_activity_entries() {
+        for archive_id in [
+            "ledger-synthetic:conv:sync:attempt:1",
+            "ledger-synthetic:conv:overflow:2:attempt",
+            "ledger-sync:conv:attempt:1",
+            "ledger-overflow:conv:2:attempt",
+            "  ledger-synthetic:conv:sync:attempt:1  ",
+        ] {
+            let mut entry = valid_entry("compact", "status", "succeeded", "info");
+            entry["reasonCode"] = json!("context_compaction");
+            entry["archiveId"] = json!(archive_id);
+            let doc = normalize_activity_timeline(&json!({"entries": [entry]}))
+                .expect("activity timeline remains present");
+            let row = &doc["entries"][0];
+            assert!(
+                row.get("archiveId").is_none(),
+                "synthetic ledger archive {archive_id:?} must be stripped: {row}"
+            );
+        }
+        let mut real = valid_entry("compact", "status", "succeeded", "info");
+        real["reasonCode"] = json!("context_compaction");
+        real["archiveId"] = json!("arch-real");
+        let doc = normalize_activity_timeline(&json!({"entries": [real]}))
+            .expect("real archive timeline remains present");
+        assert_eq!(doc["entries"][0]["archiveId"], json!("arch-real"));
     }
 }

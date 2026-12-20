@@ -39,6 +39,8 @@ export {
   describeCompactionStatus,
   describeCompactionStrategy,
   formatTokenCompact,
+  isSyntheticCompactionArchiveId,
+  isUnmeasuredCompactionCountKind,
   normalizeCompactionReasonCode,
   type CanonicalCompactionReasonCode,
   type CompactionFallbackTranslate,

@@ -443,11 +443,27 @@ fn normalize_compaction(projection: &Map<String, Value>) -> Option<Value> {
         ("conversationId", marker.get("convId")),
         ("trigger", marker.get("trigger")),
     ] {
+        if key == "archiveId"
+            && val.is_some_and(|v| {
+                !v.is_null()
+                    && tofu_contracts::compaction_archive::is_synthetic_archive_id(&py_str(v))
+            })
+        {
+            compaction.remove(key);
+            continue;
+        }
         if let Some(v) = val {
             if !v.is_null() && v.as_str() != Some("") {
                 compaction.insert(key.into(), Value::String(py_str(v)));
             }
         }
+    }
+    if compaction
+        .get("archiveId")
+        .and_then(Value::as_str)
+        .is_some_and(tofu_contracts::compaction_archive::is_synthetic_archive_id)
+    {
+        compaction.remove("archiveId");
     }
     let folded = marker
         .get("foldedToolRounds")
@@ -3928,5 +3944,39 @@ mod tests {
             serde_json::to_string(&Value::Object(actual_docs)).unwrap(),
             serde_json::to_string(&Value::Object(expected_docs)).unwrap()
         );
+    }
+
+    #[test]
+    fn synthetic_ledger_compaction_archive_id_is_not_exposed_as_real() {
+        for archive_id in [
+            "ledger-synthetic:conv:sync:attempt:1",
+            "ledger-synthetic:conv:overflow:2:attempt",
+            "ledger-sync:conv:attempt:1",
+            "ledger-overflow:conv:2:attempt",
+        ] {
+            let normalized = normalize_projection_document(
+                &json!({
+                    "content": "compacted",
+                    "compaction": {"blockId": "compaction", "trigger": "reactive"},
+                    "_compactions": [{"archiveId": archive_id, "trigger": "reactive"}],
+                }),
+                240,
+                4000,
+            );
+            assert!(
+                normalized["compaction"].get("archiveId").is_none(),
+                "synthetic archive {archive_id:?} leaked into compaction: {}",
+                normalized["compaction"]
+            );
+        }
+        let normalized = normalize_projection_document(
+            &json!({
+                "content": "compacted",
+                "compaction": {"blockId": "compaction", "archiveId": "arch-real", "trigger": "reactive"},
+            }),
+            240,
+            4000,
+        );
+        assert_eq!(normalized["compaction"]["archiveId"], json!("arch-real"));
     }
 }

@@ -103,8 +103,11 @@ describe('Turn evidence presenter', () => {
     const pills = body.querySelectorAll<HTMLButtonElement>('.rich-evidence-pill');
     expect(pills).toHaveLength(2);
     expect(pills[0].dataset.evidenceSource).toBe('S1');
-    expect(pills[0].textContent).toContain('blog.rust-lang.org');
+    expect(pills[0].textContent).toBe('1');
+    expect(pills[0].getAttribute('aria-label')).toContain('Announcing Rust 1.85.0');
+    expect(pills[0].title).toContain('blog.rust-lang.org');
     expect(pills[1].dataset.evidenceSource).toBe('S2');
+    expect(pills[1].textContent).toBe('2');
     // Code block and unknown handle remain untouched text.
     expect(body.querySelector('code')?.textContent).toBe('[S1]');
     expect(body.textContent).toContain('[S99]');
@@ -119,11 +122,21 @@ describe('Turn evidence presenter', () => {
     expect(link?.rel).toBe('noopener noreferrer');
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Sources bar renders with stacked domain badges and opens right-docked drawer.
+    // Sources section renders a clean header trigger plus Gemini-style source cards.
     const trigger = block.querySelector<HTMLButtonElement>('.rich-sources-trigger');
     expect(trigger).not.toBeNull();
-    expect(trigger?.textContent).toContain('Sources · 2');
-    expect(trigger?.textContent).toContain('2 cited');
+    expect(trigger?.textContent).toContain('Sources');
+    expect(trigger?.querySelector('.rich-sources-count')?.textContent).toBe('2');
+    expect(trigger?.querySelector('.rich-evidence-monogram')).toBeNull();
+    expect(block.querySelector('.rich-sources-cited-count')?.textContent).toContain('2 cited');
+    const sourceCards = block.querySelectorAll<HTMLButtonElement>('.rich-sources-card');
+    expect(sourceCards).toHaveLength(2);
+    expect(sourceCards[0].dataset.evidenceSource).toBe('S1');
+    expect(sourceCards[0].dataset.cited).toBe('true');
+    expect(sourceCards[0].textContent).toContain('blog.rust-lang.org');
+    expect(sourceCards[0].textContent).toContain('Announcing Rust 1.85.0');
+    expect(sourceCards[0].querySelector('.rich-sources-card-index')?.textContent).toBe('1');
+    expect(sourceCards[1].textContent).toContain('tokio.rs');
     trigger?.click();
     const drawer = document.querySelector('dialog.ui-drawer');
     expect(drawer).not.toBeNull();
@@ -131,6 +144,42 @@ describe('Turn evidence presenter', () => {
 
     disposeTurnEvidence(body);
     expect(document.querySelector('dialog')).toBeNull();
+  });
+
+  it('opens the grounded source preview from a source card without remote fetches', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const block = document.createElement('section');
+    const body = document.createElement('div');
+    body.innerHTML = '<p>Tokio [S2] is an async runtime.</p>';
+    block.append(body);
+    document.body.append(block);
+
+    const ledger = { ...sampleLedger(), media: [] };
+    mountTurnEvidence(
+      block,
+      body,
+      ledger,
+      {
+        scope: 'conv:turn-card',
+        proseSignature: body.innerHTML,
+        evidenceSignature: evidenceLedgerSignature({ evidenceLedger: ledger }),
+        terminal: true,
+        deliverable: true,
+      },
+      {},
+    );
+
+    const cards = block.querySelectorAll<HTMLButtonElement>('.rich-sources-card');
+    expect(cards).toHaveLength(2);
+    expect(cards[0].dataset.cited).toBeUndefined();
+    expect(cards[1].dataset.cited).toBe('true');
+    cards[1].click();
+    const dialog = document.querySelector('dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Tokio is an asynchronous runtime');
+    expect(dialog?.querySelector('a')?.getAttribute('href')).toBe('https://tokio.rs/tokio/tutorial');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    disposeTurnEvidence(body);
   });
 
   it('renders inline ![[M1,M2]] side-by-side media strip with aspect-ratio frames and lightbox preview', async () => {

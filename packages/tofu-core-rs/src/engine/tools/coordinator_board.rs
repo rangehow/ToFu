@@ -2039,6 +2039,79 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_title_open_row_renames_via_complete_replacement_and_cannot_drop() {
+        let owner = 706u64;
+        let f = terminal_fixture("duplicate-title", owner);
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "duplicate board",
+                "tasks": [
+                    {"title": "C", "status": "pending",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ],
+            }),
+        );
+        assert!(!is_err, "seeding duplicate-title board must succeed: {res}");
+        let (is_err, view) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading board must succeed: {view}");
+        // changes cannot tell same-title rows apart and now names the executable path.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "C", "status": "cancelled", "reason": "stop"}]}),
+        );
+        assert!(is_err, "ambiguous changes must fail closed");
+        let err = res.to_string();
+        assert!(
+            err.contains("ambiguous")
+                && err.contains("complete replacement")
+                && err.contains("remove_titles"),
+            "error must name the executable recovery path: {err}"
+        );
+        // Dropping the open row without a successor stays refused.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "duplicate board",
+                "tasks": [{"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}],
+                "remove_titles": ["C"],
+            }),
+        );
+        assert!(is_err, "omitting the open row must fail closed: {res}");
+        // Complete replacement renames the open row to a distinct title (listing the
+        // omitted old title in remove_titles); the open obligation survives.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({
+                "summary": "duplicate board",
+                "tasks": [
+                    {"title": "C renamed", "status": "pending",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ],
+                "remove_titles": ["C"],
+            }),
+        );
+        assert!(!is_err, "complete replacement rename must succeed: {res}");
+        let (is_err, view) = call_board(&f.port, json!({"read": {}}));
+        assert!(!is_err, "reading renamed board must succeed: {view}");
+        let titles: Vec<&str> = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str())
+            .collect();
+        assert_eq!(titles, vec!["C renamed", "C"]);
+        // Now the renamed open row can be closed by exact title.
+        let (is_err, res) = call_board(
+            &f.port,
+            json!({"changes": [{"title": "C renamed", "status": "cancelled", "reason": "superseded"}]}),
+        );
+        assert!(!is_err, "closing renamed open row must succeed: {res}");
+    }
+
+    #[test]
     fn repeated_terminal_settlement_is_idempotent() {
         let owner = 704u64;
         let f = terminal_fixture("terminal-idempotent", owner);

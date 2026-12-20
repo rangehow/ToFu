@@ -5249,17 +5249,37 @@ pub fn settle_delegated_worker_attempt(
         _ => None,
     };
 
-    let mapped_status = match terminal_status {
+    let declared_status = match terminal_status {
         "done" | "completed" => "completed",
         "aborted" | "cancelled" => "cancelled",
         _ => "failed",
     };
-    // Explicit empty-settlement marker: `done`/`completed` with an empty
-    // trimmed final result stays `completed` for existing consumers, but the
-    // assignment carries `settled_empty: true` and the parent notice tells the
-    // Coordinator to inspect/re-dispatch instead of discovering the blank
-    // result itself.
-    let mut settled_empty = mapped_status == "completed" && final_content.trim().is_empty();
+    // A Worker that reported `done`/`completed` with an empty final answer and
+    // no new commit or diff produced nothing: settle it as an explicit
+    // `failed` (`worker_empty_settlement`) instead of silently consuming the
+    // assignment as `completed`. A real final answer or any new commit/diff
+    // (`head != base` or non-empty diff stat) keeps the ordinary `completed`
+    // path.
+    let no_new_commit_or_diff = diff_stat
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && match (head_sha.as_deref(), base_commit) {
+            (Some(head), Some(base)) if !base.trim().is_empty() => head.trim() == base.trim(),
+            _ => true,
+        };
+    let mut settled_empty =
+        declared_status == "completed" && final_content.trim().is_empty() && no_new_commit_or_diff;
+    let mapped_status = if settled_empty {
+        "failed"
+    } else {
+        declared_status
+    };
+    let error_detail = if settled_empty {
+        Some("worker_empty_settlement")
+    } else {
+        error_detail
+    };
 
     let mut cancellation: Option<String> = stop_attribution.map(|stop| stop.render());
     let explicit_attempt = worker_attempt_id.map(str::trim).filter(|s| !s.is_empty());
@@ -16209,15 +16229,24 @@ mod supply_and_liveness_tests {
             .unwrap()
             .unwrap()
             .1;
-        assert_eq!(doc_a["status"], json!("completed"));
+        assert_eq!(
+            doc_a["status"],
+            json!("failed"),
+            "empty completion with zero commit/diff must settle as explicit failed: {doc_a}"
+        );
         assert_eq!(doc_a["settled_attempt_id"], json!("att-ea"));
         assert_eq!(
             doc_a["settled_empty"],
             json!(true),
             "empty completion must carry explicit settled_empty marker: {doc_a}"
         );
+        assert_eq!(
+            doc_a["error_detail"],
+            json!("worker_empty_settlement"),
+            "empty completion must carry explicit error code: {doc_a}"
+        );
         let wake_a = coord_turn_text(&client, "coord-empty-a");
-        assert!(wake_a.contains("status=completed"), "{wake_a}");
+        assert!(wake_a.contains("status=failed"), "{wake_a}");
         assert!(
             wake_a.contains("ended with an empty result"),
             "notice must state the Worker ended empty: {wake_a}"
@@ -16313,7 +16342,9 @@ mod supply_and_liveness_tests {
             .unwrap()
             .unwrap()
             .1;
+        assert_eq!(doc_c["status"], json!("failed"));
         assert_eq!(doc_c["settled_empty"], json!(true));
+        assert_eq!(doc_c["error_detail"], json!("worker_empty_settlement"));
         assert!(doc_c.get("parent_notified_status").is_none(), "{doc_c}");
         proxy.set_fail_op(None);
         assert_eq!(
@@ -16325,6 +16356,172 @@ mod supply_and_liveness_tests {
             wake_c.contains("ended with an empty result"),
             "sweep wake must carry durable empty guidance: {wake_c}"
         );
+    }
+
+    #[test]
+    fn empty_completed_settlement_fails_without_final_or_commit_and_keeps_real_delivery_completed()
+    {
+        let db = IsolatedDb::start("empty-zero-diff");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("empty-zero-diff-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        let git_cli = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&proj)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let base_sha = git_cli(&["rev-parse", "HEAD"]);
+
+        for (aid, coord, worker, attempt) in [
+            (
+                "asgn-zero-empty",
+                "coord-zero",
+                "worker-zero-empty",
+                "att-zero",
+            ),
+            (
+                "asgn-zero-commit",
+                "coord-zero-commit",
+                "worker-zero-commit",
+                "att-commit",
+            ),
+            (
+                "asgn-empty-final",
+                "coord-zero-final",
+                "worker-empty-final",
+                "att-final",
+            ),
+        ] {
+            create_conv(&client, coord, &proj_str, "project_coordinator_l1");
+            seed_assignment(
+                &client,
+                &worker_assignment_key(OWNER_ID, aid),
+                json!({
+                    "owner": OWNER_ID,
+                    "assignment_id": aid,
+                    "parent_conversation_id": coord,
+                    "worker_conversation_id": worker,
+                    "project_path": proj_str,
+                    "workspace": proj_str,
+                    "base_commit": base_sha,
+                    "title": aid,
+                    "status": "running",
+                    "attempt_id": attempt,
+                }),
+            );
+        }
+        let scope_for = |aid: &str, coord: &str| {
+            json!({
+                "assignmentId": aid,
+                "parentConversationId": coord,
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "baseCommit": base_sha,
+                "title": aid,
+            })
+        };
+
+        // 1. Completed + empty final + zero commit/diff (HEAD == base, empty
+        //    diff stat) settles explicitly `failed`, never silent `completed`.
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-zero-empty",
+            Some("att-zero"),
+            &scope_for("asgn-zero-empty", "coord-zero"),
+            "completed",
+            "  \n\t ",
+            None,
+            &data_root.0,
+            None,
+        );
+        let doc_zero = find_assignment(&client, OWNER_ID, "asgn-zero-empty")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_zero["status"], json!("failed"), "{doc_zero}");
+        assert_eq!(
+            doc_zero["error_detail"],
+            json!("worker_empty_settlement"),
+            "{doc_zero}"
+        );
+        assert_eq!(doc_zero["settled_empty"], json!(true), "{doc_zero}");
+        assert_eq!(doc_zero["head_commit"], json!(base_sha), "{doc_zero}");
+        assert!(
+            doc_zero["final_answer"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty(),
+            "empty final must stay blank: {doc_zero}"
+        );
+        let wake_zero = coord_turn_text(&client, "coord-zero");
+        assert!(wake_zero.contains("status=failed"), "{wake_zero}");
+
+        // 2. Empty final WITH a new commit beyond base stays `completed`.
+        std::fs::write(proj.join("worker-change.txt"), "real change\n").unwrap();
+        git_cli(&["add", "worker-change.txt"]);
+        git_cli(&["commit", "-m", "worker change"]);
+        let head_after_commit = git_cli(&["rev-parse", "HEAD"]);
+        assert_ne!(head_after_commit, base_sha);
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-zero-commit",
+            Some("att-commit"),
+            &scope_for("asgn-zero-commit", "coord-zero-commit"),
+            "completed",
+            "",
+            None,
+            &data_root.0,
+            None,
+        );
+        let doc_commit = find_assignment(&client, OWNER_ID, "asgn-zero-commit")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_commit["status"], json!("completed"), "{doc_commit}");
+        assert!(doc_commit.get("settled_empty").is_none(), "{doc_commit}");
+        assert!(doc_commit.get("error_detail").is_none(), "{doc_commit}");
+        assert_eq!(doc_commit["head_commit"], json!(head_after_commit));
+        let wake_commit = coord_turn_text(&client, "coord-zero-commit");
+        assert!(wake_commit.contains("status=completed"), "{wake_commit}");
+
+        // 3. Non-empty final with zero diff also stays `completed`.
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-empty-final",
+            Some("att-final"),
+            &scope_for("asgn-empty-final", "coord-zero-final"),
+            "completed",
+            "delivered the fix",
+            None,
+            &data_root.0,
+            None,
+        );
+        let doc_final = find_assignment(&client, OWNER_ID, "asgn-empty-final")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(doc_final["status"], json!("completed"), "{doc_final}");
+        assert!(doc_final.get("settled_empty").is_none(), "{doc_final}");
+        assert!(doc_final.get("error_detail").is_none(), "{doc_final}");
+        let wake_final = coord_turn_text(&client, "coord-zero-final");
+        assert!(wake_final.contains("status=completed"), "{wake_final}");
+        assert!(wake_final.contains("delivered the fix"), "{wake_final}");
     }
 
     #[test]

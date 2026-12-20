@@ -266,7 +266,7 @@ impl StreamingTransportPort for SharedScriptedTransport {
         });
         let mut queue = self.0.responses.lock().unwrap();
         if queue.is_empty() {
-            return Err(TransportFailure::Dropped("no scripted response".into()));
+            return Err(TransportFailure::NotDelivered("no scripted response".into()));
         }
         let next = queue.remove(0);
         Ok(StreamingHttpBody {

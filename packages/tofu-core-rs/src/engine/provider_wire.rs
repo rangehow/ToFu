@@ -1097,8 +1097,8 @@ pub trait TransportPort: Send + Sync {
 /// Typed pre-dispatch outbound route availability failure.
 ///
 /// Produced before any request byte is written, so it is distinct from
-/// `TransportFailure::Dropped` and safe to retry without replaying a delivered
-/// body.
+/// delivery-unknown transport failures and safe to retry without replaying a
+/// delivered body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAvailabilityFailure {
     /// No route is configured for this destination/scope.
@@ -1140,20 +1140,61 @@ fn route_unavailable(reason: RouteAvailabilityFailure) -> TransportFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportFailure {
-    Dropped(String),
+    /// The request was provably not delivered to the provider (no request bytes
+    /// were sent, or the request body/END_STREAM was not completed). Safe to
+    /// replay on a fresh connection because the upstream cannot have a complete
+    /// request to process or bill.
+    NotDelivered(String),
+    /// The full request body was sent but no response head/output was observed.
+    /// Delivery is unknown: the upstream may have received and charged the
+    /// request. Automatic replay is forbidden; callers must surface the
+    /// ambiguity instead of double-sending.
+    DeliveryUnknown(String),
     Cancelled,
     Internal(String),
     RouteUnavailable(RouteAvailabilityFailure),
 }
 
 impl TransportFailure {
-    /// A request was written or its response head was lost before any
-    /// provider response bytes arrived. The provider retry layer owns the
-    /// bounded, no-output replay (evict the failed connection and redial).
-    /// Once response headers or streamed output are observed, the partial
-    /// result is never replayed by this path.
+    /// A request body was fully written but the response head was lost before
+    /// any provider response bytes arrived. Delivery is unknown, so automatic
+    /// replay is not safe (the upstream may have already processed/billed it).
     fn response_head_lost(detail: String) -> Self {
-        Self::Dropped(detail)
+        Self::DeliveryUnknown(detail)
+    }
+
+    /// A request was provably not delivered (connect/proxy/TLS setup failed
+    /// before any HTTP request body was sent, or the request body was not
+    /// completed). Safe to replay on a fresh connection.
+    fn not_delivered(detail: String) -> Self {
+        Self::NotDelivered(detail)
+    }
+
+    /// Whether this failure is safe to replay automatically without risking a
+    /// duplicate upstream execution/charge. Only provably-not-delivered
+    /// transport failures qualify; unknown delivery never does.
+    pub fn safe_to_replay_without_delivery(&self) -> bool {
+        matches!(self, Self::NotDelivered(_))
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::NotDelivered(detail) | Self::DeliveryUnknown(detail) | Self::Internal(detail) => {
+                detail
+            }
+            Self::Cancelled => "cancelled",
+            Self::RouteUnavailable(reason) => match reason {
+                RouteAvailabilityFailure::NotConfigured => {
+                    "No outbound network route is configured"
+                }
+                RouteAvailabilityFailure::AllUnhealthy => {
+                    "All configured outbound network routes are unhealthy"
+                }
+                RouteAvailabilityFailure::PolicyFailed(_) => {
+                    "Outbound network route policy could not be evaluated"
+                }
+            },
+        }
     }
 }
 
@@ -1532,7 +1573,8 @@ pub fn decode(
     };
     let outcome = match &response.failure {
         Some(TransportFailure::Cancelled) => ProviderOutcome::Cancelled { partial_text },
-        Some(TransportFailure::Dropped(detail)) => ProviderOutcome::Dropped {
+        Some(TransportFailure::NotDelivered(detail))
+        | Some(TransportFailure::DeliveryUnknown(detail)) => ProviderOutcome::Dropped {
             partial_text,
             detail: detail.clone(),
         },
@@ -2502,7 +2544,7 @@ fn establish_http_connect_tunnel(
         return Err(if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(format!(
+            DialFailure::Network(TransportFailure::not_delivered(format!(
                 "proxy CONNECT write failed: {err}"
             )))
         });
@@ -2518,7 +2560,7 @@ fn establish_http_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     DialFailure::Cancelled
                 } else {
-                    DialFailure::Network(TransportFailure::Dropped(
+                    DialFailure::Network(TransportFailure::not_delivered(
                         "proxy closed connection during CONNECT".into(),
                     ))
                 });
@@ -2526,7 +2568,7 @@ fn establish_http_connect_tunnel(
             Ok(_) => {
                 head_bytes.push(byte[0]);
                 if head_bytes.len() > MAX_CONNECT_HEAD_BYTES {
-                    return Err(DialFailure::Network(TransportFailure::Dropped(
+                    return Err(DialFailure::Network(TransportFailure::not_delivered(
                         "proxy CONNECT response header exceeded bound".into(),
                     )));
                 }
@@ -2538,7 +2580,7 @@ fn establish_http_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     DialFailure::Cancelled
                 } else {
-                    DialFailure::Network(TransportFailure::Dropped(format!(
+                    DialFailure::Network(TransportFailure::not_delivered(format!(
                         "proxy CONNECT read failed: {err}"
                     )))
                 });
@@ -2547,20 +2589,19 @@ fn establish_http_connect_tunnel(
     }
     let mut cursor = io::Cursor::new(head_bytes);
     let head = read_http1_head(&mut cursor).map_err(|err| {
-        DialFailure::Network(TransportFailure::Dropped(format!(
+        DialFailure::Network(TransportFailure::not_delivered(format!(
             "proxy CONNECT response malformed: {err}"
         )))
     })?;
     if head.status == 407 {
-        return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+        return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
             "proxy CONNECT refused with HTTP 407".into(),
         )));
     }
     if !(200..300).contains(&head.status) {
-        return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-            "proxy CONNECT refused with HTTP {}",
-            head.status
-        ))));
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
+            format!("proxy CONNECT refused with HTTP {}", head.status),
+        )));
     }
     Ok(())
 }
@@ -2577,7 +2618,7 @@ fn establish_socks5_tunnel(
         if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(format!(
+            DialFailure::Network(TransportFailure::not_delivered(format!(
                 "SOCKS5 {phase} failed: {err}"
             )))
         }
@@ -2597,7 +2638,7 @@ fn establish_socks5_tunnel(
         .read_exact(&mut resp)
         .map_err(|err| map_io("greeting read", err))?;
     if resp[0] != 0x05 {
-        return Err(DialFailure::Network(TransportFailure::Dropped(
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
             "SOCKS5 proxy returned unsupported protocol version".into(),
         )));
     }
@@ -2607,7 +2648,7 @@ fn establish_socks5_tunnel(
             let user = username.unwrap_or_default().as_bytes();
             let pass = password.unwrap_or_default().as_bytes();
             if user.len() > 255 || pass.len() > 255 {
-                return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                     "SOCKS5 credentials exceed RFC 1929 255-byte bound".into(),
                 )));
             }
@@ -2626,20 +2667,20 @@ fn establish_socks5_tunnel(
                 .read_exact(&mut auth_resp)
                 .map_err(|err| map_io("auth read", err))?;
             if auth_resp[1] != 0x00 {
-                return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                     "SOCKS5 proxy authentication rejected".into(),
                 )));
             }
         }
         0xff => {
-            return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+            return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                 "SOCKS5 proxy rejected offered auth methods".into(),
             )));
         }
         other => {
-            return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-                "SOCKS5 proxy selected unsupported auth method 0x{other:02x}"
-            ))));
+            return Err(DialFailure::Network(TransportFailure::not_delivered(
+                format!("SOCKS5 proxy selected unsupported auth method 0x{other:02x}"),
+            )));
         }
     }
     let host_bytes = target_host.as_bytes();
@@ -2661,10 +2702,9 @@ fn establish_socks5_tunnel(
         .read_exact(&mut head)
         .map_err(|err| map_io("connect read", err))?;
     if head[0] != 0x05 || head[1] != 0x00 {
-        return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-            "SOCKS5 CONNECT rejected with reply code 0x{:02x}",
-            head[1]
-        ))));
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
+            format!("SOCKS5 CONNECT rejected with reply code 0x{:02x}", head[1]),
+        )));
     }
     let tail_len = match head[3] {
         0x01 => 4 + 2,
@@ -2677,9 +2717,9 @@ fn establish_socks5_tunnel(
             usize::from(len[0]) + 2
         }
         other => {
-            return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-                "SOCKS5 CONNECT returned invalid address type 0x{other:02x}"
-            ))));
+            return Err(DialFailure::Network(TransportFailure::not_delivered(
+                format!("SOCKS5 CONNECT returned invalid address type 0x{other:02x}"),
+            )));
         }
     };
     let mut discard = vec![0u8; tail_len];
@@ -2747,7 +2787,7 @@ fn connect_tcp_with_cancel_using(
         return Err(DialFailure::Cancelled);
     }
     if timeout.is_zero() {
-        return Err(DialFailure::Network(TransportFailure::Dropped(
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
             "connect failed: timed out".into(),
         )));
     }
@@ -2767,7 +2807,7 @@ fn connect_tcp_with_cancel_using(
         return Err(if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(
+            DialFailure::Network(TransportFailure::not_delivered(
                 "connect failed: timed out".into(),
             ))
         });
@@ -2784,7 +2824,9 @@ fn connect_tcp_with_cancel_using(
         Err(err) => Err(if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(format!("connect failed: {err}")))
+            DialFailure::Network(TransportFailure::not_delivered(format!(
+                "connect failed: {err}"
+            )))
         }),
     }
 }
@@ -3430,6 +3472,7 @@ enum AlpnDialOutcome {
     Http1(PooledTransportStream),
 }
 
+#[derive(Debug)]
 enum H2SendError {
     StaleBeforeSend(String),
     /// The HTTP/2 stream closed while the request body was still incomplete
@@ -3611,7 +3654,10 @@ fn send_on_h2(
         Ok(req) => req,
         Err(TransportFailure::Internal(detail)) => return Err(H2SendError::Internal(detail)),
         Err(TransportFailure::Cancelled) => return Err(H2SendError::Cancelled),
-        Err(TransportFailure::Dropped(detail)) => return Err(H2SendError::Dropped(detail)),
+        Err(TransportFailure::NotDelivered(detail))
+        | Err(TransportFailure::DeliveryUnknown(detail)) => {
+            return Err(H2SendError::Dropped(detail))
+        }
         Err(TransportFailure::RouteUnavailable(reason)) => {
             return Err(H2SendError::Internal(reason.detail()))
         }
@@ -4009,7 +4055,7 @@ impl HttpStreamingTransport {
                     return Err(if cancel.is_cancelled() {
                         DialFailure::Cancelled
                     } else {
-                        DialFailure::Network(TransportFailure::Dropped(
+                        DialFailure::Network(TransportFailure::not_delivered(
                             "connect failed: timed out before proxy tunnel".into(),
                         ))
                     });
@@ -4097,7 +4143,7 @@ impl HttpStreamingTransport {
             let tls_stream = match tls_res {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = tx.send(Err(DialFailure::Network(TransportFailure::Dropped(
+                    let _ = tx.send(Err(DialFailure::Network(TransportFailure::not_delivered(
                         format!("TLS handshake failed: {err}"),
                     ))));
                     return;
@@ -4124,9 +4170,10 @@ impl HttpStreamingTransport {
                         let _ = tx.send(Ok(AlpnDialOutcome::H2(send_req)));
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(DialFailure::Network(TransportFailure::Dropped(
-                            format!("HTTP/2 handshake failed: {err}"),
-                        ))));
+                        let _ =
+                            tx.send(Err(DialFailure::Network(TransportFailure::not_delivered(
+                                format!("HTTP/2 handshake failed: {err}"),
+                            ))));
                     }
                 }
             } else {
@@ -4158,7 +4205,7 @@ impl HttpStreamingTransport {
             Err(_) => Err(if cancel.is_cancelled() {
                 DialFailure::Cancelled
             } else {
-                DialFailure::Network(TransportFailure::Dropped(
+                DialFailure::Network(TransportFailure::not_delivered(
                     "ALPN dial task terminated unexpectedly".into(),
                 ))
             }),
@@ -4192,7 +4239,7 @@ impl HttpStreamingTransport {
                         return Err(if cancel.is_cancelled() {
                             DialFailure::Cancelled
                         } else {
-                            DialFailure::Network(TransportFailure::Dropped(format!(
+                            DialFailure::Network(TransportFailure::not_delivered(format!(
                                 "TLS handshake failed: {err}"
                             )))
                         });
@@ -4302,7 +4349,7 @@ impl HttpStreamingTransport {
                                 if attempt == 0 {
                                     continue;
                                 }
-                                return Err(TransportFailure::Dropped(detail));
+                                return Err(TransportFailure::not_delivered(detail));
                             }
                             Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
                             Err(H2SendError::Dropped(detail)) => {
@@ -4326,14 +4373,14 @@ impl HttpStreamingTransport {
                                     Ok(body) => return Ok(body),
                                     Err(H2SendError::StaleBeforeSend(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                        return Err(TransportFailure::Dropped(detail));
+                                        return Err(TransportFailure::not_delivered(detail));
                                     }
                                     Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                         if attempt == 0 {
                                             continue;
                                         }
-                                        return Err(TransportFailure::Dropped(detail));
+                                        return Err(TransportFailure::not_delivered(detail));
                                     }
                                     Err(H2SendError::Cancelled) => {
                                         return Err(TransportFailure::Cancelled);
@@ -4694,7 +4741,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                         continue;
                                     }
                                     report(Some("network"));
-                                    last_err = Some(TransportFailure::Dropped(detail));
+                                    last_err = Some(TransportFailure::not_delivered(detail));
                                     route_failed_advance = true;
                                     break;
                                 }
@@ -4730,7 +4777,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                         Err(H2SendError::StaleBeforeSend(detail)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                             report(Some("network"));
-                                            last_err = Some(TransportFailure::Dropped(detail));
+                                            last_err =
+                                                Some(TransportFailure::not_delivered(detail));
                                             route_failed_advance = true;
                                             break;
                                         }
@@ -4740,7 +4788,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                                 continue;
                                             }
                                             report(Some("network"));
-                                            last_err = Some(TransportFailure::Dropped(detail));
+                                            last_err =
+                                                Some(TransportFailure::not_delivered(detail));
                                             route_failed_advance = true;
                                             break;
                                         }
@@ -4877,7 +4926,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            TransportFailure::Dropped("all admitted outbound network routes failed".into())
+            TransportFailure::not_delivered("all admitted outbound network routes failed".into())
         }))
     }
 }
@@ -4932,7 +4981,7 @@ impl StreamingTransportPort for Http1LoopbackTransport {
             return Err(TransportFailure::Cancelled);
         }
         let stream = TcpStream::connect(self.addr)
-            .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
+            .map_err(|err| TransportFailure::not_delivered(format!("connect failed: {err}")))?;
         let _ = stream.set_nodelay(true);
         let cancel_socket = stream
             .try_clone()
@@ -5150,7 +5199,7 @@ pub fn stream_decode(
                         response: TransportResponse {
                             status: Some(status),
                             body,
-                            failure: Some(TransportFailure::Dropped(detail)),
+                            failure: Some(TransportFailure::DeliveryUnknown(detail)),
                         },
                         stream_evidence: None,
                     };
@@ -5305,7 +5354,7 @@ pub fn stream_decode(
                         response: TransportResponse {
                             status: Some(status),
                             body: Vec::new(),
-                            failure: Some(TransportFailure::Dropped(detail)),
+                            failure: Some(TransportFailure::DeliveryUnknown(detail)),
                         },
                         stream_evidence: Some(StreamEvidence {
                             response_id,
@@ -5361,7 +5410,7 @@ pub fn stream_decode(
                     response: TransportResponse {
                         status: Some(status),
                         body: Vec::new(),
-                        failure: Some(TransportFailure::Dropped(detail)),
+                        failure: Some(TransportFailure::DeliveryUnknown(detail)),
                     },
                     stream_evidence: Some(StreamEvidence {
                         response_id,
@@ -5520,7 +5569,8 @@ impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
                     TransportFailure::Cancelled => ProviderOutcome::Cancelled {
                         partial_text: String::new(),
                     },
-                    TransportFailure::Dropped(detail) => ProviderOutcome::Dropped {
+                    TransportFailure::NotDelivered(detail)
+                    | TransportFailure::DeliveryUnknown(detail) => ProviderOutcome::Dropped {
                         partial_text: String::new(),
                         detail: detail.clone(),
                     },
@@ -7962,11 +8012,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         Err(TransportFailure::Internal(detail)) => {
                             return (ProviderOutcome::Internal { detail }, total_attempts);
                         }
-                        Err(TransportFailure::Dropped(detail)) => {
-                            // Connection setup, an incomplete write, or a lost
-                            // response head before any provider output. Retry on
-                            // a fresh connection/route within the bounded budget
-                            // (OpenCode pre-output network parity).
+                        Err(TransportFailure::NotDelivered(detail)) => {
+                            // Provably not delivered: no request bytes were sent,
+                            // or the body/END_STREAM was not completed. Safe to
+                            // replay on a fresh connection/route within the
+                            // bounded budget.
                             if let Some(ref cb) = self.circuit_breaker {
                                 cb.record_transient_failure_for_owner(self.owner_user_id, &ep_key);
                             }
@@ -7978,6 +8028,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 detail,
                             });
                             break;
+                        }
+                        Err(TransportFailure::DeliveryUnknown(detail)) => {
+                            // Request body was fully sent but no response head
+                            // arrived. The upstream may have processed/billed it;
+                            // automatic replay risks double-charge. Surface the
+                            // ambiguity to the caller (no blind replay).
+                            return (
+                                ProviderOutcome::Dropped {
+                                    partial_text: String::new(),
+                                    detail: format!(
+                                        "Provider request delivery is unknown. Automatic replay stopped. {detail}"
+                                    ),
+                                },
+                                total_attempts,
+                            );
                         }
                         Err(TransportFailure::RouteUnavailable(reason)) => {
                             // Pre-dispatch availability failure: retryable without
@@ -11079,7 +11144,7 @@ mod connect_tcp_tests {
             assert!(
                 matches!(
                     res,
-                    Err(DialFailure::Network(TransportFailure::Dropped(ref msg)))
+                    Err(DialFailure::Network(TransportFailure::NotDelivered(ref msg)))
                         if msg.contains("timed out")
                 ),
                 "expected timed out DialFailure::Network"
@@ -11783,5 +11848,114 @@ mod bounded_body_tests {
         assert_eq!(read, small_len);
         assert!(dropped);
         assert!(rewritten.contains("cachedContents/small"), "{rewritten}");
+    }
+}
+
+#[cfg(test)]
+mod delivery_safety_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    #[test]
+    fn transport_failure_delivery_safety_classification_is_explicit() {
+        let not_delivered = TransportFailure::not_delivered(
+            "h2 send stream closed before request body completed".into(),
+        );
+        assert!(not_delivered.safe_to_replay_without_delivery());
+        assert!(not_delivered
+            .detail()
+            .contains("before request body completed"));
+
+        let connect_timeout = TransportFailure::not_delivered("connect failed: timed out".into());
+        assert!(connect_timeout.safe_to_replay_without_delivery());
+
+        let unknown =
+            TransportFailure::response_head_lost("response head failed: unexpected EOF".into());
+        assert!(!unknown.safe_to_replay_without_delivery());
+
+        let tls_close_notify =
+            TransportFailure::response_head_lost("response head failed: tls close_notify".into());
+        assert!(!tls_close_notify.safe_to_replay_without_delivery());
+
+        let route = TransportFailure::RouteUnavailable(RouteAvailabilityFailure::AllUnhealthy);
+        assert!(!route.safe_to_replay_without_delivery());
+    }
+
+    #[test]
+    fn h2_body_not_completed_maps_to_safe_replay_but_response_head_lost_does_not() {
+        let body_not_completed = H2SendError::ClosedBeforeBodyComplete(
+            "h2 send stream closed before request body completed".into(),
+        );
+        let mapped = match body_not_completed {
+            H2SendError::ClosedBeforeBodyComplete(detail) => {
+                TransportFailure::not_delivered(detail)
+            }
+            H2SendError::Dropped(detail) => TransportFailure::response_head_lost(detail),
+            H2SendError::StaleBeforeSend(detail) => TransportFailure::not_delivered(detail),
+            H2SendError::Cancelled => TransportFailure::Cancelled,
+            H2SendError::Internal(detail) => TransportFailure::Internal(detail),
+        };
+        assert!(mapped.safe_to_replay_without_delivery());
+
+        let head_lost = H2SendError::Dropped("h2 response head failed: stream closed".into());
+        let mapped = match head_lost {
+            H2SendError::ClosedBeforeBodyComplete(detail) => {
+                TransportFailure::not_delivered(detail)
+            }
+            H2SendError::Dropped(detail) => TransportFailure::response_head_lost(detail),
+            H2SendError::StaleBeforeSend(detail) => TransportFailure::not_delivered(detail),
+            H2SendError::Cancelled => TransportFailure::Cancelled,
+            H2SendError::Internal(detail) => TransportFailure::Internal(detail),
+        };
+        assert!(!mapped.safe_to_replay_without_delivery());
+    }
+
+    #[test]
+    fn http1_response_head_failure_after_body_sent_is_delivery_unknown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut received = Vec::new();
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let _ =
+                                sock.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                            let mut body_buf = [0u8; 4096];
+                            let _ = sock.read(&mut body_buf);
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let req = SealedRequest {
+            url: format!("http://127.0.0.1:{}/v1/chat/completions", addr.port()),
+            payload: b"{\"model\":\"m\",\"messages\":[]}".to_vec(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            tool_names: Vec::new(),
+        };
+        let transport = Http1LoopbackTransport::new(addr).unwrap();
+        let cancel = CancelToken::new();
+        let err = match transport.open_stream(&req, "trace-close-notify", &cancel) {
+            Ok(_) => panic!("expected delivery-unknown transport failure"),
+            Err(err) => err,
+        };
+        match &err {
+            TransportFailure::DeliveryUnknown(detail) => {
+                assert!(detail.contains("response head failed"), "{detail}");
+                assert!(!err.safe_to_replay_without_delivery());
+            }
+            other => panic!("expected DeliveryUnknown (no blind replay), got {other:?}"),
+        }
+        let _ = server.join();
     }
 }

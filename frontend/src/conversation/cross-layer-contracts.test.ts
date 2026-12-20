@@ -12,27 +12,82 @@ import { featureRegistry } from '../feature-registry';
 import { importServerConfig } from '../features/settings/config-import';
 import { t } from '../i18n';
 
+const injectionPresentation = (resolveMediaUrl: (url: string) => string = (url) => url) =>
+  createToolInjectionPresentation({
+    translate: t,
+    renderMarkdown: (s) => `<p>${s}</p>`,
+    iconHtml: () => '',
+    resolveConversationTitle: () => '',
+    resolveMediaUrl,
+  });
+
+const steerRound = (images: readonly unknown[]) => ({
+  _userSteerInject: true,
+  steerCount: 1,
+  steerPreviews: [{ text: 'Check this screenshot', images }],
+});
+
 describe('cross-layer steer image previews', () => {
-  it('renders steer image thumbnail from attachmentId when preview is omitted by Rust turn.steer.commit', () => {
-    const pres = createToolInjectionPresentation({
-      translate: t,
-      renderMarkdown: (s) => `<p>${s}</p>`,
-      iconHtml: () => '',
-      resolveConversationTitle: () => '',
-      resolveMediaUrl: (url) => url,
-    });
-    const html = pres.renderInjectionHtml({
-      _userSteerInject: true,
-      steerCount: 1,
-      steerPreviews: [
-        {
-          text: 'Check this screenshot',
-          images: [{ kind: 'image', attachmentId: 'img_steer_01', sizeBytes: 12_288 }],
-        },
-      ],
-    });
-    expect(html).toContain('/api/v4/media/attachments/img_steer_01/content');
+  it('renders steer image thumbnail from attachmentId using the registered /source route', () => {
+    const html = injectionPresentation().renderInjectionHtml(
+      steerRound([{ kind: 'image', attachmentId: 'img_steer_01', sizeBytes: 12_288 }]),
+    );
+    expect(html).toContain('/api/v4/media/attachments/img_steer_01/source');
+    expect(html).not.toContain('/content');
     expect(html).toContain('12KB');
+    expect(html).toContain('<img src="/api/v4/media/attachments/img_steer_01/source"');
+  });
+
+  it('applies the deployment media base path to the synthesized /source thumb URL', () => {
+    const html = injectionPresentation((url) => `/base${url}`).renderInjectionHtml(
+      steerRound([{ kind: 'image', attachmentId: 'img_steer_02' }]),
+    );
+    expect(html).toContain('src="/base/api/v4/media/attachments/img_steer_02/source"');
+    expect(html).toContain('data-preview-src="/base/api/v4/media/attachments/img_steer_02/source"');
+  });
+
+  it('prefers the projection-supplied preview/sourceUrl/previewUrl over synthesizing from attachmentId', () => {
+    const pres = injectionPresentation();
+    expect(pres.renderInjectionHtml(steerRound([
+      { kind: 'image', attachmentId: 'img_1', preview: '/api/images/uploaded.png' },
+    ]))).toContain('src="/api/images/uploaded.png"');
+    expect(pres.renderInjectionHtml(steerRound([
+      { kind: 'image', attachmentId: 'img_2', sourceUrl: '/api/v4/media/attachments/img_2/source?inline=1' },
+    ]))).toContain('src="/api/v4/media/attachments/img_2/source?inline=1"');
+    expect(pres.renderInjectionHtml(steerRound([
+      { kind: 'image', attachmentId: 'img_3', previewUrl: '/api/v4/media/attachments/img_3/preview' },
+    ]))).toContain('src="/api/v4/media/attachments/img_3/preview"');
+    // An unsafe explicit preview falls through to the attachmentId route, never an
+    // unsafe <img src>; when no safe source exists the tile degrades honestly.
+    const unsafe = pres.renderInjectionHtml(steerRound([
+      { kind: 'image', attachmentId: 'img_4', preview: 'javascript:alert(1)' },
+    ]));
+    expect(unsafe).not.toContain('javascript:');
+    expect(unsafe).toContain('src="/api/v4/media/attachments/img_4/source"');
+  });
+
+  it('shows an honest unavailable placeholder instead of a broken <img> for unresolvable/malformed images', () => {
+    const html = injectionPresentation().renderInjectionHtml(steerRound([
+      { kind: 'image' },
+      { kind: 'image', preview: 'javascript:alert(1)' },
+      { kind: 'image', attachmentId: '   ', preview: 'data:image/svg+xml,<svg/>' },
+    ]));
+    expect(html).not.toContain('<img');
+    expect(html).not.toContain('javascript:');
+    expect(html).not.toContain('data:image/svg');
+    expect(html.match(/msg-img-thumb[^"]*placeholder/g)?.length).toBe(3);
+    expect(html.match(/msg-img-placeholder-icon/g)?.length).toBe(3);
+    // An entry that still carries an attachmentId falls back to the registered
+    // original route (a real image), never to the unsafe explicit URL.
+    const mixed = injectionPresentation().renderInjectionHtml(steerRound([
+      { kind: 'image', preview: 'javascript:alert(1)' },
+      { kind: 'image', attachmentId: 'img_ok', preview: 'data:image/svg+xml,<svg/>' },
+    ]));
+    expect(mixed.match(/<img /g)?.length).toBe(1);
+    expect(mixed).toContain('src="/api/v4/media/attachments/img_ok/source"');
+    expect(mixed).not.toContain('javascript:');
+    expect(mixed).not.toContain('data:image/svg');
+    expect(mixed.match(/msg-img-placeholder-icon/g)?.length).toBe(1);
   });
 
   it('renders Rust-projected inbox injectionPayload directly without client XML regexes', () => {

@@ -4585,6 +4585,13 @@ fn needs_parent_wake(doc: &Value) -> bool {
     if !matches!(status, "completed" | "failed" | "cancelled") {
         return false;
     }
+    if doc
+        .get("auto_retry_requested")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
     if doc["parent_conversation_id"]
         .as_str()
         .is_none_or(|s| s.trim().is_empty())
@@ -5006,6 +5013,7 @@ fn mark_parent_notified_cas(
         if let Some(obj) = doc.as_object_mut() {
             obj.insert("parent_notified_attempt_id".into(), json!(attempt_token));
             obj.insert("parent_notified_status".into(), json!(mapped_status));
+            obj.insert("parent_notified".into(), json!(true));
             obj.insert("updated_at".into(), json!(now_iso()));
             obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
         }
@@ -5286,6 +5294,7 @@ pub fn settle_delegated_worker_attempt(
     let mut resolved_attempt_key = explicit_attempt.map(str::to_owned);
     let mut proj_for_cleanup = scope["projectPath"].as_str().unwrap_or("").to_owned();
     let mut just_settled = true;
+    let mut auto_retry_requested = false;
     let mut settled_record: Option<(String, Value, Option<u64>)> = None;
     let mut trace_turn_id = String::new();
     let mut trace_task_id = String::new();
@@ -5364,10 +5373,36 @@ pub fn settle_delegated_worker_attempt(
                 .get("settled_empty")
                 .and_then(Value::as_bool)
                 .unwrap_or(settled_empty);
+            auto_retry_requested = settled_empty
+                && doc
+                    .get("auto_retry_requested")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             settled_record = Some((stored_key, doc, version));
         } else {
             let now_ms = now_unix_ms();
             let now_str = now_iso();
+            let prior_retry_count = doc
+                .get("auto_retry_decision")
+                .and_then(|d| d.get("retry_count"))
+                .and_then(Value::as_u64)
+                .or_else(|| doc.get("auto_retry_count").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let (decision_eligible, decision_reason, decision_retry_count, decision_requested) =
+                if declared_status == "completed" {
+                    if settled_empty {
+                        if prior_retry_count == 0 {
+                            (true, "empty_settlement_retry_requested", 1u64, true)
+                        } else {
+                            (false, "retry_attempt_also_empty", prior_retry_count, false)
+                        }
+                    } else {
+                        (false, "valid_completion", prior_retry_count, false)
+                    }
+                } else {
+                    (false, "not_empty_settlement", prior_retry_count, false)
+                };
+            auto_retry_requested = settled_empty && decision_requested;
             if let Some(obj) = doc.as_object_mut() {
                 obj.entry("owner".to_owned())
                     .or_insert_with(|| json!(owner));
@@ -5378,10 +5413,25 @@ pub fn settle_delegated_worker_attempt(
                 } else {
                     obj.remove("settled_empty");
                 }
+                if declared_status == "completed" {
+                    obj.insert(
+                        "auto_retry_decision".into(),
+                        json!({
+                            "eligible": decision_eligible,
+                            "reason": decision_reason,
+                            "retry_count": decision_retry_count,
+                        }),
+                    );
+                    obj.insert("auto_retry_count".into(), json!(decision_retry_count));
+                    obj.insert("auto_retry_requested".into(), json!(decision_requested));
+                }
                 // Do NOT stamp `parent_notified_*` until `enqueue_or_steer_live_turn`
                 // durably succeeds below; clear any stale markers from prior attempts.
                 obj.remove("parent_notified_attempt_id");
                 obj.remove("parent_notified_status");
+                if declared_status == "completed" {
+                    obj.insert("parent_notified".into(), json!(false));
+                }
                 obj.remove("pending_launch");
                 obj.remove("waiting_on");
                 obj.insert("updated_at".into(), json!(now_str));
@@ -5421,6 +5471,13 @@ pub fn settle_delegated_worker_attempt(
             let settled_ver = rec.get("version").and_then(Value::as_u64);
             settled_record = Some((stored_key, doc, settled_ver));
         }
+    }
+
+    // First empty settlement requests an automatic retry decision and stays
+    // silent to the parent; only a subsequent empty (or non-retryable)
+    // settlement emits the ordinary single parent failure notice.
+    if auto_retry_requested {
+        return;
     }
 
     if just_settled
@@ -14933,7 +14990,8 @@ mod supply_and_liveness_tests {
         );
 
         // Case 3: When both `turn.get` and message-deriving `conversation.get` fail,
-        //         reconciliation still settles `completed` with empty `final_answer`.
+        //         reconciliation reads an empty final with zero commit/diff and
+        //         settles explicit failed (`worker_empty_settlement`).
         seed_assignment(
             &client,
             &worker_assignment_key(OWNER_ID, "asgn-rc-3"),
@@ -14966,7 +15024,16 @@ mod supply_and_liveness_tests {
             .unwrap()
             .unwrap()
             .1;
-        assert_eq!(settled3["status"], json!("completed"));
+        assert_eq!(settled3["status"], json!("failed"));
+        assert_eq!(settled3["error_detail"], json!("worker_empty_settlement"));
+        assert_eq!(
+            settled3["auto_retry_decision"],
+            json!({
+                "eligible": true,
+                "reason": "empty_settlement_retry_requested",
+                "retry_count": 1,
+            })
+        );
         assert_eq!(settled3["final_answer"], json!(""));
     }
 
@@ -16190,21 +16257,25 @@ mod supply_and_liveness_tests {
                 "Empty C",
             ),
         ] {
-            seed_assignment(
-                &client,
-                &worker_assignment_key(OWNER_ID, aid),
-                json!({
-                    "owner": OWNER_ID,
-                    "assignment_id": aid,
-                    "parent_conversation_id": coord,
-                    "worker_conversation_id": worker,
-                    "project_path": proj_str,
-                    "workspace": proj_str,
-                    "title": title,
-                    "status": "running",
-                    "attempt_id": attempt,
-                }),
-            );
+            let mut doc = json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "parent_conversation_id": coord,
+                "worker_conversation_id": worker,
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": title,
+                "status": "running",
+                "attempt_id": attempt,
+            });
+            if aid == "asgn-empty-c" {
+                doc["auto_retry_decision"] = json!({
+                    "eligible": true,
+                    "reason": "empty_settlement_retry_requested",
+                    "retry_count": 1,
+                });
+            }
+            seed_assignment(&client, &worker_assignment_key(OWNER_ID, aid), doc);
         }
         let scope_a = json!({
             "assignmentId": "asgn-empty-a",
@@ -16245,15 +16316,22 @@ mod supply_and_liveness_tests {
             json!("worker_empty_settlement"),
             "empty completion must carry explicit error code: {doc_a}"
         );
-        let wake_a = coord_turn_text(&client, "coord-empty-a");
-        assert!(wake_a.contains("status=failed"), "{wake_a}");
-        assert!(
-            wake_a.contains("ended with an empty result"),
-            "notice must state the Worker ended empty: {wake_a}"
+        assert_eq!(
+            doc_a["auto_retry_decision"],
+            json!({
+                "eligible": true,
+                "reason": "empty_settlement_retry_requested",
+                "retry_count": 1,
+            }),
+            "first empty settlement must request automatic retry: {doc_a}"
         );
+        assert_eq!(doc_a["auto_retry_requested"], json!(true), "{doc_a}");
+        assert_eq!(doc_a["parent_notified"], json!(false), "{doc_a}");
+        assert!(doc_a.get("parent_notified_status").is_none(), "{doc_a}");
+        let wake_a = coord_turn_text(&client, "coord-empty-a");
         assert!(
-            wake_a.contains("dispatch_project_assignment"),
-            "notice must direct the Coordinator to inspect/re-dispatch: {wake_a}"
+            wake_a.is_empty(),
+            "first empty settlement must not notify parent: {wake_a}"
         );
 
         // Idempotency fence: replaying the same settlement emits no duplicate
@@ -16310,6 +16388,15 @@ mod supply_and_liveness_tests {
             .1;
         assert_eq!(doc_b["status"], json!("completed"));
         assert!(doc_b.get("settled_empty").is_none(), "{doc_b}");
+        assert_eq!(
+            doc_b["auto_retry_decision"],
+            json!({
+                "eligible": false,
+                "reason": "valid_completion",
+                "retry_count": 0,
+            }),
+            "{doc_b}"
+        );
         let wake_b = coord_turn_text(&client, "coord-empty-b");
         assert!(wake_b.contains("delivered the fix"), "{wake_b}");
         assert!(
@@ -16345,6 +16432,16 @@ mod supply_and_liveness_tests {
         assert_eq!(doc_c["status"], json!("failed"));
         assert_eq!(doc_c["settled_empty"], json!(true));
         assert_eq!(doc_c["error_detail"], json!("worker_empty_settlement"));
+        assert_eq!(
+            doc_c["auto_retry_decision"],
+            json!({
+                "eligible": false,
+                "reason": "retry_attempt_also_empty",
+                "retry_count": 1,
+            }),
+            "{doc_c}"
+        );
+        assert_eq!(doc_c["auto_retry_requested"], json!(false));
         assert!(doc_c.get("parent_notified_status").is_none(), "{doc_c}");
         proxy.set_fail_op(None);
         assert_eq!(
@@ -16458,6 +16555,17 @@ mod supply_and_liveness_tests {
             "{doc_zero}"
         );
         assert_eq!(doc_zero["settled_empty"], json!(true), "{doc_zero}");
+        assert_eq!(
+            doc_zero["auto_retry_decision"],
+            json!({
+                "eligible": true,
+                "reason": "empty_settlement_retry_requested",
+                "retry_count": 1,
+            }),
+            "{doc_zero}"
+        );
+        assert_eq!(doc_zero["auto_retry_requested"], json!(true), "{doc_zero}");
+        assert_eq!(doc_zero["parent_notified"], json!(false), "{doc_zero}");
         assert_eq!(doc_zero["head_commit"], json!(base_sha), "{doc_zero}");
         assert!(
             doc_zero["final_answer"]
@@ -16468,7 +16576,10 @@ mod supply_and_liveness_tests {
             "empty final must stay blank: {doc_zero}"
         );
         let wake_zero = coord_turn_text(&client, "coord-zero");
-        assert!(wake_zero.contains("status=failed"), "{wake_zero}");
+        assert!(
+            wake_zero.is_empty(),
+            "first empty settlement must stay silent while retry is requested: {wake_zero}"
+        );
 
         // 2. Empty final WITH a new commit beyond base stays `completed`.
         std::fs::write(proj.join("worker-change.txt"), "real change\n").unwrap();
@@ -16495,6 +16606,15 @@ mod supply_and_liveness_tests {
         assert_eq!(doc_commit["status"], json!("completed"), "{doc_commit}");
         assert!(doc_commit.get("settled_empty").is_none(), "{doc_commit}");
         assert!(doc_commit.get("error_detail").is_none(), "{doc_commit}");
+        assert_eq!(
+            doc_commit["auto_retry_decision"],
+            json!({
+                "eligible": false,
+                "reason": "valid_completion",
+                "retry_count": 0,
+            }),
+            "{doc_commit}"
+        );
         assert_eq!(doc_commit["head_commit"], json!(head_after_commit));
         let wake_commit = coord_turn_text(&client, "coord-zero-commit");
         assert!(wake_commit.contains("status=completed"), "{wake_commit}");
@@ -16519,9 +16639,243 @@ mod supply_and_liveness_tests {
         assert_eq!(doc_final["status"], json!("completed"), "{doc_final}");
         assert!(doc_final.get("settled_empty").is_none(), "{doc_final}");
         assert!(doc_final.get("error_detail").is_none(), "{doc_final}");
+        assert_eq!(
+            doc_final["auto_retry_decision"],
+            json!({
+                "eligible": false,
+                "reason": "valid_completion",
+                "retry_count": 0,
+            }),
+            "{doc_final}"
+        );
         let wake_final = coord_turn_text(&client, "coord-zero-final");
         assert!(wake_final.contains("status=completed"), "{wake_final}");
         assert!(wake_final.contains("delivered the fix"), "{wake_final}");
+    }
+
+    #[test]
+    fn empty_settlement_auto_retry_decision_is_silent_first_and_notifies_once_second() {
+        let db = IsolatedDb::start("empty-retry-decision");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("empty-retry-decision-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        for coord in ["coord-rd-empty", "coord-rd-valid"] {
+            create_conv(&client, coord, &proj_str, "project_coordinator_l1");
+        }
+        create_conv(&client, "worker-rd-empty", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-rd-empty"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-rd-empty",
+                "parent_conversation_id": "coord-rd-empty",
+                "worker_conversation_id": "worker-rd-empty",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Auto retry decision",
+                "status": "running",
+                "attempt_id": "att-rd-1",
+            }),
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-rd-valid"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-rd-valid",
+                "parent_conversation_id": "coord-rd-valid",
+                "worker_conversation_id": "worker-rd-valid",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Valid completion",
+                "status": "running",
+                "attempt_id": "att-rv-1",
+            }),
+        );
+        let scope_empty = json!({
+            "assignmentId": "asgn-rd-empty",
+            "parentConversationId": "coord-rd-empty",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Auto retry decision",
+        });
+
+        // First empty settlement: eligible=true, retry requested, NO parent notice.
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-rd-empty",
+            Some("att-rd-1"),
+            &scope_empty,
+            "completed",
+            "",
+            None,
+            &data_root.0,
+            None,
+        );
+        let first = find_assignment(&client, OWNER_ID, "asgn-rd-empty")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(first["status"], json!("failed"), "{first}");
+        assert_eq!(first["error_detail"], json!("worker_empty_settlement"));
+        assert_eq!(first["settled_empty"], json!(true));
+        assert_eq!(
+            first["auto_retry_decision"],
+            json!({
+                "eligible": true,
+                "reason": "empty_settlement_retry_requested",
+                "retry_count": 1,
+            }),
+            "{first}"
+        );
+        assert_eq!(first["auto_retry_requested"], json!(true), "{first}");
+        assert_eq!(first["parent_notified"], json!(false), "{first}");
+        assert!(first.get("parent_notified_status").is_none(), "{first}");
+        assert!(
+            coord_turn_text(&client, "coord-rd-empty").is_empty(),
+            "first empty settlement must not notify parent"
+        );
+        // Simulate the retried Worker attempt being launched under a new attempt id.
+        let (key, mut doc, ver) = find_assignment(&client, OWNER_ID, "asgn-rd-empty")
+            .unwrap()
+            .unwrap();
+        doc["status"] = json!("running");
+        doc["attempt_id"] = json!("att-rd-2");
+        if let Some(obj) = doc.as_object_mut() {
+            obj.remove("settled_attempt_id");
+            obj.remove("settled_empty");
+        }
+        record_put(
+            &client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &key,
+            doc,
+            ver,
+            "test-advance-empty-retry-attempt",
+        )
+        .expect("advance retry attempt");
+
+        // Second empty settlement: eligible=false, keeps explicit failure, notifies once.
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-rd-empty",
+            Some("att-rd-2"),
+            &scope_empty,
+            "completed",
+            "",
+            None,
+            &data_root.0,
+            None,
+        );
+        let second = find_assignment(&client, OWNER_ID, "asgn-rd-empty")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(second["status"], json!("failed"), "{second}");
+        assert_eq!(second["error_detail"], json!("worker_empty_settlement"));
+        assert_eq!(second["settled_empty"], json!(true));
+        assert_eq!(
+            second["auto_retry_decision"],
+            json!({
+                "eligible": false,
+                "reason": "retry_attempt_also_empty",
+                "retry_count": 1,
+            }),
+            "{second}"
+        );
+        assert_eq!(second["auto_retry_requested"], json!(false), "{second}");
+        assert_eq!(second["parent_notified"], json!(true), "{second}");
+        assert_eq!(second["parent_notified_status"], json!("failed"));
+        assert_eq!(second["parent_notified_attempt_id"], json!("att-rd-2"));
+        let wake = coord_turn_text(&client, "coord-rd-empty");
+        assert_eq!(
+            wake.matches("[Worker Settlement Notice").count(),
+            1,
+            "second empty settlement must notify exactly once: {wake}"
+        );
+        assert!(wake.contains("status=failed"), "{wake}");
+        // No worker redispatch turn/queue row was created by either settlement.
+        let worker_turns = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "worker-rd-empty", "user_id": OWNER_ID}).as_object(),
+                None,
+                None,
+            )
+            .expect("worker turns");
+        assert!(
+            worker_turns.as_array().is_none_or(|rows| rows.is_empty()),
+            "empty settlement decision must not redispatch worker yet: {worker_turns}"
+        );
+
+        // Replaying the second attempt emits no further parent notice.
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-rd-empty",
+            Some("att-rd-2"),
+            &scope_empty,
+            "completed",
+            "",
+            None,
+            &data_root.0,
+            None,
+        );
+        assert!(
+            proxy
+                .take_recorded()
+                .iter()
+                .all(|(op, _)| op != "turn.create_pair"),
+            "replayed second empty settlement must not notify again"
+        );
+
+        // Valid completion: completed, eligible=false, never retried.
+        let scope_valid = json!({
+            "assignmentId": "asgn-rd-valid",
+            "parentConversationId": "coord-rd-valid",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Valid completion",
+        });
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-rd-valid",
+            Some("att-rv-1"),
+            &scope_valid,
+            "completed",
+            "delivered",
+            None,
+            &data_root.0,
+            None,
+        );
+        let valid = find_assignment(&client, OWNER_ID, "asgn-rd-valid")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(valid["status"], json!("completed"), "{valid}");
+        assert_eq!(
+            valid["auto_retry_decision"],
+            json!({
+                "eligible": false,
+                "reason": "valid_completion",
+                "retry_count": 0,
+            }),
+            "{valid}"
+        );
+        assert_eq!(valid["auto_retry_requested"], json!(false), "{valid}");
+        assert!(valid.get("settled_empty").is_none(), "{valid}");
+        let valid_wake = coord_turn_text(&client, "coord-rd-valid");
+        assert!(valid_wake.contains("status=completed"), "{valid_wake}");
     }
 
     #[test]

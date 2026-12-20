@@ -154,7 +154,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .handler(PROJECTS_BRAIN, "project_coordinator_progress_history_read"),
     v4("POST", "/api/v4/project/coordination/progress/prune", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_coordinator_progress_prune_post")
-        .describe(&["project"], "Prune finished, terminal-limit, orphaned, or named tasks off the Coordinator task board while preserving task history")
+        .describe(&["project"], "Archive accountable finished or cancelled tasks off the Coordinator task board and rewrite open limits/orphaned dispatches in place to cancelled with a reason")
         .handler(PROJECTS_PROGRESS_PRUNE, "project_coordinator_progress_prune"),
     v4("POST", "/api/v4/project/coordination/progress/revive", Require(&["conversations"]))
         .operation("api_v1_project_brain_v4_project_coordinator_progress_revive_post")

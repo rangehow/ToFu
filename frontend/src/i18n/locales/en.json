@@ -1011,6 +1011,7 @@
   "coordinatorProgress.pruneCount.orphaned": "{count} orphaned",
   "coordinatorProgress.pruneCount.stale": "{count} stale in-progress",
   "coordinatorProgress.pruneFailed": "Could not clean the task board right now.",
+  "coordinatorProgress.pruneMarkedCancelled": "Marked {count} task(s) as cancelled pending archive (history preserved; archiving now).",
   "coordinatorProgress.pruneNone": "No finished or orphaned tasks to clean.",
   "coordinatorProgress.prunePreviewNote": "Active work stays on the board. Archived items remain searchable in Task history.",
   "coordinatorProgress.prunePreviewToggle": "Preview {count} item(s) to archive",

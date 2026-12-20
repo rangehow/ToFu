@@ -357,6 +357,36 @@ pub fn apply_parameter_aliases(
             &["pattern", "regex", "search_term", "text"],
             notes,
         );
+        // Models sometimes reuse web_search's `queries` batch field for
+        // grep_search and send the array as a JSON-encoded string. Map that
+        // near-miss onto the canonical single/batch fields before schema
+        // coercion turns a JSON-encoded array string into a real array.
+        if !obj.contains_key("query") && !obj.contains_key("searches") {
+            if let Some(raw) = obj.remove("queries") {
+                let json_parsed = raw
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok());
+                let candidate = json_parsed.as_ref().unwrap_or(&raw);
+                match candidate {
+                    Value::Array(items) => {
+                        obj.insert("searches".to_owned(), Value::Array(items.clone()));
+                        notes.push("alias:queries->searches".into());
+                    }
+                    Value::Object(item) => {
+                        obj.insert(
+                            "searches".to_owned(),
+                            Value::Array(vec![Value::Object(item.clone())]),
+                        );
+                        notes.push("alias:queries->searches".into());
+                    }
+                    Value::String(s) if !s.trim().is_empty() => {
+                        obj.insert("query".to_owned(), Value::String(s.trim().to_owned()));
+                        notes.push("alias:queries->query".into());
+                    }
+                    _ => notes.push("dropped:queries".into()),
+                }
+            }
+        }
     }
     if tool_name == "web_search" {
         alias_if_missing(obj, "query", &["q", "search_query"], notes);
@@ -724,5 +754,33 @@ mod tests {
             parse_and_repair_tool_arguments_for_finish("write_file", complete, Some(&schema), true)
                 .unwrap();
         assert_eq!(ok.args["path"], "src/app.rs");
+    }
+
+    #[test]
+    fn repairs_grep_search_queries_batch_alias_from_web_search_shape() {
+        let schemas = crate::engine::tools::registry::builtin_tool_schemas();
+        let schema = &schemas["grep_search"];
+        let batch = json!({
+            "queries": "[{\"query\": \"cited\", \"path\": \"frontend/src\", \"glob\": \"!**/locales/**\", \"max_results\": 40}, {\"query\": \"evidence-pill|sources\", \"path\": \"frontend/src\", \"max_results\": 40}]"
+        })
+        .to_string();
+        let out = parse_and_repair_tool_arguments("grep_search", &batch, Some(schema)).unwrap();
+        assert!(out.repaired);
+        let searches = out.args["searches"]
+            .as_array()
+            .expect("repaired searches array");
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[0]["query"], "cited");
+        assert_eq!(searches[1]["query"], "evidence-pill|sources");
+        assert!(out.args.get("queries").is_none());
+
+        let single = parse_and_repair_tool_arguments(
+            "grep_search",
+            r#"{"queries":"evidence-pill"}"#,
+            Some(schema),
+        )
+        .unwrap();
+        assert_eq!(single.args["query"], "evidence-pill");
+        assert!(single.args.get("queries").is_none());
     }
 }

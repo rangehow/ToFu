@@ -851,15 +851,27 @@ it('shows the 1-click prune action only when finished or orphaned tasks exist, c
     { taskKey: KEY_A, status: 'in_progress', phase: 'active', live: true, assignmentId: 'a-live', conversationId: 'w-live' },
     { taskKey: KEY_B, status: 'pending', phase: 'ready_to_dispatch', live: false },
   ];
-  const prunePort = vi.fn(async () => ({
-    pruned_count: 3,
-    pruned_completed: 1,
-    pruned_cancelled: 1,
-    pruned_orphans: 1,
-    remaining_count: 2,
-    revision: 6,
-    removed_titles: ['Fix the folder dialog', 'Old spike', 'Orphaned row'],
-  }));
+  const prunePort = vi.fn(async (options?: { onlyCancelled?: boolean }) => options?.onlyCancelled
+    ? {
+        pruned_count: 1,
+        pruned_completed: 0,
+        pruned_cancelled: 1,
+        pruned_limits: 0,
+        pruned_orphans: 0,
+        remaining_count: 1,
+        revision: 7,
+        removed_titles: ['Active task'],
+      }
+    : {
+        pruned_count: 0,
+        pruned_completed: 0,
+        pruned_cancelled: 0,
+        pruned_limits: 0,
+        pruned_orphans: 0,
+        remaining_count: 2,
+        revision: 6,
+        removed_titles: [],
+      });
   card.render(
     { kind: 'board', board: cleanBoard, taskKeys: [KEY_A, KEY_B], progressEvidence: liveEvidence, projectPath: '/repo/clean' },
     { ...actions(), prune: prunePort },
@@ -889,18 +901,27 @@ it('shows the 1-click prune action only when finished or orphaned tasks exist, c
   orphanBtn!.click();
   expect(prunePort).toHaveBeenCalledTimes(1);
   resolvePrune({
-    pruned_count: 3,
-    pruned_completed: 1,
-    pruned_cancelled: 1,
-    pruned_orphans: 1,
+    pruned_count: 0,
+    pruned_completed: 0,
+    pruned_cancelled: 0,
+    pruned_limits: 0,
+    pruned_orphans: 0,
     remaining_count: 2,
     revision: 6,
-    removed_titles: ['Fix the folder dialog', 'Old spike', 'Orphaned row'],
+    removed_titles: [],
   });
   await vi.waitFor(() => expect(orphanBtn!.disabled).toBe(false));
   expect(orphanBtn!.getAttribute('aria-busy')).toBeNull();
+  // Open orphan rows are rewritten in place to cancelled+reason, never deleted:
+  // the UI marks them cancelled pending archive and immediately archives them.
+  expect(prunePort.mock.calls[0]).toEqual([]);
+  expect(prunePort).toHaveBeenNthCalledWith(2, { onlyCancelled: true });
   expect(toastSpy).toHaveBeenCalledWith(
-    'coordinatorProgress.prunedToast:{"count":3,"remaining":2}',
+    'coordinatorProgress.pruneMarkedCancelled:{"count":1}',
+    { variant: 'info' },
+  );
+  expect(toastSpy).toHaveBeenCalledWith(
+    'coordinatorProgress.prunedToast:{"count":1,"remaining":1}',
     { variant: 'success' },
   );
 
@@ -985,15 +1006,27 @@ it('displays exact prune breakdown counts, archive preview list, and instant inl
   ]);
 
   const card = createCoordinatorProgress(ports());
-  const prunePort = vi.fn(async () => ({
-    pruned_count: 3,
-    pruned_completed: 1,
-    pruned_cancelled: 1,
-    pruned_orphans: 1,
-    remaining_count: 2,
-    revision: 13,
-    removed_titles: ['Orphaned worker row', 'Shipped feature', 'Dropped prototype'],
-  }));
+  const prunePort = vi.fn(async (options?: { onlyCancelled?: boolean }) => options?.onlyCancelled
+    ? {
+        pruned_count: 1,
+        pruned_completed: 0,
+        pruned_cancelled: 1,
+        pruned_limits: 0,
+        pruned_orphans: 0,
+        remaining_count: 2,
+        revision: 14,
+        removed_titles: ['Orphaned worker row'],
+      }
+    : {
+        pruned_count: 2,
+        pruned_completed: 1,
+        pruned_cancelled: 1,
+        pruned_limits: 0,
+        pruned_orphans: 0,
+        remaining_count: 3,
+        revision: 13,
+        removed_titles: ['Shipped feature', 'Dropped prototype'],
+      });
   card.render(
     { kind: 'board', board: mixedBoard, taskKeys: keys, progressEvidence: evidence, projectPath: '/repo/hygiene' },
     { ...actions(), prune: prunePort },
@@ -1018,7 +1051,9 @@ it('displays exact prune breakdown counts, archive preview list, and instant inl
   const previewTitles = [...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent);
   expect(previewTitles).toEqual(['Orphaned worker row', 'Shipped feature', 'Dropped prototype']);
 
-  // Clicking 1-click prune triggers prunePort, toasts, and paints an instant inline feedback badge.
+  // Clicking 1-click prune removes finished rows, marks the converted orphan cancelled,
+  // follows up with prune_cancelled to archive it, and paints the combined feedback badge.
+  toastSpy.mockReset();
   card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
   await vi.waitFor(() => {
     const feedback = card.el.querySelector<HTMLElement>('.coordinator-progress-prune-feedback');
@@ -1026,6 +1061,11 @@ it('displays exact prune breakdown counts, archive preview list, and instant inl
     expect(feedback?.dataset.tone).toBe('success');
     expect(feedback?.textContent).toBe('coordinatorProgress.prunedToast:{"count":3,"remaining":2}');
   });
+  expect(prunePort).toHaveBeenNthCalledWith(2, { onlyCancelled: true });
+  expect(toastSpy).toHaveBeenCalledWith(
+    'coordinatorProgress.pruneMarkedCancelled:{"count":1}',
+    { variant: 'info' },
+  );
 });
 
 it('classifies all pending wait categories transparently, flags dangling decisions, separates terminal limits, and wires 1-click revive & archive-limits actions', async () => {
@@ -1091,16 +1131,43 @@ it('classifies all pending wait categories transparently, flags dangling decisio
     counts: { readyToDispatch: 0, danglingDecision: 1, orphanedDispatch: 0, externalResource: 0 },
     targetedTitles: ['Ghost owner decision'],
   }));
-  const prunePort = vi.fn(async () => ({
-    pruned_count: 1,
-    pruned_completed: 0,
-    pruned_cancelled: 0,
-    pruned_limits: 1,
-    pruned_orphans: 0,
-    remaining_count: 5,
-    revision: 22,
-    removed_titles: ['Unsupported H200 tier'],
-  }));
+  let pruneArchived = 0;
+  const prunePort = vi.fn(async (options?: { onlyCancelled?: boolean; onlyLimits?: boolean; includeLimits?: boolean }) => {
+    if (options?.onlyCancelled) {
+      pruneArchived += 1;
+      return {
+        pruned_count: 1,
+        pruned_completed: 0,
+        pruned_cancelled: 1,
+        pruned_limits: 0,
+        pruned_orphans: 0,
+        remaining_count: pruneArchived <= 1 ? 5 : 4,
+        revision: 21 + pruneArchived,
+        removed_titles: [pruneArchived <= 1 ? 'Unsupported H200 tier' : 'Zombie pending dispatch'],
+      };
+    }
+    return options?.onlyLimits
+      ? {
+          pruned_count: 0,
+          pruned_completed: 0,
+          pruned_cancelled: 0,
+          pruned_limits: 0,
+          pruned_orphans: 0,
+          remaining_count: 6,
+          revision: 22,
+          removed_titles: [],
+        }
+      : {
+          pruned_count: 0,
+          pruned_completed: 0,
+          pruned_cancelled: 0,
+          pruned_limits: 0,
+          pruned_orphans: 0,
+          remaining_count: 5,
+          revision: 23,
+          removed_titles: [],
+        };
+  });
   const openQuestionPort = vi.fn();
 
   const card = createCoordinatorProgress(ports());
@@ -1154,11 +1221,14 @@ it('classifies all pending wait categories transparently, flags dangling decisio
     mode: 'external_resource',
   }));
 
-  // Separated limits section offers 1-click archive-limits calling prune({ onlyLimits: true }).
+  // Separated limits section offers 1-click archive-limits: prune_limits only marks the
+  // row cancelled, then the follow-up prune_cancelled archives it.
   const archiveLimitsBtn = limitSection.querySelector<HTMLButtonElement>('[data-action="archive-limits"]')!;
   expect(archiveLimitsBtn.textContent).toBe('coordinatorProgress.archiveLimitsAction');
   archiveLimitsBtn.click();
-  await vi.waitFor(() => expect(prunePort).toHaveBeenCalledWith({ onlyLimits: true }));
+  await vi.waitFor(() => expect(prunePort).toHaveBeenCalledWith({ onlyCancelled: true }));
+  expect(prunePort).toHaveBeenNthCalledWith(1, { onlyLimits: true });
+  expect(prunePort).toHaveBeenNthCalledWith(2, { onlyCancelled: true });
 
   // Board-level 1-click revive button wakes all 4 revivable tasks.
   const reviveAllBtn = card.el.querySelector<HTMLButtonElement>('[data-action="revive-board"]')!;
@@ -1171,6 +1241,7 @@ it('classifies all pending wait categories transparently, flags dangling decisio
   expect(limitChip?.textContent).toBe('coordinatorProgress.pruneCount.limits:{"count":1}');
   card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
   await vi.waitFor(() => expect(prunePort).toHaveBeenCalledWith({ includeLimits: true }));
+  await vi.waitFor(() => expect(pruneArchived).toBe(2));
 });
 
 it('leaves .coordinator-progress-content empty while folded, keeps footer mounted, and populates tasks on toggle open', () => {
@@ -1256,4 +1327,78 @@ it('shows distinct project owner labels when projects share one coordinatorTitle
     .toBe('coordinatorProgress.title · Beta · Project coordinator');
   // The same label resolver feeds the overview entry button on the header.
   expect(alpha.el.querySelector('.coordinator-progress-overview-entry')?.textContent).toBe('coordinatorProgress.overviewEntry');
+});
+
+it('marks limit rows cancelled when prune_limits deletes nothing and posts a follow-up prune_cancelled archive', async () => {
+  toastSpy.mockReset();
+  transportSpy.mockReset();
+  const K_LIMIT = '5'.repeat(32);
+  const limitBoard: CoordinatorProgressBoard = {
+    revision: 30,
+    updatedAt: Date.UTC(2026, 10, 2, 12, 0),
+    summary: 'One terminal limit',
+    tasks: [
+      {
+        title: 'Unsupported H200 tier', status: 'pending',
+        blocker: { kind: 'needs_external_resource', resource: 'H200 node', check: 'ssh', unavailable: true, limit: 'Not provisioned' },
+      },
+    ],
+  };
+  const evidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: K_LIMIT, status: 'pending', phase: 'limit', waitKind: 'terminal_limit', live: false },
+  ];
+  transportSpy
+    .mockResolvedValueOnce({
+      pruned_count: 0,
+      pruned_completed: 0,
+      pruned_cancelled: 0,
+      pruned_limits: 0,
+      pruned_orphans: 0,
+      remaining_count: 1,
+      revision: 31,
+      removed_titles: [],
+    })
+    .mockResolvedValueOnce({
+      pruned_count: 1,
+      pruned_completed: 0,
+      pruned_cancelled: 1,
+      pruned_limits: 0,
+      pruned_orphans: 0,
+      remaining_count: 0,
+      revision: 32,
+      removed_titles: ['Unsupported H200 tier'],
+    });
+  const card = createCoordinatorProgress(ports());
+  const retry = vi.fn();
+  card.render(
+    { kind: 'board', board: limitBoard, taskKeys: [K_LIMIT], progressEvidence: evidence, projectPath: '/repo/limits' },
+    { history: vi.fn(), retry },
+  );
+  card.el.querySelector<HTMLButtonElement>('[data-action="archive-limits"]')!.click();
+  await vi.waitFor(() => expect(retry).toHaveBeenCalledOnce());
+  expect(transportSpy).toHaveBeenNthCalledWith(1, '/api/v4/project/coordination/progress/prune', {
+    method: 'POST',
+    json: {
+      path: '/repo/limits',
+      prune_completed: false,
+      prune_cancelled: false,
+      prune_limits: true,
+      prune_orphaned_dispatches: false,
+    },
+    onError: 'throw',
+  });
+  expect(transportSpy).toHaveBeenNthCalledWith(2, '/api/v4/project/coordination/progress/prune', {
+    method: 'POST',
+    json: { path: '/repo/limits', prune_cancelled: true },
+    onError: 'throw',
+  });
+  expect(toastSpy).toHaveBeenCalledWith(
+    'coordinatorProgress.pruneMarkedCancelled:{"count":1}',
+    { variant: 'info' },
+  );
+  await vi.waitFor(() => {
+    const feedback = card.el.querySelector<HTMLElement>('.coordinator-progress-prune-feedback');
+    expect(feedback?.dataset.tone).toBe('success');
+    expect(feedback?.textContent).toBe('coordinatorProgress.prunedToast:{"count":1,"remaining":0}');
+  });
 });

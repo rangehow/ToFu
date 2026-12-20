@@ -300,6 +300,7 @@ export function renderNativeQueueItem(
   header.className = 'message-header conversation-queue-item__header';
   const icon = document.createElement('span');
   icon.className = 'queue-item-icon';
+  icon.setAttribute('aria-hidden', 'true');
   icon.innerHTML = QUEUE_ITEM_ICON_SVG;
   const label = document.createElement('span');
   label.className = 'message-role';
@@ -327,12 +328,6 @@ export function renderNativeQueueItem(
     )} ${item.source.fromConv}`;
     header.appendChild(source);
   }
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'msg-action-btn queue-item-cancel';
-  cancel.dataset.conversationAction = 'remove-queue';
-  cancel.textContent = textFor(ports, 'queue.cancelMsg', 'Cancel');
-  header.appendChild(cancel);
   const body = document.createElement('div');
   body.className = 'message-body conversation-queue-item__body';
   body.textContent = item.text || textFor(ports, 'queue.attachment', 'Attachment');
@@ -344,11 +339,19 @@ export function renderNativeQueueItem(
     item.source.hasRefs ? 'ref' : '',
     item.source.hasQuotes ? 'quote' : '',
   ].filter(Boolean);
-  if (attachmentKinds.length) {
-    const attachments = document.createElement('span');
+  const attachments = attachmentKinds.length
+    ? document.createElement('span')
+    : null;
+  if (attachments) {
     attachments.className = 'queue-item-attachments';
     attachments.textContent = attachmentKinds.join(' · ');
-    body.appendChild(attachments);
   }
-  node.replaceChildren(header, body);
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'msg-action-btn queue-item-cancel';
+  cancel.dataset.conversationAction = 'remove-queue';
+  cancel.textContent = textFor(ports, 'queue.cancelMsg', 'Cancel');
+  node.replaceChildren(...[header, body, attachments, cancel].filter(
+    (child): child is HTMLElement => child !== null,
+  ));
 }

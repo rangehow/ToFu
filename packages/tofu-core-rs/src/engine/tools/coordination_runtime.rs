@@ -5428,6 +5428,40 @@ pub fn settle_delegated_worker_attempt(
                 return;
             }
         }
+        // Same-attempt terminal finality fence: once this exact attempt has a
+        // durable terminal outcome, a later settlement of the same attempt must
+        // not rewrite that outcome (status, error, final answer, commit
+        // evidence) or emit another parent wake. The worker job's own terminal
+        // path, orphan reconciliation and admission/refusal settling race on one
+        // attempt and can label it differently (`failed` vs `cancelled`); the
+        // first observed outcome is authoritative. The one exception is an
+        // orphan-inferred fallback (`orphaned_no_live_worker` /
+        // `orphaned_launching_no_payload`), which is not an observed attempt
+        // outcome: a later observed settlement for the same attempt supersedes it
+        // so completed work is not lost. Same-status replays still fall through
+        // to the idempotent parent-wake retry below, and rework/re-dispatch
+        // resets `status` to `"running"` with a fresh `attempt_id`.
+        let settled_this_attempt = doc
+            .get("settled_attempt_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            == Some(attempt_token);
+        let inferred_orphan_settlement = matches!(
+            doc.get("error_detail").and_then(Value::as_str),
+            Some("orphaned_no_live_worker" | "orphaned_launching_no_payload")
+        );
+        let incoming_inferred_orphan = matches!(
+            error_detail,
+            Some("orphaned_no_live_worker" | "orphaned_launching_no_payload")
+        );
+        if is_terminal_assignment_status(current_status)
+            && settled_this_attempt
+            && current_status != Some(mapped_status)
+            && !(inferred_orphan_settlement && !incoming_inferred_orphan)
+        {
+            return;
+        }
         let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
         let already_notified_attempt = doc
             .get("parent_notified_attempt_id")
@@ -5522,6 +5556,10 @@ pub fn settle_delegated_worker_attempt(
                 obj.insert("final_answer".into(), json!(summary));
                 if let Some(err) = error_detail {
                     obj.insert("error_detail".into(), json!(err));
+                } else {
+                    // A clean outcome carries no error code; never leave a
+                    // previous attempt's or an orphan inference's code behind.
+                    obj.remove("error_detail");
                 }
                 // The stop that ended this attempt, in the attempt's own record: the
                 // closed-set cause, the restart that asked for it (or the fact that
@@ -15979,6 +16017,283 @@ mod supply_and_liveness_tests {
             .unwrap();
         assert_eq!(applied["status"], json!("running"));
         assert_eq!(applied["attempt_id"], json!("att-succ"));
+    }
+
+    #[test]
+    fn settle_delegated_worker_attempt_keeps_one_terminal_outcome_per_attempt() {
+        let db = IsolatedDb::start("settle-terminal-finality");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("settle-terminal-finality-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        for coord in [
+            "coord-final-a",
+            "coord-final-b",
+            "coord-final-c",
+            "coord-final-d",
+        ] {
+            create_conv(&client, coord, &proj_str, "project_coordinator_l1");
+        }
+        let scope = |aid: &str, coord: &str| {
+            json!({
+                "assignmentId": aid,
+                "parentConversationId": coord,
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "title": aid,
+            })
+        };
+        let seed = |aid: &str, coord: &str, worker: &str, doc: Value| {
+            let mut row = json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "parent_conversation_id": coord,
+                "worker_conversation_id": worker,
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": aid,
+            });
+            for (key, value) in doc.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            seed_assignment(&client, &worker_assignment_key(OWNER_ID, aid), row);
+        };
+
+        // 1. An observed `failed` settlement for `att-final-1` is terminal: a late
+        //    `cancelled`/`orphaned_no_live_worker` race for the same attempt must
+        //    not flip the status, replace the error or emit a second parent wake.
+        seed(
+            "asgn-final-failed",
+            "coord-final-a",
+            "worker-final-a",
+            json!({
+                "status": "failed",
+                "attempt_id": "att-final-1",
+                "settled_attempt_id": "att-final-1",
+                "error_detail": "external_runtime_admission_required",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-final-1",
+            }),
+        );
+        let (_, _, failed_ver) = find_assignment(&client, OWNER_ID, "asgn-final-failed")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-a",
+            Some("att-final-1"),
+            &scope("asgn-final-failed", "coord-final-a"),
+            "cancelled",
+            "",
+            Some("orphaned_no_live_worker"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "a conflicting terminal settlement for a settled attempt must not write or wake: {recorded:?}"
+        );
+        let (_, failed_doc, failed_ver_after) =
+            find_assignment(&client, OWNER_ID, "asgn-final-failed")
+                .unwrap()
+                .unwrap();
+        assert_eq!(failed_doc["status"], json!("failed"), "{failed_doc}");
+        assert_eq!(
+            failed_doc["error_detail"],
+            json!("external_runtime_admission_required"),
+            "{failed_doc}"
+        );
+        assert_eq!(
+            failed_doc["settled_attempt_id"],
+            json!("att-final-1"),
+            "{failed_doc}"
+        );
+        assert_eq!(
+            failed_doc["parent_notified_status"],
+            json!("failed"),
+            "{failed_doc}"
+        );
+        assert_eq!(
+            failed_doc["parent_notified_attempt_id"],
+            json!("att-final-1"),
+            "{failed_doc}"
+        );
+        assert_eq!(failed_ver_after, failed_ver, "record must not be rewritten");
+        assert!(
+            coord_turn_text(&client, "coord-final-a").is_empty(),
+            "blocked settlement must not wake the parent coordinator"
+        );
+
+        // 2. The reverse race: an observed `cancelled` settlement is not flipped to
+        //    `failed` by a late failure for the same attempt.
+        seed(
+            "asgn-final-cancelled",
+            "coord-final-b",
+            "worker-final-b",
+            json!({
+                "status": "cancelled",
+                "attempt_id": "att-final-2",
+                "settled_attempt_id": "att-final-2",
+                "parent_notified_status": "cancelled",
+                "parent_notified_attempt_id": "att-final-2",
+            }),
+        );
+        let (_, _, cancelled_ver) = find_assignment(&client, OWNER_ID, "asgn-final-cancelled")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-b",
+            Some("att-final-2"),
+            &scope("asgn-final-cancelled", "coord-final-b"),
+            "failed",
+            "",
+            Some("quota_exhausted"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "a late failure must not overwrite a settled cancellation: {recorded:?}"
+        );
+        let (_, cancelled_doc, cancelled_ver_after) =
+            find_assignment(&client, OWNER_ID, "asgn-final-cancelled")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            cancelled_doc["status"],
+            json!("cancelled"),
+            "{cancelled_doc}"
+        );
+        assert_eq!(
+            cancelled_doc["settled_attempt_id"],
+            json!("att-final-2"),
+            "{cancelled_doc}"
+        );
+        assert!(
+            cancelled_doc.get("error_detail").is_none(),
+            "{cancelled_doc}"
+        );
+        assert_eq!(
+            cancelled_ver_after, cancelled_ver,
+            "record must not be rewritten"
+        );
+        assert!(coord_turn_text(&client, "coord-final-b").is_empty());
+
+        // 3. An observed completion is not flipped to failed/cancelled either.
+        seed(
+            "asgn-final-completed",
+            "coord-final-c",
+            "worker-final-c",
+            json!({
+                "status": "completed",
+                "attempt_id": "att-final-3",
+                "settled_attempt_id": "att-final-3",
+                "final_answer": "delivered",
+                "parent_notified_status": "completed",
+                "parent_notified_attempt_id": "att-final-3",
+            }),
+        );
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-c",
+            Some("att-final-3"),
+            &scope("asgn-final-completed", "coord-final-c"),
+            "cancelled",
+            "",
+            Some("planned_restart"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "a late cancellation must not overwrite a settled completion: {recorded:?}"
+        );
+        let (_, completed_doc, _) = find_assignment(&client, OWNER_ID, "asgn-final-completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            completed_doc["status"],
+            json!("completed"),
+            "{completed_doc}"
+        );
+        assert_eq!(
+            completed_doc["final_answer"],
+            json!("delivered"),
+            "{completed_doc}"
+        );
+        assert!(coord_turn_text(&client, "coord-final-c").is_empty());
+
+        // 4. An orphan reconciliation fallback (`orphaned_no_live_worker`) is an
+        //    inference, not an observed outcome: a late observed completion for the
+        //    same attempt supersedes it, clears the stale error code and notifies
+        //    the parent once with the real delivery.
+        seed(
+            "asgn-final-orphan",
+            "coord-final-d",
+            "worker-final-d",
+            json!({
+                "status": "failed",
+                "attempt_id": "att-final-4",
+                "settled_attempt_id": "att-final-4",
+                "error_detail": "orphaned_no_live_worker",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-final-4",
+            }),
+        );
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-final-d",
+            Some("att-final-4"),
+            &scope("asgn-final-orphan", "coord-final-d"),
+            "completed",
+            "real deliverable",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, orphan_doc, _) = find_assignment(&client, OWNER_ID, "asgn-final-orphan")
+            .unwrap()
+            .unwrap();
+        assert_eq!(orphan_doc["status"], json!("completed"), "{orphan_doc}");
+        assert!(
+            orphan_doc.get("error_detail").is_none(),
+            "an observed completion must clear the orphan-inferred error: {orphan_doc}"
+        );
+        assert_eq!(
+            orphan_doc["final_answer"],
+            json!("real deliverable"),
+            "{orphan_doc}"
+        );
+        assert_eq!(
+            orphan_doc["parent_notified_status"],
+            json!("completed"),
+            "{orphan_doc}"
+        );
+        let orphan_wake = coord_turn_text(&client, "coord-final-d");
+        assert!(
+            orphan_wake.contains("status=completed") && orphan_wake.contains("real deliverable"),
+            "observed completion must notify the parent once: {orphan_wake}"
+        );
     }
 
     #[test]

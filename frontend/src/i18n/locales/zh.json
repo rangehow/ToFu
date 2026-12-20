@@ -1011,6 +1011,7 @@
   "coordinatorProgress.pruneCount.orphaned": "失联待清理 {count}",
   "coordinatorProgress.pruneCount.stale": "停滞进行中 {count}",
   "coordinatorProgress.pruneFailed": "清理任务板失败，请稍后重试。",
+  "coordinatorProgress.pruneMarkedCancelled": "已将 {count} 项标记为 cancelled 待归档（历史记录已保留，正在执行二次归档）。",
   "coordinatorProgress.pruneNone": "没有可清理的已结束或失效任务。",
   "coordinatorProgress.prunePreviewNote": "运行中的活跃任务不受影响；清理后的任务将完整归档到「历史任务」供随时查阅。",
   "coordinatorProgress.prunePreviewToggle": "预览即将归档的 {count} 项任务",

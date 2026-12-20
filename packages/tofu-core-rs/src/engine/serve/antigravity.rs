@@ -573,8 +573,40 @@ pub(super) fn admitted(
     {
         return false;
     }
-    let tenant = ctx.client.tenant_id().map(|tenant| tenant.to_string());
-    if principal["tenant_id"] != json!(tenant) {
+    // Compare against the verified logical Attempt tenant, not the raw storage
+    // partition: personal single-user TofuDB runs on `--tenant-id 1` while its
+    // principal carries `tenant_id: null`. `resolve_attempt_tenant_id` is the
+    // single authority for that personal-partition carve-out.
+    let storage_tenant = ctx.client.tenant_id();
+    let attempt_tenant = match super::execute_job::resolve_attempt_tenant_id(
+        &config_obj,
+        identity.owner_user_id,
+        &identity.conversation_id,
+        storage_tenant,
+    ) {
+        Ok(tenant) => tenant,
+        Err(_) => return false,
+    };
+    let principal_tenant = match principal.get("tenant_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return false,
+    };
+    let personal_partition_alias = attempt_tenant.is_none()
+        && storage_tenant.is_some_and(|partition| {
+            principal_tenant
+                .as_deref()
+                .and_then(|tenant| tenant.parse::<u64>().ok())
+                == Some(partition)
+        });
+    if principal_tenant != attempt_tenant && !personal_partition_alias {
         return false;
     }
     if worker {

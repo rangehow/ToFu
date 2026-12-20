@@ -2391,3 +2391,35 @@ Verification:
 - The production-shaped measurement (GC read bytes and syscalls per mark,
   peak RSS, foreground commit p99 and holds of 1 s or more during the mark)
   lives in `.eval-runs/tofudb-background-io-20261113/`.
+
+## Segment rewrites and consolidations reuse one read handle (2026-12-21)
+
+Problem. Every segment rewrite, consolidation and the offline
+`collect_payload_segment` copied retained blocks through
+`PayloadSegment::get`, which opens the segment file on every call. On the
+production network/FUSE mount an `open` is a remote metadata round trip, so
+rewriting a 65,536-block victim with half live blocks issued ~32k opens
+(production 2026-12-18/19: 80 rewrites in one 5,024 s epoch, ~63 s each;
+one-consolidation epochs 60-300 s). The redundant opens also loaded the shared
+mount while foreground requests waited on the authority, producing
+`authority_hold` and `deadline_elapsed` bursts.
+
+Decision. These loops read through
+`PayloadSegmentStore::get_with_handle`, the existing point-read path that keeps
+one shared handle per immutable segment (already used by checkpoint merges,
+pack adoption, catalog and backup reads). Integrity verification is unchanged:
+`get_with_handle` still reads the entry bytes and checks CRC32C, decompression
+and the content hash per block. The replacement build keeps its post-build
+reference verification, so a manifest witness and membership coverage are
+still established before publication. The offline collector follows the same
+shared handle path.
+
+Verification (`authority_gc_online/tests_segment_reads.rs`):
+`rewriting_a_segment_reuses_one_read_handle_for_every_retained_block` and
+`consolidating_segments_reuses_one_read_handle_per_victim` count VFS `open`
+calls on each victim segment path. Both fail before the change (8 opens for 8
+retained blocks; 4 opens for a 4-block consolidation victim) and pass after it
+(at most the verification open plus the first cached-handle open), while the
+replacement's block set, reference count and every retained payload are
+asserted exact. The existing rewrite, consolidation, fault, retirement and
+offline `authority_gc` specifications pass unchanged.

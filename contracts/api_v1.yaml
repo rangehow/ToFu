@@ -53755,8 +53755,8 @@ paths:
       operationId: api_v1_project_brain_v4_project_coordinator_progress_prune_post
       tags:
       - project
-      summary: Prune finished, terminal-limit, orphaned, or named tasks off the Coordinator task board while preserving task history
-      description: ''
+      summary: Archive accountable finished or cancelled tasks off the Coordinator task board and rewrite open limits/orphaned dispatches in place to cancelled with a reason
+      description: 'Explicit remove_titles accepts only accountable terminal rows (completed with evidence or verified-free, cancelled with a non-empty reason) and fails closed with 400 without writing otherwise. prune_limits, prune_orphaned_dispatches and cancel_stale_in_progress rewrite open rows in place to cancelled with an explicit non-empty reason, keeping them on the board; a follow-up prune_cancelled archives them. All task history is preserved.'
       parameters: []
       responses:
         '200':

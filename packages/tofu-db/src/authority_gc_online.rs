@@ -3489,22 +3489,19 @@ impl OnlineGarbageCollector {
         if retained_ids.is_empty() {
             return Ok(None);
         }
-        let retired_segment = blocks
-            .payload_segment_store()?
-            .open_segment(reference.segment_id)?;
+        let store = blocks.payload_segment_store()?;
+        let retired_segment = store.open_segment(reference.segment_id)?;
         let replacement_id = Uuid::new_v4();
-        let replacement = blocks.payload_segment_store()?.create(
-            replacement_id,
-            retained_ids.to_vec(),
-            |block_id| {
-                retired_segment.get(block_id)?.ok_or_else(|| {
+        let replacement = store.create(replacement_id, retained_ids.to_vec(), |block_id| {
+            store
+                .get_with_handle(&retired_segment, block_id)?
+                .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "online reclaim source block is missing",
                     )
                 })
-            },
-        )?;
+        })?;
         let replacement_reference = PayloadSegmentReference::new(
             replacement.metadata(),
             replacement.first_block_id(),
@@ -3549,7 +3546,9 @@ impl OnlineGarbageCollector {
         let segment_id = Uuid::new_v4();
         let segment = store.create(segment_id, retained, |block_id| {
             if let Some(&source_idx) = source_by_id.get(&block_id) {
-                if let Some(payload) = opened_victims[source_idx].get(block_id)? {
+                if let Some(payload) =
+                    store.get_with_handle(&opened_victims[source_idx], block_id)?
+                {
                     return Ok(payload);
                 }
             }
@@ -4153,6 +4152,8 @@ mod tests_rebirth;
 mod tests_reclaim_throughput;
 #[cfg(test)]
 mod tests_redundant_copies;
+#[cfg(test)]
+mod tests_segment_reads;
 #[cfg(test)]
 mod tests_segment_reclaim;
 #[cfg(test)]

@@ -2497,6 +2497,7 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
 ) {
     let ws = unique_temp_dir("run-session-layer4");
     let session_path = ws.join("session.jsonl");
+    std::fs::write(ws.join("note.txt"), "NOTE_TOOL_BODY\n").unwrap();
     let pm = ProjectMemoryStore::new(&ws);
     pm.update_state(
         UpdateStateRequest {
@@ -2513,7 +2514,11 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
     .unwrap();
 
     let (base_url, captured, server) = spawn_mock_openai_server(vec![
+        // Turn 1 round 1: tool call (exercises assistant tool-call + tool-result tail persistence).
+        openai_tool_call_sse("call_read_note", "read_file", &json!({"path": "note.txt"})),
+        // Turn 1 round 2: final answer.
         openai_text_sse("First run reply."),
+        // Turn 2 round 1: final answer.
         openai_text_sse("Second run reply."),
     ]);
     std::env::set_var("TOFU_TEST_RUN_SESSION_KEY", "sk-test-run-session");
@@ -2543,8 +2548,8 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
         .active_branch_messages();
     assert_eq!(
         after_turn1.len(),
-        3,
-        "session must hold [layer4 meta, user, assistant]: {:?}",
+        5,
+        "session must hold [layer4 meta, user, assistant(tool_call), tool_result, assistant]: {:?}",
         after_turn1
     );
     assert!(
@@ -2559,7 +2564,20 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
     assert!(!after_turn1[1].is_meta);
     assert_eq!(after_turn1[1].content, "First run prompt");
     assert_eq!(after_turn1[2].role, Role::Assistant);
-    assert_eq!(after_turn1[2].content, "First run reply.");
+    assert_eq!(
+        after_turn1[2].tool_calls.first().map(|c| c.name.as_str()),
+        Some("read_file"),
+        "assistant tool-call message must persist in order after user: {:?}",
+        after_turn1[2]
+    );
+    assert_eq!(after_turn1[3].role, Role::Tool);
+    assert!(
+        after_turn1[3].content.contains("NOTE_TOOL_BODY"),
+        "tool result message must persist after assistant tool call: {:?}",
+        after_turn1[3]
+    );
+    assert_eq!(after_turn1[4].role, Role::Assistant);
+    assert_eq!(after_turn1[4].content, "First run reply.");
     assert_eq!(
         after_turn1
             .iter()
@@ -2598,21 +2616,23 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
         .collect();
     assert_eq!(
         after_turn2.len(),
-        6,
-        "session must hold turn1 [meta,user,assistant] + turn2 [meta,user,assistant]: {shape:?}"
+        8,
+        "session must hold turn1 [meta,user,assistant_tool,tool,assistant] + turn2 [meta,user,assistant]: {shape:?}"
     );
     assert!(after_turn2[0].is_meta && after_turn2[0].content == meta1_content);
     assert!(!after_turn2[1].is_meta && after_turn2[1].content == "First run prompt");
-    assert!(!after_turn2[2].is_meta && after_turn2[2].content == "First run reply.");
+    assert!(!after_turn2[2].is_meta && after_turn2[2].role == Role::Assistant);
+    assert!(!after_turn2[3].is_meta && after_turn2[3].role == Role::Tool);
+    assert!(!after_turn2[4].is_meta && after_turn2[4].content == "First run reply.");
     assert!(
-        after_turn2[3].is_meta
-            && after_turn2[3].content.starts_with("<system_turn_context")
-            && after_turn2[3].content.contains("TURN2_RUN_STATE"),
+        after_turn2[5].is_meta
+            && after_turn2[5].content.starts_with("<system_turn_context")
+            && after_turn2[5].content.contains("TURN2_RUN_STATE"),
         "turn 2 fresh Layer-4 meta must precede its user message: {:?}",
-        after_turn2[3]
+        after_turn2[5]
     );
-    assert!(!after_turn2[4].is_meta && after_turn2[4].content == "Second run prompt");
-    assert!(!after_turn2[5].is_meta && after_turn2[5].content == "Second run reply.");
+    assert!(!after_turn2[6].is_meta && after_turn2[6].content == "Second run prompt");
+    assert!(!after_turn2[7].is_meta && after_turn2[7].content == "Second run reply.");
     assert_eq!(
         after_turn2
             .iter()
@@ -2625,17 +2645,29 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
     // Wire requests match the persisted order: meta+user coalesced at the tail,
     // and Turn 2's request extends Turn 1's exact sent prefix.
     let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 2, "expected one provider request per turn");
-    let m1 = reqs[0]["messages"].as_array().unwrap();
-    let m2 = reqs[1]["messages"].as_array().unwrap();
-    let turn1_user = m1.last().and_then(|m| m["content"].as_str()).unwrap();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "expected 2 rounds in Turn 1 + 1 round in Turn 2"
+    );
+    let m1_round1 = reqs[0]["messages"].as_array().unwrap();
+    let m1_round2 = reqs[1]["messages"].as_array().unwrap();
+    let m2 = reqs[2]["messages"].as_array().unwrap();
+    let turn1_user = m1_round1
+        .last()
+        .and_then(|m| m["content"].as_str())
+        .unwrap();
     assert!(
         turn1_user.starts_with("<system_turn_context") && turn1_user.ends_with("First run prompt"),
         "Turn 1 wire user must carry layer4 before prompt: {turn1_user}"
     );
     assert!(
-        m2.len() > m1.len() && m2[..m1.len()] == m1[..],
-        "Turn 2 wire prompt must extend Turn 1's exact sent prefix: m1={m1:?} m2={m2:?}"
+        m1_round2.len() > m1_round1.len() && m1_round2[..m1_round1.len()] == m1_round1[..],
+        "Turn 1 round 2 must extend round 1's exact prefix with assistant tool-call + tool result: m1={m1_round1:?} round2={m1_round2:?}"
+    );
+    assert!(
+        m2.len() > m1_round2.len() && m2[..m1_round2.len()] == m1_round2[..],
+        "Turn 2 wire prompt must extend Turn 1 round 2's exact sent prefix: round2={m1_round2:?} m2={m2:?}"
     );
     let turn2_wire = serde_json::to_string(m2).unwrap();
     assert!(

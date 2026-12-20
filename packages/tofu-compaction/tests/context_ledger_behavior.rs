@@ -5150,7 +5150,25 @@ fn legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_st
     store
         .write_doc(SPAN_NAMESPACE, &legacy_key, &legacy_span, 10)
         .expect("write legacy span");
+    // The compile path materializes tombstones from the inline `SpanMeta`
+    // projection, so the old release persisted `LineageKey::TurnContext` there too.
+    let (mut legacy_meta, _) = store
+        .read_doc(SPAN_META_NAMESPACE, &legacy_key)
+        .expect("read legacy span meta")
+        .expect("legacy span meta exists");
+    legacy_meta["lineage_key"] = json!("TurnContext");
+    store
+        .write_doc(SPAN_META_NAMESPACE, &legacy_key, &legacy_meta, 10)
+        .expect("write legacy span meta");
     let root = owner(conv, 0);
+    assert_eq!(
+        read_span(&mut store, &root, 1)
+            .expect("read legacy span")
+            .expect("legacy span exists")
+            .lineage_key,
+        LineageKey::TurnContext,
+        "fixture must persist legacy TurnContext lineage in the span record"
+    );
     let mut meta = load_meta(&mut store, &root).expect("load meta");
     meta.pinned_tombstones.insert(1, 4);
     store_meta(&mut store, &root, &meta, 11).expect("store legacy meta");
@@ -5177,6 +5195,10 @@ fn legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_st
         "upgraded legacy Tombstone TurnContext span must stay omitted with 0 bytes: {rendered_before}"
     );
     assert!(
+        !rendered_before.contains("[SupersededReceipt seq=1"),
+        "legacy Tombstone TurnContext must be omitted, never rendered as a SupersededReceipt: {rendered_before}"
+    );
+    assert!(
         rendered_before.contains("FRESH_TURN2_CTX"),
         "active Turn 2 context must stay present after upgrade: {rendered_before}"
     );
@@ -5185,6 +5207,21 @@ fn legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_st
         .cloned()
         .unwrap_or_default();
     let prefix: Vec<(String, String, bool)> = before_msgs.iter().map(message_key).collect();
+    let expected_before = vec![
+        ("system".to_owned(), String::new(), false),
+        ("user".to_owned(), "u1".to_owned(), false),
+        ("assistant".to_owned(), "a1".to_owned(), false),
+        (
+            "user".to_owned(),
+            "<system_turn_context authority=\"passive_reference_only\">\nFRESH_TURN2_CTX\n</system_turn_context>".to_owned(),
+            true,
+        ),
+        ("user".to_owned(), "u2".to_owned(), false),
+    ];
+    assert_eq!(
+        prefix, expected_before,
+        "legacy tombstoned TurnContext seq=1 must compile out entirely (no placeholder receipt), leaving exact [system,u1,a1,meta2,u2]"
+    );
 
     // Upgrade continuation: Turn 3 appends a new context + user; legacy stays
     // omitted, the upgraded Turn 2 prefix stays byte-identical, Turn 3 appends.
@@ -5216,10 +5253,20 @@ fn legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_st
         }),
     );
     let rendered_after = after_turn3["messages"].to_string();
+    assert!(
+        !rendered_after.contains("[SupersededReceipt seq=1")
+            && !rendered_after.contains("[SupersededReceipt seq=4"),
+        "legacy tombstone stays omitted and new LineageKey::None context is never tombstoned: {rendered_after}"
+    );
     let after_msgs = after_turn3["messages"]
         .as_array()
         .cloned()
         .unwrap_or_default();
+    assert_eq!(
+        after_msgs.len(),
+        expected_before.len() + 2,
+        "Turn 3 must append meta3+u3 with nothing inserted for legacy or new turn contexts"
+    );
     let after_prefix: Vec<(String, String, bool)> = after_msgs
         .iter()
         .take(prefix.len())

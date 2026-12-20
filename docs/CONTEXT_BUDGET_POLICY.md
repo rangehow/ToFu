@@ -1325,9 +1325,20 @@ auto-tombstones or omits superseded turn contexts (new spans use
 `LineageKey::None`, while legacy persisted `LineageKey::TurnContext` spans and
 their pinned tombstones keep the pre-upgrade 0-byte compiled omission); ordinary
 compaction seals and archives them together with the rest of an old turn group.
-`tofu run --session` and `tofu chat` persist each turn in exact wire order
-(`<system_turn_context>` meta before user, then assistant/tool/recovery), so
-resumed JSONL sessions replay the same ordered prefix. Verified by
+`tofu run --session` and `tofu chat` persist each turn with the
+`<system_turn_context>` meta block before its user message and the remaining
+turn messages after it, so resumed JSONL sessions replay the same ordered
+prefix. Verified coverage: `tofu run --session` with a turn containing an
+assistant tool-call + tool-result tail and a resumed Turn 2
+(`headless_run_session_persists_layer4_meta_before_user_without_duplicating_user_and_resumes_prefix`),
+and plain-text `tofu chat` turns before/after `--resume`
+(`tofu_chat_persists_layer4_meta_before_user_in_wire_order_and_resume_keeps_prefix`);
+multi-message steer/recovery tails share the same post-user tail ordering
+helper but have no dedicated headless integration test. Legacy upgraded
+`LineageKey::TurnContext` tombstones are additionally asserted to compile out
+entirely with no `[SupersededReceipt seq=1` placeholder and an exact
+`[system,u1,a1,meta2,u2]` wire sequence.
+Verified by
 `session::streaming_delta_tests::system_turn_context_is_retained_as_ordered_meta_prefix_across_turns`,
 `agent_runner::tests::agent_runner_multi_turn_wire_prefix_stays_byte_identical_with_fresh_layer4_context`,
 `turn_context_meta_spans_stay_in_the_l0_prefix_for_kv_cache_continuity`,

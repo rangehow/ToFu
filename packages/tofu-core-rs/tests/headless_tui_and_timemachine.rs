@@ -1219,18 +1219,28 @@ fn tofu_chat_persists_layer4_meta_before_user_in_wire_order_and_resume_keeps_pre
     );
     assert!(!after_three[7].is_meta && after_three[7].content == "Third chat prompt");
     assert!(!after_three[8].is_meta && after_three[8].content == "Chat reply 3.");
-    let shape3_again: Vec<(bool, String)> = after_three
-        .iter()
-        .map(|m| (m.is_meta, m.content.clone()))
-        .collect();
-    assert_eq!(shape3, shape3_again);
+    assert_eq!(
+        shape3,
+        vec![
+            (true, shape3[0].1.clone()),
+            (false, "First chat prompt".to_owned()),
+            (false, "Chat reply 1.".to_owned()),
+            (true, shape3[3].1.clone()),
+            (false, "Second chat prompt".to_owned()),
+            (false, "Chat reply 2.".to_owned()),
+            (true, shape3[6].1.clone()),
+            (false, "Third chat prompt".to_owned()),
+            (false, "Chat reply 3.".to_owned()),
+        ],
+        "resumed chat session must append [meta,user,assistant] after prior two ordered turns"
+    );
     assert_eq!(
         after_three
             .iter()
             .filter(|m| !m.is_meta && m.content == "Third chat prompt")
             .count(),
         1,
-        "third prompt must appear once: {shape3_again:?}"
+        "third prompt must appear once: {shape3:?}"
     );
 
     let reqs = captured.lock().unwrap();

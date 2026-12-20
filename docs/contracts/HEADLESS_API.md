@@ -1092,6 +1092,7 @@ values:
 | `tool_rounds_exhausted` | no | Legacy persisted value only; current runs do not emit it |
 | `tool_timeout` | yes | Repeated tool-execution timeouts |
 | `premature_close` | yes | SSE stream cut off (retries exhausted) |
+| `delivery_unknown` | no | Request was delivered but its outcome is unknown; automatic replay is forbidden to avoid double-billing |
 | `abnormal_stop` | yes | Missing finish marker / partial reply |
 | `aborted` | no | User cancelled |
 | `server_offline` | yes | Client lost contact with the server |

@@ -266,7 +266,9 @@ impl StreamingTransportPort for SharedScriptedTransport {
         });
         let mut queue = self.0.responses.lock().unwrap();
         if queue.is_empty() {
-            return Err(TransportFailure::Dropped("no scripted response".into()));
+            return Err(TransportFailure::NotDelivered(
+                "no scripted response".into(),
+            ));
         }
         let next = queue.remove(0);
         Ok(StreamingHttpBody {
@@ -1204,12 +1206,12 @@ fn resolver_expands_multi_account_subscription_pool_and_skips_revoked_sibling() 
                 "enabled": true,
                 "priority": 100
             }],
-            "models": [{"creator_id": "openai", "model_id": "gpt-6.2-sol", "registration_state": "ready"}],
+            "models": [{"creator_id": "openai", "model_id": "gpt-6-luna", "registration_state": "ready"}],
             "offerings": [{
                 "offering_id": "off_codex_0",
                 "provider_access_id": "acc_codex",
                 "identity_state": "confirmed",
-                "model": {"creator_id": "openai", "model_id": "gpt-6.2-sol"},
+                "model": {"creator_id": "openai", "model_id": "gpt-6-luna"},
                 "enabled": true,
                 "stale": false,
                 "context_window": 500000,
@@ -1219,7 +1221,7 @@ fn resolver_expands_multi_account_subscription_pool_and_skips_revoked_sibling() 
                 "deployment_id": "dep_codex_0",
                 "offering_id": "off_codex_0",
                 "connection_id": "conn_codex",
-                "wire_model_id": "gpt-6.2-sol",
+                "wire_model_id": "gpt-6-luna",
                 "priority": 100
             }],
             "credentials": [{
@@ -1230,7 +1232,7 @@ fn resolver_expands_multi_account_subscription_pool_and_skips_revoked_sibling() 
                 "enabled": true,
                 "authorization": {
                     "connection_ids": ["conn_codex"],
-                    "models": [{"creator_id": "openai", "model_id": "gpt-6.2-sol"}]
+                    "models": [{"creator_id": "openai", "model_id": "gpt-6-luna"}]
                 }
             }],
             "subscription_accounts": [
@@ -1266,7 +1268,7 @@ fn resolver_expands_multi_account_subscription_pool_and_skips_revoked_sibling() 
     )
     .with_oauth_manager(mgr);
     let routes = resolver
-        .resolve_all(&RouteLookup::for_model(1, "gpt-6.2-sol"))
+        .resolve_all(&RouteLookup::for_model(1, "gpt-6-luna"))
         .unwrap();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].subscription_provider, "codex");

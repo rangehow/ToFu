@@ -1101,22 +1101,56 @@ fn native_model_all_routes_cooled(ctx: &ServeContext, model: &str) -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
+    routes_all_cooled_by_credential_scope(&routes, &ctx.circuit_breaker, ctx.owner_user_id)
+}
+
+fn routes_all_cooled_by_credential_scope(
+    routes: &[super::super::provider_routing::ResolvedProviderRoute],
+    breaker: &super::super::provider_wire::ProviderCircuitBreaker,
+    owner_user_id: u64,
+) -> bool {
+    credential_scopes_all_cooled(
+        routes.iter().map(|r| {
+            (
+                r.provider_id.as_str(),
+                r.credential_id.as_str(),
+                r.account_id.as_str(),
+            )
+        }),
+        breaker,
+        owner_user_id,
+    )
+}
+
+fn credential_scopes_all_cooled<'a>(
+    routes: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    breaker: &super::super::provider_wire::ProviderCircuitBreaker,
+    owner_user_id: u64,
+) -> bool {
+    let routes: Vec<(&str, &str, &str)> = routes.into_iter().collect();
     if routes.is_empty() {
         return false;
     }
-    let cooldowns = ctx
-        .circuit_breaker
-        .active_credential_cooldowns_for_owner(ctx.owner_user_id);
+    let cooldowns = breaker.active_credential_cooldowns_for_owner(owner_user_id);
     if cooldowns.is_empty() {
         return false;
     }
-    let now_ms = ctx.circuit_breaker.now_ms();
-    routes.iter().all(|r| {
-        let cred_key = format!("cred:{}", r.credential_id);
-        cooldowns
-            .iter()
-            .any(|(id, until_ms, _is_quota, _detail)| id == &cred_key && *until_ms > now_ms)
-    })
+    let now_ms = breaker.now_ms();
+    routes
+        .iter()
+        .all(|(provider_id, credential_id, account_id)| {
+            if credential_id.is_empty() && account_id.is_empty() {
+                return false;
+            }
+            let cred_key = tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                provider_id,
+                credential_id,
+                account_id,
+            );
+            cooldowns
+                .iter()
+                .any(|(id, until_ms, _is_quota, _detail)| id == &cred_key && *until_ms > now_ms)
+        })
 }
 
 fn external_runtime_admission_failover<F>(
@@ -9348,6 +9382,90 @@ pub(super) mod settlement_and_queue_tests {
         let (late_cancel, _late_guard) = ctx.linked_shutdown_cancel();
         assert!(late_cancel.is_cancelled());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod native_model_all_routes_cooled_tests {
+    use super::credential_scopes_all_cooled;
+    use crate::engine::provider_wire::{ProviderCircuitBreaker, WireEndpointTarget};
+    use std::time::Duration;
+
+    fn make_target(provider_id: &str, credential_id: &str, account_id: &str) -> WireEndpointTarget {
+        WireEndpointTarget {
+            provider_id: provider_id.to_owned(),
+            credential_id: credential_id.to_owned(),
+            account_id: account_id.to_owned(),
+            ..WireEndpointTarget::default()
+        }
+    }
+
+    #[test]
+    fn cooled_credential_scope_marks_all_routes_cooled() {
+        let breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(60));
+        let owner = 7u64;
+        let target = make_target("openai", "cred-1", "acct-a");
+        // 429/quota cooldown recorded on the route's credential scope.
+        let _ = breaker.record_quota_exhausted(
+            owner,
+            &target,
+            Some(breaker.now_ms().saturating_add(60_000)),
+            "insufficient_quota",
+            None,
+        );
+        assert!(
+            credential_scopes_all_cooled(vec![("openai", "cred-1", "acct-a")], &breaker, owner,),
+            "canonical credential scope key must match breaker cooldown"
+        );
+    }
+
+    #[test]
+    fn multi_account_oauth_only_cooled_account_is_not_all_cooled() {
+        let breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(60));
+        let owner = 7u64;
+        let cooled = make_target("oauth_codex", "cred-shared", "acct-a");
+        let _ = breaker.record_quota_exhausted(
+            owner,
+            &cooled,
+            Some(breaker.now_ms().saturating_add(60_000)),
+            "insufficient_quota",
+            None,
+        );
+        // Same credential, different account: must NOT be treated as cooled.
+        assert!(
+            !credential_scopes_all_cooled(
+                vec![
+                    ("oauth_codex", "cred-shared", "acct-a"),
+                    ("oauth_codex", "cred-shared", "acct-b"),
+                ],
+                &breaker,
+                owner,
+            ),
+            "only the cooled account scope must be blocked"
+        );
+        // The cooled account alone is cooled.
+        assert!(credential_scopes_all_cooled(
+            vec![("oauth_codex", "cred-shared", "acct-a")],
+            &breaker,
+            owner,
+        ));
+        // The other account alone is not cooled.
+        assert!(!credential_scopes_all_cooled(
+            vec![("oauth_codex", "cred-shared", "acct-b")],
+            &breaker,
+            owner,
+        ));
+    }
+
+    #[test]
+    fn empty_credential_scope_is_fail_open() {
+        let breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(60));
+        let owner = 7u64;
+        assert!(!credential_scopes_all_cooled(
+            vec![("openai", "", "")],
+            &breaker,
+            owner,
+        ));
     }
 }
 

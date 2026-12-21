@@ -100,8 +100,10 @@ fn build_resolver(
 
 /// Invoke one resolved model cleanly across all 4 wire protocols (`OpenAi`, `Responses`,
 /// `Anthropic`, `Gemini`), attaching optional vision images ONLY when the model supports vision.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn call_resolved_model_json(
     owner_user_id: u64,
+    data_root: Option<&Path>,
     oauth_manager: Option<&Arc<OAuthTokenManager>>,
     model_id: &str,
     resolved_routes: &[ResolvedProviderRoute],
@@ -124,8 +126,14 @@ pub(crate) fn call_resolved_model_json(
             .first()
             .is_some_and(|t| model_supports_vision(model_id, t.inference_profile.as_ref()));
 
-    let transport = HttpStreamingTransport::new()
-        .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))?;
+    use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+    let transport = match data_root {
+        Some(root) => {
+            crate::engine::provider_wire::model_transport_for_data_root(owner_user_id, root)
+        }
+        None => HttpStreamingTransport::with_environment(ProxyEnvironment::capture()).map(Arc::new),
+    }
+    .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))?;
     let mut routes = HashMap::new();
     routes.insert(model_id.to_owned(), targets);
     let provider = ResilientStreamingProvider {
@@ -138,7 +146,7 @@ pub(crate) fn call_resolved_model_json(
         },
         temperature: Some(0.0),
         tools: None,
-        reasoning: Some(json!({"effort": "low"})),
+        reasoning: None,
         lineage: format!("paper-panel:{model_id}"),
         working_dir: String::new(),
         trace_id: format!("paper-panel-{}", now_millis()),
@@ -602,7 +610,7 @@ pub fn run_paper_panel_review(
         .unwrap_or(3)
         .clamp(2, 5) as usize;
     let resolver = build_resolver(ctx)?;
-    let pool_limit = (panel_size * 4).clamp(12, 20);
+    let pool_limit = (panel_size * 5).clamp(16, 24);
     let candidates = resolver
         .resolve_diverse_review_panel_routes(
             ctx.owner_user_id,
@@ -633,6 +641,7 @@ pub fn run_paper_panel_review(
     ];
 
     let owner_id = ctx.owner_user_id;
+    let data_root = ctx.data_root;
     let oauth_mgr = ctx.oauth_manager;
     let cancel = ctx.cancel;
     let build_reviewer_prompts = |role_focus: &str| -> (String, String) {
@@ -683,6 +692,7 @@ pub fn run_paper_panel_review(
         let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
         let (parsed, used_vision) = call_resolved_model_json(
             owner_id,
+            data_root,
             oauth_mgr,
             model_id,
             routes,
@@ -848,6 +858,7 @@ pub fn run_paper_panel_review(
     for (m_id, fam, routes) in sac_order {
         match call_resolved_model_json(
             owner_id,
+            data_root,
             oauth_mgr,
             m_id,
             routes,
@@ -1084,18 +1095,79 @@ fn fetch_arxiv_neighbors(
     parse_arxiv_atom_records(&xml)
 }
 
+fn extract_braced_arg(s: &str, open_brace_idx: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_brace_idx).copied() != Some(b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_brace_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((s[open_brace_idx + 1..i].to_string(), i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_latex_title_markup(raw: &str) -> String {
+    // Expand `\texorpdfstring{tex}{pdf}` -> `pdf` with brace balancing first.
+    let mut s = raw.to_string();
+    while let Some(pos) = s.find("\\texorpdfstring") {
+        let after = pos + "\\texorpdfstring".len();
+        let rest = &s[after..];
+        let ws1 = rest.len() - rest.trim_start().len();
+        if let Some((_, end1)) = extract_braced_arg(&s, after + ws1) {
+            let rest2 = &s[end1..];
+            let ws2 = rest2.len() - rest2.trim_start().len();
+            if let Some((pdf_text, end2)) = extract_braced_arg(&s, end1 + ws2) {
+                s.replace_range(pos..end2, &format!(" {pdf_text} "));
+                continue;
+            }
+        }
+        break;
+    }
+    // Strip common formatting commands while preserving their braced text.
+    if let Ok(re_fmt) = regex::Regex::new(
+        r"\\(?:textbf|textit|emph|texttt|textsc|mathrm|mathbf|mathit|text)\{([^{}]*)\}",
+    ) {
+        for _ in 0..3 {
+            let next = re_fmt.replace_all(&s, "$1").into_owned();
+            if next == s {
+                break;
+            }
+            s = next;
+        }
+    }
+    let cleaned = s.replace("\\\\", " ").replace('~', " ");
+    let cleaned = regex::Regex::new(r"\\[a-zA-Z]+\*?")
+        .map(|re| re.replace_all(&cleaned, " ").into_owned())
+        .unwrap_or(cleaned);
+    cleaned
+        .replace(['{', '}'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn extract_tex_title_and_abstract(main_tex_text: &str) -> (String, String) {
-    let title = regex::Regex::new(r"\\(?:icml)?title(?:\[[^\]]*\])?\{([\s\S]{3,300}?)\}")
+    let title = regex::Regex::new(r"\\(?:icml)?title(?:\[[^\]]*\])?\s*\{")
         .ok()
-        .and_then(|re| re.captures(main_tex_text))
-        .and_then(|c| c.get(1))
-        .map(|m| {
-            m.as_str()
-                .replace("\\\\", " ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .and_then(|re| re.find(main_tex_text))
+        .and_then(|m| extract_braced_arg(main_tex_text, m.end() - 1))
+        .map(|(inner, _)| strip_latex_title_markup(&inner))
         .unwrap_or_default();
     let abstract_txt = regex::Regex::new(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}")
         .ok()
@@ -1268,7 +1340,7 @@ pub fn run_paper_novelty_audit(
             ctx.tenant_id,
             ctx.current_model,
             &[],
-            10,
+            16,
         ) {
             Ok(candidates) if !candidates.is_empty() => {
                 let sys_text = prosecutor_msgs
@@ -1285,6 +1357,7 @@ pub fn run_paper_novelty_audit(
                 for (model_id, _family, routes) in &candidates {
                     match call_resolved_model_json(
                         ctx.owner_user_id,
+                        ctx.data_root,
                         ctx.oauth_manager,
                         model_id,
                         routes,
@@ -1359,6 +1432,18 @@ pub fn run_paper_novelty_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_tex_title_handles_nested_texorpdfstring_and_formatting() {
+        let tex = r"\icmltitle{Why Epoch-Rescaled Allocation Fails:\texorpdfstring{\\}{ }A \textbf{Causal} Audit of Training Schedules}
+\begin{abstract}We study allocation.\end{abstract}";
+        let (title, abs) = extract_tex_title_and_abstract(tex);
+        assert_eq!(
+            title,
+            "Why Epoch-Rescaled Allocation Fails: A Causal Audit of Training Schedules"
+        );
+        assert_eq!(abs, "We study allocation.");
+    }
 
     #[test]
     fn parse_arxiv_atom_records_extracts_id_title_abstract_and_year() {

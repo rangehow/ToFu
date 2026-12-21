@@ -1096,7 +1096,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let mut scored: Vec<(u8, u8, std::cmp::Reverse<u64>, u64, String, String, String)> =
+        let mut scored: Vec<(u8, u8, std::cmp::Reverse<u64>, u64, String, String, String, String)> =
             Vec::new();
         for offering in &offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false) {
@@ -1150,6 +1150,15 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 || lc_mid.contains("whisper")
                 || lc_mid.contains("tts")
                 || lc_mid.contains("speech")
+                || lc_mid.contains("audio")
+                || lc_mid.contains("realtime")
+                || lc_mid.contains("transcribe")
+                || lc_mid.contains("-asr")
+                || lc_mid.contains("asr-")
+                || lc_mid.contains("decision-")
+                || lc_mid == "decision-model"
+                || lc_mid.contains("computer-use")
+                || lc_mid == "aqa"
                 || lc_mid.contains("imagen")
                 || lc_mid.contains("veo")
                 || lc_mid.contains("sora")
@@ -1208,16 +1217,55 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 std::cmp::Reverse(aa_score),
                 priority,
                 family,
+                creator_id.to_owned(),
                 offering_id.to_owned(),
                 model_id.to_owned(),
             ));
         }
-        scored.sort_by_key(|(loc, ex, aa, prio, fam, oid, mid)| {
-            (*loc, *ex, *aa, *prio, fam.clone(), oid.clone(), mid.clone())
+        scored.sort_by_key(|(loc, ex, aa, prio, fam, cid, oid, mid)| {
+            (
+                *loc,
+                *ex,
+                *aa,
+                *prio,
+                fam.clone(),
+                cid.clone(),
+                oid.clone(),
+                mid.clone(),
+            )
         });
 
+        let resolve_model_routes = |creator_id: &str, offering_id: &str, model_id: &str| {
+            // Resolve across ALL authorized offerings for this `(creator_id, model_id)` so
+            // multi-provider failover (e.g. quota-exhausted token plan -> subscription endpoint)
+            // works automatically inside `ResilientStreamingProvider`, falling back to the
+            // specific offering if creator-scoped resolution fails.
+            let broad_lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                creator_id: Some(creator_id.to_owned()),
+                model_id: model_id.to_owned(),
+                preferred_provider_id: None,
+                offering_id: None,
+                deployment_id: None,
+                owner_user_id,
+            };
+            if let Ok(routes) = self.resolve_all(&broad_lookup) {
+                if !routes.is_empty() {
+                    return Some(routes);
+                }
+            }
+            let pinned_lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                offering_id: Some(offering_id.to_owned()),
+                ..RouteLookup::for_model(owner_user_id, model_id.to_owned())
+            };
+            self.resolve_all(&pinned_lookup)
+                .ok()
+                .filter(|r| !r.is_empty())
+        };
+
         // Pass 1: maximize creator family diversity (one strongest model per distinct creator family).
-        for (_, _, _, _, family, offering_id, model_id) in &scored {
+        for (_, _, _, _, family, creator_id, offering_id, model_id) in &scored {
             if selected.len() >= max_panel_size {
                 break;
             }
@@ -1225,38 +1273,24 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             {
                 continue;
             }
-            let lookup = RouteLookup {
-                tenant_id: tenant_id.to_owned(),
-                offering_id: Some(offering_id.clone()),
-                ..RouteLookup::for_model(owner_user_id, model_id.clone())
-            };
-            if let Ok(routes) = self.resolve_all(&lookup) {
-                if !routes.is_empty() {
-                    seen_models.insert(model_id.to_ascii_lowercase());
-                    seen_families.insert(family.clone());
-                    selected.push((model_id.clone(), family.clone(), routes));
-                }
+            if let Some(routes) = resolve_model_routes(creator_id, offering_id, model_id) {
+                seen_models.insert(model_id.to_ascii_lowercase());
+                seen_families.insert(family.clone());
+                selected.push((model_id.clone(), family.clone(), routes));
             }
         }
 
         // Pass 2: if fewer than `max_panel_size` distinct creator families exist, add distinct models.
-        for (_, _, _, _, family, offering_id, model_id) in &scored {
+        for (_, _, _, _, family, creator_id, offering_id, model_id) in &scored {
             if selected.len() >= max_panel_size {
                 break;
             }
             if seen_models.contains(&model_id.to_ascii_lowercase()) {
                 continue;
             }
-            let lookup = RouteLookup {
-                tenant_id: tenant_id.to_owned(),
-                offering_id: Some(offering_id.clone()),
-                ..RouteLookup::for_model(owner_user_id, model_id.clone())
-            };
-            if let Ok(routes) = self.resolve_all(&lookup) {
-                if !routes.is_empty() {
-                    seen_models.insert(model_id.to_ascii_lowercase());
-                    selected.push((model_id.clone(), family.clone(), routes));
-                }
+            if let Some(routes) = resolve_model_routes(creator_id, offering_id, model_id) {
+                seen_models.insert(model_id.to_ascii_lowercase());
+                selected.push((model_id.clone(), family.clone(), routes));
             }
         }
         Ok(selected)
@@ -4603,7 +4637,9 @@ mod tests {
                     {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text"], "context_window": 128000},
                     {"creator_id": "openai", "model_id": "gpt-5.4", "capabilities": ["text", "vision"], "context_window": 256000},
                     {"creator_id": "google", "model_id": "gemini-3.5-pro", "capabilities": ["text", "vision"], "context_window": 1000000},
-                    {"creator_id": "openai", "model_id": "gpt-image-2", "capabilities": ["image_gen"], "context_window": 0}
+                    {"creator_id": "openai", "model_id": "gpt-image-2", "capabilities": ["image_gen"], "context_window": 0},
+                    {"creator_id": "alibaba", "model_id": "qwen-audio-3.0-realtime-plus", "capabilities": ["text"], "context_window": 64000},
+                    {"creator_id": "google", "model_id": "gemini-decision-1", "capabilities": ["text"], "context_window": 64000}
                 ],
                 "providers": [
                     {"provider_id": "opencode_go", "name": "OpenCode", "scope": "owner"}
@@ -4636,13 +4672,17 @@ mod tests {
                     {"offering_id": "off-ds", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "enabled": true, "priority": 10},
                     {"offering_id": "off-oai", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5.4"}, "capabilities": ["text", "vision"], "enabled": true, "priority": 20},
                     {"offering_id": "off-gem", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-pro"}, "capabilities": ["text", "vision"], "enabled": true, "priority": 30},
-                    {"offering_id": "off-img", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-image-2"}, "capabilities": ["image_gen"], "enabled": true, "priority": 5}
+                    {"offering_id": "off-img", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-image-2"}, "capabilities": ["image_gen"], "enabled": true, "priority": 5},
+                    {"offering_id": "off-aud", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "alibaba", "model_id": "qwen-audio-3.0-realtime-plus"}, "capabilities": ["text"], "enabled": true, "priority": 2},
+                    {"offering_id": "off-dec", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-decision-1"}, "capabilities": ["text"], "enabled": true, "priority": 3}
                 ],
                 "deployments": [
                     {"deployment_id": "dep-ds", "offering_id": "off-ds", "connection_id": "conn-1", "wire_model_id": "deepseek-v4.1-flash-1214", "identity_confidence": "high", "probe_status": "unprobed"},
                     {"deployment_id": "dep-oai", "offering_id": "off-oai", "connection_id": "conn-1", "wire_model_id": "gpt-5.4", "identity_confidence": "high", "probe_status": "unprobed"},
                     {"deployment_id": "dep-gem", "offering_id": "off-gem", "connection_id": "conn-1", "wire_model_id": "gemini-3.5-pro", "identity_confidence": "high", "probe_status": "unprobed"},
-                    {"deployment_id": "dep-img", "offering_id": "off-img", "connection_id": "conn-1", "wire_model_id": "gpt-image-2", "identity_confidence": "high", "probe_status": "unprobed"}
+                    {"deployment_id": "dep-img", "offering_id": "off-img", "connection_id": "conn-1", "wire_model_id": "gpt-image-2", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-aud", "offering_id": "off-aud", "connection_id": "conn-1", "wire_model_id": "qwen-audio-3.0-realtime-plus", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-dec", "offering_id": "off-dec", "connection_id": "conn-1", "wire_model_id": "gemini-decision-1", "identity_confidence": "high", "probe_status": "unprobed"}
                 ],
                 "revocation_history": []
             }
@@ -4653,8 +4693,10 @@ mod tests {
             .resolve_diverse_review_panel_routes(7, "default", Some("deepseek-v4.1-flash-1214"), &[], 3)
             .expect("panel resolves");
         assert_eq!(panel.len(), 3, "{panel:?}");
-        // Non-excluded distinct families come first; image_gen is excluded.
-        assert!(panel.iter().all(|(m, _, _)| m != "gpt-image-2"));
+        // Non-excluded distinct families come first; image_gen, realtime audio, and decision models are excluded.
+        assert!(panel.iter().all(|(m, _, _)| m != "gpt-image-2"
+            && m != "qwen-audio-3.0-realtime-plus"
+            && m != "gemini-decision-1"));
         assert_ne!(panel[0].0, "deepseek-v4.1-flash-1214");
         assert_ne!(panel[1].0, "deepseek-v4.1-flash-1214");
         assert_ne!(panel[0].1, panel[1].1);

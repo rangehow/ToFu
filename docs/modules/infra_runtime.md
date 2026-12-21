@@ -208,21 +208,28 @@ The manager reads the outgoing lock before changing directories and refuses
 a restart if another host or a running worker holds the destination lock.
 
 The quiescence gate holds a restart while the serving engine reports live
-attempts, bounded by its budget. When the budget expires with a measured
-positive count still in flight, it releases as outcome `deadline` with
-settlement `live_attempts_force_settled` and proceedReason
-`deadline-live-attempts-force-settled`; an engine whose attempt count cannot be
-read releases as `deadline-unobserved`/`planned_restart_engine_unobserved`.
-There is no separate "cooperative-handoff" outcome: the gate never claims a
-handoff it does not own. The engine's stop path owns the drain — for a
-supervisor's planned restart it quiesces new admissions, waits one
-`HEARTBEAT_INTERVAL_MS` (20 s) cooperative window for in-flight attempts to
-settle or report a resumable boundary, then cancels unmarked attempts with
-`planned_restart` and waits up to `WORKER_LEASE_MS` (60 s) for cancellation and
-unwind inside the 100 s `SUPERVISOR_STOP_CONTRACT`. Attempts at a resumable
-boundary are left for the successor (`resumableAtBoundary`); cancelled unmarked
-attempts are named in `forceSettledAttempts`/`forceSettled`; the restart
-requester's own attempt and command session are preserved.
+attempts, bounded by its budget. When the budget expires with a measured count
+still in flight, it releases as outcome `deadline`; a positive last count
+settles as `live_attempts_force_settled` with proceedReason
+`deadline-live-attempts-force-settled`, while an engine whose attempt count
+cannot be read holds to the deadline through the blocking door and releases as
+`deadline-unobserved`/`planned_restart_engine_unobserved` (the deferred door
+names an unreadable engine at once as
+`unobserved`/`engine_unobservable_restart_proceeded` when its budget is
+nonzero). There is no separate "cooperative-handoff" outcome: the gate never
+claims a handoff it does not own.
+The engine's stop path owns the drain — for a supervisor's planned restart it
+quiesces new admissions, waits one `HEARTBEAT_INTERVAL_MS` (20 s) cooperative
+window for in-flight attempts to settle or report a resumable boundary, then
+cancels unmarked attempts with `planned_restart` and waits up to
+`WORKER_LEASE_MS` (60 s) for cancelled and cooperatively yielding attempts to
+unregister (including when no escalation was needed), inside the 100 s
+`SUPERVISOR_STOP_CONTRACT`. Attempts at a resumable boundary are left for the
+successor (`resumableAtBoundary`); cancelled unmarked attempts are named in
+`forceSettledAttempts`/`forceSettled`; the restart requester's own attempt is
+excluded from the cooperative and unwind waits and preserved
+(`requesterPreserved`), and its background command session is spared by the
+stop's command teardown.
 
 ### Self-referential restart requester (`ship` inside an active attempt)
 
@@ -1498,8 +1505,22 @@ selected by a hardware probe.
 ## Storage and identity children
 
 `tofu-manager` starts `tofu-db` or `tofu-sql-authority` as an owned child and
-records its exact incarnation. A child is drained by closing the recorded
-stdin pipe, then joined; a nonzero exit remains a failed close on retry. The
+records its exact incarnation. A native storage child is drained by closing the
+recorded stdin pipe (EOF), then waited for until the existing stop deadline.
+Only when that wait expires (`Ok(None)`) with the exact recorded process still
+alive and `retire_failed_close` set does the manager take the existing
+escalation path — `SIGKILL` on Unix, `terminate_pid(pid, 1)`
+(`TerminateProcess`) on Windows — and then wait up to a fresh stop timeout for
+the exit. It never sends `SIGTERM` to native storage; non-native live services
+use `SIGTERM` on Unix (control-pipe close on Windows) with the same deadline
+and escalation. On Unix the daemon itself handles `SIGTERM`/`SIGINT` through
+one shared, ref-counted request flag (the prior handlers are restored when the
+last guard drops): a request recorded during startup aborts before readiness,
+and one recorded while serving ends the accept loop so the normal shutdown tail
+runs — the manager's native-storage stop still relies on EOF and the escalation
+above, not on sending `SIGTERM`. A nonzero exit remains a failed close on
+retry; an explicit replacement with `retire_failed_close` retires the recorded
+failure. The
 manager verifies the storage connection document under the service lease and
 removes it on clean shutdown. Existing process records from a previous binary
 are recognized for draining; they are never reused as a new authority.

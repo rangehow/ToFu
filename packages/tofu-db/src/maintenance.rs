@@ -3998,16 +3998,29 @@ mod tests {
         });
         scheduler.workers.lock().unwrap().push(slow);
         let joining = thread::spawn(move || scheduler.stop_and_join());
-        thread::sleep(Duration::from_millis(40));
+        // Hold the worker past the old detach budget (`done_rx.recv_timeout`):
+        // a `stop_and_join` that gave up on the budget would return while the
+        // worker is still blocked on `release_tx`, while joining the worker
+        // keeps the caller inside `stop_and_join` until it finishes.
+        thread::sleep(
+            crate::authority_gc_online::DRIVER_STOP_JOIN_BUDGET + Duration::from_millis(500),
+        );
         assert!(
             !joining.is_finished(),
-            "stop_and_join detached a live worker and returned before it exited"
+            "stop_and_join detached a live worker after DRIVER_STOP_JOIN_BUDGET and returned before it exited"
+        );
+        assert!(
+            matches!(
+                finished_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the slow worker must still be running before stop_and_join may return"
         );
         release_tx.send(()).unwrap();
         joining.join().unwrap().unwrap();
         assert!(
             finished_rx.recv_timeout(Duration::from_millis(200)).is_ok(),
-            "stop_and_join returned before the worker completed"
+            "stop_and_join returned without evidence that the worker completed"
         );
 
         let (_directory, scheduler) = start_scheduler();

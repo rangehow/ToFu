@@ -785,18 +785,23 @@ pub(crate) fn reclaim_watch(
     )))
 }
 
+#[cfg(unix)]
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_shutdown_signal(_: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
 }
 
+#[cfg(unix)]
 fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Acquire)
 }
 
+#[cfg(unix)]
 type SignalHandler = libc::sighandler_t;
 
+#[cfg(unix)]
 fn install_signal_pair(
     install: &mut dyn FnMut(libc::c_int, SignalHandler) -> SignalHandler,
 ) -> io::Result<(SignalHandler, SignalHandler)> {
@@ -814,16 +819,20 @@ fn install_signal_pair(
     Ok((previous_term, previous_int))
 }
 
+#[cfg(unix)]
 struct ShutdownSignalInstallation {
     active: usize,
     previous_term: SignalHandler,
     previous_int: SignalHandler,
 }
 
+#[cfg(unix)]
 static SHUTDOWN_SIGNAL_INSTALLATION: Mutex<Option<ShutdownSignalInstallation>> = Mutex::new(None);
 
+#[cfg(unix)]
 struct ShutdownSignalGuard;
 
+#[cfg(unix)]
 impl ShutdownSignalGuard {
     fn install() -> io::Result<Self> {
         let mut state = SHUTDOWN_SIGNAL_INSTALLATION
@@ -848,6 +857,7 @@ impl ShutdownSignalGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ShutdownSignalGuard {
     fn drop(&mut self) {
         let Ok(mut state) = SHUTDOWN_SIGNAL_INSTALLATION.lock() else {
@@ -869,6 +879,24 @@ impl Drop for ShutdownSignalGuard {
     }
 }
 
+/// Non-Unix targets have no POSIX `SIGTERM`/`SIGINT` stop signal: the manager
+/// stops the daemon by closing its control pipe (EOF) and, when the exit wait
+/// expires, terminates the process. The guard stays a no-op so the startup
+/// `requested` checks keep the same shape without installing a signal handler.
+#[cfg(not(unix))]
+struct ShutdownSignalGuard;
+
+#[cfg(not(unix))]
+impl ShutdownSignalGuard {
+    fn install() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn requested(&self) -> bool {
+        false
+    }
+}
+
 fn abort_if_shutdown_requested(requested: &dyn Fn() -> bool, step: &str) -> io::Result<()> {
     if requested() {
         return Err(io::Error::new(
@@ -885,7 +913,7 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
     readiness_writer: &mut W,
 ) -> io::Result<LoopbackListenerMetrics> {
     let signals = ShutdownSignalGuard::install()?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let _serial = TEST_SIGNAL_LOCK
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1848,12 +1876,12 @@ pub(crate) fn pack_pace_bytes_per_second_from_env() -> Option<u64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static TEST_SIGNAL_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static TEST_SENTINEL_SIGNAL: AtomicBool = AtomicBool::new(false);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 extern "C" fn test_sentinel_signal(_: libc::c_int) {
     TEST_SENTINEL_SIGNAL.store(true, Ordering::SeqCst);
 }
@@ -1907,6 +1935,7 @@ mod tests {
         assert!(readiness.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_handlers_record_signals_install_idempotently_and_restore_old_handlers() {
         let _exclusive = TEST_SIGNAL_LOCK
@@ -1950,6 +1979,7 @@ mod tests {
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     }
 
+    #[cfg(unix)]
     #[test]
     fn signal_installation_failure_is_reported_and_partial_install_is_rolled_back() {
         let mut calls = Vec::new();
@@ -1980,6 +2010,7 @@ mod tests {
         assert_eq!(term_failure_calls, 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn concurrent_instances_share_one_signal_registration_without_clearing_each_other() {
         let _exclusive = TEST_SIGNAL_LOCK
@@ -2018,6 +2049,7 @@ mod tests {
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     }
 
+    #[cfg(unix)]
     #[test]
     fn parent_lease_eof_triggers_shutdown_without_sigkill() {
         let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();

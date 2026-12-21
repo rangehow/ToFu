@@ -2772,8 +2772,12 @@ impl ResidentService {
         }
         // EOF is the graceful stop path and must run to completion: a signal
         // sent before the child observes EOF pre-empts its own exit handling
-        // (and its recorded exit status). Escalate only when the exit wait
-        // expired with the exact recorded process still alive.
+        // (and its recorded exit status). The exit wait runs to the existing
+        // stop deadline; only when that wait expires (`Ok(None)`) with
+        // `retire_failed_close` set and the exact recorded process still alive
+        // does the existing escalation path run — SIGKILL on Unix,
+        // `terminate_pid(pid, 1)` (TerminateProcess) on Windows. Native storage
+        // is never sent SIGTERM.
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
             if let Some(pid) = record.i64_of("pid").filter(|&p| p > 0) {

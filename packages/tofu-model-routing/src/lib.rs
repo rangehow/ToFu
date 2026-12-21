@@ -28,6 +28,7 @@ pub mod offering;
 pub mod providers;
 pub mod rate_limit;
 pub mod registration;
+pub mod resilience;
 pub mod revocation;
 pub mod selection;
 pub mod subscriptions;

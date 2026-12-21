@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/supply_resilience_v1.schema.json",
+  "title": "ToFu Unified Supply Resilience, Health Authority, and Failover Contract v1",
+  "description": "Single machine-readable authority for supply failure scopes, outage horizons, normalized failure verdicts, durable/live health records, failover ladders, and waitable-supply events across Native HTTP, OAuth subscriptions, local GPU, External CLI/ACP, Swarm, Compaction, and /v1/* compat.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version"],
+  "properties": {
+    "contract_version": { "const": "tofu.supply-resilience/v1" },
+    "ledger": { "$ref": "#/$defs/supply_health_ledger_v2" },
+    "wait": { "$ref": "#/$defs/supply_wait_payload" }
+  },
+  "$defs": {
+    "supply_scope": {
+      "description": "Exact blast-radius identity of a supply fault or observation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "provider_id", "connection_id", "deployment_id"],
+          "properties": {
+            "kind": { "const": "deployment" },
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "connection_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "deployment_id": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "provider_id", "connection_id"],
+          "properties": {
+            "kind": { "const": "connection" },
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "connection_id": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "provider_id", "credential_id", "account_id"],
+          "properties": {
+            "kind": { "const": "credential" },
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "credential_id": { "type": "string", "maxLength": 256 },
+            "account_id": { "type": "string", "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "provider_id", "logical_model_id"],
+          "properties": {
+            "kind": { "const": "provider_model" },
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "logical_model_id": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "runtime", "subscription", "model_id"],
+          "properties": {
+            "kind": { "const": "external_runtime" },
+            "runtime": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "subscription": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "model_id": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      ]
+    },
+    "failure_class": {
+      "type": "string",
+      "enum": [
+        "rate_limit_burst",
+        "quota_exhausted",
+        "auth_invalid",
+        "permission_or_region",
+        "model_unsupported",
+        "transport_or_upstream",
+        "empty_or_malformed",
+        "request_invalid",
+        "content_policy",
+        "context_overflow"
+      ]
+    },
+    "outage_horizon": {
+      "description": "Protocol-grounded recovery horizon with zero tuning hyperparameters.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "immediate_repair" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "transient_backoff" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "reset_at_ms", "is_quota_window"],
+          "properties": {
+            "kind": { "const": "known_reset_at" },
+            "reset_at_ms": { "type": "integer", "minimum": 0 },
+            "is_quota_window": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "routing_revision"],
+          "properties": {
+            "kind": { "const": "until_config_change" },
+            "routing_revision": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "failover_ladder": {
+      "type": "string",
+      "enum": [
+        "same_slot_repair",
+        "same_model_sibling_account",
+        "same_model_cross_provider",
+        "cross_model_same_tier",
+        "cross_supply_tier"
+      ]
+    },
+    "scope_health_status": {
+      "type": "string",
+      "enum": [
+        "healthy",
+        "cooling",
+        "half_open_probing",
+        "exhausted",
+        "needs_attention"
+      ]
+    },
+    "observation_source": {
+      "type": "string",
+      "enum": [
+        "live_http",
+        "live_sse",
+        "oauth_refresh",
+        "oauth_plan_quota_api",
+        "external_cli",
+        "route_resolution",
+        "operator_reset",
+        "config_revision_change"
+      ]
+    },
+    "scope_health_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "status",
+        "consecutive_failures",
+        "source",
+        "updated_at_ms"
+      ],
+      "properties": {
+        "scope": { "$ref": "#/$defs/supply_scope" },
+        "status": { "$ref": "#/$defs/scope_health_status" },
+        "failure_class": { "$ref": "#/$defs/failure_class" },
+        "horizon": { "$ref": "#/$defs/outage_horizon" },
+        "unavailable_until_ms": { "type": "integer", "minimum": 0 },
+        "routing_revision_at_failure": { "type": "integer", "minimum": 0 },
+        "consecutive_failures": { "type": "integer", "minimum": 0 },
+        "source": { "$ref": "#/$defs/observation_source" },
+        "upstream_code": { "type": "string", "maxLength": 128 },
+        "detail": { "type": "string", "maxLength": 512 },
+        "last_failure_at_ms": { "type": "integer", "minimum": 0 },
+        "last_success_at_ms": { "type": "integer", "minimum": 0 },
+        "updated_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "supply_health_ledger_v2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "owner_user_id", "tenant_id", "records", "updated_at_ms"],
+      "properties": {
+        "schema": { "const": "tofu.supply-health-ledger/v2" },
+        "owner_user_id": { "type": "integer", "minimum": 1 },
+        "tenant_id": { "type": "string", "maxLength": 128 },
+        "records": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/scope_health_record" }
+        },
+        "updated_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tried_route_receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "provider_id", "failure_class", "status_summary"],
+      "properties": {
+        "model": { "type": "string", "maxLength": 256 },
+        "provider_id": { "type": "string", "maxLength": 128 },
+        "account_label": { "type": "string", "maxLength": 128 },
+        "runtime": { "type": "string", "maxLength": 64 },
+        "failure_class": { "$ref": "#/$defs/failure_class" },
+        "status_summary": { "type": "string", "maxLength": 256 },
+        "reset_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "supply_wait_payload": {
+      "description": "Payload for streaming SSE event `supply_wait` when all eligible routes are transiently cooling.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wake_at_ms", "wait_ms", "reason", "tried_routes"],
+      "properties": {
+        "wake_at_ms": { "type": "integer", "minimum": 0 },
+        "wait_ms": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "resuming_model": { "type": "string", "maxLength": 256 },
+        "resuming_provider": { "type": "string", "maxLength": 128 },
+        "tried_routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tried_route_receipt" }
+        }
+      }
+    }
+  }
+}

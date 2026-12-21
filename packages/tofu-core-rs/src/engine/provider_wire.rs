@@ -1305,7 +1305,8 @@ fn map_parsed_outcome(
             detail: error.to_string(),
         },
         Ok(StreamOutcome::Raised(raised)) => {
-            let detail = raised.to_json().to_string();
+            let raised_json = raised.to_json();
+            let detail = raised_json.to_string();
             if raised.class == "PromptTooLongError" {
                 return ProviderOutcome::ContextOverflow { detail };
             }
@@ -1322,16 +1323,62 @@ fn map_parsed_outcome(
                     detail,
                 };
             }
-            match raised
+            let explicit_status = raised
                 .status_code
                 .and_then(|status| u16::try_from(status).ok())
-            {
-                Some(status) => ProviderOutcome::HttpError {
+                .filter(|&s| s >= 400);
+            if let Some(status) = explicit_status {
+                return ProviderOutcome::HttpError {
                     status,
                     detail,
                     partial_text,
+                };
+            }
+            // SSE error frames that carry `status_code: None` or `Some(0)` (e.g.
+            // `RateLimitError`, `ProviderStreamError`, `ModelRouteMissingError`)
+            // must flow through the single supply classifier rather than dropping
+            // into `ProviderOutcome::Internal` and aborting failover.
+            let route = tofu_model_routing::resilience::RouteIdentity::default();
+            let verdict = tofu_model_routing::resilience::classify_supply_signal(
+                &tofu_model_routing::resilience::RawFailureSignal {
+                    source: tofu_model_routing::resilience::ObservationSource::LiveSse,
+                    http_status: None,
+                    headers: &[],
+                    error_code: Some(raised.class),
+                    body_or_detail: &detail,
+                    route: &route,
+                    now_ms: current_unix_ms(),
+                    oauth_refresh_exhausted: false,
                 },
-                None => ProviderOutcome::Internal { detail },
+            );
+            match verdict.class {
+                tofu_model_routing::resilience::FailureClass::ContextOverflow => {
+                    ProviderOutcome::ContextOverflow { detail }
+                }
+                tofu_model_routing::resilience::FailureClass::ContentPolicy => {
+                    ProviderOutcome::ContentFilter {
+                        partial_text,
+                        detail,
+                    }
+                }
+                _ if matches!(
+                    raised.class,
+                    "RateLimitError"
+                        | "ModelRouteUnavailableError"
+                        | "ModelRouteMissingError"
+                        | "RetryableAPIError"
+                        | "PermissionError_"
+                        | "BadRequestError"
+                        | "ProviderStreamError"
+                ) || verdict.class.marks_supply_unhealthy() =>
+                {
+                    ProviderOutcome::HttpError {
+                        status: verdict.synthesized_http_status(None),
+                        detail,
+                        partial_text,
+                    }
+                }
+                _ => ProviderOutcome::Internal { detail },
             }
         }
         Ok(StreamOutcome::Finished(done)) if done.state != "provider_finished" => {

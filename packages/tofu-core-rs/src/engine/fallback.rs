@@ -889,6 +889,10 @@ fn switch_event(source: &str, destination: &str, kind: &str, reason: &str) -> Mo
         fallback_from: source.to_string(),
         fallback_kind: kind.to_string(),
         fallback_reason: reason.chars().take(FALLBACK_REASON_CHAR_LIMIT).collect(),
+        from_provider: None,
+        to_provider: None,
+        failure_class: None,
+        reset_at_ms: None,
         emitted_at: None,
         execution_at_ms: None,
         execution_origin_at_ms: None,
@@ -919,25 +923,43 @@ fn fallback_reason(kind: &str, detail: &str) -> String {
 
 /// `lib.error_envelope` kinds the fallback path stamps for HTTP failures.
 pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
-    if super::provider_wire::is_quota_exhausted_http_error(status, detail) {
+    if tofu_model_routing::resilience::is_quota_exhausted_any_status(Some(status), detail) {
         return "quota";
     }
     let env = tofu_model_routing::health::extract_provider_error_envelope(detail);
     if (400..=499).contains(&status)
-        && env.as_ref().is_some_and(|e| {
-            e.has_any_code(&[
-                "model_not_found",
-                "not_found",
-                "deployment_not_found",
-                "upstream_model_not_found",
-            ])
-        })
+        && (tofu_model_routing::resilience::is_model_unsupported_detail(Some(status), None, detail)
+            || env.as_ref().is_some_and(|e| {
+                e.has_any_code(&[
+                    "model_not_found",
+                    "not_found",
+                    "deployment_not_found",
+                    "upstream_model_not_found",
+                ])
+            }))
     {
         return "not_found";
     }
+    if status != 401
+        && tofu_model_routing::health::is_credential_rejection_http_error(status, detail)
+    {
+        return "permission";
+    }
+    if status != 500
+        && status != 502
+        && status != 503
+        && status != 504
+        && tofu_model_routing::resilience::is_rate_limit_or_overload_any_status(
+            Some(status),
+            None,
+            detail,
+        )
+    {
+        return "ratelimit";
+    }
     match status {
         402 => "quota",
-        429 => "ratelimit",
+        429 | 529 => "ratelimit",
         401 => {
             if env
                 .as_ref()
@@ -949,7 +971,7 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
             }
         }
         403 | 451 => "permission",
-        404 => "not_found",
+        404 | 410 => "not_found",
         400 | 422 => "bad_request",
         408 | 504 => "timeout",
         500..=599 => "upstream_error",

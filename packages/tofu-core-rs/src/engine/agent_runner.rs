@@ -6,7 +6,7 @@
 //! 3. Standalone headless CLI (`tofu run` / `tofu chat`) & `/api/v4/agent/run`
 //!
 //! All three paths share one Layer-1 KV-cache-immutable system prompt builder
-//! (with per-compaction-epoch snapshot freeze), one Layer-4 ephemeral
+//! (with per-compaction-epoch snapshot freeze), one Layer-4 meta
 //! `<system_turn_context>` builder, one `ToolProfile` + `tool_lifecycle`
 //! surface resolver, one session-scoped `read_before_edit` policy, and one
 //! `AgentRunner` over `ProviderPort` / `ToolPort` / `DurableStore` / `EventSink`.
@@ -90,9 +90,11 @@ use super::types::{EffectClass, Message, Role, ToolCall, ToolRun};
 use crate::wire::Protocol;
 
 /// Durable storage namespace holding the session-start frozen Layer-1 system
-/// prompt prefix keyed by `u{owner}:{conversation_id}:ep{compaction_epoch}` so
-/// Turn 2..N stay byte-identical even when `.tofu/memory/INDEX.md` or paired
-/// devices mutate mid-session.
+/// prompt prefix keyed canonically by `u{owner}:{conversation_id}:p{profile}`
+/// (compaction-invariant; legacy `:ep{compaction_epoch}:` keys are read-only
+/// fallbacks, see [`layer1_snapshot_candidate_keys`]) so Turn 2..N stay
+/// byte-identical even when `.tofu/memory/INDEX.md`, paired devices, or the
+/// message history compact mid-session.
 pub const LAYER1_PREFIX_SNAPSHOT_NAMESPACE: &str = "session_layer1_prefix_v1";
 
 /// Unified default `max_tokens` ceiling shared by `AgentRunner` (`tofu run`),
@@ -216,49 +218,134 @@ pub struct Layer1AssemblyInput<'a> {
     pub precomputed_resource_ctx: Option<String>,
 }
 
+/// Candidate storage keys for the frozen Layer-1 static context snapshot, in
+/// deterministic lookup order:
+///
+/// 1. Canonical compaction-invariant `u{owner}:{conversation_id}:p{profile}`.
+///    Compaction rewrites message history only, so the stable system header
+///    must stay byte-identical across an epoch change.
+/// 2. Legacy `u{owner}:{conversation_id}:ep{compaction_epoch}:p{profile}` for
+///    the caller's current epoch (written by earlier builds). Preferring it
+///    over `ep0` keeps continuity with the snapshot most recently sent when
+///    an epoch-scoped snapshot exists.
+/// 3. Legacy `ep0` (`u{owner}:{conversation_id}:ep0:p{profile}`), the Turn-1
+///    origin snapshot, as the final fallback for non-zero epochs.
+///
+/// Intermediate legacy epochs (`epK` for `0 < K != compaction_epoch`) are not
+/// probed: no durable writer persists `_compactionEpoch` today (it is read-only
+/// and always `0`), so only `ep0` can exist in practice, and probing an
+/// unbounded epoch set would add storage round trips for legacy data that the
+/// old writer never produced with a later epoch.
+pub fn layer1_snapshot_candidate_keys(
+    owner_user_id: u64,
+    conversation_id: &str,
+    compaction_epoch: i64,
+    profile: ToolProfile,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(3);
+    keys.push(format!(
+        "u{owner_user_id}:{conversation_id}:p{}",
+        profile.as_str()
+    ));
+    let legacy_epoch = format!(
+        "u{owner_user_id}:{conversation_id}:ep{compaction_epoch}:p{}",
+        profile.as_str()
+    );
+    if !keys.contains(&legacy_epoch) {
+        keys.push(legacy_epoch);
+    }
+    if compaction_epoch != 0 {
+        let legacy_ep0 = format!(
+            "u{owner_user_id}:{conversation_id}:ep0:p{}",
+            profile.as_str()
+        );
+        if !keys.contains(&legacy_ep0) {
+            keys.push(legacy_ep0);
+        }
+    }
+    keys
+}
+
 /// Assemble the single canonical, KV-cache-immutable Layer-1 `Role::System`
 /// prompt string for a Turn.
 ///
 /// When a durable storage authority and non-empty `conversation_id` are bound,
 /// Turn 1's assembled static context snapshot (`AGENTS.md`, `.tofu/memory/{RULES,INDEX}.md`,
 /// `skills_index`, `[Available User Resources]`) is frozen once in
-/// `session_layer1_prefix_v1` per `(owner, conversation_id, compaction_epoch)`
-/// and reused verbatim on Turn 2..N so mid-session mutations to `INDEX.md` or
-/// paired devices NEVER break upstream KV caches.
+/// `session_layer1_prefix_v1` per `(owner, conversation_id, profile)` and
+/// reused verbatim on Turn 2..N — across compaction epochs too — so mid-session
+/// mutations to `INDEX.md`, paired devices, or history compaction NEVER break
+/// the stable upstream KV-cache prefix.
+/// `compaction_epoch` is only used to locate legacy epoch-scoped fallback
+/// snapshots; it is never part of the canonical key. Note the durable paths
+/// (`execute_job.rs`, `execution_host/storage.rs`) read `_compactionEpoch` but
+/// no code currently writes it, so durable epochs are `0` and the invariant is
+/// exercised by the standalone `AgentRunner` ledger-generation path when it
+/// advances or when a caller supplies a non-zero epoch.
 pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<String> {
     let base_prompt = compose_system_prompt(input.role, input.config, None, &[]);
 
-    let snapshot_key = (!input.conversation_id.is_empty()).then(|| {
-        format!(
-            "u{}:{}:ep{}:p{}",
+    let snapshot_keys = (!input.conversation_id.is_empty()).then(|| {
+        layer1_snapshot_candidate_keys(
             input.owner_user_id,
             input.conversation_id,
             input.compaction_epoch,
-            input.profile.as_str()
+            input.profile,
         )
     });
+    let snapshot_key = snapshot_keys.as_ref().map(|keys| keys[0].clone());
 
     // 1. Check frozen Turn-1 static context snapshot for Turn 2+ KV-cache stability.
-    let frozen_static_ctx = match (input.storage_client, snapshot_key.as_deref()) {
-        (Some(client), Some(key)) => {
-            let req = json!({
-                "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
-                "key": key,
-            });
-            client
-                .query("record.get", req.as_object(), None, None)
-                .ok()
-                .filter(|row| !row.is_null())
-                .and_then(|row| {
-                    row.pointer("/value/context")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+    let frozen_static_ctx = match (input.storage_client, snapshot_keys.as_deref()) {
+        (Some(client), Some(keys)) => {
+            let mut hit: Option<(String, String)> = None;
+            for key in keys {
+                let req = json!({
+                    "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                    "key": key,
+                });
+                if let Some(ctx) = client
+                    .query("record.get", req.as_object(), None, None)
+                    .ok()
+                    .filter(|row| !row.is_null())
+                    .and_then(|row| {
+                        row.pointer("/value/context")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                {
+                    hit = Some((key.clone(), ctx));
+                    break;
+                }
+            }
+            hit
         }
         _ => None,
     };
 
-    let static_ctx_block = if let Some(frozen) = frozen_static_ctx {
+    let static_ctx_block = if let Some((hit_key, frozen)) = frozen_static_ctx {
+        if let (Some(client), Some(canonical)) = (input.storage_client, snapshot_key.as_deref()) {
+            // Promote a legacy epoch-scoped snapshot to the canonical
+            // compaction-invariant key so later turns need one lookup.
+            if hit_key != canonical && !frozen.is_empty() {
+                let put_p = json!({
+                    "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                    "key": canonical,
+                    "value": {
+                        "version": 1,
+                        "context": frozen,
+                    },
+                    "expected_version": 0,
+                });
+                let cmd_id = layer1_prefix_command_id(
+                    input.attempt_id,
+                    input.compaction_epoch,
+                    canonical,
+                    &frozen,
+                );
+                let _ = client.command("record.put", put_p.as_object(), Some(&cmd_id), None);
+            }
+        }
         (!frozen.is_empty()).then_some(frozen)
     } else {
         let stable_ctx = match input.precomputed_stable_ctx.clone() {
@@ -575,9 +662,10 @@ pub fn discover_standalone_mcp_configs(
     Ok((sources, servers))
 }
 
-/// Inputs for assembling Layer-4 ephemeral `<system_turn_context>` tail notes
-/// injected right before the current turn's opening user message (and NEVER
-/// persisted to durable L0 history).
+/// Inputs for assembling Layer-4 `<system_turn_context>` tail notes injected
+/// right before the current turn's opening user message. The message is a
+/// passive-reference `is_meta` prefix message; once sent it stays in the
+/// ordered history so later turns extend the previously sent prefix.
 pub struct Layer4TailInput<'a> {
     pub storage_client: Option<&'a StorageV2Client>,
     pub data_root: Option<&'a Path>,
@@ -596,7 +684,7 @@ pub struct Layer4TailInput<'a> {
     pub mailbox_blocks: Vec<String>,
 }
 
-/// Assemble the single Layer-4 ephemeral `<system_turn_context>` message
+/// Assemble the single Layer-4 `<system_turn_context>` meta message
 /// combining volatile per-turn coordination lines, tool catalog deltas,
 /// disclosed tools, passive memory/state recall, watchdog/mailbox advisories,
 /// and free-supply failover notes — wrapped ONCE with the concise 1-line
@@ -2318,19 +2406,12 @@ struct StandaloneMcpRuntimeState {
 #[derive(Clone, PartialEq, Eq)]
 struct FrozenLayer1Key {
     profile: ToolProfile,
-    compaction_generation: u64,
     system_prompt_override: Option<String>,
 }
 
 struct FrozenLayer1Snapshot {
     key: FrozenLayer1Key,
     prompt: Option<String>,
-}
-
-fn is_ephemeral_layer4_meta_message(msg: &Message) -> bool {
-    msg.role == Role::User
-        && msg.is_meta
-        && msg.content.trim_start().starts_with("<system_turn_context")
 }
 
 /// Single authoritative headless/standalone agent execution engine.
@@ -2456,15 +2537,31 @@ impl AgentRunner {
     }
 
     /// Reset the in-memory L1 context ledger frame and frozen Layer-1 snapshot
-    /// (call after `/clear`, `/tree`, `/rewind`, `/fork`, or `/compact` so the
-    /// next turn backfills the active branch cleanly).
+    /// (call after `/clear`, `/tree`, `/rewind`, `/fork` so the next turn
+    /// backfills the active branch cleanly and refreshes workspace
+    /// instructions). Context compaction must use
+    /// [`Self::reset_context_ledger_preserving_layer1`] instead.
     pub fn reset_context_ledger(&self) {
+        self.reset_context_ledger_inner(true);
+    }
+
+    /// Reset the in-memory L1 context ledger frame after context compaction
+    /// while keeping the frozen Layer-1 system prefix byte-identical: only
+    /// history spans are rewritten, so the stable system/tools header survives
+    /// compaction and keeps hitting the provider KV cache.
+    pub fn reset_context_ledger_preserving_layer1(&self) {
+        self.reset_context_ledger_inner(false);
+    }
+
+    fn reset_context_ledger_inner(&self, clear_frozen_layer1: bool) {
         self.ledger.reset_frame(&self.ledger_frame());
         if let Ok(mut digests) = self.last_committed_digests.lock() {
             digests.clear();
         }
-        if let Ok(mut frozen) = self.frozen_layer1.lock() {
-            *frozen = None;
+        if clear_frozen_layer1 {
+            if let Ok(mut frozen) = self.frozen_layer1.lock() {
+                *frozen = None;
+            }
         }
     }
 
@@ -2809,7 +2906,7 @@ impl AgentRunner {
             Err(_) => (synthesize_structured_compaction_fallback(history), true),
         };
         let tokens_after = estimate_text_tokens(&summary);
-        self.reset_context_ledger();
+        self.reset_context_ledger_preserving_layer1();
         if self.config.effective_auto_distill() && self.config.workspace.is_dir() {
             let _ = distill_compaction_lessons(
                 &self.config.workspace,
@@ -2916,11 +3013,11 @@ impl AgentRunner {
             });
         }
 
-        // Freeze Layer-1 system prompt per `(profile, compaction_generation, system_prompt)`
-        // so post-turn `.tofu/memory/INDEX.md` updates NEVER break Turn 2..N KV-cache prefix!
+        // Freeze Layer-1 system prompt per `(profile, system_prompt)` for the
+        // runner lifetime so post-turn `.tofu/memory/INDEX.md` updates and
+        // context compaction NEVER break Turn 2..N KV-cache prefix!
         let desired_key = FrozenLayer1Key {
             profile: self.config.profile,
-            compaction_generation: self.ledger.compaction_generation(),
             system_prompt_override: self.config.system_prompt.clone(),
         };
         let sys_prompt = {
@@ -2933,7 +3030,7 @@ impl AgentRunner {
                         storage_client: None,
                         owner_user_id: self.config.owner_user_id,
                         conversation_id: "",
-                        compaction_epoch: desired_key.compaction_generation as i64,
+                        compaction_epoch: 0,
                         attempt_id: &self.config.task_id,
                         role: SessionRole::Unspecified,
                         profile: self.config.profile,
@@ -2962,7 +3059,7 @@ impl AgentRunner {
                     storage_client: None,
                     owner_user_id: self.config.owner_user_id,
                     conversation_id: "",
-                    compaction_epoch: desired_key.compaction_generation as i64,
+                    compaction_epoch: 0,
                     attempt_id: &self.config.task_id,
                     role: SessionRole::Unspecified,
                     profile: self.config.profile,
@@ -3059,13 +3156,16 @@ impl AgentRunner {
         messages.extend(history.iter().cloned());
         consolidate_system_messages(&mut messages);
 
-        // Compute warm-prefix digests BEFORE injecting ephemeral Layer-4 `<system_turn_context>`.
+        // Compute warm-prefix digests BEFORE appending this turn's Layer-4 `<system_turn_context>`.
+        // Previously sent turn contexts are already in `history` and must remain byte-identical.
         let incoming_digests = non_system_message_digests(&messages);
         let history_non_system_len = messages.iter().filter(|m| m.role != Role::System).count();
 
-        // Layer-4 ephemeral `<system_turn_context>`: auto-activated skills + repo
+        // Layer-4 `<system_turn_context>`: auto-activated skills + repo
         // `.tofu/memory/` retrieval in CodingWithSearch & Full profiles (100% skipped
-        // in hermetic MinimalCoding; NEVER mutates Layer 1..3 KV-cache prefix!).
+        // in hermetic MinimalCoding). It is inserted before the current turn's
+        // opening user message and retained verbatim in history so every later
+        // turn replays the exact previously sent prefix (KV-cache stability).
         if self.config.profile != ToolProfile::MinimalCoding {
             let last_user_text = messages
                 .iter()
@@ -3378,7 +3478,7 @@ impl AgentRunner {
             pause: &pause,
         };
 
-        let mut outcome = run_with_runtime(
+        let outcome = run_with_runtime(
             &session_cfg,
             messages,
             String::new(),
@@ -3386,12 +3486,6 @@ impl AgentRunner {
             &runtime,
             cancel,
         );
-
-        // Strip ephemeral Layer-4 `<system_turn_context>` meta messages before
-        // committing digests or returning durable history.
-        outcome
-            .messages
-            .retain(|m| !is_ephemeral_layer4_meta_message(m));
 
         {
             let mut prev = self
@@ -4038,6 +4132,104 @@ mod tests {
     }
 
     #[test]
+    fn layer1_snapshot_keys_are_compaction_invariant() {
+        let ep0 = layer1_snapshot_candidate_keys(7, "conv-1", 0, ToolProfile::Full);
+        let ep3 = layer1_snapshot_candidate_keys(7, "conv-1", 3, ToolProfile::Full);
+        assert_eq!(
+            ep0,
+            vec![
+                "u7:conv-1:pfull".to_owned(),
+                "u7:conv-1:ep0:pfull".to_owned(),
+            ],
+            "canonical key first, then the exactly-matching legacy epoch key"
+        );
+        assert_eq!(
+            ep3,
+            vec![
+                "u7:conv-1:pfull".to_owned(),
+                "u7:conv-1:ep3:pfull".to_owned(),
+                "u7:conv-1:ep0:pfull".to_owned(),
+            ],
+            "canonical key first, current-epoch legacy key second to keep continuity with the last sent snapshot, Turn-1 ep0 last; intermediate legacy epochs epK are not probed"
+        );
+        assert_eq!(
+            ep3[0], ep0[0],
+            "compaction must resolve the same frozen Layer-1 snapshot key"
+        );
+        assert_ne!(
+            layer1_snapshot_candidate_keys(7, "conv-1", 0, ToolProfile::MinimalCoding)[0],
+            ep0[0],
+            "profiles keep distinct snapshot keys"
+        );
+    }
+
+    #[test]
+    fn standalone_compaction_preserves_stable_layer1_header_and_tools() {
+        let ws = temp_workspace("compaction-prefix");
+        std::fs::create_dir_all(ws.join(".tofu/memory")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "# Rules\nversion-one\n").unwrap();
+        std::fs::write(ws.join(".tofu/memory/INDEX.md"), "memory-v1\n").unwrap();
+        let mut cfg = StandaloneRunConfig::new(
+            ws.clone(),
+            "gpt-5.4".into(),
+            "http://127.0.0.1:1/v1".into(),
+            "sk-test".into(),
+        );
+        cfg.profile = ToolProfile::CodingWithSearch;
+        cfg.conversation_id = "conv-compaction".into();
+        cfg.auto_checkpoint = false;
+        let runner = AgentRunner::new(cfg);
+        let (tools_before, _, sys_before) = runner.build_surface_and_system_prompt();
+        let sys_before = sys_before.expect("Layer-1 system prompt");
+        assert!(
+            sys_before.contains("version-one"),
+            "Turn-1 Layer-1 must carry AGENTS.md: {sys_before}"
+        );
+
+        // Simulate workspace/memory drift during the session, then a real
+        // compaction ledger reset (the `compact_history` path).
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "# Rules\nversion-two-after-compaction\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join(".tofu/memory/INDEX.md"), "memory-v2\n").unwrap();
+        let gen_before = runner.context_ledger().compaction_generation();
+        runner.reset_context_ledger_preserving_layer1();
+        assert!(
+            runner.context_ledger().compaction_generation() > gen_before,
+            "compaction reset must advance the ledger generation"
+        );
+
+        let (tools_after, _, sys_after) = runner.build_surface_and_system_prompt();
+        let sys_after = sys_after.expect("Layer-1 system prompt after compaction");
+        assert_eq!(
+            sys_before, sys_after,
+            "compaction must keep the stable Layer-1 system header byte-identical"
+        );
+        assert_eq!(
+            serde_json::to_string(&tools_before).unwrap(),
+            serde_json::to_string(&tools_after).unwrap(),
+            "compaction must keep wire tool definitions byte-identical"
+        );
+        assert!(
+            !sys_after.contains("version-two-after-compaction"),
+            "compaction must not rebuild Layer-1 from mutated workspace files"
+        );
+
+        // An explicit branch reset (`/clear`, `/rewind`, `/fork`) may refresh.
+        runner.reset_context_ledger();
+        let (_, _, sys_refreshed) = runner.build_surface_and_system_prompt();
+        let sys_refreshed = sys_refreshed.expect("refreshed Layer-1 prompt");
+        assert!(
+            sys_refreshed.contains("version-two-after-compaction"),
+            "explicit branch reset must refresh Layer-1: {sys_refreshed}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn layer1_prefix_command_id_includes_payload_digest_and_byte_len_is_exact() {
         let id_a1 = layer1_prefix_command_id("att-1", 0, "u1:c1:ep0:pfull", "payload A");
         let id_a2 = layer1_prefix_command_id("att-1", 0, "u1:c1:ep0:pfull", "payload A");
@@ -4217,6 +4409,164 @@ mod tests {
         assert!(
             turn3_tail.contains("<relevant_memories") && turn3_tail.contains("--locked --offline"),
             "Turn 3 Layer-4 must surface newly distilled memory: {turn3_tail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn agent_runner_multi_turn_wire_prefix_stays_byte_identical_with_fresh_layer4_context() {
+        let ws = temp_workspace("layer4-prefix-stable");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/engine.rs"), "pub fn run() {}\n").unwrap();
+        {
+            use tofu_memory::project_memory::{ActorClass, ProjectMemoryStore, UpdateStateRequest};
+            let pm = ProjectMemoryStore::new(&ws);
+            pm.update_state(
+                UpdateStateRequest {
+                    expected_revision: None,
+                    objective: Some("keep Turn1 state marker TURN1_STATE_MARKER".into()),
+                    active_focus: None,
+                    open_threads: None,
+                    blockers: None,
+                    recent_milestones: None,
+                    compaction_snapshot: None,
+                },
+                ActorClass::Owner,
+            )
+            .unwrap();
+        }
+
+        let (base_url, captured, server) = spawn_mock_openai(vec![
+            // Turn 1 round 1: tool call (makes the turn span multiple rounds).
+            sse_tool_call(
+                "call_read_engine",
+                "read_file",
+                &json!({"path": "src/engine.rs"}),
+            ),
+            // Turn 1 round 2: final answer.
+            sse_final_text("Turn 1 done."),
+            // Turn 2 round 1: final answer.
+            sse_final_text("Turn 2 done."),
+        ]);
+
+        let mut cfg =
+            StandaloneRunConfig::new(ws.clone(), "gpt-5.4".into(), base_url, "sk-test".into());
+        cfg.profile = ToolProfile::CodingWithSearch;
+        cfg.auto_checkpoint = false;
+        let runner = AgentRunner::new(cfg);
+        let cancel = CancelToken::new();
+
+        let res1 = runner
+            .run_turn(
+                &[Message::text(Role::User, "Read src/engine.rs for me")],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("turn 1 succeeds");
+        assert_eq!(res1.output, "Turn 1 done.");
+
+        // Between turns, project state and skills change so the fresh Layer-4 context differs.
+        {
+            use tofu_memory::project_memory::{ActorClass, ProjectMemoryStore, UpdateStateRequest};
+            let pm = ProjectMemoryStore::new(&ws);
+            let rev = pm.read_state().unwrap().revision;
+            pm.update_state(
+                UpdateStateRequest {
+                    expected_revision: Some(rev),
+                    objective: Some("keep Turn2 state marker TURN2_STATE_MARKER".into()),
+                    active_focus: None,
+                    open_threads: None,
+                    blockers: None,
+                    recent_milestones: None,
+                    compaction_snapshot: None,
+                },
+                ActorClass::Owner,
+            )
+            .unwrap();
+        }
+        let skill_dir = ws.join(".tofu").join("skills").join("fresh-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\n\
+             name: Fresh Skill\n\
+             description: Triggered on fresh-skill-marker\n\
+             triggers: [fresh-skill-marker]\n\
+             ---\n\
+             FRESH_SKILL_INSTRUCTIONS_MARKER\n",
+        )
+        .unwrap();
+
+        let mut h2: Vec<Message> = res1
+            .outcome
+            .messages
+            .into_iter()
+            .filter(|m| m.role != Role::System)
+            .collect();
+        h2.push(Message::text(
+            Role::User,
+            "Run fresh-skill-marker on src/engine.rs now",
+        ));
+        let res2 = runner
+            .run_turn(&h2, None, None, &cancel)
+            .expect("turn 2 succeeds");
+        assert_eq!(res2.output, "Turn 2 done.");
+        server.join().unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected 2 rounds in Turn 1 + 1 round in Turn 2"
+        );
+        let turn1_round1 = reqs[0]["messages"]
+            .as_array()
+            .expect("turn1 round1 messages");
+        let turn1_sent = reqs[1]["messages"]
+            .as_array()
+            .expect("turn1 round2 messages");
+        let turn2_sent = reqs[2]["messages"].as_array().expect("turn2 messages");
+
+        // Within Turn 1: round 2 extends round 1's exact sent prefix.
+        assert!(
+            turn1_sent.len() > turn1_round1.len()
+                && turn1_sent[..turn1_round1.len()] == turn1_round1[..],
+            "Turn 1 round 2 must keep round 1's sent prefix byte-identical"
+        );
+        // Across Turns: Turn 1's last sent prompt MUST remain the strict prefix of Turn 2.
+        assert!(
+            turn2_sent.len() > turn1_sent.len() && turn2_sent[..turn1_sent.len()] == turn1_sent[..],
+            "Turn 2 wire prompt must extend Turn 1's exact sent prefix; prefix diverged at {:?}",
+            (0..turn1_sent.len()).find(|i| turn2_sent.get(*i) != Some(&turn1_sent[*i]))
+        );
+
+        let wire_turn1 = serde_json::to_string(turn1_sent).unwrap();
+        let wire_turn2 = serde_json::to_string(turn2_sent).unwrap();
+        assert!(
+            wire_turn1.contains("<system_turn_context")
+                && wire_turn1.contains("TURN1_STATE_MARKER")
+                && !wire_turn1.contains("TURN2_STATE_MARKER"),
+            "Turn 1 Layer-4 must carry Turn 1 state only: {wire_turn1}"
+        );
+        assert!(
+            wire_turn2.contains("TURN1_STATE_MARKER"),
+            "Turn 2 must replay Turn 1's exact <system_turn_context> in the stable prefix: {wire_turn2}"
+        );
+        assert!(
+            wire_turn2.contains("TURN2_STATE_MARKER")
+                && wire_turn2.contains("FRESH_SKILL_INSTRUCTIONS_MARKER"),
+            "Turn 2 must append a fresh <system_turn_context> with latest state and skill: {wire_turn2}"
+        );
+        let turn2_tail = turn2_sent
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .expect("Turn 2 tail message");
+        assert!(
+            turn2_tail.starts_with("<system_turn_context")
+                && turn2_tail.ends_with("Run fresh-skill-marker on src/engine.rs now"),
+            "Turn 2 tuple must place the fresh <system_turn_context> right before the current user prompt: {turn2_tail}"
         );
 
         let _ = std::fs::remove_dir_all(&ws);

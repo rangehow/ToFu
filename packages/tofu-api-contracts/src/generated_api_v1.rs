@@ -16561,6 +16561,8 @@ pub enum TypedErrorEnvelopeKind {
     ContentRefused,
     #[serde(rename = "context_compaction")]
     ContextCompaction,
+    #[serde(rename = "delivery_unknown")]
+    DeliveryUnknown,
     #[serde(rename = "dispatch_authority_lost")]
     DispatchAuthorityLost,
     #[serde(rename = "dispatch_exhausted")]

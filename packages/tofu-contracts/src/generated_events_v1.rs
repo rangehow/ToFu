@@ -4899,10 +4899,10 @@ pub struct MessagesSnapshotEvent {
     pub autopilot_run_id: Option<String>,
 }
 
-/// A pre-compaction transcript snapshot was archived.
+/// A compaction boundary was reported: a pre-compaction transcript archive or a ledger-internal synthetic marker with no persisted snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionEvent {
-    /// owner-scoped archive id
+    /// owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable)
     #[serde(rename = "archiveId")]
     pub archive_id: serde_json::Value,
     /// conversation id
@@ -4914,19 +4914,19 @@ pub struct CompactionEvent {
     /// zero-based producer round number
     #[serde(rename = "roundNum")]
     pub round_num: i64,
-    /// estimated pre-compaction input tokens
+    /// estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensBefore")]
     pub tokens_before: i64,
-    /// estimated post tokens; zero until complete
+    /// estimated post tokens; zero until complete or when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensAfter")]
     pub tokens_after: i64,
-    /// estimated
+    /// estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction
     #[serde(rename = "tokenCountKind")]
     pub token_count_kind: String,
-    /// pre-compaction message count
+    /// pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsBefore")]
     pub msgs_before: i64,
-    /// post-compaction count; zero until complete
+    /// post-compaction count; zero until complete or when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsAfter")]
     pub msgs_after: i64,
     /// task model id, not summary-model attribution
@@ -4935,7 +4935,7 @@ pub struct CompactionEvent {
     /// bounded trigger explanation
     #[serde(rename = "reason")]
     pub reason: String,
-    /// pre_compaction_transcript
+    /// pre_compaction_transcript for a persisted archive; none for a ledger-internal synthetic compaction with no stored transcript
     #[serde(rename = "snapshotKind")]
     pub snapshot_kind: String,
     /// explicit parent task model id
@@ -5012,10 +5012,10 @@ pub struct CompactionEvent {
     pub autopilot_run_id: Option<String>,
 }
 
-/// A compaction archive received its final estimated counts.
+/// A compaction boundary received its final counts, or a ledger-internal synthetic marker settled without measured counts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionDoneEvent {
-    /// owner-scoped archive id
+    /// owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable)
     #[serde(rename = "archiveId")]
     pub archive_id: String,
     /// conversation id
@@ -5024,28 +5024,28 @@ pub struct CompactionDoneEvent {
     /// working_set|window|force|reactive|manual
     #[serde(rename = "trigger")]
     pub trigger: String,
-    /// estimated pre-compaction input tokens
+    /// estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensBefore")]
     pub tokens_before: i64,
-    /// estimated complete post-compaction tokens
+    /// estimated complete post-compaction tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensAfter")]
     pub tokens_after: i64,
-    /// estimated
+    /// estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction
     #[serde(rename = "tokenCountKind")]
     pub token_count_kind: String,
-    /// pre-compaction message count
+    /// pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsBefore")]
     pub msgs_before: i64,
-    /// complete post-compaction message count
+    /// complete post-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsAfter")]
     pub msgs_after: i64,
-    /// estimated percentage token reduction
+    /// estimated percentage token reduction; 0.0 is an unmeasured placeholder when tokenCountKind=synthetic_zero, not an observed reduction
     #[serde(rename = "reductionPct")]
     pub reduction_pct: f64,
     /// zero-based producer round number
     #[serde(rename = "roundNum")]
     pub round_num: i64,
-    /// bounded tofu.compaction-receipt/v1 result
+    /// bounded tofu.compaction-receipt/v1 result; status=fallback for a ledger-internal synthetic fallback marker
     #[serde(rename = "receipt")]
     pub receipt: serde_json::Map<String, serde_json::Value>,
     /// at most 16 observed _dispatch model/provider identities; absent means unknown

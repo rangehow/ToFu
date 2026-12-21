@@ -164,7 +164,9 @@ fn with_legacy_compaction_fields(projection: Map<String, Value>) -> Map<String, 
     let mut result = projection;
     result.insert("_isCompactionSummary".into(), Value::Bool(true));
     if let Some(archive_id) = compaction.get("archiveId") {
-        if not_none_or_empty(Some(archive_id)) {
+        if not_none_or_empty(Some(archive_id))
+            && !tofu_contracts::compaction_archive::is_synthetic_archive_id(&python_str(archive_id))
+        {
             result.insert("_compactionArchiveId".into(), Value::String(python_str(archive_id)));
         }
     }
@@ -188,6 +190,13 @@ fn with_legacy_compaction_fields(projection: Map<String, Value>) -> Map<String, 
     ];
     let mut marker = Map::new();
     for (canonical, legacy_name) in marker_names {
+        if canonical == "archiveId"
+            && compaction
+                .get(canonical)
+                .is_some_and(|value| tofu_contracts::compaction_archive::is_synthetic_archive_id(&python_str(value)))
+        {
+            continue;
+        }
         if not_none_or_empty(compaction.get(canonical)) {
             marker.insert(legacy_name.into(), compaction[canonical].clone());
         }
@@ -1683,5 +1692,34 @@ mod tests {
             .query(|session| (list_spec.handler)(session, list_payload.as_object().unwrap()), deadline())
             .unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_compaction_fields_drop_synthetic_archive_ids() {
+        for archive_id in [
+            "ledger-synthetic:conv:sync:attempt:1",
+            "ledger-synthetic:conv:overflow:2:attempt",
+            "ledger-sync:conv:attempt:1",
+            "ledger-overflow:conv:2:attempt",
+        ] {
+            let projection = with_legacy_compaction_fields(
+                json!({
+                    "compaction": {"blockId": "compaction", "archiveId": archive_id, "trigger": "reactive"}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            assert!(projection.get("_compactionArchiveId").is_none(), "{projection:?}");
+            assert_eq!(projection["_compactions"][0].get("archiveId"), None, "{projection:?}");
+        }
+        let projection = with_legacy_compaction_fields(
+            json!({"compaction": {"blockId": "compaction", "archiveId": "arch-real", "trigger": "window"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(projection["_compactionArchiveId"], json!("arch-real"));
+        assert_eq!(projection["_compactions"][0]["archiveId"], json!("arch-real"));
     }
 }

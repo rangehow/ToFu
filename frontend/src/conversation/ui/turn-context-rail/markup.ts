@@ -17,6 +17,7 @@ import {
   describeCompactionReason,
   describeCompactionStatus,
   formatTokenCompact,
+  isSyntheticCompactionArchiveId,
 } from '../../../features/compaction-snapshot-core';
 import type {
   TurnContextChecklist,
@@ -194,7 +195,7 @@ function compactionRow(
   const delta = impact.before > 0 && impact.after > 0
     ? `${prefix}${formatTokenCompact(impact.before)} → ${prefix}${formatTokenCompact(impact.after)}${impact.reductionPct != null ? ` (-${impact.reductionPct}%)` : ''}`
     : '';
-  const action = compaction.archiveId
+  const action = compaction.archiveId && !isSyntheticCompactionArchiveId(compaction.archiveId)
     ? safeHtml`<button type="button" class="tctx-compaction-open" data-conversation-action="open-compaction" data-operation="${compaction.archiveId}">${
       text('compactCard.viewSnapshot', 'Inspect context snapshot')}</button>`
     : '';

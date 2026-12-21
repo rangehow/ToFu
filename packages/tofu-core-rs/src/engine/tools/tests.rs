@@ -3883,3 +3883,86 @@ fn paper_audit_and_paper_review_report_submission_policy_without_changing_legacy
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn compaction_carries_wire_tool_prefix_byte_identical() {
+    let mut specs = Vec::new();
+    let cfg = Map::new();
+    surface::advertise_role_tools(
+        &mut specs,
+        &surface::ToolSurfaceOptions {
+            role: SessionRole::Unspecified,
+            config: &cfg,
+            ledger_active: true,
+            can_write_worker: true,
+            has_git_workspace: true,
+            conversation_input_allowed: true,
+            has_project_workspace: true,
+            mcp_tools: &[],
+        },
+    );
+    let proj_ep0 = surface::reconcile_turn_tool_surface(
+        specs.clone(),
+        &cfg,
+        7,
+        "conv-compaction",
+        0,
+        None,
+        &[],
+    );
+    let wire0 = serde_json::to_string(&proj_ep0.wire_tools).unwrap();
+    assert!(proj_ep0
+        .wire_tools
+        .iter()
+        .any(|s| s["function"]["name"] == "delete_file"));
+
+    // Disable a tool on Turn 2, then advance the compaction epoch: the wire
+    // tool schema prefix must stay byte-identical while hard revocation holds.
+    let mut turn2_cfg = Map::new();
+    turn2_cfg.insert("disabledTools".into(), json!(["delete_file"]));
+    let proj_turn2 = surface::reconcile_turn_tool_surface(
+        specs.clone(),
+        &turn2_cfg,
+        7,
+        "conv-compaction",
+        0,
+        Some(&proj_ep0.next_baseline),
+        &[],
+    );
+    assert_eq!(
+        wire0,
+        serde_json::to_string(&proj_turn2.wire_tools).unwrap(),
+        "Turn 2 soft revocation must keep wire tools byte-identical"
+    );
+
+    let proj_ep1 = surface::reconcile_turn_tool_surface(
+        specs,
+        &turn2_cfg,
+        7,
+        "conv-compaction",
+        1,
+        Some(&proj_turn2.next_baseline),
+        &[],
+    );
+    assert_eq!(
+        wire0,
+        serde_json::to_string(&proj_ep1.wire_tools).unwrap(),
+        "compaction must keep the wire tool schema prefix byte-identical"
+    );
+    assert!(proj_ep1
+        .soft_revoked_wire_names
+        .iter()
+        .any(|n| n == "delete_file"));
+    assert!(
+        !proj_ep1
+            .executable_catalog
+            .iter()
+            .any(|s| s["function"]["name"] == "delete_file"),
+        "compaction must not resurrect a disabled tool in executable_catalog"
+    );
+    assert_eq!(proj_ep1.next_baseline["compactionBoundary"], json!("1"));
+    assert_eq!(
+        proj_ep1.next_baseline["wireNames"],
+        proj_ep0.next_baseline["wireNames"]
+    );
+}

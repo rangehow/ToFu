@@ -95979,6 +95979,7 @@ components:
           - content_filter
           - content_refused
           - context_compaction
+          - delivery_unknown
           - dispatch_authority_lost
           - dispatch_exhausted
           - dispatch_grant_revoked

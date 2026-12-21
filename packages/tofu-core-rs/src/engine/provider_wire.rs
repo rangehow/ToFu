@@ -10,7 +10,8 @@
 //! Transport is explicitly injected: production bindings must supply route and
 //! proxy selection from the shared network authority (`docs/NETWORK.md`); this
 //! module never performs ambient env-var route selection, and its retries stay
-//! bounded to the provider policy before any response output is observed.
+//! bounded to the provider policy without replaying a request whose delivery is
+//! unknown.
 //! `Http1LoopbackTransport` enforces loopback-only socket addresses for local
 //! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
 //! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
@@ -95,6 +96,31 @@ pub(super) const GEMINI_INLINE_VIDEO_REQUEST_BYTES: u64 = 20_000_000;
 /// Structured prefix carried in `ProviderOutcome::Dropped::detail` when the
 /// mid-stream suffix-repetition detector aborts a degenerate output loop.
 pub const DEGENERATE_REPETITION_PREFIX: &str = "degenerate_stream_repetition";
+
+/// Structured prefix carried in `ProviderOutcome::Dropped::detail` when the
+/// request was already delivered (or its response stream had begun) but the
+/// provider outcome is unknown. Session and fallback policy must treat this
+/// as a terminal non-replayable ambiguity instead of resending the POST.
+pub const DELIVERY_UNKNOWN_PREFIX: &str = "provider_delivery_unknown";
+
+/// Whether a `ProviderOutcome::Dropped` detail carries the structured
+/// delivery-unknown marker (see [`DELIVERY_UNKNOWN_PREFIX`]).
+pub fn is_delivery_unknown_detail(detail: &str) -> bool {
+    detail.trim_start().starts_with(DELIVERY_UNKNOWN_PREFIX)
+}
+
+/// Wrap a delivery-unknown detail with the structured non-replayable marker and
+/// a single canonical message so every layer surfaces identical semantics.
+pub fn delivery_unknown_outcome_detail(detail: impl Into<String>) -> String {
+    let detail = detail.into();
+    let detail = detail.trim();
+    if is_delivery_unknown_detail(detail) {
+        return detail.to_owned();
+    }
+    format!(
+        "{DELIVERY_UNKNOWN_PREFIX}: Provider request delivery is unknown. Automatic replay stopped. {detail}"
+    )
+}
 
 /// Exact evidence of a verbatim runaway suffix-repetition loop caught mid-stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1170,8 +1196,8 @@ pub trait TransportPort: Send + Sync {
 /// Typed pre-dispatch outbound route availability failure.
 ///
 /// Produced before any request byte is written, so it is distinct from
-/// `TransportFailure::Dropped` and safe to retry without replaying a delivered
-/// body.
+/// delivery-unknown transport failures and safe to retry without replaying a
+/// delivered body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAvailabilityFailure {
     /// No route is configured for this destination/scope.
@@ -1213,20 +1239,61 @@ fn route_unavailable(reason: RouteAvailabilityFailure) -> TransportFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportFailure {
-    Dropped(String),
+    /// The request was provably not delivered to the provider (no request bytes
+    /// were sent, or the request body/END_STREAM was not completed). Safe to
+    /// replay on a fresh connection because the upstream cannot have a complete
+    /// request to process or bill.
+    NotDelivered(String),
+    /// The full request body was sent but no response head/output was observed.
+    /// Delivery is unknown: the upstream may have received and charged the
+    /// request. Automatic replay is forbidden; callers must surface the
+    /// ambiguity instead of double-sending.
+    DeliveryUnknown(String),
     Cancelled,
     Internal(String),
     RouteUnavailable(RouteAvailabilityFailure),
 }
 
 impl TransportFailure {
-    /// A request was written or its response head was lost before any
-    /// provider response bytes arrived. The provider retry layer owns the
-    /// bounded, no-output replay (evict the failed connection and redial).
-    /// Once response headers or streamed output are observed, the partial
-    /// result is never replayed by this path.
+    /// A request body was fully written but the response head was lost before
+    /// any provider response bytes arrived. Delivery is unknown, so automatic
+    /// replay is not safe (the upstream may have already processed/billed it).
     fn response_head_lost(detail: String) -> Self {
-        Self::Dropped(detail)
+        Self::DeliveryUnknown(detail)
+    }
+
+    /// A request was provably not delivered (connect/proxy/TLS setup failed
+    /// before any HTTP request body was sent, or the request body was not
+    /// completed). Safe to replay on a fresh connection.
+    fn not_delivered(detail: String) -> Self {
+        Self::NotDelivered(detail)
+    }
+
+    /// Whether this failure is safe to replay automatically without risking a
+    /// duplicate upstream execution/charge. Only provably-not-delivered
+    /// transport failures qualify; unknown delivery never does.
+    pub fn safe_to_replay_without_delivery(&self) -> bool {
+        matches!(self, Self::NotDelivered(_))
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::NotDelivered(detail) | Self::DeliveryUnknown(detail) | Self::Internal(detail) => {
+                detail
+            }
+            Self::Cancelled => "cancelled",
+            Self::RouteUnavailable(reason) => match reason {
+                RouteAvailabilityFailure::NotConfigured => {
+                    "No outbound network route is configured"
+                }
+                RouteAvailabilityFailure::AllUnhealthy => {
+                    "All configured outbound network routes are unhealthy"
+                }
+                RouteAvailabilityFailure::PolicyFailed(_) => {
+                    "Outbound network route policy could not be evaluated"
+                }
+            },
+        }
     }
 }
 
@@ -1811,9 +1878,13 @@ pub fn decode(
     };
     let outcome = match &response.failure {
         Some(TransportFailure::Cancelled) => ProviderOutcome::Cancelled { partial_text },
-        Some(TransportFailure::Dropped(detail)) => ProviderOutcome::Dropped {
+        Some(TransportFailure::NotDelivered(detail)) => ProviderOutcome::Dropped {
             partial_text,
             detail: detail.clone(),
+        },
+        Some(TransportFailure::DeliveryUnknown(detail)) => ProviderOutcome::Dropped {
+            partial_text,
+            detail: delivery_unknown_outcome_detail(detail.clone()),
         },
         Some(TransportFailure::Internal(detail)) => ProviderOutcome::Internal {
             detail: detail.clone(),
@@ -2279,8 +2350,10 @@ pub struct StreamingHttpBody {
 
 /// Streaming transport port: opens one live response body without buffering to
 /// EOF. Production callers inject the shared network authority (`docs/NETWORK.md`);
-/// failures before a response head are retryable by the provider policy, while
-/// response/read failures after a head must never cause a blind resend.
+/// only a provably `NotDelivered` failure is eligible for provider retry: a
+/// request that finished writing and then lost the connection before any
+/// response head is `DeliveryUnknown` and is never reissued, and response/read
+/// failures after a head must never cause a blind resend.
 pub trait StreamingTransportPort: Send + Sync {
     /// Whether provider policy may issue a new request after a transient HTTP response.
     fn allows_response_retry(&self) -> bool {
@@ -2781,7 +2854,7 @@ fn establish_http_connect_tunnel(
         return Err(if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(format!(
+            DialFailure::Network(TransportFailure::not_delivered(format!(
                 "proxy CONNECT write failed: {err}"
             )))
         });
@@ -2797,7 +2870,7 @@ fn establish_http_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     DialFailure::Cancelled
                 } else {
-                    DialFailure::Network(TransportFailure::Dropped(
+                    DialFailure::Network(TransportFailure::not_delivered(
                         "proxy closed connection during CONNECT".into(),
                     ))
                 });
@@ -2805,7 +2878,7 @@ fn establish_http_connect_tunnel(
             Ok(_) => {
                 head_bytes.push(byte[0]);
                 if head_bytes.len() > MAX_CONNECT_HEAD_BYTES {
-                    return Err(DialFailure::Network(TransportFailure::Dropped(
+                    return Err(DialFailure::Network(TransportFailure::not_delivered(
                         "proxy CONNECT response header exceeded bound".into(),
                     )));
                 }
@@ -2817,7 +2890,7 @@ fn establish_http_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     DialFailure::Cancelled
                 } else {
-                    DialFailure::Network(TransportFailure::Dropped(format!(
+                    DialFailure::Network(TransportFailure::not_delivered(format!(
                         "proxy CONNECT read failed: {err}"
                     )))
                 });
@@ -2826,20 +2899,19 @@ fn establish_http_connect_tunnel(
     }
     let mut cursor = io::Cursor::new(head_bytes);
     let head = read_http1_head(&mut cursor).map_err(|err| {
-        DialFailure::Network(TransportFailure::Dropped(format!(
+        DialFailure::Network(TransportFailure::not_delivered(format!(
             "proxy CONNECT response malformed: {err}"
         )))
     })?;
     if head.status == 407 {
-        return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+        return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
             "proxy CONNECT refused with HTTP 407".into(),
         )));
     }
     if !(200..300).contains(&head.status) {
-        return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-            "proxy CONNECT refused with HTTP {}",
-            head.status
-        ))));
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
+            format!("proxy CONNECT refused with HTTP {}", head.status),
+        )));
     }
     Ok(())
 }
@@ -2856,7 +2928,7 @@ fn establish_socks5_tunnel(
         if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(format!(
+            DialFailure::Network(TransportFailure::not_delivered(format!(
                 "SOCKS5 {phase} failed: {err}"
             )))
         }
@@ -2876,7 +2948,7 @@ fn establish_socks5_tunnel(
         .read_exact(&mut resp)
         .map_err(|err| map_io("greeting read", err))?;
     if resp[0] != 0x05 {
-        return Err(DialFailure::Network(TransportFailure::Dropped(
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
             "SOCKS5 proxy returned unsupported protocol version".into(),
         )));
     }
@@ -2886,7 +2958,7 @@ fn establish_socks5_tunnel(
             let user = username.unwrap_or_default().as_bytes();
             let pass = password.unwrap_or_default().as_bytes();
             if user.len() > 255 || pass.len() > 255 {
-                return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                     "SOCKS5 credentials exceed RFC 1929 255-byte bound".into(),
                 )));
             }
@@ -2905,20 +2977,20 @@ fn establish_socks5_tunnel(
                 .read_exact(&mut auth_resp)
                 .map_err(|err| map_io("auth read", err))?;
             if auth_resp[1] != 0x00 {
-                return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+                return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                     "SOCKS5 proxy authentication rejected".into(),
                 )));
             }
         }
         0xff => {
-            return Err(DialFailure::ProxyAuth(TransportFailure::Dropped(
+            return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                 "SOCKS5 proxy rejected offered auth methods".into(),
             )));
         }
         other => {
-            return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-                "SOCKS5 proxy selected unsupported auth method 0x{other:02x}"
-            ))));
+            return Err(DialFailure::Network(TransportFailure::not_delivered(
+                format!("SOCKS5 proxy selected unsupported auth method 0x{other:02x}"),
+            )));
         }
     }
     let host_bytes = target_host.as_bytes();
@@ -2940,10 +3012,9 @@ fn establish_socks5_tunnel(
         .read_exact(&mut head)
         .map_err(|err| map_io("connect read", err))?;
     if head[0] != 0x05 || head[1] != 0x00 {
-        return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-            "SOCKS5 CONNECT rejected with reply code 0x{:02x}",
-            head[1]
-        ))));
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
+            format!("SOCKS5 CONNECT rejected with reply code 0x{:02x}", head[1]),
+        )));
     }
     let tail_len = match head[3] {
         0x01 => 4 + 2,
@@ -2956,9 +3027,9 @@ fn establish_socks5_tunnel(
             usize::from(len[0]) + 2
         }
         other => {
-            return Err(DialFailure::Network(TransportFailure::Dropped(format!(
-                "SOCKS5 CONNECT returned invalid address type 0x{other:02x}"
-            ))));
+            return Err(DialFailure::Network(TransportFailure::not_delivered(
+                format!("SOCKS5 CONNECT returned invalid address type 0x{other:02x}"),
+            )));
         }
     };
     let mut discard = vec![0u8; tail_len];
@@ -3026,7 +3097,7 @@ fn connect_tcp_with_cancel_using(
         return Err(DialFailure::Cancelled);
     }
     if timeout.is_zero() {
-        return Err(DialFailure::Network(TransportFailure::Dropped(
+        return Err(DialFailure::Network(TransportFailure::not_delivered(
             "connect failed: timed out".into(),
         )));
     }
@@ -3046,7 +3117,7 @@ fn connect_tcp_with_cancel_using(
         return Err(if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(
+            DialFailure::Network(TransportFailure::not_delivered(
                 "connect failed: timed out".into(),
             ))
         });
@@ -3063,7 +3134,9 @@ fn connect_tcp_with_cancel_using(
         Err(err) => Err(if cancel.is_cancelled() {
             DialFailure::Cancelled
         } else {
-            DialFailure::Network(TransportFailure::Dropped(format!("connect failed: {err}")))
+            DialFailure::Network(TransportFailure::not_delivered(format!(
+                "connect failed: {err}"
+            )))
         }),
     }
 }
@@ -3709,6 +3782,7 @@ enum AlpnDialOutcome {
     Http1(PooledTransportStream),
 }
 
+#[derive(Debug)]
 enum H2SendError {
     StaleBeforeSend(String),
     /// The HTTP/2 stream closed while the request body was still incomplete
@@ -3720,8 +3794,10 @@ enum H2SendError {
     ClosedBeforeBodyComplete(#[allow(dead_code)] String),
     Cancelled,
     /// The connection or stream closed after the request body was sent but
-    /// before any response head arrived. The provider may evict the pooled
-    /// connection and reissue the identical request before any output exists.
+    /// before any response head arrived. Delivery is unknown: the pooled
+    /// connection is evicted and the caller classifies this as
+    /// `TransportFailure::DeliveryUnknown`, so the identical request is never
+    /// reissued.
     Dropped(String),
     Internal(String),
 }
@@ -3893,7 +3969,10 @@ fn send_on_h2(
         Ok(req) => req,
         Err(TransportFailure::Internal(detail)) => return Err(H2SendError::Internal(detail)),
         Err(TransportFailure::Cancelled) => return Err(H2SendError::Cancelled),
-        Err(TransportFailure::Dropped(detail)) => return Err(H2SendError::Dropped(detail)),
+        Err(TransportFailure::NotDelivered(detail))
+        | Err(TransportFailure::DeliveryUnknown(detail)) => {
+            return Err(H2SendError::Dropped(detail))
+        }
         Err(TransportFailure::RouteUnavailable(reason)) => {
             return Err(H2SendError::Internal(reason.detail()))
         }
@@ -4025,8 +4104,9 @@ fn send_on_h2(
             Err(err) => {
                 let _ = head_tx.send(Err(if body_complete {
                     // The full request body was buffered/sent, but no response
-                    // head or provider output arrived. Evict this connection and
-                    // let the provider retry policy reissue on a fresh one.
+                    // head or provider output arrived. Delivery is unknown, so
+                    // evict this connection and let the caller classify it as
+                    // `DeliveryUnknown` instead of reissuing the request.
                     H2SendError::Dropped(format!("h2 response head failed: {err}"))
                 } else {
                     H2SendError::ClosedBeforeBodyComplete(format!(
@@ -4298,7 +4378,7 @@ impl HttpStreamingTransport {
                     return Err(if cancel.is_cancelled() {
                         DialFailure::Cancelled
                     } else {
-                        DialFailure::Network(TransportFailure::Dropped(
+                        DialFailure::Network(TransportFailure::not_delivered(
                             "connect failed: timed out before proxy tunnel".into(),
                         ))
                     });
@@ -4386,7 +4466,7 @@ impl HttpStreamingTransport {
             let tls_stream = match tls_res {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = tx.send(Err(DialFailure::Network(TransportFailure::Dropped(
+                    let _ = tx.send(Err(DialFailure::Network(TransportFailure::not_delivered(
                         format!("TLS handshake failed: {err}"),
                     ))));
                     return;
@@ -4413,9 +4493,10 @@ impl HttpStreamingTransport {
                         let _ = tx.send(Ok(AlpnDialOutcome::H2(send_req)));
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(DialFailure::Network(TransportFailure::Dropped(
-                            format!("HTTP/2 handshake failed: {err}"),
-                        ))));
+                        let _ =
+                            tx.send(Err(DialFailure::Network(TransportFailure::not_delivered(
+                                format!("HTTP/2 handshake failed: {err}"),
+                            ))));
                     }
                 }
             } else {
@@ -4447,7 +4528,7 @@ impl HttpStreamingTransport {
             Err(_) => Err(if cancel.is_cancelled() {
                 DialFailure::Cancelled
             } else {
-                DialFailure::Network(TransportFailure::Dropped(
+                DialFailure::Network(TransportFailure::not_delivered(
                     "ALPN dial task terminated unexpectedly".into(),
                 ))
             }),
@@ -4481,7 +4562,7 @@ impl HttpStreamingTransport {
                         return Err(if cancel.is_cancelled() {
                             DialFailure::Cancelled
                         } else {
-                            DialFailure::Network(TransportFailure::Dropped(format!(
+                            DialFailure::Network(TransportFailure::not_delivered(format!(
                                 "TLS handshake failed: {err}"
                             )))
                         });
@@ -4618,7 +4699,7 @@ impl HttpStreamingTransport {
                                     Ok(body) => return Ok(body),
                                     Err(H2SendError::StaleBeforeSend(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                        return Err(TransportFailure::Dropped(detail));
+                                        return Err(TransportFailure::not_delivered(detail));
                                     }
                                     Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
@@ -5025,7 +5106,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                         Err(H2SendError::StaleBeforeSend(detail)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                             report(Some("network"));
-                                            last_err = Some(TransportFailure::Dropped(detail));
+                                            last_err =
+                                                Some(TransportFailure::not_delivered(detail));
                                             route_failed_advance = true;
                                             break;
                                         }
@@ -5172,7 +5254,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            TransportFailure::Dropped("all admitted outbound network routes failed".into())
+            TransportFailure::not_delivered("all admitted outbound network routes failed".into())
         }))
     }
 }
@@ -5227,7 +5309,7 @@ impl StreamingTransportPort for Http1LoopbackTransport {
             return Err(TransportFailure::Cancelled);
         }
         let stream = TcpStream::connect(self.addr)
-            .map_err(|err| TransportFailure::Dropped(format!("connect failed: {err}")))?;
+            .map_err(|err| TransportFailure::not_delivered(format!("connect failed: {err}")))?;
         let _ = stream.set_nodelay(true);
         let cancel_socket = stream
             .try_clone()
@@ -5439,13 +5521,13 @@ pub fn stream_decode(
                     return ProviderReport {
                         outcome: ProviderOutcome::Dropped {
                             partial_text: String::new(),
-                            detail: detail.clone(),
+                            detail: delivery_unknown_outcome_detail(detail.clone()),
                         },
                         parsed: None,
                         response: TransportResponse {
                             status: Some(status),
                             body,
-                            failure: Some(TransportFailure::Dropped(detail)),
+                            failure: Some(TransportFailure::DeliveryUnknown(detail)),
                         },
                         stream_evidence: None,
                     };
@@ -5600,7 +5682,7 @@ pub fn stream_decode(
                         response: TransportResponse {
                             status: Some(status),
                             body: Vec::new(),
-                            failure: Some(TransportFailure::Dropped(detail)),
+                            failure: Some(TransportFailure::DeliveryUnknown(detail)),
                         },
                         stream_evidence: Some(StreamEvidence {
                             response_id,
@@ -5650,13 +5732,13 @@ pub fn stream_decode(
                 return ProviderReport {
                     outcome: ProviderOutcome::Dropped {
                         partial_text,
-                        detail: detail.clone(),
+                        detail: delivery_unknown_outcome_detail(detail.clone()),
                     },
                     parsed: None,
                     response: TransportResponse {
                         status: Some(status),
                         body: Vec::new(),
-                        failure: Some(TransportFailure::Dropped(detail)),
+                        failure: Some(TransportFailure::DeliveryUnknown(detail)),
                     },
                     stream_evidence: Some(StreamEvidence {
                         response_id,
@@ -5815,9 +5897,13 @@ impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
                     TransportFailure::Cancelled => ProviderOutcome::Cancelled {
                         partial_text: String::new(),
                     },
-                    TransportFailure::Dropped(detail) => ProviderOutcome::Dropped {
+                    TransportFailure::NotDelivered(detail) => ProviderOutcome::Dropped {
                         partial_text: String::new(),
                         detail: detail.clone(),
+                    },
+                    TransportFailure::DeliveryUnknown(detail) => ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: delivery_unknown_outcome_detail(detail.clone()),
                     },
                     TransportFailure::Internal(detail) => ProviderOutcome::Internal {
                         detail: detail.clone(),
@@ -7335,14 +7421,33 @@ fn build_failed_source_entry(
     Value::Object(obj)
 }
 
+/// A Codex ChatGPT-account capability boundary: the provider rejects the
+/// requested model as not in its accessible catalog. This is a deterministic
+/// provider-wide fact (all linked accounts share the same ChatGPT-account
+/// catalog), never a transient fault to retry.
+pub(super) fn is_codex_chatgpt_account_unsupported_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("not supported when using codex with a chatgpt account")
+        || lower.contains("model_not_in_accessible_catalog")
+}
+
+pub(super) fn is_codex_chatgpt_account_endpoint(target: &WireEndpointTarget) -> bool {
+    target.provider_id.eq_ignore_ascii_case("oauth_codex")
+        || target
+            .base_url
+            .to_ascii_lowercase()
+            .contains("chatgpt.com/backend-api/codex")
+}
+
 fn is_model_not_found_detail(detail: &str) -> bool {
-    extract_provider_error_envelope(detail).is_some_and(|env| {
-        env.has_any_code(&[
-            "model_not_found",
-            "deployment_not_found",
-            "upstream_model_not_found",
-        ])
-    })
+    is_codex_chatgpt_account_unsupported_detail(detail)
+        || extract_provider_error_envelope(detail).is_some_and(|env| {
+            env.has_any_code(&[
+                "model_not_found",
+                "deployment_not_found",
+                "upstream_model_not_found",
+            ])
+        })
 }
 
 fn enrich_multi_source_error_detail(
@@ -7514,6 +7619,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         }
     }
 
+    fn request_may_carry_prompt_cache_key(&self, target: &WireEndpointTarget) -> bool {
+        self.wire_extras.as_ref().is_some_and(|extras| {
+            extras.contains_key("prompt_cache_key") || extras.contains_key("_prompt_cache_key")
+        }) || (!self.lineage.is_empty() && supports_openai_prompt_cache_key(target))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_for_target(
         &self,
@@ -7526,6 +7637,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         omit_stream_options: bool,
         omit_encrypted_reasoning: bool,
         omit_meta_images: bool,
+        omit_prompt_cache_key: bool,
     ) -> Result<PreparedRequest, String> {
         let should_strip_meta_images = omit_meta_images
             || !model_supports_vision(&target.wire_model_id, target.inference_profile.as_ref());
@@ -7604,13 +7716,15 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             },
             reasoning: effective_reasoning,
         };
-        if !self.lineage.is_empty()
+        if omit_prompt_cache_key {
+            // 400 self-heal: omit the field on the single retry (including any
+            // caller-supplied wire extras).
+            merged_extras.shift_remove("_prompt_cache_key");
+            merged_extras.shift_remove("prompt_cache_key");
+        } else if !self.lineage.is_empty()
             && !merged_extras.contains_key("_prompt_cache_key")
-            && supports_openai_prompt_cache_key(
-                target.protocol,
-                &target.base_url,
-                &target.wire_model_id,
-            )
+            && !merged_extras.contains_key("prompt_cache_key")
+            && supports_openai_prompt_cache_key(target)
         {
             merged_extras.insert(
                 "_prompt_cache_key".into(),
@@ -8020,6 +8134,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let mut last_outcome: Option<ProviderOutcome> = None;
         let mut failed_sources: Vec<Value> = Vec::new();
         let mut skipped_endpoint_keys: HashSet<String> = HashSet::new();
+        // Set once the ChatGPT-account Codex endpoint rejects this model as not
+        // in its accessible catalog: sibling accounts on the same provider
+        // share that catalog, so skip them without issuing redundant 400s.
+        let mut codex_chatgpt_model_unsupported = false;
         let mut first_failed_provider: Option<(String, &'static str)> = None;
         let max_backoff_secs = self.retry.max_backoff.as_secs();
         let max_backoff_ms = u64::try_from(self.retry.max_backoff.as_millis()).unwrap_or(u64::MAX);
@@ -8105,6 +8223,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         total_attempts,
                     );
                 }
+                if codex_chatgpt_model_unsupported && is_codex_chatgpt_account_endpoint(base_target)
+                {
+                    skipped_endpoint_keys.insert(base_target.endpoint_key());
+                    continue;
+                }
                 if total_attempts >= max_total {
                     break;
                 }
@@ -8113,6 +8236,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 let mut omit_tools = false;
                 let mut fold_system = false;
                 let mut omit_stream_options = false;
+                let mut omit_prompt_cache_key = false;
                 let mut omit_encrypted_reasoning = false;
                 let mut omit_meta_images = false;
                 let mut geo_healed = false;
@@ -8139,6 +8263,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         omit_stream_options,
                         omit_encrypted_reasoning,
                         omit_meta_images,
+                        omit_prompt_cache_key,
                     ) {
                         Ok(p) => p,
                         Err(detail) => {
@@ -8163,6 +8288,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 omit_stream_options,
                                 omit_encrypted_reasoning,
                                 omit_meta_images,
+                                omit_prompt_cache_key,
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
@@ -8176,6 +8302,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         && !omit_tools
                         && !fold_system
                         && !omit_stream_options
+                        && !omit_prompt_cache_key
                         && !omit_encrypted_reasoning
                         && !omit_meta_images
                         && !geo_healed
@@ -8185,13 +8312,18 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         self.trace_id.clone()
                     } else {
                         format!(
-                            "{}-a{}{}{}{}{}{}{}{}{}",
+                            "{}-a{}{}{}{}{}{}{}{}{}{}",
                             self.trace_id,
                             total_attempts,
                             if omit_tools { "-notools" } else { "" },
                             if fold_system { "-nosys" } else { "" },
                             if omit_stream_options {
                                 "-nostreamopts"
+                            } else {
+                                ""
+                            },
+                            if omit_prompt_cache_key {
+                                "-nopcache"
                             } else {
                                 ""
                             },
@@ -8257,11 +8389,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         Err(TransportFailure::Internal(detail)) => {
                             return (ProviderOutcome::Internal { detail }, total_attempts);
                         }
-                        Err(TransportFailure::Dropped(detail)) => {
-                            // Connection setup, an incomplete write, or a lost
-                            // response head before any provider output. Retry on
-                            // a fresh connection/route within the bounded budget
-                            // (OpenCode pre-output network parity).
+                        Err(TransportFailure::NotDelivered(detail)) => {
+                            // Provably not delivered: no request bytes were sent,
+                            // or the body/END_STREAM was not completed. Safe to
+                            // replay on a fresh connection/route within the
+                            // bounded budget.
                             if let Some(ref cb) = self.circuit_breaker {
                                 cb.record_transient_failure_for_owner(self.owner_user_id, &ep_key);
                             }
@@ -8273,6 +8405,19 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 detail,
                             });
                             break;
+                        }
+                        Err(TransportFailure::DeliveryUnknown(detail)) => {
+                            // Request body was fully sent but no response head
+                            // arrived. The upstream may have processed/billed it;
+                            // automatic replay risks double-charge. Surface the
+                            // ambiguity to the caller (no blind replay).
+                            return (
+                                ProviderOutcome::Dropped {
+                                    partial_text: String::new(),
+                                    detail: delivery_unknown_outcome_detail(detail),
+                                },
+                                total_attempts,
+                            );
                         }
                         Err(TransportFailure::RouteUnavailable(reason)) => {
                             // Pre-dispatch availability failure: retryable without
@@ -8466,6 +8611,26 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     && is_stream_options_unsupported_error(detail) =>
                                 {
                                     omit_stream_options = true;
+                                    continue;
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !omit_prompt_cache_key
+                                    && matches!(
+                                        target.protocol,
+                                        Protocol::OpenAi | Protocol::Responses
+                                    )
+                                    && self.request_may_carry_prompt_cache_key(target)
+                                    && is_prompt_cache_key_unsupported_error(detail) =>
+                                {
+                                    omit_prompt_cache_key = true;
                                     continue;
                                 }
                                 ProviderOutcome::HttpError {
@@ -8797,6 +8962,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     } else {
                                         "permission"
                                     };
+                                    if is_codex_chatgpt_account_unsupported_detail(detail)
+                                        && is_codex_chatgpt_account_endpoint(target)
+                                    {
+                                        codex_chatgpt_model_unsupported = true;
+                                    }
                                     failed_sources.push(build_failed_source_entry(
                                         target, *status, skip_kind, now_ms, None,
                                     ));
@@ -9092,6 +9262,20 @@ fn is_stream_options_unsupported_error(detail: &str) -> bool {
             || lower.contains("extra_forbidden"))
 }
 
+fn is_prompt_cache_key_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("prompt_cache_key")
+        && (lower.contains("unsupported")
+            || lower.contains("unknown")
+            || lower.contains("unrecognized")
+            || lower.contains("not allowed")
+            || lower.contains("not permitted")
+            || lower.contains("not supported")
+            || lower.contains("unexpected")
+            || lower.contains("invalid")
+            || lower.contains("extra_forbidden"))
+}
+
 fn is_function_calling_unsupported_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("function calling is not enabled")
@@ -9191,26 +9375,42 @@ pub fn default_gateway_profiles(
     })]
 }
 
-fn supports_openai_prompt_cache_key(
-    protocol: Protocol,
-    base_url: &str,
-    wire_model_id: &str,
-) -> bool {
-    if protocol == Protocol::Responses {
-        return true;
-    }
-    if protocol != Protocol::OpenAi {
+/// Official OpenAI/Codex host-suffix check on the parsed `base_url` host:
+/// `api.openai.com`, `chatgpt.com`, or any subdomain of `openai.com` /
+/// `chatgpt.com` (case-insensitive). Scheme and proxy/direct routing are not
+/// inspected; compatible third-party hosts stay opt-in.
+fn is_official_openai_endpoint(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
         return false;
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    host == "api.openai.com"
+        || host == "chatgpt.com"
+        || host.ends_with(".openai.com")
+        || host.ends_with(".chatgpt.com")
+}
+
+/// Default-safe gate for OpenAI-wire `prompt_cache_key`:
+/// - explicit `"supported"` on the matching wire enables it;
+/// - explicit `"unsupported"` or `"unknown"` never enables it (so `unknown`
+///   opts out even when a declaration is present on an official endpoint);
+/// - without a declaration, only an official OpenAI/Codex host suffix enables
+///   it (see `is_official_openai_endpoint`); compatible endpoints stay opt-in.
+fn supports_openai_prompt_cache_key(target: &WireEndpointTarget) -> bool {
+    let wire = match target.protocol {
+        Protocol::OpenAi => "openai",
+        Protocol::Responses => "responses",
+        _ => return false,
+    };
+    match crate::route::route_feature_declaration(
+        target.inference_profile.as_ref(),
+        "prompt_cache_key",
+        wire,
+    ) {
+        Some("supported") => true,
+        Some(_) => false,
+        None => is_official_openai_endpoint(&target.base_url),
     }
-    let lower_url = base_url.to_ascii_lowercase();
-    let lower_model = wire_model_id.to_ascii_lowercase();
-    lower_url.contains("openai.com")
-        || lower_url.contains("chatgpt.com")
-        || lower_model.starts_with("gpt-")
-        || lower_model.contains("/gpt-")
-        || lower_model.starts_with("o1")
-        || lower_model.starts_with("o3")
-        || lower_model.starts_with("o4")
 }
 
 fn derive_prompt_cache_key(lineage: &str, model: &str) -> String {
@@ -9221,6 +9421,498 @@ fn derive_prompt_cache_key(lineage: &str, model: &str) -> String {
     hasher.update(model.as_bytes());
     let digest = hex::encode(hasher.finalize());
     format!("tofu:{}", &digest[..24])
+}
+
+#[cfg(test)]
+mod prompt_cache_key_tests {
+    use super::super::types::{Message, Role};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    fn make_provider<T: StreamingTransportPort>(
+        transport: T,
+        base_url: &str,
+        protocol: Protocol,
+        lineage: &str,
+        wire_model_id: &str,
+        profile: Option<Value>,
+    ) -> ResilientStreamingProvider<T> {
+        let target = WireEndpointTarget {
+            protocol,
+            base_url: base_url.into(),
+            api_key: "sk-test".into(),
+            wire_model_id: wire_model_id.into(),
+            max_tokens: 1024,
+            inference_profile: profile,
+            ..WireEndpointTarget::default()
+        };
+        let mut routes = HashMap::new();
+        routes.insert(wire_model_id.into(), vec![target]);
+        ResilientStreamingProvider {
+            transport,
+            routes,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: lineage.into(),
+            working_dir: String::new(),
+            trace_id: "test-prompt-cache-key".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+            retry: RetryBackoffConfig::default(),
+        }
+    }
+
+    type HttpProvider = ResilientStreamingProvider<Arc<HttpStreamingTransport>>;
+
+    fn make_http_provider(
+        base_url: &str,
+        protocol: Protocol,
+        lineage: &str,
+        wire_model_id: &str,
+        profile: Option<Value>,
+    ) -> HttpProvider {
+        make_provider(
+            Arc::new(HttpStreamingTransport::new().unwrap()),
+            base_url,
+            protocol,
+            lineage,
+            wire_model_id,
+            profile,
+        )
+    }
+
+    fn prepared_prompt_cache_key<T: StreamingTransportPort>(
+        provider: &ResilientStreamingProvider<T>,
+        wire_model_id: &str,
+    ) -> Option<String> {
+        let req = ProviderRequest::new(
+            wire_model_id.into(),
+            vec![Message::text(Role::User, "hello")],
+            1,
+            false,
+        );
+        let target = &provider.routes[wire_model_id][0];
+        let prep = provider
+            .prepare_for_target(
+                &req, target, None, None, true, false, false, false, false, false,
+            )
+            .unwrap();
+        let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
+        body.get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn official_openai_endpoint_gets_prompt_cache_key_stably() {
+        let p1 = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4",
+            None,
+        );
+        let k1 = prepared_prompt_cache_key(&p1, "gpt-5.4").expect("official endpoint injects");
+        assert!(k1.starts_with("tofu:"));
+        let p2 = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4",
+            None,
+        );
+        assert_eq!(k1, prepared_prompt_cache_key(&p2, "gpt-5.4").unwrap());
+
+        let other_lineage = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-b",
+            "gpt-5.4",
+            None,
+        );
+        assert_ne!(
+            k1,
+            prepared_prompt_cache_key(&other_lineage, "gpt-5.4").unwrap()
+        );
+
+        let other_model = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4-mini",
+            None,
+        );
+        assert_ne!(
+            k1,
+            prepared_prompt_cache_key(&other_model, "gpt-5.4-mini").unwrap()
+        );
+
+        let codex = make_http_provider(
+            "https://chatgpt.com/backend-api/codex",
+            Protocol::Responses,
+            "conv-a",
+            "gpt-5.4",
+            None,
+        );
+        assert!(
+            prepared_prompt_cache_key(&codex, "gpt-5.4").is_some(),
+            "official Codex endpoint keeps default injection"
+        );
+        let responses = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::Responses,
+            "conv-a",
+            "gpt-5.4",
+            None,
+        );
+        assert!(
+            prepared_prompt_cache_key(&responses, "gpt-5.4").is_some(),
+            "official Responses endpoint keeps default injection"
+        );
+    }
+
+    #[test]
+    fn official_host_suffix_accepts_subdomains_and_ignores_scheme() {
+        for (base_url, protocol, model) in [
+            ("http://api.openai.com/v1", Protocol::OpenAi, "gpt-5.4"),
+            ("https://API.OPENAI.COM/v1", Protocol::OpenAi, "gpt-5.4"),
+            ("https://billing.openai.com/v1", Protocol::OpenAi, "gpt-5.4"),
+            (
+                "https://sub.chatgpt.com/backend-api/codex",
+                Protocol::Responses,
+                "gpt-5.4",
+            ),
+        ] {
+            let provider = make_http_provider(base_url, protocol, "conv-a", model, None);
+            assert!(
+                prepared_prompt_cache_key(&provider, model).is_some(),
+                "{base_url} ({protocol:?}) matches the documented host-suffix check"
+            );
+        }
+        for base_url in [
+            "https://api.openai.com.evil.example/v1",
+            "https://notopenai.com/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "",
+        ] {
+            let provider =
+                make_http_provider(base_url, Protocol::OpenAi, "conv-a", "gpt-5.4", None);
+            assert_eq!(
+                prepared_prompt_cache_key(&provider, "gpt-5.4"),
+                None,
+                "{base_url:?} is not an official OpenAI/Codex host suffix"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_endpoints_default_to_no_prompt_cache_key() {
+        for (base_url, protocol) in [
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                Protocol::OpenAi,
+            ),
+            ("https://api.deepseek.com/v1", Protocol::OpenAi),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                Protocol::Responses,
+            ),
+            ("https://api.nvidia.com/v1", Protocol::OpenAi),
+        ] {
+            let p = make_http_provider(base_url, protocol, "conv-a", "deepseek-v3", None);
+            assert_eq!(
+                prepared_prompt_cache_key(&p, "deepseek-v3"),
+                None,
+                "{base_url} ({protocol:?}) must not receive prompt_cache_key by default"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_feature_declaration_controls_prompt_cache_key() {
+        let supported = make_http_provider(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "deepseek-v3",
+            Some(json!({"features": {"prompt_cache_key": "supported"}})),
+        );
+        let key = prepared_prompt_cache_key(&supported, "deepseek-v3")
+            .expect("explicit supported declaration enables prompt_cache_key");
+        assert!(key.starts_with("tofu:"));
+
+        let unsupported = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4",
+            Some(json!({"features": {"prompt_cache_key": "unsupported"}})),
+        );
+        assert_eq!(
+            prepared_prompt_cache_key(&unsupported, "gpt-5.4"),
+            None,
+            "explicit unsupported opts out even on an official endpoint"
+        );
+
+        let unknown = make_http_provider(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "deepseek-v3",
+            Some(json!({"features": {"prompt_cache_key": "unknown"}})),
+        );
+        assert_eq!(
+            prepared_prompt_cache_key(&unknown, "deepseek-v3"),
+            None,
+            "unknown must not count as enabled"
+        );
+
+        let unknown_official = make_http_provider(
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4",
+            Some(json!({"features": {"prompt_cache_key": "unknown"}})),
+        );
+        assert_eq!(
+            prepared_prompt_cache_key(&unknown_official, "gpt-5.4"),
+            None,
+            "explicit unknown must not count as enabled even on an official endpoint"
+        );
+
+        let undeclared = make_http_provider(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "deepseek-v3",
+            Some(json!({"features": {"stream_include_usage": "supported"}})),
+        );
+        assert_eq!(
+            prepared_prompt_cache_key(&undeclared, "deepseek-v3"),
+            None,
+            "a profile without prompt_cache_key declaration must not inject on a compat endpoint"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_400_self_heals_once_without_prompt_cache_key() {
+        struct HealTransport {
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+        impl StreamingTransportPort for HealTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let body: Value = serde_json::from_slice(&request.payload).unwrap();
+                self.bodies.lock().unwrap().push(body.clone());
+                if body.get("prompt_cache_key").is_some() {
+                    let err = r#"{"error":{"message":"Unrecognized request argument supplied: prompt_cache_key","type":"invalid_request_error"}}"#;
+                    return Ok(StreamingHttpBody {
+                        status: 400,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(err.as_bytes().to_vec())),
+                    });
+                }
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let provider = make_provider(
+            HealTransport {
+                bodies: Arc::clone(&bodies),
+            },
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "deepseek-v3",
+            Some(json!({"features": {"prompt_cache_key": "supported"}})),
+        );
+        let req = ProviderRequest::new(
+            "deepseek-v3".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let cancel = CancelToken::new();
+        let gemini_cache = GeminiExplicitCacheRegistry::for_test();
+        let (outcome, attempts) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &gemini_cache,
+        );
+        assert!(
+            matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "ok"),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_eq!(attempts, 1, "self-heal stays within one provider attempt");
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2, "exactly one self-heal wire retry");
+        assert!(
+            captured[0].get("prompt_cache_key").is_some(),
+            "first attempt must carry prompt_cache_key"
+        );
+        assert!(
+            captured[1].get("prompt_cache_key").is_none(),
+            "self-heal retry must omit prompt_cache_key"
+        );
+    }
+
+    #[test]
+    fn provider_templates_default_injection_matches_the_58_template_bundle() {
+        let bundle: Value = serde_json::from_str(include_str!(
+            "../../../tofu-front-rs/host/src/routes/provider_templates_static.json"
+        ))
+        .unwrap();
+        let items = bundle["items"].as_array().expect("items array");
+        assert_eq!(
+            items.len(),
+            58,
+            "source: packages/tofu-front-rs/host/src/routes/provider_templates_static.json"
+        );
+        let without_protocol = items
+            .iter()
+            .filter(|item| item.get("protocol").and_then(Value::as_str).is_none())
+            .count();
+        assert_eq!(without_protocol, 56, "56 templates omit explicit protocol");
+        let explicit_protocols: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.get("protocol").and_then(Value::as_str))
+            .collect();
+        assert_eq!(explicit_protocols.len(), 2);
+        assert!(explicit_protocols.contains(&"anthropic"));
+        assert!(explicit_protocols.contains(&"responses"));
+
+        let transport = Arc::new(HttpStreamingTransport::new().unwrap());
+        let mut injected = Vec::new();
+        let mut not_injected = 0usize;
+        for item in items {
+            let key = item["key"].as_str().unwrap();
+            let base_url = item["base_url"].as_str().unwrap_or_default();
+            let protocol = match item
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("openai")
+            {
+                "openai" => Protocol::OpenAi,
+                "responses" => Protocol::Responses,
+                "anthropic" => Protocol::Anthropic,
+                other => panic!("unmapped template protocol {other} for {key}"),
+            };
+            let provider = make_provider(
+                Arc::clone(&transport),
+                base_url,
+                protocol,
+                "conv-a",
+                "probe-model",
+                None,
+            );
+            if prepared_prompt_cache_key(&provider, "probe-model").is_some() {
+                injected.push(key.to_owned());
+            } else {
+                not_injected += 1;
+            }
+        }
+        assert_eq!(
+            injected,
+            vec!["openai".to_owned()],
+            "only the openai template targets an official host"
+        );
+        assert_eq!(not_injected, 57, "58 templates: 1 injects, 57 do not");
+    }
+
+    #[test]
+    fn unrelated_400_does_not_retry_or_strip_prompt_cache_key() {
+        struct Unrelated400Transport {
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+        impl StreamingTransportPort for Unrelated400Transport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let body: Value = serde_json::from_slice(&request.payload).unwrap();
+                self.bodies.lock().unwrap().push(body);
+                let err =
+                    r#"{"error":{"message":"Invalid model id","type":"invalid_request_error"}}"#;
+                Ok(StreamingHttpBody {
+                    status: 400,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(err.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let provider = make_provider(
+            Unrelated400Transport {
+                bodies: Arc::clone(&bodies),
+            },
+            "https://api.openai.com/v1",
+            Protocol::OpenAi,
+            "conv-a",
+            "gpt-5.4",
+            None,
+        );
+        let req = ProviderRequest::new(
+            "gpt-5.4".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let cancel = CancelToken::new();
+        let gemini_cache = GeminiExplicitCacheRegistry::for_test();
+        let (outcome, attempts) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &gemini_cache,
+        );
+        assert!(
+            matches!(outcome, ProviderOutcome::HttpError { status: 400, .. }),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_eq!(attempts, 1);
+        let captured = bodies.lock().unwrap();
+        assert_eq!(
+            captured.len(),
+            1,
+            "unrelated HTTP 400 must not trigger the prompt_cache_key self-heal"
+        );
+        assert!(
+            captured[0].get("prompt_cache_key").is_some(),
+            "unrelated 400 must not strip prompt_cache_key"
+        );
+    }
 }
 
 fn contains_system_section(payload: &[u8], section: &str) -> bool {
@@ -9647,6 +10339,7 @@ mod context_overflow_classification_tests {
                 false,
                 false,
                 false,
+                false,
             )
             .unwrap();
         let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
@@ -9663,6 +10356,7 @@ mod context_overflow_classification_tests {
                 None,
                 None,
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -11374,7 +12068,7 @@ mod connect_tcp_tests {
             assert!(
                 matches!(
                     res,
-                    Err(DialFailure::Network(TransportFailure::Dropped(ref msg)))
+                    Err(DialFailure::Network(TransportFailure::NotDelivered(ref msg)))
                         if msg.contains("timed out")
                 ),
                 "expected timed out DialFailure::Network"
@@ -12029,7 +12723,9 @@ mod bounded_body_tests {
                 false,
             );
             let mut prepared = provider
-                .prepare_for_target(&req, &target, None, None, false, false, false, false, false)
+                .prepare_for_target(
+                    &req, &target, None, None, false, false, false, false, false, false,
+                )
                 .expect("prepare gemini request");
             let registry = GeminiExplicitCacheRegistry::for_test();
             let result = provider.maybe_apply_gemini_explicit_cache(
@@ -12335,5 +13031,286 @@ mod bounded_body_tests {
             vec!["h2".to_owned(), "h2".to_owned(), "http/1.1".to_owned()],
             "expected two H2 attempts then HTTP/1.1 fallback, got {protos:?}"
         );
+    }
+
+    #[test]
+    fn codex_chatgpt_account_model_boundary_skips_sibling_accounts_and_falls_to_api_key() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CodexBoundaryTransport {
+            hits: Arc<Vec<AtomicUsize>>,
+        }
+
+        impl StreamingTransportPort for CodexBoundaryTransport {
+            fn heal_geo_blocked(&self, _url: &str) -> bool {
+                false
+            }
+
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let body = if request.url.contains("chatgpt.com/backend-api/codex") {
+                    self.hits[0].fetch_add(1, Ordering::SeqCst);
+                    r#"{"error":{"code":"model_not_found","type":"invalid_request_error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#.to_owned()
+                } else if request.url.contains("secondary.example") {
+                    self.hits[1].fetch_add(1, Ordering::SeqCst);
+                    r#"{"error":{"code":"model_not_found","type":"invalid_request_error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#.to_owned()
+                } else {
+                    self.hits[2].fetch_add(1, Ordering::SeqCst);
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"from-api-key\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned()
+                };
+                let status = if request.url.contains("chatgpt.com/backend-api/codex")
+                    || request.url.contains("secondary.example")
+                {
+                    400
+                } else {
+                    200
+                };
+                Ok(StreamingHttpBody {
+                    status,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(body.into_bytes())),
+                })
+            }
+        }
+
+        let run_case = |with_api_key: bool| {
+            let hits = Arc::new(vec![
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ]);
+            let t0 = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                api_key: "oauth-1".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                provider_id: "oauth_codex".into(),
+                credential_id: "cred_2faac".into(),
+                account_id: "account_1".into(),
+                max_tokens: 128,
+                ..WireEndpointTarget::default()
+            };
+            let t1 = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                api_key: "oauth-2".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                provider_id: "oauth_codex".into(),
+                credential_id: "cred_2faac".into(),
+                account_id: "account_2".into(),
+                max_tokens: 128,
+                ..WireEndpointTarget::default()
+            };
+            let t2 = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-credit".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                provider_id: "sub_credit_codex".into(),
+                credential_id: "cred_credit".into(),
+                max_tokens: 128,
+                ..WireEndpointTarget::default()
+            };
+            let mut routes = HashMap::new();
+            routes.insert(
+                "gpt-6.3-astra".into(),
+                if with_api_key {
+                    vec![t0.clone(), t1.clone(), t2]
+                } else {
+                    // A distinct base_url gives the second account its own
+                    // sealed entry while still being a Codex ChatGPT endpoint
+                    // (the skip rule matches both base_url and provider_id).
+                    let mut t1b = t1.clone();
+                    t1b.base_url = "https://secondary.example/backend-api/codex".into();
+                    t1b.provider_id = "oauth_codex".into();
+                    vec![t0, t1b]
+                },
+            );
+            let provider = ResilientStreamingProvider {
+                routes,
+                transport: CodexBoundaryTransport {
+                    hits: Arc::clone(&hits),
+                },
+                retry: RetryBackoffConfig::default(),
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: String::new(),
+                working_dir: String::new(),
+                trace_id: "t-codex-boundary".into(),
+                sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+                circuit_breaker: None,
+                wire_extras: None,
+                oauth_manager: None,
+                owner_user_id: 0,
+            };
+            let req = ProviderRequest::new(
+                "gpt-6.3-astra".into(),
+                vec![Message::text(super::super::types::Role::User, "hi")],
+                1,
+                false,
+            );
+            let (out, attempts) =
+                provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+            let observed: Vec<usize> = hits.iter().map(|h| h.load(Ordering::SeqCst)).collect();
+            (out, attempts, observed)
+        };
+
+        // With API-key route: first oauth account fails fast 400 model_not_found,
+        // second oauth account is skipped, API-key route completes. No retry.
+        let (out, attempts, observed) = run_case(true);
+        assert!(
+            matches!(out, ProviderOutcome::Completed { ref text, .. } if text == "from-api-key"),
+            "expected API-key completion, got {out:?}"
+        );
+        assert_eq!((attempts, observed.as_slice()), (2, [1, 0, 1].as_slice()));
+
+        // Only oauth_codex accounts: first reports the permanent capability
+        // boundary, second sibling account is skipped (no second 400 probe), and
+        // the final error classifies as not_found/model_not_found.
+        let (out, attempts, observed) = run_case(false);
+        assert_eq!((attempts, observed.as_slice()), (1, [1, 0, 0].as_slice()));
+        let ProviderOutcome::HttpError { status, detail, .. } = out else {
+            panic!("expected HttpError, got {out:?}");
+        };
+        assert_eq!(status, 400);
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["error"]["code"], "model_not_found");
+        let msg = parsed["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("not supported when using Codex"), "{msg}");
+        assert!(
+            msg.contains("failed sources") || parsed["error"]["sources"].is_array(),
+            "{detail}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delivery_safety_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    #[test]
+    fn transport_failure_delivery_safety_classification_is_explicit() {
+        let not_delivered = TransportFailure::not_delivered(
+            "h2 send stream closed before request body completed".into(),
+        );
+        assert!(not_delivered.safe_to_replay_without_delivery());
+        assert!(not_delivered
+            .detail()
+            .contains("before request body completed"));
+
+        let connect_timeout = TransportFailure::not_delivered("connect failed: timed out".into());
+        assert!(connect_timeout.safe_to_replay_without_delivery());
+
+        let unknown =
+            TransportFailure::response_head_lost("response head failed: unexpected EOF".into());
+        assert!(!unknown.safe_to_replay_without_delivery());
+
+        let tls_close_notify =
+            TransportFailure::response_head_lost("response head failed: tls close_notify".into());
+        assert!(!tls_close_notify.safe_to_replay_without_delivery());
+
+        let route = TransportFailure::RouteUnavailable(RouteAvailabilityFailure::AllUnhealthy);
+        assert!(!route.safe_to_replay_without_delivery());
+    }
+
+    #[test]
+    fn delivery_unknown_outcome_detail_is_structured_idempotent_and_distinct_from_not_delivered() {
+        let detail = delivery_unknown_outcome_detail("response head failed: unexpected EOF");
+        assert!(is_delivery_unknown_detail(&detail), "{detail}");
+        assert!(
+            detail.contains("Provider request delivery is unknown. Automatic replay stopped."),
+            "{detail}"
+        );
+        assert_eq!(delivery_unknown_outcome_detail(&detail), detail);
+        assert!(!is_delivery_unknown_detail(
+            "connect failed: connection refused"
+        ));
+        assert!(!is_delivery_unknown_detail("premature_close"));
+        assert!(!is_delivery_unknown_detail(DEGENERATE_REPETITION_PREFIX));
+    }
+
+    #[test]
+    fn h2_body_not_completed_maps_to_safe_replay_but_response_head_lost_does_not() {
+        let body_not_completed = H2SendError::ClosedBeforeBodyComplete(
+            "h2 send stream closed before request body completed".into(),
+        );
+        let mapped = match body_not_completed {
+            H2SendError::ClosedBeforeBodyComplete(detail) => {
+                TransportFailure::not_delivered(detail)
+            }
+            H2SendError::Dropped(detail) => TransportFailure::response_head_lost(detail),
+            H2SendError::StaleBeforeSend(detail) => TransportFailure::not_delivered(detail),
+            H2SendError::Cancelled => TransportFailure::Cancelled,
+            H2SendError::Internal(detail) => TransportFailure::Internal(detail),
+        };
+        assert!(mapped.safe_to_replay_without_delivery());
+
+        let head_lost = H2SendError::Dropped("h2 response head failed: stream closed".into());
+        let mapped = match head_lost {
+            H2SendError::ClosedBeforeBodyComplete(detail) => {
+                TransportFailure::not_delivered(detail)
+            }
+            H2SendError::Dropped(detail) => TransportFailure::response_head_lost(detail),
+            H2SendError::StaleBeforeSend(detail) => TransportFailure::not_delivered(detail),
+            H2SendError::Cancelled => TransportFailure::Cancelled,
+            H2SendError::Internal(detail) => TransportFailure::Internal(detail),
+        };
+        assert!(!mapped.safe_to_replay_without_delivery());
+    }
+
+    #[test]
+    fn http1_response_head_failure_after_body_sent_is_delivery_unknown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut received = Vec::new();
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let _ =
+                                sock.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                            let mut body_buf = [0u8; 4096];
+                            let _ = sock.read(&mut body_buf);
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let req = SealedRequest {
+            url: format!("http://127.0.0.1:{}/v1/chat/completions", addr.port()),
+            payload: b"{\"model\":\"m\",\"messages\":[]}".to_vec(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            tool_names: Vec::new(),
+        };
+        let transport = Http1LoopbackTransport::new(addr).unwrap();
+        let cancel = CancelToken::new();
+        let err = match transport.open_stream(&req, "trace-close-notify", &cancel) {
+            Ok(_) => panic!("expected delivery-unknown transport failure"),
+            Err(err) => err,
+        };
+        match &err {
+            TransportFailure::DeliveryUnknown(detail) => {
+                assert!(detail.contains("response head failed"), "{detail}");
+                assert!(!err.safe_to_replay_without_delivery());
+            }
+            other => panic!("expected DeliveryUnknown (no blind replay), got {other:?}"),
+        }
+        let _ = server.join();
     }
 }

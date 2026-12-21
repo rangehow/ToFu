@@ -5008,6 +5008,106 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
     sweep_due_router_scheduler_tasks_inner(routes, user_id, port, now_iso, now_unix_ms, None).await
 }
 
+fn cron_occurrence_already_claimed(
+    task: &Value,
+    task_type: &str,
+    schedule: &str,
+    occurrence: &str,
+    now_iso: &str,
+) -> bool {
+    use chrono::{Datelike, Timelike};
+
+    let schedule = schedule.trim();
+    if schedule.is_empty()
+        || schedule.starts_with("once:")
+        || schedule.starts_with("@once:")
+        || tofu_scheduler::cron::validate_cron_expression(schedule).is_err()
+    {
+        return false;
+    }
+    // Cron occurrences are canonical minute keys ("YYYY-MM-DDTHH:MM").
+    if occurrence.len() != 16 {
+        return false;
+    }
+    let Ok(occ_at) = chrono::NaiveDateTime::parse_from_str(occurrence, "%Y-%m-%dT%H:%M") else {
+        return false;
+    };
+    // The occurrence must be the schedule's slot at that minute, not an
+    // arbitrary string that merely looks like a minute key.
+    if tofu_scheduler::cron::scheduled_occurrence_parts(
+        schedule,
+        occ_at.year(),
+        occ_at.month(),
+        occ_at.day(),
+        occ_at.hour(),
+        occ_at.minute(),
+    )
+    .ok()
+    .as_deref()
+        != Some(occurrence)
+    {
+        return false;
+    }
+    let Some(now) = tofu_scheduler::proactive::parse_naive_iso(now_iso) else {
+        return false;
+    };
+    let last_claim_field = if task_type == "agent" {
+        "last_poll_at"
+    } else {
+        "last_run"
+    };
+    let Some(last_claim) = task
+        .get(last_claim_field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return false;
+    };
+    let Some(last_claim_at) = tofu_scheduler::proactive::parse_naive_iso(last_claim) else {
+        return false;
+    };
+    // A manual trigger (`/trigger` on command/shell tasks) records its result
+    // through `scheduler.task.record_result`, which also writes `last_run`.
+    // That run is not a cron claim; it must not hide a real cron occurrence.
+    let manual_run = last_claim_field == "last_run"
+        && task
+            .get("last_execution_task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|id| {
+                id.starts_with("sched-cmd-manual:") || id.starts_with("proactive:manual:")
+            })
+        && task
+            .get("last_execution_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(|at| at.is_empty() || at == last_claim);
+    if !manual_run
+        && tofu_scheduler::cron::scheduled_occurrence_parts(
+            schedule,
+            last_claim_at.year(),
+            last_claim_at.month(),
+            last_claim_at.day(),
+            last_claim_at.hour(),
+            last_claim_at.minute(),
+        )
+        .ok()
+        .as_deref()
+            == Some(occurrence)
+    {
+        // The stored claim timestamp belongs to this same cron occurrence:
+        // it was already claimed/executed/attempted.
+        return true;
+    }
+    // The claim layer refuses any claim within `DUE_CLAIM_INTERVAL_SECONDS`
+    // of the stored claim timestamp, even when the minute (occurrence)
+    // changed. Mirror that existing contract so a cross-minute tick does not
+    // issue an RPC that is guaranteed to be refused.
+    now.signed_duration_since(last_claim_at)
+        < chrono::Duration::seconds(tofu_scheduler::contract::DUE_CLAIM_INTERVAL_SECONDS)
+}
+
 /// Claim due tasks synchronously in this tick, then hand each claimed
 /// occurrence to its own task so one slow shell command (up to 300 s), condition
 /// probe, or maintenance runner never delays the next owner's DAG sweep or
@@ -5314,6 +5414,19 @@ async fn sweep_due_router_scheduler_tasks_inner(
                 .unwrap_or("")
                 .to_owned()
         });
+        // Occurrence already claimed/executed (or still inside the claim
+        // interval): short-circuit before the claim RPC to avoid claim-refused
+        // audit spam (P1 #6, router_watchdog_review).
+        let schedule_text = task.get("schedule").and_then(Value::as_str).unwrap_or("");
+        if cron_occurrence_already_claimed(
+            task,
+            task_type,
+            schedule_text,
+            &occurrence_text,
+            now_iso,
+        ) {
+            continue;
+        }
         let mut claim_task = task.clone();
         if let Some(obj) = claim_task.as_object_mut() {
             obj.entry("user_id".to_owned())
@@ -10784,6 +10897,505 @@ mod tests {
         assert_eq!(reviews[1]["severity"], json!("info"));
         assert_eq!(reviews[1]["action_kind"], json!("external_recheck"));
         assert!(watchdog_notice_records(&store, owner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_skips_claim_when_cron_occurrence_already_executed() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        // Cron matches 10:15; last_run belongs to this same occurrence (the
+        // claim interval has already elapsed, so only occurrence semantics
+        // prevent a duplicate claim of the 10:15 occurrence).
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "system-9-router-watchdog-review",
+            "user_id": owner,
+            "system_key": "router-watchdog-review",
+            "name": "Watchdog review",
+            "schedule": "* * * * *",
+            "task_type": "router_watchdog_review",
+            "command": "Periodic Router Watchdog review",
+            "enabled": true,
+            "last_run": "2026-12-10T10:15:00"
+        })];
+        store
+            .claim_refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+
+        let before_cmds = store.commands.lock().unwrap().len();
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:58",
+            1_796_897_758_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executed, 0,
+            "already-executed occurrence must not be re-claimed"
+        );
+
+        let commands = store.commands.lock().unwrap();
+        let new_cmds: Vec<_> = commands.iter().skip(before_cmds).collect();
+        assert!(
+            !new_cmds
+                .iter()
+                .any(|(op, _)| op == "scheduler.task.claim_due"),
+            "already-executed occurrence must not issue a claim RPC: {new_cmds:?}"
+        );
+        drop(commands);
+
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert!(
+            !records.iter().any(|r| r["kind"] == "scheduler.task"),
+            "already-executed occurrence must not emit scheduler audit noise: {records:?}"
+        );
+    }
+
+    #[test]
+    fn scheduler_cron_occurrence_already_claimed_ignores_non_canonical_once_and_missing_fields() {
+        let schedule = "* * * * *";
+        let task = json!({"last_run": "2026-12-10T10:15:00"});
+        // Canonical same-occurrence claim suppresses even after the interval elapsed.
+        assert!(cron_occurrence_already_claimed(
+            &task,
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:58"
+        ));
+        // Non-canonical occurrence strings are never treated as a match.
+        for bad_occurrence in [
+            "",
+            "2026-12-10T10:15:00",
+            "2026-12-10 10:15",
+            "not-a-minute",
+            "2026-13-40T10:15",
+        ] {
+            assert!(
+                !cron_occurrence_already_claimed(
+                    &task,
+                    "command",
+                    schedule,
+                    bad_occurrence,
+                    "2026-12-10T10:15:30"
+                ),
+                "non-canonical occurrence {bad_occurrence:?} must not match"
+            );
+        }
+        // A minute key that is not this schedule's slot must not match.
+        assert!(!cron_occurrence_already_claimed(
+            &task,
+            "command",
+            "7,37 * * * *",
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:30"
+        ));
+        // Missing or unparseable claim timestamps never skip.
+        assert!(!cron_occurrence_already_claimed(
+            &json!({}),
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:30"
+        ));
+        assert!(!cron_occurrence_already_claimed(
+            &json!({"last_run": "not-a-timestamp"}),
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:30"
+        ));
+        // `once:` and `@once:` schedules keep their own due/claim guards.
+        assert!(!cron_occurrence_already_claimed(
+            &task,
+            "command",
+            "once:2026-12-10 10:15",
+            "once:2026-12-10 10:15",
+            "2026-12-10T10:15:30"
+        ));
+        assert!(!cron_occurrence_already_claimed(
+            &task,
+            "command",
+            "@once:1796897700000",
+            "@once:1796897700000",
+            "2026-12-10T10:15:30"
+        ));
+        // A different occurrence is claimable once the 55s interval elapsed...
+        let previous = json!({"last_run": "2026-12-10T10:14:00"});
+        assert!(!cron_occurrence_already_claimed(
+            &previous,
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:00"
+        ));
+        // ...but stays skipped while the minimum claim interval has not elapsed.
+        assert!(cron_occurrence_already_claimed(
+            &json!({"last_run": "2026-12-10T10:14:30"}),
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:00"
+        ));
+        // Manual command runs have a manual execution marker and never hide a
+        // real cron occurrence once the interval has elapsed.
+        let manual = json!({
+            "last_run": "2026-12-10T10:15:00",
+            "last_execution_task_id": "sched-cmd-manual:t:abc"
+        });
+        assert!(!cron_occurrence_already_claimed(
+            &manual,
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:55"
+        ));
+        assert!(cron_occurrence_already_claimed(
+            &manual,
+            "command",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:54"
+        ));
+        // Agent tasks read `last_poll_at`, never `last_run`.
+        let agent = json!({
+            "last_poll_at": "2026-12-10T10:15:00",
+            "last_run": "2026-12-10T10:14:00"
+        });
+        assert!(cron_occurrence_already_claimed(
+            &agent,
+            "agent",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:58"
+        ));
+        assert!(!cron_occurrence_already_claimed(
+            &json!({"last_run": "2026-12-10T10:15:00"}),
+            "agent",
+            schedule,
+            "2026-12-10T10:15",
+            "2026-12-10T10:15:30"
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_skips_cross_minute_claim_until_interval_elapses() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        // Last claim belongs to the 10:15 occurrence at 10:15:50. The next
+        // minute's occurrence (10:16) is due, but the 55 s claim interval
+        // still has not elapsed at 10:16:20.
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "t-cmd-cross-minute",
+            "user_id": owner,
+            "name": "Cross-minute command",
+            "schedule": "* * * * *",
+            "task_type": "command",
+            "command": "true",
+            "enabled": true,
+            "last_run": "2026-12-10T10:15:50"
+        })];
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+
+        let before_cmds = store.commands.lock().unwrap().len();
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:16:20",
+            1_796_897_780_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executed, 0,
+            "cross-minute claim inside the 55s interval must not be attempted"
+        );
+        {
+            let commands = store.commands.lock().unwrap();
+            let new_cmds: Vec<_> = commands.iter().skip(before_cmds).collect();
+            assert!(
+                !new_cmds
+                    .iter()
+                    .any(|(op, _)| op == "scheduler.task.claim_due"),
+                "claim inside the interval must not issue a claim RPC: {new_cmds:?}"
+            );
+        }
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert!(
+            !records.iter().any(|r| r["kind"] == "scheduler.task"),
+            "claim inside the interval must not emit scheduler audit noise: {records:?}"
+        );
+
+        // At exactly 55 s after the previous claim the new occurrence is
+        // claimable; the boundary matches the claim layer's `elapsed < 55 s`
+        // refusal rule.
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:16:45",
+            1_796_897_805_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executed, 1,
+            "new occurrence must be claimed once the 55s interval elapses"
+        );
+        {
+            let commands = store.commands.lock().unwrap();
+            let new_cmds: Vec<_> = commands.iter().skip(before_cmds).collect();
+            assert!(
+                new_cmds
+                    .iter()
+                    .any(|(op, p)| op == "scheduler.task.claim_due"
+                        && p["task_id"] == "t-cmd-cross-minute"
+                        && p["now"] == "2026-12-10T10:16:45"),
+                "boundary claim RPC must be issued: {new_cmds:?}"
+            );
+        }
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let executed_record = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("executed scheduler record");
+        assert_eq!(executed_record["occurrence"], json!("2026-12-10T10:16"));
+        assert_eq!(executed_record["outcome"], json!("executed"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_claims_cron_after_manual_run_updated_last_run() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        // A manual `/trigger` of a command task records its result (updating
+        // `last_run`) without claiming the cron occurrence. The 10:15 cron
+        // occurrence must still execute when the sweep reaches it.
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "t-cmd-manual",
+            "user_id": owner,
+            "name": "Manual command",
+            "schedule": "* * * * *",
+            "task_type": "command",
+            "command": "true",
+            "enabled": true,
+            "last_run": "2026-12-10T10:15:00",
+            "last_result": "manual ok",
+            "last_status": "ok",
+            "run_count": 1,
+            "execution_count": 1,
+            "last_execution_at": "2026-12-10T10:15:00",
+            "last_execution_task_id": "sched-cmd-manual:t-cmd-manual:abc123",
+            "last_execution_status": "ok"
+        })];
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+
+        let before_cmds = store.commands.lock().unwrap().len();
+        // Still inside the claim layer's 55s interval since the manual run:
+        // no claim RPC is issued.
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:30",
+            1_796_897_730_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(executed, 0);
+        {
+            let commands = store.commands.lock().unwrap();
+            assert!(
+                !commands
+                    .iter()
+                    .skip(before_cmds)
+                    .any(|(op, _)| op == "scheduler.task.claim_due"),
+                "claim inside the interval must not issue a claim RPC: {commands:?}"
+            );
+        }
+
+        // At 55s after the manual run the manual `last_run` must not be
+        // mistaken for a cron claim of the 10:15 occurrence.
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:55",
+            1_796_897_755_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executed, 1,
+            "manual last_run must not hide the real 10:15 cron occurrence"
+        );
+        {
+            let commands = store.commands.lock().unwrap();
+            assert!(
+                commands
+                    .iter()
+                    .skip(before_cmds)
+                    .any(|(op, p)| op == "scheduler.task.claim_due"
+                        && p["task_id"] == "t-cmd-manual"
+                        && p["now"] == "2026-12-10T10:15:55"),
+                "cron occurrence must issue a claim RPC: {commands:?}"
+            );
+        }
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        let executed_record = records
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "scheduler.task")
+            .expect("executed scheduler record");
+        assert_eq!(executed_record["occurrence"], json!("2026-12-10T10:15"));
+        assert_eq!(executed_record["outcome"], json!("executed"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_agent_claim_uses_last_poll_at_not_last_run() {
+        // Agent lane claims are recorded in `last_poll_at`; a same-occurrence
+        // `last_poll_at` (beyond the 55s interval) still suppresses the claim.
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let logs_dir = data_dir.join("logs");
+        let owner = 9i64;
+        *store.tasks.lock().unwrap() = vec![json!({
+            "id": "t-agent-polled",
+            "user_id": owner,
+            "name": "Agent polled",
+            "schedule": "* * * * *",
+            "task_type": "agent",
+            "command": "Check",
+            "target_conv_id": "conv-ordinary",
+            "enabled": true,
+            "last_run": "2026-12-10T10:14:00",
+            "last_poll_at": "2026-12-10T10:15:00"
+        })];
+        store
+            .claim_refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_logs_dir(&logs_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let before_cmds = store.commands.lock().unwrap().len();
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:15:58",
+            1_796_897_758_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(executed, 0);
+        {
+            let commands = store.commands.lock().unwrap();
+            assert!(
+                !commands
+                    .iter()
+                    .skip(before_cmds)
+                    .any(|(op, _)| op == "scheduler.task.claim_due"),
+                "agent last_poll_at must suppress the already-claimed occurrence: {commands:?}"
+            );
+        }
+        let records = read_dispatch_lead_audit_records(&logs_dir);
+        assert!(!records.iter().any(|r| r["kind"] == "scheduler.task"));
+
+        // Conversely a same-minute `last_run` (non-claim path) without
+        // `last_poll_at` must not suppress the agent's real cron occurrence.
+        let store2 = Arc::new(InMemoryDispatchStore::new());
+        let tmp2 = tempfile::tempdir().expect("tempdir");
+        let data_dir2 = tmp2.path().to_path_buf();
+        let logs_dir2 = data_dir2.join("logs");
+        store2.conversations.lock().unwrap().insert(
+            "conv-ordinary".into(),
+            json!({"metadata": {"settings": {"model": "m"}}}),
+        );
+        *store2.tasks.lock().unwrap() = vec![json!({
+            "id": "t-agent-last-run-only",
+            "user_id": owner,
+            "name": "Agent last_run only",
+            "schedule": "* * * * *",
+            "task_type": "agent",
+            "command": "Check",
+            "target_conv_id": "conv-ordinary",
+            "enabled": true,
+            "last_run": "2026-12-10T10:15:00"
+        })];
+        let routes2 = NativeRoutes::with_store(store2.clone())
+            .with_data_dir(&data_dir2)
+            .with_logs_dir(&logs_dir2);
+        let port2 = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+            wake_outcome: std::sync::Mutex::new(CoordinatorWakeOutcome::Dispatched),
+        });
+        let executed = sweep_due_router_scheduler_tasks_at_settled(
+            &routes2,
+            owner,
+            port2.clone(),
+            "2026-12-10T10:15:30",
+            1_796_897_730_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executed, 1,
+            "agent occurrence must not be skipped from non-poll last_run"
+        );
+        let commands = store2.commands.lock().unwrap();
+        let claim = commands
+            .iter()
+            .find(|(op, p)| {
+                op == "scheduler.task.claim_due" && p["task_id"] == "t-agent-last-run-only"
+            })
+            .expect("agent poll-lane claim RPC");
+        assert_eq!(claim.1["lane"], json!("poll"));
     }
 
     #[tokio::test]

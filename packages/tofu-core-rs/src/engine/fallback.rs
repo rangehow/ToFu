@@ -678,6 +678,18 @@ impl FallbackState {
                     discard_partial: false,
                 }
             }
+            ProviderOutcome::Dropped { detail, .. }
+                if crate::engine::provider_wire::is_delivery_unknown_detail(detail) =>
+            {
+                // Delivery is unknown after the full request was accepted:
+                // switching models or resending could double-execute/bill.
+                self.empty_stop_retries = 0;
+                FallbackDecision::Fail {
+                    kind: FailureKind::ProviderError {
+                        kind: "delivery_unknown".to_string(),
+                    },
+                }
+            }
             ProviderOutcome::Dropped { detail, .. } => {
                 self.empty_stop_retries = 0;
                 let dispatched = self.model_at_dispatch();
@@ -924,14 +936,15 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
     }
     let env = tofu_model_routing::health::extract_provider_error_envelope(detail);
     if (400..=499).contains(&status)
-        && env.as_ref().is_some_and(|e| {
-            e.has_any_code(&[
-                "model_not_found",
-                "not_found",
-                "deployment_not_found",
-                "upstream_model_not_found",
-            ])
-        })
+        && (super::provider_wire::is_codex_chatgpt_account_unsupported_detail(detail)
+            || env.as_ref().is_some_and(|e| {
+                e.has_any_code(&[
+                    "model_not_found",
+                    "not_found",
+                    "deployment_not_found",
+                    "upstream_model_not_found",
+                ])
+            }))
     {
         return "not_found";
     }
@@ -1070,6 +1083,43 @@ mod tests {
         assert_eq!(event.fallback_from, PRIMARY);
         assert_eq!(event.fallback_kind, CONTENT_FILTER_KIND);
         assert!(event.fallback_reason.starts_with("content_filter: "));
+    }
+
+    /// Delivery-unknown after an accepted POST must never switch models or
+    /// enter whole-turn retry; plain Dropped (safe/premature close) still may.
+    #[test]
+    fn delivery_unknown_dropped_never_falls_back_or_auto_retries() {
+        let mut state = new_state();
+        let detail = crate::engine::provider_wire::delivery_unknown_outcome_detail(
+            "response head failed: connection reset",
+        );
+        let outcome = ProviderOutcome::Dropped {
+            partial_text: "partial".to_string(),
+            detail,
+        };
+        assert_eq!(
+            state.on_outcome(0, &outcome),
+            FallbackDecision::Fail {
+                kind: FailureKind::ProviderError {
+                    kind: "delivery_unknown".to_string()
+                }
+            }
+        );
+        assert_eq!(state.active_model, PRIMARY);
+        assert!(auto_retry_turn("delivery_unknown", 0, false, false).is_none());
+        assert!(!AUTO_RETRY_KINDS.contains(&"delivery_unknown"));
+
+        let mut retryable = new_state();
+        let dropped = ProviderOutcome::Dropped {
+            partial_text: String::new(),
+            detail: "premature_close".to_string(),
+        };
+        let FallbackDecision::RetryOnFallback { event, .. } = retryable.on_outcome(0, &dropped)
+        else {
+            panic!("plain dropped stream must still be eligible for network fallback");
+        };
+        assert_eq!(event.fallback_model, FALLBACK);
+        assert_eq!(event.fallback_kind, "network");
     }
 
     /// Same row, terminal side: without a distinct fallback a refusal settles
@@ -1640,6 +1690,15 @@ mod refusal_skip_tests {
             http_error_kind(
                 404,
                 r#"[{"error":{"code":404,"status":"NOT_FOUND","message":"models/missing not found"}}]"#
+            ),
+            "not_found"
+        );
+        // A 400 message-only capability boundary (no symbolic code) still
+        // classifies as model not_found rather than a transient/bad-request hop.
+        assert_eq!(
+            http_error_kind(
+                400,
+                r#"{"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}"#
             ),
             "not_found"
         );

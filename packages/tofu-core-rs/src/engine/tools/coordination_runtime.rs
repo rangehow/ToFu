@@ -20750,8 +20750,10 @@ mod supply_and_liveness_tests {
 
 /// Emit one durable owner-attention record and wake the Global Router home when a
 /// Coordinator board transitions to all-terminal with no live Workers and no delivery
-/// report covers that terminal transition. Idempotent per terminal transition; never for
-/// empty boards, unbound Router homes, or the Router/Watchdog home boards.
+/// report covers that terminal transition. Idempotent per terminal transition: a repeated
+/// settlement returns the stored attention receipt without writing again, counting twice
+/// or re-enqueueing the wake. Never for empty boards, unbound Router homes, or the
+/// Router/Watchdog home boards.
 pub(super) fn emit_board_terminal_owner_attention(
     client: &StorageV2Client,
     scope: &tofu_contracts::coordinator_report::ReportScope,
@@ -20846,11 +20848,10 @@ pub(super) fn emit_board_terminal_owner_attention(
     );
     let key = format!("{owner}:{id}");
     let ns = tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE;
-    if record_get(client, owner, ns, &key)
-        .ok()
-        .is_some_and(|row| row["value"].is_object())
-    {
-        return None;
+    if let Ok(existing) = record_get(client, owner, ns, &key) {
+        if existing["value"].is_object() {
+            return Some(existing["value"].clone());
+        }
     }
     let record = json!({
         "id": id, "owner": owner,

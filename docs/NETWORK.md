@@ -76,8 +76,13 @@ configured candidates are all unhealthy or quota-exhausted. Policy failures
 remain distinct typed `Policy` errors. The engine maps these pre-dispatch
 failures to a typed retryable `RouteUnavailable` transport/provider outcome,
 never an ambiguous post-write transport failure, within the route layer itself.
-The provider retry owner may reissue a complete model request after a lost
-response head under the no-output policy below. `tofu_core_lib::network_auth::route_service`
+The provider retry owner never reissues a complete model request after a lost
+response head: a request that finished writing (or sent its full body) and then
+lost the connection before any response head is
+`TransportFailure::DeliveryUnknown`, which the delivery policy below settles
+terminally. Only a provably `TransportFailure::NotDelivered` failure is
+eligible for replay under that policy.
+`tofu_core_lib::network_auth::route_service`
 composes these owners for authenticated host callbacks `network.route_candidates` and
 `network.report`. It races probes through an injected transport and binds a
 report to the admitted origin, route and one-use ticket.
@@ -226,19 +231,22 @@ so that received HTTP response wins over the peer's required
 provider policy without replaying the POST.
 
 A request can finish writing (HTTP/1.1) or send its full body (HTTP/2) and
-still lose the connection before any response head arrives. Because no HTTP
-response or streamed model output was observed, the provider retry policy
-treats that pre-output loss as a retryable `Dropped` transport failure: it
-evicts the failed pooled connection and reissues the identical request on a
-fresh connection/route within the existing bounded retry and failover policy
-(parity with OpenCode's pre-output network retry). The provider may charge the
-reissued request twice if the first was accepted before its reply was lost.
-Once a response status/headers arrive, received HTTP responses keep the
-provider's domain policy and streamed output is never replayed; connection-setup
-failures remain eligible for failover. An HTTP 403 carrying the structured
-provider code `RegionError` ends the current dispatch before credential
-rotation or connection recovery. An ordinary account-level rejection retains
-its existing failover behavior.
+still lose the connection before any response head arrives. Delivery is then
+`TransportFailure::DeliveryUnknown`: the upstream may have accepted and billed
+the request, so neither the transport nor the resilient provider reissues it.
+The lost pooled connection is evicted, the provider result carries the
+`provider_delivery_unknown` structured detail marker, and session/fallback
+policy settles it as a terminal `delivery_unknown` failure (`Dropped`, never
+`Resend`, `RetryTurn`, or `RetryOnFallback`). Only a provably
+`TransportFailure::NotDelivered` failure (no request byte reached the
+provider, or the request body/END_STREAM was not completed) is eligible for
+replay. Once a response status/headers arrive, received HTTP responses keep
+the provider's domain policy; streamed output is never replayed, and a
+response-stream read failure after delivery carries the same
+delivery-unknown marker. Connection-setup failures remain eligible for
+failover. An HTTP 403 carrying the structured provider code `RegionError` ends
+the current dispatch before credential rotation or connection recovery. An
+ordinary account-level rejection retains its existing failover behavior.
 
 Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.

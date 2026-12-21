@@ -187,4 +187,31 @@ describe('turn context rail', () => {
     const fold = mount(parts!.fold);
     expect(fold.textContent).toContain('Working-set compaction');
   });
+
+  it.each([
+    'ledger-synthetic:conv:sync:attempt:1',
+    'ledger-synthetic:conv:overflow:2:attempt',
+    'ledger-sync:conv:attempt:1',
+    'ledger-overflow:conv:2:attempt',
+  ])('never exposes a synthetic ledger archive %s as a rail snapshot action', archiveId => {
+    const snapshot = {
+      model: 'claude-opus-4-5',
+      compaction: {
+        archiveId,
+        trigger: 'reactive',
+        resultStatus: 'fallback',
+        tokenCountKind: 'synthetic_zero',
+        tokensBefore: 0,
+        tokensAfter: 0,
+      },
+    };
+    expect(projectTurnContextRail(snapshot)?.compaction?.archiveId).toBe('');
+    const parts = renderTurnContextRailHtml(snapshot, host);
+    expect(parts).not.toBeNull();
+    const rail = mount(parts!.rail);
+    expect(rail.querySelector('.tctx-compaction-row')).not.toBeNull();
+    expect(rail.querySelector('.tctx-compaction-open')).toBeNull();
+    expect(rail.querySelector('[data-conversation-action="open-compaction"]')).toBeNull();
+    expect(rail.querySelector('.tctx-compaction-delta')).toBeNull();
+  });
 });

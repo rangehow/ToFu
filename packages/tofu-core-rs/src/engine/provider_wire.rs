@@ -824,11 +824,14 @@ fn apply_reasoning_blocks(
                 }) {
                     continue;
                 }
+                let is_foreign_gemini = block.provider_hint.as_deref() == Some(GEMINI_SIGNATURE);
                 if let Some(text) = &block.text {
                     if !text.is_empty() {
                         let mut thinking = json!({"type": "thinking", "thinking": text});
-                        if let Some(signature) = &block.signature {
-                            thinking["signature"] = json!(signature);
+                        if !is_foreign_gemini {
+                            if let Some(signature) = &block.signature {
+                                thinking["signature"] = json!(signature);
+                            }
                         }
                         blocks.push(thinking);
                     }
@@ -1259,6 +1262,7 @@ pub struct ProviderReport {
 // on other Responses accounts or a redacted_thinking block on Anthropic.
 const PERSISTENT_OUTPUT: &str = "persistent-output:";
 const TOOL_CALL_EXTRA: &str = "tool-call-extra:";
+const GEMINI_SIGNATURE: &str = "gemini";
 
 fn reasoning_from_finished(
     done: &stream::Finished,
@@ -1331,7 +1335,7 @@ fn reasoning_from_finished_message(
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
-    let signature = message
+    let message_signature = message
         .get("thinking_signature")
         .and_then(Value::as_str)
         .filter(|signature| !signature.is_empty())
@@ -1341,25 +1345,18 @@ fn reasoning_from_finished_message(
         .and_then(Value::as_str)
         .filter(|data| !data.is_empty())
         .map(str::to_owned);
-    let mut blocks = Vec::new();
-    if text.is_some() || signature.is_some() || redacted_data.is_some() {
-        blocks.push(ReasoningBlock {
-            text,
-            signature,
-            redacted_data,
-            provider_hint: None,
-        });
-    }
+    // Gemini thought signatures ride on individual tool calls
+    // (`extra_content.google.thought_signature`). Tag the folded block with
+    // `GEMINI_SIGNATURE` when the signature came from `extra_content` so
+    // Anthropic failover never replays a Gemini signature as a Claude thinking
+    // signature, and preserve per-call extras when multiple calls carry
+    // `extra_content` so every call replays its own signature on Gemini /
+    // Gemini-over-OpenAI.
+    let mut extra_calls: Vec<(&str, &Value)> = Vec::new();
+    let mut gemini_signature: Option<String> = None;
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in calls {
             let Some(call_obj) = call.as_object() else {
-                continue;
-            };
-            let Some(call_id) = call_obj
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            else {
                 continue;
             };
             let Some(extra) = call_obj
@@ -1368,6 +1365,36 @@ fn reasoning_from_finished_message(
             else {
                 continue;
             };
+            if gemini_signature.is_none() {
+                gemini_signature = extra
+                    .get("google")
+                    .and_then(|g| g.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .filter(|sig| !sig.is_empty())
+                    .map(str::to_owned);
+            }
+            if let Some(call_id) = call_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                extra_calls.push((call_id, extra));
+            }
+        }
+    }
+    let from_gemini_extra = message_signature.is_none() && gemini_signature.is_some();
+    let signature = message_signature.or(gemini_signature);
+    let mut blocks = Vec::new();
+    if text.is_some() || signature.is_some() || redacted_data.is_some() {
+        blocks.push(ReasoningBlock {
+            text,
+            signature,
+            redacted_data,
+            provider_hint: from_gemini_extra.then(|| GEMINI_SIGNATURE.to_owned()),
+        });
+    }
+    if extra_calls.len() > 1 {
+        for (call_id, extra) in extra_calls {
             blocks.push(ReasoningBlock {
                 text: None,
                 signature: None,
@@ -1447,37 +1474,45 @@ fn classify_finish_reason(raw: &str) -> FinishReasonAction {
     }
 }
 
-fn format_unsupported_replay_detail(
-    unsupported_finish_reason: Option<&str>,
-    unexpected_message_keys: &[String],
-    unexpected_tool_call_keys: &[String],
-) -> String {
-    let mut causes = Vec::new();
-    if let Some(reason) = unsupported_finish_reason {
-        let bounded: String = reason
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(64)
-            .collect();
-        causes.push(format!("finish_reason={bounded:?}"));
+/// Bounded, key-only description of a finished message the engine cannot
+/// replay losslessly. Names the offending finish reason, message keys and
+/// per-call keys so the settlement log identifies the drifted field instead
+/// of repeating one opaque string for three distinct gates.
+fn replay_refusal_detail(done: &stream::Finished) -> String {
+    let finish_reason: String = done
+        .finish_reason()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(64)
+        .collect();
+    let mut detail = format!("unsupported engine replay metadata: finish_reason={finish_reason}");
+    let message_keys: Vec<&str> = done.message.keys().map(String::as_str).collect();
+    detail.push_str(&format!(" message_keys=[{}]", message_keys.join(",")));
+    if let Some(calls) = done.message.get("tool_calls").and_then(Value::as_array) {
+        let mut call_keys: Vec<&str> = Vec::new();
+        for call in calls {
+            if let Some(map) = call.as_object() {
+                let bad: Vec<&str> = map
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| {
+                        !matches!(
+                            *key,
+                            "id" | "type" | "function" | "extra_content" | "caller"
+                        )
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    call_keys.extend(bad);
+                    break;
+                }
+            }
+        }
+        if !call_keys.is_empty() {
+            detail.push_str(&format!(" tool_call_keys=[{}]", call_keys.join(",")));
+        }
     }
-    if !unexpected_message_keys.is_empty() {
-        causes.push(format!("message_keys=[{}]", unexpected_message_keys.join(",")));
-    }
-    if !unexpected_tool_call_keys.is_empty() {
-        causes.push(format!(
-            "tool_call_keys=[{}]",
-            unexpected_tool_call_keys.join(",")
-        ));
-    }
-    if causes.is_empty() {
-        "unsupported engine replay metadata; inspect ProviderReport.parsed".into()
-    } else {
-        format!(
-            "unsupported engine replay metadata ({}); inspect ProviderReport.parsed",
-            causes.join(", ")
-        )
-    }
+    detail
 }
 
 fn classify_http_error_outcome(status: u16, detail: String) -> ProviderOutcome {
@@ -1603,11 +1638,12 @@ fn map_parsed_outcome(
                 .collect();
             // Buffered `decode` rejects provider-private reasoning metadata because
             // engine `Message` does not replay it; incremental `stream_decode`
-            // projects thinking live through `StreamItem::Thinking` and preserves
-            // protocol-scoped reasoning/tool-call extras (Anthropic thinking,
-            // OpenAI Responses reasoning, Gemini `extra_content.google.thought_signature`,
-            // OpenAI/Responses `caller`) so reasoning and multi-gateway models
-            // complete cleanly.
+            // projects thinking live through `StreamItem::Thinking` so reasoning
+            // models (Anthropic thinking, OpenAI Responses reasoning, Chat reasoning)
+            // complete cleanly. Per-call wire fields the parser already converges
+            // (`extra_content` thought signatures, `caller`) are replayable by
+            // construction: every protocol encoder projects `id`/`name`/
+            // `arguments` and drops or re-reads them, so they never refuse.
             let key_allowed = |key: &str| {
                 matches!(key, "role" | "content" | "tool_calls")
                     || (allow_thinking_projection
@@ -1616,43 +1652,21 @@ fn map_parsed_outcome(
                             "reasoning_content" | "thinking_signature" | "redacted_thinking"
                         ))
             };
-            let tool_call_key_allowed = |key: &str, value: &Value| {
-                matches!(key, "id" | "type" | "function")
-                    || (key == "caller" && value.is_null())
-                    || (allow_thinking_projection && matches!(key, "extra_content" | "caller"))
-            };
-            let mut unexpected_message_keys: Vec<String> = done
-                .message
-                .keys()
-                .filter(|key| !key_allowed(key.as_str()))
-                .cloned()
-                .collect();
-            unexpected_message_keys.sort();
-            unexpected_message_keys.dedup();
-            let mut unexpected_tool_call_keys: Vec<String> = calls
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_object)
-                .flat_map(|map| {
-                    map.iter()
-                        .filter(|(key, val)| !tool_call_key_allowed(key.as_str(), val))
-                        .map(|(key, _)| key.clone())
+            if matches!(finish_action, FinishReasonAction::Unsupported)
+                || done.message.keys().any(|key| !key_allowed(key.as_str()))
+                || calls.into_iter().flatten().any(|call| {
+                    call.as_object().is_some_and(|map| {
+                        map.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "id" | "type" | "function" | "extra_content" | "caller"
+                            )
+                        })
+                    })
                 })
-                .collect();
-            unexpected_tool_call_keys.sort();
-            unexpected_tool_call_keys.dedup();
-            let unsupported_finish =
-                matches!(finish_action, FinishReasonAction::Unsupported).then_some(raw_finish);
-            if unsupported_finish.is_some()
-                || !unexpected_message_keys.is_empty()
-                || !unexpected_tool_call_keys.is_empty()
             {
                 ProviderOutcome::Internal {
-                    detail: format_unsupported_replay_detail(
-                        unsupported_finish,
-                        &unexpected_message_keys,
-                        &unexpected_tool_call_keys,
-                    ),
+                    detail: replay_refusal_detail(done),
                 }
             } else {
                 let canonical_finish = match finish_action {

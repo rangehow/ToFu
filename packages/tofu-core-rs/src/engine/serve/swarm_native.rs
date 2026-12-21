@@ -1565,15 +1565,17 @@ impl LaunchPort {
                                     spec.verification_command.as_deref(),
                                     &agent_cancel,
                                 );
-                                // Automatic Swarm resilience: if an external CLI fails operationally
-                                // (quota / 429 / missing CLI / transport crash) before modifying the
-                                // worktree, seamlessly fail over to ToFu's native subagent runner.
+                                // Automatic Swarm resilience: if an external CLI is already
+                                // cooling in SupplyHealthAuthority or fails operationally
+                                // (quota / 429 / missing CLI / transport crash) before modifying
+                                // the worktree, seamlessly fail over to ToFu's native FailoverProviderPort.
                                 let should_failover_native = ext_outcome.outcome.status == "failed"
                                     && ext_outcome.allows_native_failover
                                     && !agent_cancel.is_cancelled()
                                     && worktree_dirty_files(&prepared_ws.workspace).is_empty();
                                 if should_failover_native {
-                                    external_failover_note = ext_outcome.outcome.error_message.clone();
+                                    external_failover_note =
+                                        ext_outcome.outcome.error_message.clone();
                                     effective_runtime_label = "native (failover)".to_owned();
                                     effective_model_label = native_model_for_exec.clone();
                                     run_subagent_session(SubagentExecArgs {
@@ -2082,13 +2084,34 @@ fn run_external_subagent_session(
             };
         }
     }
-    let ext_route = tofu_model_routing::resilience::RouteIdentity {
-        provider_id: format!("local_cli:{subscription}"),
-        logical_model_id: model.to_owned(),
-        wire_model_id: model.to_owned(),
-        external_runtime: Some((spec.driver.to_owned(), subscription.to_owned())),
-        ..Default::default()
-    };
+    if !super::external_runtime::is_external_runtime_admissible(
+        &circuit_breaker.authority(),
+        "",
+        owner_user_id,
+        spec.driver,
+        subscription,
+        model,
+        now_unix_ms(),
+    ) {
+        return ExternalSubagentOutcome {
+            outcome: SubagentRunOutcome {
+                status: "failed",
+                final_answer: None,
+                error_message: Some(format!(
+                    "external_runtime_cooling: External runtime `{}` is cooling in SupplyHealthAuthority",
+                    spec.driver
+                )),
+                rounds_used: 0,
+                usage_json: json!({}),
+                model_terminal: false,
+                verification_passed: verify_cmd.map(|_| false),
+                verification_runs: 0,
+                verification_command: verify_cmd.map(str::to_owned),
+                verification_error: None,
+            },
+            allows_native_failover: true,
+        };
+    }
     let sys_prompt = subagent_system_prompt(role, writable, true);
     let sub_conv_id = format!("{conversation_id}::swarm::{task_id}");
     match super::antigravity::run_swarm_external_turn(
@@ -2116,21 +2139,16 @@ fn run_external_subagent_session(
                 .unwrap_or_else(|| json!({}));
             match status {
                 tofu_agent_runtime::contracts::TurnStatus::Completed => {
-                    let now_ms = now_unix_ms();
-                    circuit_breaker.authority().record_scope_success(
+                    super::external_runtime::record_external_runtime_success(
+                        &circuit_breaker.authority(),
+                        client,
                         "",
                         owner_user_id,
-                        &ext_route.deployment_scope(),
-                        now_ms,
+                        spec.driver,
+                        subscription,
+                        model,
+                        now_unix_ms(),
                     );
-                    if !model.trim().is_empty() {
-                        super::super::tools::resource_brief::record_supply_success(
-                            client,
-                            owner_user_id,
-                            &format!("{subscription}:{model}"),
-                            now_ms as i64,
-                        );
-                    }
                     let answer = if text.trim().is_empty() {
                         "External runtime sub-agent completed.".to_owned()
                     } else {
@@ -2211,24 +2229,20 @@ fn run_external_subagent_session(
                     }
                 }
                 tofu_agent_runtime::contracts::TurnStatus::Failed => {
-                    let now_ms = now_unix_ms();
                     let detail = format!("External runtime `{runtime}` sub-agent failed");
-                    let failure_class = tofu_resource_fabric::supply::classify_supply_failure(
-                        "external_runtime_turn_failed",
-                        &detail,
-                        None,
-                    );
-                    if !model.trim().is_empty() {
-                        super::super::tools::resource_brief::record_supply_failure(
+                    let (verdict, failure_class) =
+                        super::external_runtime::record_external_runtime_failure(
+                            &circuit_breaker.authority(),
                             client,
+                            "",
                             owner_user_id,
-                            &format!("{subscription}:{model}"),
-                            failure_class,
+                            spec.driver,
+                            subscription,
+                            model,
+                            "external_runtime_turn_failed",
                             &detail,
-                            None,
-                            now_ms as i64,
+                            now_unix_ms(),
                         );
-                    }
                     ExternalSubagentOutcome {
                         outcome: SubagentRunOutcome {
                             status: "failed",
@@ -2242,48 +2256,26 @@ fn run_external_subagent_session(
                             verification_command: verify_cmd.map(str::to_owned),
                             verification_error: None,
                         },
-                        allows_native_failover: failure_class.allows_automatic_failover(),
+                        allows_native_failover: verdict.class.allows_cross_model_failover()
+                            && failure_class.allows_automatic_failover(),
                     }
                 }
             }
         }
         Err(err) => {
-            let now_ms = now_unix_ms();
-            let verdict = tofu_model_routing::resilience::classify_supply_signal(
-                &tofu_model_routing::resilience::RawFailureSignal {
-                    source: tofu_model_routing::resilience::ObservationSource::ExternalCli,
-                    http_status: None,
-                    headers: &[],
-                    error_code: Some(&err.code),
-                    body_or_detail: &err.message,
-                    route: &ext_route,
-                    now_ms,
-                    oauth_refresh_exhausted: false,
-                },
-            );
-            circuit_breaker.authority().record_verdict(
-                "",
-                owner_user_id,
-                &verdict,
-                tofu_model_routing::resilience::ObservationSource::ExternalCli,
-                now_ms,
-            );
-            let failure_class = tofu_resource_fabric::supply::classify_supply_failure(
-                &err.code,
-                &err.message,
-                None,
-            );
-            if !model.trim().is_empty() {
-                super::super::tools::resource_brief::record_supply_failure(
+            let (verdict, failure_class) =
+                super::external_runtime::record_external_runtime_failure(
+                    &circuit_breaker.authority(),
                     client,
+                    "",
                     owner_user_id,
-                    &format!("{subscription}:{model}"),
-                    failure_class,
+                    spec.driver,
+                    subscription,
+                    model,
+                    &err.code,
                     &err.message,
-                    None,
-                    now_ms as i64,
+                    now_unix_ms(),
                 );
-            }
             ExternalSubagentOutcome {
                 outcome: SubagentRunOutcome {
                     status: if cancel.is_cancelled() {

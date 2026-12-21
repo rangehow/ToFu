@@ -575,3 +575,19 @@ projects the common route health. A controlled 1,000-origin replay retained
 64 origins / 77,888 traced bytes versus 1,000 / 411,898 before the cache bound.
 1,000 warm route selections issued zero probes (median 6.187 microseconds on
 this host). These measurements cover routing overhead, not Internet latency.
+
+### Shared HTTP retry policy & async job polling (`tofu-core-utils::resilient_http`)
+
+- **Problem**: `packages/tofu-front-rs/host/src/webhooks_engine.rs`,
+  `packages/tofu-front-rs/host/src/routes/media_generations.rs`, and
+  `packages/tofu-front-rs/host/src/routes/skills/catalog.rs` each maintained
+  separate RFC 9110 `Retry-After` header wrappers and ad-hoc backoff helpers.
+- **Decision**: Centralize zero-hyperparameter HTTP retry status classification,
+  RFC 9110 §10.2.3 `Retry-After` parsing (`parse_retry_after_header`,
+  `parse_retry_after_from_map`), shared-ladder backoff (`SHARED_BACKOFF_LADDER_MS`),
+  and the runtime-agnostic cancellation-aware async poll driver
+  (`poll_external_job_async`, redacting failure details via `tofu-bytes-util`) in
+  `packages/tofu-core-utils/src/resilient_http.rs`.
+- **Alternatives rejected**: Adding a `tokio`-bound wrapper crate (rejected:
+  `tofu-core-utils` remains runtime-agnostic and zero-`Cargo.lock`-churn so sync
+  tests and async hosts share the exact same policy).

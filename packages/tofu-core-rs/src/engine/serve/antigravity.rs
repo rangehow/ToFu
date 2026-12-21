@@ -1239,27 +1239,18 @@ pub(super) fn run(
     let mut content = String::new();
 
     for (idx, candidate_model) in candidates.iter().enumerate() {
-        let ext_route = tofu_model_routing::resilience::RouteIdentity {
-            provider_id: format!("local_cli:{subscription}"),
-            logical_model_id: candidate_model.clone(),
-            wire_model_id: candidate_model.clone(),
-            external_runtime: Some((driver.to_owned(), subscription.to_owned())),
-            ..Default::default()
-        };
         // Skip sibling CLI candidates already known unhealthy in the unified
         // SupplyHealthAuthority (when other candidates or native fallback exist).
         if idx > 0
-            && !ctx
-                .circuit_breaker
-                .authority()
-                .evaluate_route(
-                    tenant_id,
-                    identity.owner_user_id,
-                    &ext_route,
-                    0,
-                    now_unix_ms(),
-                )
-                .is_admissible()
+            && !super::external_runtime::is_external_runtime_admissible(
+                &ctx.circuit_breaker.authority(),
+                tenant_id,
+                identity.owner_user_id,
+                driver,
+                subscription,
+                candidate_model,
+                now_unix_ms(),
+            )
         {
             continue;
         }
@@ -1429,25 +1420,22 @@ pub(super) fn run(
             && content.trim().is_empty()
             && worker;
         if matches!(result, Ok((TurnStatus::Completed, _, _))) && !empty_output {
-            let now_ms = now_unix_ms();
-            ctx.circuit_breaker.authority().record_scope_success(
+            super::external_runtime::record_external_runtime_success(
+                &ctx.circuit_breaker.authority(),
+                &ctx.client,
                 tenant_id,
                 identity.owner_user_id,
-                &ext_route.deployment_scope(),
-                now_ms,
-            );
-            super::super::tools::resource_brief::record_supply_success(
-                &ctx.client,
-                identity.owner_user_id,
-                &format!("{subscription}:{candidate_model}"),
-                now_ms as i64,
+                driver,
+                subscription,
+                candidate_model,
+                now_unix_ms(),
             );
             last_result = result;
             break;
         }
 
         // Failure or empty output on external CLI supply: classify through the
-        // single unified supply classifier and record in SupplyHealthAuthority!
+        // single unified external_runtime bridge and record in SupplyHealthAuthority!
         let err = if empty_output {
             failure(
                 "external_runtime_empty_output",
@@ -1462,35 +1450,17 @@ pub(super) fn run(
             })
         };
         let now_ms = now_unix_ms();
-        let verdict = tofu_model_routing::resilience::classify_supply_signal(
-            &tofu_model_routing::resilience::RawFailureSignal {
-                source: tofu_model_routing::resilience::ObservationSource::ExternalCli,
-                http_status: None,
-                headers: &[],
-                error_code: Some(&err.code),
-                body_or_detail: &err.message,
-                route: &ext_route,
-                now_ms,
-                oauth_refresh_exhausted: false,
-            },
-        );
-        ctx.circuit_breaker.authority().record_verdict(
+        let (verdict, failure_class) = super::external_runtime::record_external_runtime_failure(
+            &ctx.circuit_breaker.authority(),
+            &ctx.client,
             tenant_id,
             identity.owner_user_id,
-            &verdict,
-            tofu_model_routing::resilience::ObservationSource::ExternalCli,
-            now_ms,
-        );
-        let failure_class =
-            tofu_resource_fabric::supply::classify_supply_failure(&err.code, &err.message, None);
-        super::super::tools::resource_brief::record_supply_failure(
-            &ctx.client,
-            identity.owner_user_id,
-            &format!("{subscription}:{candidate_model}"),
-            failure_class,
+            driver,
+            subscription,
+            candidate_model,
+            &err.code,
             &err.message,
-            None,
-            now_ms as i64,
+            now_ms,
         );
         trail.push(json!({
             "runtime": driver,
@@ -1507,17 +1477,15 @@ pub(super) fn run(
             let wt_status = worktree_porcelain_status(worktree_cwd);
             let next_free = candidates.get(idx + 1..).and_then(|slice| {
                 slice.iter().find(|cand| {
-                    let cand_route = tofu_model_routing::resilience::RouteIdentity {
-                        provider_id: format!("local_cli:{subscription}"),
-                        logical_model_id: (*cand).clone(),
-                        wire_model_id: (*cand).clone(),
-                        external_runtime: Some((driver.to_owned(), subscription.to_owned())),
-                        ..Default::default()
-                    };
-                    ctx.circuit_breaker
-                        .authority()
-                        .evaluate_route(tenant_id, identity.owner_user_id, &cand_route, 0, now_ms)
-                        .is_admissible()
+                    super::external_runtime::is_external_runtime_admissible(
+                        &ctx.circuit_breaker.authority(),
+                        tenant_id,
+                        identity.owner_user_id,
+                        driver,
+                        subscription,
+                        cand,
+                        now_ms,
+                    )
                 })
             });
             if wt_status.is_empty() {
@@ -1550,9 +1518,13 @@ pub(super) fn run(
                     continue;
                 }
             }
-            let resolved_native = native_fallback_model
-                .clone()
-                .or_else(|| resolve_dynamic_native_fallback(ctx, config, candidate_model));
+            let resolved_native = native_fallback_model.clone().or_else(|| {
+                super::external_runtime::resolve_dynamic_native_fallback(
+                    ctx,
+                    config,
+                    candidate_model,
+                )
+            });
             if let Some(native_model) = resolved_native {
                 let _ = emit(
                     "model_fallback",
@@ -1718,54 +1690,6 @@ pub(super) fn run(
         }
     }
     Ok(ExternalRunOutcome::Settled(status, error, content))
-}
-
-fn resolve_dynamic_native_fallback(
-    ctx: &ServeContext,
-    config: &Map<String, Value>,
-    exclude_model: &str,
-) -> Option<String> {
-    if ctx.owner_user_id == 0 {
-        return None;
-    }
-    let tenant = config
-        .get("tenantId")
-        .or_else(|| config.get("tenant_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let q = json!({
-        "owner_user_id": ctx.owner_user_id,
-        "tenant_id": tenant,
-    });
-    let doc = ctx
-        .client
-        .query("model_routing.get", q.as_object(), None, None)
-        .ok()
-        .and_then(|row| row.get("document").cloned())?;
-    let config_dir = if ctx.data_root.join("config").is_dir() {
-        ctx.data_root.join("config")
-    } else {
-        ctx.data_root.clone()
-    };
-    let resolver = super::super::provider_routing::StorageProviderResolver::for_storage_client(
-        Arc::clone(&ctx.client),
-        config_dir,
-    )
-    .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
-    let fallbacks = super::super::supply_broker::resolve_healthy_fallback_models(
-        &resolver,
-        &doc,
-        ctx.owner_user_id,
-        tenant,
-        exclude_model,
-        "",
-        config.get("fallbackModel").and_then(Value::as_str),
-        false,
-        vec!["text".to_owned()],
-        4096,
-        &ctx.circuit_breaker,
-    );
-    fallbacks.into_iter().next().map(|m| m.model_id)
 }
 
 #[cfg(test)]

@@ -117,15 +117,17 @@ fn tick(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerClaim) -> Resul
         finish_worker_job(&ctx.client, id, claim, "succeeded", json!({}));
         return Ok(());
     };
-    let defer = json!({
-        "task_id":id,"worker_id":claim.worker_id,"fencing_token":claim.fencing_token,
-        "now_ms":now,"available_at_ms":next,"automation_clock":true,"replay_cursor":next_cursor,
-        "observed_cancel_sequence":job["cancelSequence"],"observed_wake_sequence":job["wakeSequence"],
-    });
-    let receipt = ctx
-        .client
-        .command("worker_job.defer", defer.as_object(), None, None)
-        .map_err(|error| error.message)?;
+    let next_u64 = u64::try_from(next).map_err(|_| "Invalid next clock timestamp")?;
+    let receipt = super::super::durable_wake::defer_automation_clock_job(
+        &ctx.client,
+        id,
+        claim,
+        job,
+        now,
+        next_u64,
+        next_cursor,
+    )
+    .map_err(|error| error.message)?;
     if receipt["ok"] != true {
         return Err("Automation clock lost its producer lease".into());
     }

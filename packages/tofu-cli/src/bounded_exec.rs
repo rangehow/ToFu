@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,105 +23,30 @@ const LINE_LIMIT: usize = 4096;
 
 const SECRET_ENV_NAMES: &[&str] = &["LLM_API_KEY", "LLM_API_KEYS"];
 
-fn redact_url_credentials(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let lower = text.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while let Some(ch) = text[i..].chars().next() {
-        let scheme_len = if lower_bytes[i..].starts_with(b"https://") {
-            8
-        } else if lower_bytes[i..].starts_with(b"http://") {
-            7
-        } else {
-            0
-        };
-        if scheme_len > 0 {
-            let after_scheme = i + scheme_len;
-            let mut j = after_scheme;
-            let mut found_at = None;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if b == b'@' {
-                    if j > after_scheme {
-                        found_at = Some(j);
-                    }
-                    break;
-                }
-                if b == b'/' || b.is_ascii_whitespace() {
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(at_pos) = found_at {
-                out.push_str(&text[i..after_scheme]);
-                out.push_str("[redacted]@");
-                i = at_pos + 1;
-                continue;
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn redact_query_secrets(text: &str) -> String {
-    const KEYS: &[&str] = &["token=", "key=", "api_key=", "signature=", "access_token="];
-    let bytes = text.as_bytes();
-    let lower = text.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while let Some(ch) = text[i..].chars().next() {
-        if bytes[i] == b'?' || bytes[i] == b'&' {
-            let rest = &lower_bytes[i + 1..];
-            if let Some(key) = KEYS.iter().find(|k| rest.starts_with(k.as_bytes())) {
-                let val_start = i + 1 + key.len();
-                let mut val_end = val_start;
-                while val_end < bytes.len()
-                    && bytes[val_end] != b'&'
-                    && !bytes[val_end].is_ascii_whitespace()
-                {
-                    val_end += 1;
-                }
-                if val_end > val_start {
-                    out.push_str(&text[i..val_start]);
-                    out.push_str("[redacted]");
-                    i = val_end;
-                    continue;
-                }
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// Never echo URL credentials or explicitly configured provider secrets.
 pub fn redact(text: &str, env: Option<&BTreeMap<String, String>>) -> String {
-    let mut result = redact_query_secrets(&redact_url_credentials(text));
+    use tofu_core_utils::bytes_util::redact::{
+        redact_known_values, redact_query_secrets, redact_url_credentials, REDACTED_BRACKET,
+    };
+    let step1 = redact_url_credentials(text, REDACTED_BRACKET, false);
+    let step2 = redact_query_secrets(&step1, REDACTED_BRACKET);
+    let mut owned_vals: Vec<String> = Vec::new();
     for name in SECRET_ENV_NAMES {
         if let Ok(raw) = std::env::var(name) {
-            for val in raw.split(',') {
-                if !val.is_empty() {
-                    result = result.replace(val, "[redacted]");
-                }
+            for val in raw.split(',').filter(|v| !v.is_empty()) {
+                owned_vals.push(val.to_owned());
             }
         }
         if let Some(map) = env {
             if let Some(raw) = map.get(*name) {
-                for val in raw.split(',') {
-                    if !val.is_empty() {
-                        result = result.replace(val, "[redacted]");
-                    }
+                for val in raw.split(',').filter(|v| !v.is_empty()) {
+                    owned_vals.push(val.to_owned());
                 }
             }
         }
     }
-    result
+    let refs: Vec<&str> = owned_vals.iter().map(String::as_str).collect();
+    redact_known_values(&step2, &refs, REDACTED_BRACKET)
 }
 
 /// True when `text` contains a recognized transient network error signature.
@@ -212,11 +137,7 @@ fn create_merged_pipe() -> io::Result<(File, RawFd, RawFd)> {
 
 #[cfg(unix)]
 fn kill_process_group(pid: u32, sig: libc::c_int) {
-    if pid > 0 {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), sig);
-        }
-    }
+    tofu_manager::process_exec::signal_process_group(pid, sig);
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Vec<u8>> {
@@ -241,14 +162,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Vec
 }
 
 fn trim_utf8_tail(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_tail(text, max_bytes)
 }
 
 fn format_timeout(timeout_secs: f64) -> String {
@@ -279,13 +193,7 @@ impl RawCommandOutput {
 
 #[cfg(unix)]
 fn configure_new_session(cmd: &mut Command) {
-    // SAFETY: libc::setsid is async-signal-safe and takes no pointers.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    tofu_manager::process_exec::configure_new_session(cmd);
 }
 
 fn clamp_timeout_secs(timeout_secs: f64) -> Duration {

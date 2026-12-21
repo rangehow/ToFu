@@ -18,7 +18,7 @@ use super::cancel::CancelToken;
 use super::ports::{ProviderPort, ProviderRequest, StreamItem};
 use super::provider_routing::{ProviderDialect, RouteLookup, StorageProviderResolver};
 use super::provider_wire::{CircuitState, ProviderCircuitBreaker, WireEndpointTarget};
-use super::types::ProviderOutcome;
+use super::types::{Message, ProviderOutcome};
 
 /// Reusable [`ProviderPort`] wrapper adding cross-model automatic failover on
 /// top of any underlying multi-source provider (e.g. `ResilientStreamingProvider`).
@@ -71,15 +71,15 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
             _ => false,
         }
     }
-}
-
-impl<P: ProviderPort> ProviderPort for FailoverProviderPort<P> {
-    fn stream(
+    /// Stream a request across the primary model and configured fallback models,
+    /// returning both the terminal [`ProviderOutcome`] and the logical model ID
+    /// that actually served the final attempt.
+    pub fn stream_with_model(
         &self,
         request: &ProviderRequest,
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
-    ) -> ProviderOutcome {
+    ) -> (ProviderOutcome, String) {
         let mut tried: HashSet<String> = HashSet::new();
         let mut current_req = request.clone();
         loop {
@@ -96,7 +96,7 @@ impl<P: ProviderPort> ProviderPort for FailoverProviderPort<P> {
                 cancel,
             );
             if cancel.is_cancelled() || emitted_visible || !Self::is_failover_eligible(&outcome) {
-                return outcome;
+                return (outcome, current_req.model);
             }
             let next_model = self
                 .fallback_models
@@ -104,10 +104,54 @@ impl<P: ProviderPort> ProviderPort for FailoverProviderPort<P> {
                 .find(|m| !m.trim().is_empty() && !tried.contains(m.as_str()))
                 .cloned();
             let Some(next) = next_model else {
-                return outcome;
+                return (outcome, current_req.model);
             };
             current_req.model = next;
         }
+    }
+}
+
+/// Completed result of a unified one-shot text invocation through
+/// [`invoke_text_with_failover`].
+#[derive(Debug, Clone)]
+pub struct OneShotInvocationOutcome {
+    pub text: String,
+    pub usage: Value,
+    pub served_model: String,
+    pub failed_over: bool,
+}
+
+/// Canonical one-shot non-session text invocation entry point backed by
+/// [`FailoverProviderPort`]. Reused by non-interactive research/document
+/// pipelines so every unbilled LLM call gets multi-source + cross-model
+/// resilience without duplicating failover loops.
+pub fn invoke_text_with_failover<P: ProviderPort>(
+    provider: &FailoverProviderPort<P>,
+    primary_model: &str,
+    messages: Vec<Message>,
+    cancel: &CancelToken,
+) -> Result<OneShotInvocationOutcome, ProviderOutcome> {
+    let request = ProviderRequest::new(primary_model.to_owned(), messages, 1, true);
+    let (outcome, served_model) = provider.stream_with_model(&request, &mut |_| {}, cancel);
+    match outcome {
+        ProviderOutcome::Completed { text, usage, .. } => Ok(OneShotInvocationOutcome {
+            text,
+            usage,
+            failed_over: served_model != primary_model,
+            served_model,
+        }),
+        other => Err(other),
+    }
+}
+
+impl<P: ProviderPort> ProviderPort for FailoverProviderPort<P> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        self.stream_with_model(request, on_item, cancel).0
     }
 }
 
@@ -404,5 +448,37 @@ mod tests {
             bad_out,
             ProviderOutcome::HttpError { status: 400, .. }
         ));
+    }
+
+    #[test]
+    fn invoke_text_with_failover_reports_served_model_and_failover_flag() {
+        let port = FailoverProviderPort::new(
+            ScriptedFailoverProvider {
+                calls: Mutex::new(Vec::new()),
+            },
+            vec!["fallback-502".into(), "fallback-ok".into()],
+            None,
+            7,
+        );
+        let recovered = invoke_text_with_failover(
+            &port,
+            "primary-exhausted",
+            vec![Message::text(Role::User, "draft section")],
+            &CancelToken::new(),
+        )
+        .expect("should recover on fallback-ok");
+        assert_eq!(recovered.text, "recovered");
+        assert_eq!(recovered.served_model, "fallback-ok");
+        assert!(recovered.failed_over);
+
+        let direct = invoke_text_with_failover(
+            &port,
+            "fallback-ok",
+            vec![Message::text(Role::User, "draft section")],
+            &CancelToken::new(),
+        )
+        .expect("primary healthy model succeeds directly");
+        assert_eq!(direct.served_model, "fallback-ok");
+        assert!(!direct.failed_over);
     }
 }

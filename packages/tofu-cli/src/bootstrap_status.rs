@@ -73,25 +73,11 @@ pub struct EventBus {
 }
 
 fn truncate_prefix_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_prefix(text, max_bytes)
 }
 
 fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_tail(text, max_bytes)
 }
 
 impl EventBus {

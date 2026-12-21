@@ -1642,6 +1642,20 @@ but no Python application process runs from this repository.
   `packages/tofu-manager/src/envpolicy.rs` caches parsed `.env` files by exact
   `(dev, ino, size, mtime)` witness.
 
+- **Unified process-group isolation & durable `worker_job.defer` (`tofu-process-identity::exec`, `engine::serve::durable_wake`)**:
+  Short-lived bounded subprocesses (`trading_replay::run_bounded_command`,
+  `antigravity::worktree_porcelain_status`, and `tofu-cli::bounded_exec` via
+  `tofu_manager::process_exec`) share `packages/tofu-process-identity/src/exec.rs`,
+  which spawns children in isolated Unix process groups (`process_group(0)` /
+  `setsid`), drains stdout/stderr under hard byte bounds with Condvar join
+  protection against detached grandchildren holding pipe FDs, and reaps timed-out
+  trees via `-pgid` `SIGTERM -> SIGKILL`. Durable `worker_job.defer` calls across
+  supply recovery (`execute_job.rs`), integration retries (`integration.rs`), and
+  automation waits/clocks (`automation.rs`, `automation/clock.rs`) share
+  `packages/tofu-core-rs/src/engine/serve/durable_wake.rs`, enforcing TofuDB's
+  24-hour single-step clock-skew ceiling (`86_400_000 ms`) for non-clock defers
+  while preserving exact long-horizon cron timestamps for `automation_clock: true`.
+
 ## Change rules
 
 - Add process-wide work through a named lifecycle handler with an idempotent

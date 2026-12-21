@@ -4558,6 +4558,30 @@ fn worker_restart_handoff_command_id(
     }
 }
 
+fn push_restart_predecessor(predecessors: &mut Vec<String>, attempt_id: &str) {
+    let attempt_id = attempt_id.trim();
+    if !attempt_id.is_empty() && !predecessors.iter().any(|known| known == attempt_id) {
+        predecessors.push(attempt_id.to_owned());
+    }
+}
+
+/// Every attempt id a restart chain replaced, oldest first. `restart_predecessors`
+/// is the durable append-only list; records written before that list existed
+/// carry only `restart_resumed_from`, which also names a replaced attempt and is
+/// therefore treated as a member.
+fn restart_predecessor_attempts(doc: &Value) -> Vec<String> {
+    let mut predecessors = Vec::new();
+    if let Some(list) = doc.get("restart_predecessors").and_then(Value::as_array) {
+        for attempt_id in list.iter().filter_map(Value::as_str) {
+            push_restart_predecessor(&mut predecessors, attempt_id);
+        }
+    }
+    if let Some(latest) = doc.get("restart_resumed_from").and_then(Value::as_str) {
+        push_restart_predecessor(&mut predecessors, latest);
+    }
+    predecessors
+}
+
 /// Update a delegated Worker's assignment record when a planned restart hands
 /// execution off seamlessly to a storage-issued successor attempt, keeping the
 /// assignment `running` without emitting a spurious `status=cancelled` notice.
@@ -4593,6 +4617,9 @@ pub fn record_delegated_worker_restart_handoff(
                 && doc.get("task_id").and_then(Value::as_str) == Some(expected_task_id.as_str())
                 && doc.get("restart_resumed_from").and_then(Value::as_str)
                     == Some(previous_attempt_id)
+                && restart_predecessor_attempts(doc)
+                    .iter()
+                    .any(|predecessor| predecessor == previous_attempt_id)
                 && doc
                     .get("settled_attempt_id")
                     .and_then(Value::as_str)
@@ -4658,6 +4685,8 @@ pub fn record_delegated_worker_restart_handoff(
         if handoff_record_converged(&doc) {
             return Ok(());
         }
+        let mut restart_predecessors = restart_predecessor_attempts(&doc);
+        push_restart_predecessor(&mut restart_predecessors, previous_attempt_id);
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("owner".to_owned())
                 .or_insert_with(|| json!(owner));
@@ -4665,6 +4694,7 @@ pub fn record_delegated_worker_restart_handoff(
             obj.insert("attempt_id".into(), json!(successor_attempt_id));
             obj.insert("task_id".into(), json!(expected_task_id));
             obj.insert("restart_resumed_from".into(), json!(previous_attempt_id));
+            obj.insert("restart_predecessors".into(), json!(restart_predecessors));
             obj.insert("updated_at".into(), json!(now_iso()));
             obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
             // The successor is now the live attempt: a previous attempt's
@@ -5513,20 +5543,18 @@ pub fn settle_delegated_worker_attempt(
                 .filter(|s| !s.is_empty())
                 == Some(caller_attempt);
             let current_is_terminal = is_terminal_assignment_status(current_status);
-            // A handoff records the attempt it replaced in
-            // `restart_resumed_from` and clears the predecessor's
-            // `settled_attempt_id` / `parent_notified_*` markers, so the marker
-            // fence alone cannot recognize a late predecessor settlement. The
-            // recorded predecessor is never the live successor (the handoff
-            // refuses `successor == previous`), so a caller named by
-            // `restart_resumed_from` while another attempt is current is stale.
+            // A handoff records every attempt it replaced in the append-only
+            // `restart_predecessors` list (with `restart_resumed_from` naming
+            // the latest one) and clears the predecessor's `settled_attempt_id`
+            // / `parent_notified_*` markers, so the marker fence alone cannot
+            // recognize a late predecessor settlement. Any recorded predecessor
+            // is never the live successor (the handoff refuses
+            // `successor == previous`), so a caller named by that history while
+            // another attempt is current is stale.
             let caller_is_handoff_predecessor = !caller_is_current
-                && doc
-                    .get("restart_resumed_from")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    == Some(caller_attempt);
+                && restart_predecessor_attempts(&doc)
+                    .iter()
+                    .any(|predecessor| predecessor == caller_attempt);
             // A non-terminal row keeps the base settlement behavior: rework and
             // re-dispatch reset `status = "running"` with a fresh attempt, and a
             // pending row with an empty `attempt_id` accepts its first explicit
@@ -16958,6 +16986,206 @@ mod supply_and_liveness_tests {
                 && coord_text.contains("successor finished after handoff"),
             "parent coordinator must be woken: {coord_text}"
         );
+    }
+
+    #[test]
+    fn chained_restart_handoff_rejects_every_stale_predecessor() {
+        let db = IsolatedDb::start("chained-handoff-predecessors");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("chained-handoff-predecessors-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-chained-handoff",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(
+            &client,
+            "worker-chained-handoff",
+            &proj_str,
+            "task_worker_l2",
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-chained-handoff"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-chained-handoff",
+                "parent_conversation_id": "coord-chained-handoff",
+                "worker_conversation_id": "worker-chained-handoff",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Chained restart handoff",
+                "status": "running",
+                "attempt_id": "att-1",
+                "task_id": "conversation-attempt:att-1",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-chained-handoff",
+            "parentConversationId": "coord-chained-handoff",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Chained restart handoff",
+        });
+        record_delegated_worker_restart_handoff(&client, OWNER_ID, &scope, "att-1", "att-2")
+            .expect("first handoff");
+        record_delegated_worker_restart_handoff(&client, OWNER_ID, &scope, "att-2", "att-3")
+            .expect("second handoff");
+        let (_, _, ver_before) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+            .unwrap()
+            .unwrap();
+        for stale in ["att-1", "att-2"] {
+            proxy.take_recorded();
+            settle_delegated_worker_attempt(
+                &client,
+                OWNER_ID,
+                "worker-chained-handoff",
+                Some(stale),
+                &scope,
+                "cancelled",
+                "",
+                Some("planned_restart"),
+                &data_root.0,
+                None,
+            );
+            let recorded = proxy.take_recorded();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+                "late {stale} settlement must not write or wake: {recorded:?}"
+            );
+            let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+                .unwrap()
+                .unwrap();
+            assert_eq!(doc["status"], json!("running"), "{stale}: {doc}");
+            assert_eq!(doc["attempt_id"], json!("att-3"), "{stale}: {doc}");
+            assert_eq!(
+                doc["task_id"],
+                json!("conversation-attempt:att-3"),
+                "{stale}: {doc}"
+            );
+            assert_eq!(
+                doc["restart_resumed_from"],
+                json!("att-2"),
+                "{stale}: {doc}"
+            );
+            assert!(doc.get("settled_attempt_id").is_none(), "{stale}: {doc}");
+            assert!(doc.get("settled_empty").is_none(), "{stale}: {doc}");
+            assert!(
+                doc.get("parent_notified_status").is_none(),
+                "{stale}: {doc}"
+            );
+            assert!(
+                doc.get("parent_notified_attempt_id").is_none(),
+                "{stale}: {doc}"
+            );
+            assert_eq!(ver_after, ver_before, "{stale}: {doc}");
+        }
+        let (_, handed, _) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(handed["restart_resumed_from"], json!("att-2"), "{handed}");
+        assert_eq!(
+            handed["restart_predecessors"],
+            json!(["att-1", "att-2"]),
+            "{handed}"
+        );
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-chained-handoff",
+            Some("att-3"),
+            &scope,
+            "completed",
+            "successor three finished",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, settled, _) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled["status"], json!("completed"), "{settled}");
+        assert_eq!(settled["settled_attempt_id"], json!("att-3"), "{settled}");
+        assert_eq!(
+            settled["parent_notified_status"],
+            json!("completed"),
+            "{settled}"
+        );
+        assert_eq!(
+            settled["parent_notified_attempt_id"],
+            json!("att-3"),
+            "{settled}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-chained-handoff");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("successor three finished"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_preserves_legacy_restart_resumed_from_predecessor() {
+        let db = IsolatedDb::start("handoff-legacy-predecessor");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let aid = "asgn-handoff-legacy";
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, aid),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-2",
+                "task_id": "conversation-attempt:att-2",
+                "restart_resumed_from": "att-1",
+            }),
+        );
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-2",
+            "att-3",
+        )
+        .expect("legacy predecessor record handoff");
+        let (_, handed, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(handed["attempt_id"], json!("att-3"), "{handed}");
+        assert_eq!(
+            handed["task_id"],
+            json!("conversation-attempt:att-3"),
+            "{handed}"
+        );
+        assert_eq!(handed["restart_resumed_from"], json!("att-2"), "{handed}");
+        assert_eq!(
+            handed["restart_predecessors"],
+            json!(["att-1", "att-2"]),
+            "{handed}"
+        );
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-2",
+            "att-3",
+        )
+        .expect("converged repeat handoff");
+        let puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(puts, 0, "converged legacy handoff repeat must be a no-op");
     }
 
     #[test]

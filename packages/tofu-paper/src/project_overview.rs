@@ -5237,14 +5237,289 @@ fn overview_figure_audit_input(body: &str) -> FigureAuditInput {
     input
 }
 
+fn extract_overview_includegraphics_paths(tex_body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(re) = re_includegraphics() {
+        for cap in re.captures_iter(tex_body) {
+            if let Some(m) = cap.get(1) {
+                let target = m.as_str().trim();
+                if !target.is_empty() && !out.iter().any(|p| p == target) {
+                    out.push(target.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+struct FigureMeasurementBinding {
+    labels: Vec<String>,
+    abs_path: Option<PathBuf>,
+    rel_from_root: Option<String>,
+    is_vector: bool,
+}
+
+fn strip_figure_labels(body: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    if let Some(re) = re_label_cmd() {
+        for cap in re.captures_iter(body) {
+            if let Some(m) = cap.get(1) {
+                let label = m.as_str().trim();
+                if !label.is_empty() && !labels.iter().any(|l| l == label) {
+                    labels.push(label.to_string());
+                }
+            }
+        }
+    }
+    labels
+}
+
+fn build_figure_measurement_bindings(
+    root: &Path,
+    main_dir: &Path,
+    graphicspaths: &[String],
+    stripped: &[(String, String)],
+) -> Vec<FigureMeasurementBinding> {
+    let mut out = Vec::new();
+    for (rel, raw) in stripped {
+        for (env_name, _, body) in iter_latex_environments(raw, FLOAT_ENVS) {
+            if !env_name.starts_with("figure") {
+                continue;
+            }
+            let labels = strip_figure_labels(body);
+            if labels.is_empty() {
+                continue;
+            }
+            let src_dir = Path::new(rel)
+                .parent()
+                .map(|p| root.join(p))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| main_dir.to_path_buf());
+            let targets = extract_overview_includegraphics_paths(body);
+            let mut abs_path = None;
+            let mut rel_from_root = None;
+            // Multi-graphic floats bind the primary (first) \includegraphics.
+            if let Some(primary) = targets.first() {
+                if let Some((resolved_rel, _)) =
+                    resolve_graphic_asset(root, &src_dir, graphicspaths, primary)
+                        .or_else(|| resolve_graphic_asset(root, main_dir, graphicspaths, primary))
+                {
+                    let abs = root.join(&resolved_rel);
+                    if path_to_posix(root, &abs).as_deref() == Some(resolved_rel.as_str()) {
+                        rel_from_root = Some(resolved_rel);
+                        abs_path = Some(abs);
+                    }
+                }
+            }
+            out.push(FigureMeasurementBinding {
+                labels,
+                abs_path,
+                rel_from_root,
+                is_vector: figure_body_is_vector(body),
+            });
+        }
+    }
+    out
+}
+
+fn validate_figure_measurement_bindings(
+    file: &crate::figure_measurements::FigureMeasurementsFile,
+    bindings: &[FigureMeasurementBinding],
+) -> bool {
+    let mut used = Vec::new();
+    for row in &file.figures {
+        let mut matching = bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| binding.labels.iter().any(|l| l == &row.figure_label));
+        let Some((idx, binding)) = matching.next() else {
+            return false;
+        };
+        if matching.next().is_some() || used.contains(&idx) {
+            return false;
+        }
+        used.push(idx);
+        if binding.is_vector {
+            return false;
+        }
+        let (Some(abs_path), Some(rel_from_root)) =
+            (binding.abs_path.as_ref(), binding.rel_from_root.as_ref())
+        else {
+            return false;
+        };
+        if !crate::figure_measurements::row_bound_to_disk_pdf(row, rel_from_root, abs_path) {
+            return false;
+        }
+    }
+    true
+}
+
 fn audit_overview_figures(
     sources: &[(String, String, Option<i64>)],
     figures: &[PaperVisualAsset],
 ) -> FigureAuditSummary {
+    audit_overview_figures_with_receipts(None, None, None, &[], sources, figures, None)
+}
+
+fn audit_overview_figures_with_receipts(
+    root: Option<&Path>,
+    main_dir: Option<&Path>,
+    main_rel: Option<&str>,
+    graphicspaths: &[String],
+    sources: &[(String, String, Option<i64>)],
+    figures: &[PaperVisualAsset],
+    mut recorder: Option<&mut WatchRecorder>,
+) -> FigureAuditSummary {
+    let mut receipt_stores: Vec<(
+        PathBuf,
+        crate::figure_audit_receipt::FigureAuditReceiptStore,
+    )> = Vec::new();
+    if let Some(mdir) = main_dir {
+        if let Some(ref mut rec) = recorder {
+            rec.record_file(&mdir.join(crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_REL_PATH));
+        }
+        let store = crate::figure_audit_receipt::load_receipt_store(mdir);
+        if !store.entries.is_empty() {
+            receipt_stores.push((mdir.to_path_buf(), store));
+        }
+    }
+    if let Some(r) = root {
+        if let Some(ref mut rec) = recorder {
+            rec.record_file(&r.join(crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_REL_PATH));
+        }
+        if main_dir != Some(r) {
+            let store = crate::figure_audit_receipt::load_receipt_store(r);
+            if !store.entries.is_empty() {
+                receipt_stores.push((r.to_path_buf(), store));
+            }
+        }
+    }
+
+    let mut measurement_candidate: Option<crate::figure_measurements::FigureMeasurementsFile> =
+        None;
+    if let (Some(_), Some(mdir)) = (root, main_dir) {
+        if let Some(rec) = recorder {
+            rec.record_file(&mdir.join(crate::figure_measurements::FIGURE_MEASUREMENTS_REL_PATH));
+        }
+        if let Some(expected_main) = main_rel {
+            if let Some(file) = crate::figure_measurements::load_figure_measurements(mdir) {
+                if crate::figure_measurements::manuscript_path_matches(&file, expected_main) {
+                    measurement_candidate = Some(file);
+                }
+            }
+        }
+    }
+
+    let lookup_verified_receipt = |rel: &str, body: &str| -> Option<FigureAuditInput> {
+        if receipt_stores.is_empty() {
+            return None;
+        }
+        let r = root?;
+        let mdir = main_dir.unwrap_or(r);
+        let src_dir = Path::new(rel)
+            .parent()
+            .map(|p| r.join(p))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| mdir.to_path_buf());
+        let targets = extract_overview_includegraphics_paths(body);
+        if targets.is_empty() {
+            return None;
+        }
+        let mut verified_entries = Vec::new();
+        for target in &targets {
+            let resolved = resolve_graphic_asset(r, &src_dir, graphicspaths, target)
+                .or_else(|| resolve_graphic_asset(r, mdir, graphicspaths, target));
+            let Some((rel_from_root, _)) = resolved else {
+                continue;
+            };
+            let abs_path = r.join(&rel_from_root);
+            let rel_from_main = path_to_posix(mdir, &abs_path);
+            let mut candidates: Vec<&str> = vec![rel_from_root.as_str(), target.as_str()];
+            if let Some(rm) = rel_from_main.as_deref() {
+                candidates.push(rm);
+            }
+            let mut matched = None;
+            for (_store_root, store) in &receipt_stores {
+                if let Some(entry) = crate::figure_audit_receipt::verified_receipt_for_disk_file(
+                    store,
+                    &abs_path,
+                    &candidates,
+                ) {
+                    matched = Some(entry);
+                    break;
+                }
+            }
+            if let Some(entry) = matched {
+                verified_entries.push(entry);
+            }
+        }
+        if verified_entries.len() != targets.len() {
+            return None;
+        }
+        let first = &verified_entries[0];
+        let mut combined = first.to_audit_input();
+        if verified_entries.len() > 1 {
+            combined.prose_chars = Some(verified_entries.iter().map(|e| e.prose_chars).sum());
+            combined.caption_dependent = Some(verified_entries.iter().all(|e| e.caption_dependent));
+            combined.panel_width_fraction = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.panel_width_fraction)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            combined.panel_gutter_cm = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.panel_gutter_cm)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            combined.font_size_pt = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.font_size_pt)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            for e in verified_entries.iter().skip(1) {
+                for lbl in &e.labels {
+                    if !combined.labels.contains(lbl) {
+                        combined.labels.push(lbl.clone());
+                    }
+                }
+            }
+        }
+        Some(combined)
+    };
+
     let stripped: Vec<(String, String)> = sources
         .iter()
         .map(|(rel, raw, _)| (rel.clone(), strip_tex_comments(raw)))
         .collect();
+    let measurement_file = match (measurement_candidate, root, main_dir) {
+        (Some(file), Some(root_path), Some(mdir)) => {
+            let bindings =
+                build_figure_measurement_bindings(root_path, mdir, graphicspaths, &stripped);
+            if validate_figure_measurement_bindings(&file, &bindings) {
+                Some(file)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let lookup_verified_measurement = |body: &str| -> Option<FigureAuditInput> {
+        let file = measurement_file.as_ref()?;
+        let labels = strip_figure_labels(body);
+        let mut matched: Option<&crate::figure_measurements::FigureMeasurementRow> = None;
+        for row in &file.figures {
+            if labels.iter().any(|l| l == &row.figure_label) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(row);
+            }
+        }
+        Some(matched?.to_audit_input())
+    };
     let source_map: HashMap<&str, &str> = stripped
         .iter()
         .map(|(rel, raw)| (rel.as_str(), raw.as_str()))
@@ -5294,8 +5569,37 @@ fn audit_overview_figures(
                 .map(|m| m.as_str().trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("{rel}:{}", line_number_at_byte(raw, span.start)));
-            let vector_body = resolve_body(rel, body).unwrap_or_default();
-            inputs.push((label, overview_figure_audit_input(&vector_body)));
+            let resolved_vec = resolve_body(rel, body);
+            let effective_body = resolved_vec.as_deref().unwrap_or(body);
+            let audit_input = if let Some(mut receipt_input) =
+                lookup_verified_receipt(rel, effective_body)
+            {
+                if let Some(vec_body) = resolved_vec.as_deref().filter(|b| figure_body_is_vector(b))
+                {
+                    let vec_input = overview_figure_audit_input(vec_body);
+                    for lbl in vec_input.labels {
+                        if !receipt_input.labels.contains(&lbl) {
+                            receipt_input.labels.push(lbl);
+                        }
+                    }
+                    if !receipt_input.labels.is_empty() {
+                        receipt_input.caption_dependent = Some(false);
+                    }
+                }
+                receipt_input
+            } else if let Some(measured_input) = lookup_verified_measurement(body) {
+                if resolved_vec
+                    .as_deref()
+                    .is_none_or(|vec_body| !figure_body_is_vector(vec_body))
+                {
+                    measured_input
+                } else {
+                    overview_figure_audit_input(resolved_vec.as_deref().unwrap_or(""))
+                }
+            } else {
+                overview_figure_audit_input(resolved_vec.as_deref().unwrap_or(""))
+            };
+            inputs.push((label, audit_input));
         }
     }
     if inputs.is_empty() {
@@ -5308,7 +5612,17 @@ fn audit_overview_figures(
             } else {
                 asset.label.clone()
             };
-            let empty = FigureAuditInput {
+            let verified_opt = asset.asset_rel_path.as_deref().and_then(|rel_p| {
+                for (store_root, store) in &receipt_stores {
+                    if let Some(entry) = crate::figure_audit_receipt::verified_receipt_for_asset(
+                        store, store_root, rel_p,
+                    ) {
+                        return Some(entry.to_audit_input());
+                    }
+                }
+                None
+            });
+            let entry_input = verified_opt.unwrap_or(FigureAuditInput {
                 role: FigureRole::Other,
                 box_count: None,
                 concrete_examples: None,
@@ -5323,8 +5637,8 @@ fn audit_overview_figures(
                 panel_vertical_alignment: None,
                 font_size_pt: None,
                 palette: None,
-            };
-            inputs.push((name, empty));
+            });
+            inputs.push((name, entry_input));
         }
     }
     audit_figures_with_style(&inputs)
@@ -6197,7 +6511,15 @@ fn analyze_tex_manuscript(
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
     let manuscript_id = stable_manuscript_id(&main_rel);
-    let figure_audit = audit_overview_figures(&sources, &figures);
+    let figure_audit = audit_overview_figures_with_receipts(
+        Some(root),
+        Some(main_dir),
+        Some(&main_rel),
+        &graphicspaths,
+        &sources,
+        &figures,
+        Some(recorder),
+    );
     let meta = load_paper_meta_for(root, main_dir, &main_rel, recorder);
     let venue_sources: Vec<(String, String)> = sources
         .iter()
@@ -6598,7 +6920,16 @@ pub fn analyze_paper_project_summary_with_manifest(
                 cand.log_text.as_deref(),
             );
             let overrides = load_submission_overrides(&canon_root, &mut recorder);
-            let figure_audit = audit_overview_figures(&cand.sources, &[]);
+            let cand_graphicspaths = parse_graphicspaths(&cand.sources);
+            let figure_audit = audit_overview_figures_with_receipts(
+                Some(&canon_root),
+                Some(&cand.main_dir),
+                cand.brief.main_tex_path.as_deref(),
+                &cand_graphicspaths,
+                &cand.sources,
+                &[],
+                Some(&mut recorder),
+            );
             let readiness = derive_submission_readiness(
                 venue,
                 year,
@@ -10023,5 +10354,342 @@ This paper reports readiness checks.
                 "unsafe entry_tex accepted: {bad:?}"
             );
         }
+    }
+    #[test]
+    fn pdf_figure_measurement_sidecar_verifies_and_fails_closed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"main.tex"}"#;
+        let tex_with_ext_fig = CLEAN_ICML_TEX.replace(
+            "\\section{Introduction}",
+            "\\section{Introduction}\nFigure~\\ref{fig:result} summarizes the scaling curve.\n\\begin{figure}[t]\n\\centering\n\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}\n\\caption{Observed scaling curve across sequence lengths.}\n\\label{fig:result}\n\\end{figure}\n",
+        );
+        let write_file = |rel: &str, content: &[u8]| {
+            let path = tmp.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(&path, content).expect("write");
+        };
+        write_file("paper/.tofu_paper_meta.json", meta.as_bytes());
+        write_file("paper/main.tex", tex_with_ext_fig.as_bytes());
+        write_file("paper/refs.bib", b"");
+        write_file("paper/main.pdf", &sample_pdf_bytes(6));
+        let fig_pdf = sample_pdf_bytes(1);
+        write_file("paper/figs/result_curve.pdf", &fig_pdf);
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let fig_sha = crate::figure_audit_receipt::sha256_file_hex(
+            &canon.join("paper/figs/result_curve.pdf"),
+        )
+        .expect("figure sha");
+
+        let base_row = || {
+            serde_json::json!({
+                "figure_label": "fig:result",
+                "source_pdf": "paper/figs/result_curve.pdf",
+                "source_pdf_sha256": fig_sha.clone(),
+                "measurement_tool": "pymupdf",
+                "measurement_tool_version": "1.24.10",
+                "measurement_method": "pymupdf-drawings-and-text-spans",
+                "measured_at": "2026-12-20T00:00:00Z",
+                "metrics": {
+                    "prose_chars": 88,
+                    "caption_dependent": false,
+                    "panel_width_fraction": 0.904,
+                    "panel_gutter_cm": 0.0,
+                    "panel_vertical_alignment": "center",
+                    "font_size_pt": 7.5,
+                    "palette": "editorial"
+                }
+            })
+        };
+        let finalize = |mut row: Value| -> Value {
+            let checksum = crate::figure_measurements::canonical_row_checksum(&row)
+                .expect("canonical checksum");
+            row["checksum_sha256"] = serde_json::json!(checksum);
+            row
+        };
+        let write_sidecar = |rel: &str, manuscript: &str, row: Value| {
+            let file = serde_json::json!({
+                "schema": crate::figure_measurements::FIGURE_MEASUREMENTS_SCHEMA,
+                "manuscript": manuscript,
+                "figures": [row],
+            });
+            write_file(
+                rel,
+                serde_json::to_string_pretty(&file)
+                    .expect("json")
+                    .as_bytes(),
+            );
+        };
+        let audit_state = |id: &str| -> (bool, String, Vec<String>, String) {
+            let overview = analyze_paper_project(&test_overview_input(id, &canon));
+            let ms = overview
+                .manuscripts
+                .iter()
+                .find(|m| m.main_tex_path.as_deref() == Some("paper/main.tex"))
+                .expect("manuscript");
+            let fa = &ms.submission_readiness.figure_audit;
+            (
+                fa.verified,
+                fa.status.clone(),
+                fa.blocking_errors.clone(),
+                ms.submission_readiness.verdict.clone(),
+            )
+        };
+
+        let (verified, status, blockers, verdict) = audit_state("meas-missing");
+        assert!(!verified);
+        assert_eq!(status, "unverified");
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "red");
+
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "paper/main.tex",
+            finalize(base_row()),
+        );
+        let (verified, status, blockers, verdict) = audit_state("meas-valid");
+        assert!(verified, "{blockers:#?}");
+        assert_eq!(status, "passed", "{blockers:#?}");
+        assert!(!blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "green", "{blockers:#?}");
+
+        // Both figure and figure* floats are accepted; multi-graphic binds primary.
+        let star_tex = tex_with_ext_fig
+            .replace("\\begin{figure}[t]", "\\begin{figure*}[t]")
+            .replace("\\end{figure}", "\\end{figure*}");
+        write_file("paper/main.tex", star_tex.as_bytes());
+        let (verified, _, blockers, _) = audit_state("meas-figure-star");
+        assert!(verified, "figure* must be accepted: {blockers:#?}");
+        write_file("paper/figs/second.pdf", &sample_pdf_bytes(2));
+        let multi_tex = star_tex.replace(
+            "\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}",
+            "\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}\n\\includegraphics[width=0.4\\linewidth]{figs/second.pdf}",
+        );
+        write_file("paper/main.tex", multi_tex.as_bytes());
+        let (verified, _, blockers, _) = audit_state("meas-multi-graphic");
+        assert!(
+            verified,
+            "multi-graphic float must bind primary graphic: {blockers:#?}"
+        );
+        write_file("paper/main.tex", tex_with_ext_fig.as_bytes());
+
+        // Repo-root reports/figure_measurements.json is NOT a fallback path.
+        fs::remove_file(canon.join("paper/reports/figure_measurements.json")).expect("remove");
+        write_sidecar(
+            "reports/figure_measurements.json",
+            "paper/main.tex",
+            finalize(base_row()),
+        );
+        let (verified, _, blockers, verdict) = audit_state("meas-root-path");
+        assert!(!verified, "repo-root sidecar must be ignored");
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "red");
+
+        // source_pdf must be repo-root-relative, not main_dir-relative.
+        let mut main_rel_source = base_row();
+        main_rel_source["source_pdf"] = serde_json::json!("figs/result_curve.pdf");
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "paper/main.tex",
+            finalize(main_rel_source),
+        );
+        let (verified, _, blockers, _) = audit_state("meas-main-rel-source");
+        assert!(!verified);
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+
+        let mut bad_hash = base_row();
+        bad_hash["source_pdf_sha256"] = serde_json::json!("0".repeat(64));
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "paper/main.tex",
+            finalize(bad_hash),
+        );
+        let (verified, _, blockers, _) = audit_state("meas-bad-hash");
+        assert!(!verified);
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+
+        let mut bad_checksum = base_row();
+        bad_checksum["checksum_sha256"] = serde_json::json!("0".repeat(64));
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "paper/main.tex",
+            bad_checksum,
+        );
+        let (verified, _, _, _) = audit_state("meas-bad-checksum");
+        assert!(!verified);
+
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "other/main.tex",
+            finalize(base_row()),
+        );
+        let (verified, _, _, _) = audit_state("meas-wrong-manuscript");
+        assert!(!verified);
+
+        let mut verdict_row = base_row();
+        verdict_row["verdict"] = serde_json::json!("passed");
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "paper/main.tex",
+            finalize(verdict_row),
+        );
+        let (verified, _, _, _) = audit_state("meas-self-verdict");
+        assert!(!verified);
+
+        write_sidecar(
+            "paper/reports/figure_measurements.json",
+            "paper/main.tex",
+            finalize(base_row()),
+        );
+        let mut mutated = fig_pdf.clone();
+        mutated.extend_from_slice(b"\n% modified\n");
+        write_file("paper/figs/result_curve.pdf", &mutated);
+        let (verified, _, blockers, verdict) = audit_state("meas-stale-pdf");
+        assert!(
+            !verified,
+            "mutated PDF must invalidate source_pdf_sha256 binding"
+        );
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "red");
+    }
+
+    #[test]
+    fn tofu_figure_audit_receipt_is_primary_and_fails_closed_on_mutation() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"main.tex"}"#;
+        let tex_with_ext_fig = CLEAN_ICML_TEX.replace(
+            "\\section{Introduction}",
+            "\\section{Introduction}\nFigure~\\ref{fig:result} summarizes the scaling curve.\n\\begin{figure}[t]\n\\centering\n\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}\n\\caption{Observed scaling curve across sequence lengths.}\n\\label{fig:result}\n\\end{figure}\n",
+        );
+        let write_file = |rel: &str, content: &[u8]| {
+            let path = tmp.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(&path, content).expect("write");
+        };
+        write_file("paper/.tofu_paper_meta.json", meta.as_bytes());
+        write_file("paper/main.tex", tex_with_ext_fig.as_bytes());
+        write_file("paper/refs.bib", b"");
+        write_file("paper/main.pdf", &sample_pdf_bytes(6));
+        let fig_pdf = sample_pdf_bytes(1);
+        write_file("paper/figs/result_curve.pdf", &fig_pdf);
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let fig_sha = crate::figure_audit_receipt::sha256_file_hex(
+            &canon.join("paper/figs/result_curve.pdf"),
+        )
+        .expect("figure sha");
+        let audit_state = |id: &str| -> (bool, String, Vec<String>, String) {
+            let overview = analyze_paper_project(&test_overview_input(id, &canon));
+            let ms = overview
+                .manuscripts
+                .iter()
+                .find(|m| m.main_tex_path.as_deref() == Some("paper/main.tex"))
+                .expect("manuscript");
+            let fa = &ms.submission_readiness.figure_audit;
+            (
+                fa.verified,
+                fa.status.clone(),
+                fa.blocking_errors.clone(),
+                ms.submission_readiness.verdict.clone(),
+            )
+        };
+        let make_entry =
+            |asset_rel_path: &str| crate::figure_audit_receipt::FigureAuditReceiptEntry {
+                asset_rel_path: asset_rel_path.to_string(),
+                asset_sha256: fig_sha.clone(),
+                figure_label: Some("fig:result".to_string()),
+                role: FigureRole::ResultChart,
+                printed_width_mm: Some(82.0),
+                native_width_pt: Some(240.0),
+                native_height_pt: Some(150.0),
+                box_count: None,
+                concrete_examples: None,
+                has_quantitative_values: Some(true),
+                labels: vec!["Accuracy".to_string()],
+                label_budget_chars: None,
+                is_decorative_only: false,
+                prose_chars: 88,
+                caption_dependent: false,
+                panel_width_fraction: 0.904,
+                panel_gutter_cm: 0.353,
+                panel_vertical_alignment: PanelAlignment::Center,
+                font_size_pt: 7.5,
+                palette: PalettePreset::Editorial,
+                text_overlaps: 0,
+                graphic_overlaps: 0,
+                edge_clipped: false,
+                t2i_assisted: false,
+                measured_at_ms: 1_700_000_000_000,
+            };
+
+        // 1. No receipt/sidecar -> unverified red.
+        let (verified, status, blockers, verdict) = audit_state("receipt-missing");
+        assert!(!verified);
+        assert_eq!(status, "unverified");
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "red");
+
+        // 2. Valid main_dir `.tofu/figure_audits.json` receipt -> verified green.
+        crate::figure_audit_receipt::upsert_receipt_entry(
+            &canon.join("paper"),
+            make_entry("figs/result_curve.pdf"),
+        )
+        .expect("upsert paper receipt");
+        let (verified, status, blockers, verdict) = audit_state("receipt-valid");
+        assert!(verified, "{blockers:#?}");
+        assert_eq!(status, "passed", "{blockers:#?}");
+        assert!(!blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "green", "{blockers:#?}");
+
+        // 3. Receipt is primary: an invalid sidecar alongside does not override it.
+        write_file(
+            "paper/reports/figure_measurements.json",
+            b"{\"schema\":\"tofu.paper.figure_measurements/v1\",\"manuscript\":\"paper/main.tex\",\"figures\":[]}",
+        );
+        let (verified, _, blockers, _) = audit_state("receipt-wins-over-bad-sidecar");
+        assert!(verified, "{blockers:#?}");
+
+        // 4. Valid root `.tofu/figure_audits.json` receipt (repo-relative key) also accepted.
+        fs::remove_file(canon.join("paper/.tofu/figure_audits.json"))
+            .expect("remove paper receipt");
+        fs::remove_file(canon.join("paper/reports/figure_measurements.json"))
+            .expect("remove sidecar");
+        crate::figure_audit_receipt::upsert_receipt_entry(
+            &canon,
+            make_entry("paper/figs/result_curve.pdf"),
+        )
+        .expect("upsert root receipt");
+        let (verified, status, blockers, _) = audit_state("receipt-root-valid");
+        assert!(verified, "{blockers:#?}");
+        assert_eq!(status, "passed", "{blockers:#?}");
+
+        // 5. Mutating the PDF makes the receipt stale -> fail-closed unverified red.
+        let mut mutated = fig_pdf.clone();
+        mutated.extend_from_slice(b"\n% modified\n");
+        write_file("paper/figs/result_curve.pdf", &mutated);
+        let (verified, _, blockers, verdict) = audit_state("receipt-stale");
+        assert!(!verified, "mutated PDF must invalidate the receipt");
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "red");
     }
 }

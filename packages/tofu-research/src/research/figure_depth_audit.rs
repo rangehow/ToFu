@@ -216,7 +216,8 @@ pub fn audit_figure_depth(input: &FigureAuditInput) -> FigureAudit {
 /// - `caption_dependent == Some(true)` is `caption_dependent_meaning`.
 /// - `panel_width_fraction < min_panel_width_fraction` is `narrow_panel`.
 /// - `panel_vertical_alignment == Some(Top)` is `top_aligned_panel`.
-/// - `panel_gutter_cm < min_panel_gutter_cm` is `cramped_panel`.
+/// - `panel_gutter_cm` in `(0, min_panel_gutter_cm)` is `cramped_panel`;
+///   `0.0` is the single-panel / not-applicable sentinel (no inter-panel gap).
 /// - `font_size_pt < min_font_pt` is `font_below_house_style`.
 /// - a `palette` outside `allowed_palettes` is `palette_not_house_style`.
 pub fn audit_figure_depth_with_style(
@@ -290,7 +291,7 @@ pub fn audit_figure_depth_with_style(
     }
     if style.forbid_cramped_panels {
         if let Some(gutter) = input.panel_gutter_cm {
-            if gutter < style.min_panel_gutter_cm {
+            if gutter > 0.0 && gutter < style.min_panel_gutter_cm {
                 audit.findings.push(finding(
                     CODE_CRAMPED_PANEL,
                     Severity::Error,
@@ -723,6 +724,22 @@ mod style_tests {
             audit.findings
         );
         assert!(audit.unknowns.is_empty(), "{:?}", audit.unknowns);
+    }
+
+    #[test]
+    fn zero_gutter_is_single_panel_sentinel_and_small_positive_is_cramped() {
+        let mut single = styled(FigureRole::ResultChart);
+        single.panel_gutter_cm = Some(0.0);
+        let audit = audit_figure_style(&single);
+        assert!(
+            !audit.findings.iter().any(|f| f.code == CODE_CRAMPED_PANEL),
+            "{:?}",
+            audit.findings
+        );
+        let mut cramped = styled(FigureRole::ResultChart);
+        cramped.panel_gutter_cm = Some(0.02);
+        let audit = audit_figure_style(&cramped);
+        assert!(audit.findings.iter().any(|f| f.code == CODE_CRAMPED_PANEL));
     }
 
     #[test]

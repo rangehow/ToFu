@@ -49,6 +49,7 @@ pub mod egress;
 pub mod feishu_bridge;
 pub mod inbound_delivery;
 mod outbox_approval;
+pub mod owner_progress;
 pub mod protocol_bridge;
 pub mod qq_bridge;
 #[cfg(unix)]

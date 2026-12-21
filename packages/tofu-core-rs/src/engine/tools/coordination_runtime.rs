@@ -3107,7 +3107,8 @@ pub(super) fn tool_delegate_project_work(
         }
     }
 
-    let route_work_class = infer_worker_work_class(work_class, effective_role_label, effective_tier);
+    let route_work_class =
+        infer_worker_work_class(work_class, effective_role_label, effective_tier);
     let mut route_chosen = serde_json::Map::new();
     route_chosen.insert("model".into(), json!(worker_model));
     route_chosen.insert("supply_resolution".into(), json!(supply_resolution));
@@ -9575,19 +9576,30 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
                     .as_str()
                     .filter(|s| !s.is_empty() && *s != cc.storage.conversation_id)
                 {
-                    let command_chat = record_get(
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        "channels.v1",
-                        &format!("u{}/account/dx", cc.storage.owner_user_id),
-                    )
-                    .ok()
-                    .and_then(|r| {
-                        r["value"]["commandChat"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+                    let active_accounts: Vec<(String, Value)> =
+                        tofu_channels_router::channels::registry::active_channels()
+                            .into_iter()
+                            .filter(|spec| spec.command_chat)
+                            .filter_map(|spec| {
+                                let row = record_get(
+                                    cc.storage.client,
+                                    cc.storage.owner_user_id,
+                                    "channels.v1",
+                                    &format!(
+                                        "u{}/account/{}",
+                                        cc.storage.owner_user_id, spec.channel
+                                    ),
+                                )
+                                .ok()?;
+                                let acc = row.get("value").filter(|v| v.is_object())?.clone();
+                                Some((spec.channel.to_owned(), acc))
+                            })
+                            .collect();
+                    let command_chats =
+                        tofu_channels_router::channels::policy::select_healthy_command_chats(
+                            &active_accounts,
+                        );
+                    let command_chat = command_chats.first().map(|target| target.thread.clone());
                     let notice =
                         tofu_channels_router::router::relay_forwarding::render_question_notice(
                             &rec,
@@ -19830,7 +19842,12 @@ mod supply_and_liveness_tests {
         )
         .expect("auth mode");
         seed_local_vllm_routing_authority(&client);
-        create_conv(&client, "coord-delegate-route", &proj_str, "project_coordinator_l1");
+        create_conv(
+            &client,
+            "coord-delegate-route",
+            &proj_str,
+            "project_coordinator_l1",
+        );
         let st_ctx = StorageToolContext {
             client: &client,
             owner_user_id: OWNER_ID,
@@ -19861,7 +19878,11 @@ mod supply_and_liveness_tests {
                 args[k] = v;
             }
         }
-        let run = super::tool_delegate_project_work(&cc, &args, &crate::engine::cancel::CancelToken::new());
+        let run = super::tool_delegate_project_work(
+            &cc,
+            &args,
+            &crate::engine::cancel::CancelToken::new(),
+        );
         let crate::engine::types::ToolRun::Finished { output, is_error } = run else {
             panic!("expected Finished tool output");
         };
@@ -19881,7 +19902,10 @@ mod supply_and_liveness_tests {
             true,
         );
         assert_eq!(output["model"], json!("qwen2.5-7b-instruct"));
-        assert_eq!(output["supply_resolution"], json!("supply_plan_tiered_cost_optimal"));
+        assert_eq!(
+            output["supply_resolution"],
+            json!("supply_plan_tiered_cost_optimal")
+        );
         let decision = &output["route_decision"];
         assert_eq!(decision["work_class"], json!("local_private"));
         assert_eq!(decision["chosen_model"], json!("qwen2.5-7b-instruct"));
@@ -19889,7 +19913,10 @@ mod supply_and_liveness_tests {
         assert_eq!(decision["chosen"]["provider"], json!("vLLM (auto)"));
         assert_eq!(decision["chosen"]["runtime"], json!("tofu_native"));
         assert_eq!(decision["resource_hints"], json!(["vk: 1"]));
-        assert_eq!(doc["route_decision"]["chosen_model"], json!("qwen2.5-7b-instruct"));
+        assert_eq!(
+            doc["route_decision"]["chosen_model"],
+            json!("qwen2.5-7b-instruct")
+        );
     }
 
     #[test]
@@ -19900,10 +19927,16 @@ mod supply_and_liveness_tests {
         let decision = &output["route_decision"];
         assert_eq!(decision["work_class"], json!("deep_reasoning"));
         assert_eq!(decision["chosen_model"], json!("test-model"));
-        assert_eq!(decision["chosen"]["supply_resolution"], json!("native_owner_route"));
+        assert_eq!(
+            decision["chosen"]["supply_resolution"],
+            json!("native_owner_route")
+        );
         assert_eq!(decision["skipped"], json!([]));
         assert_eq!(doc["model"], json!("test-model"));
-        assert_eq!(doc["route_decision"]["chosen"]["supply_resolution"], json!("native_owner_route"));
+        assert_eq!(
+            doc["route_decision"]["chosen"]["supply_resolution"],
+            json!("native_owner_route")
+        );
     }
 
     #[test]
@@ -19916,15 +19949,25 @@ mod supply_and_liveness_tests {
         assert_eq!(decision["work_class"], json!("standard_coding"));
         assert_eq!(decision["chosen_model"], json!("test-model"));
         assert_ne!(decision["chosen"]["runtime"], json!("opencode_acp"));
-        assert_eq!(decision["chosen"]["supply_resolution"], json!("native_owner_route"));
+        assert_eq!(
+            decision["chosen"]["supply_resolution"],
+            json!("native_owner_route")
+        );
         let skipped = decision["skipped"].as_array().expect("skipped array");
         assert!(
-            skipped.iter().any(|entry| entry["reason"] == json!("external_runtime_admission_required")
+            skipped.iter().any(|entry| entry["reason"]
+                == json!("external_runtime_admission_required")
                 && entry["runtime"] == json!("opencode_acp")),
             "expected opencode admission skip: {skipped:?}"
         );
-        assert!(output.get("runtime").is_none(), "unadmitted opencode must not be selected: {output}");
-        assert_eq!(doc["route_decision"]["skipped"][0]["reason"], json!("external_runtime_admission_required"));
+        assert!(
+            output.get("runtime").is_none(),
+            "unadmitted opencode must not be selected: {output}"
+        );
+        assert_eq!(
+            doc["route_decision"]["skipped"][0]["reason"],
+            json!("external_runtime_admission_required")
+        );
     }
 
     #[test]
@@ -19937,7 +19980,10 @@ mod supply_and_liveness_tests {
         assert_eq!(decision["chosen_model"], json!("qwen2.5-7b-instruct"));
         assert_eq!(decision["chosen"]["tier"], json!("local_hosted"));
         assert_eq!(output["model"], json!("qwen2.5-7b-instruct"));
-        assert_eq!(output["supply_resolution"], json!("supply_plan_tiered_cost_optimal"));
+        assert_eq!(
+            output["supply_resolution"],
+            json!("supply_plan_tiered_cost_optimal")
+        );
         let skipped = decision["skipped"].as_array().expect("skipped array");
         assert!(skipped
             .iter()
@@ -19948,12 +19994,21 @@ mod supply_and_liveness_tests {
     fn delegate_external_runtime_admission_precheck_matches_antigravity_gate() {
         let tmp = ScratchDir::new("admission-precheck");
         std::fs::create_dir_all(tmp.0.join("config")).expect("config dir");
-        std::fs::write(tmp.0.join("config/auth.json"), json!({"mode": "open"}).to_string())
-            .expect("auth");
-        assert_eq!(super::delegate_external_runtime_admitted(Some(&tmp.0), 1), cfg!(unix));
+        std::fs::write(
+            tmp.0.join("config/auth.json"),
+            json!({"mode": "open"}).to_string(),
+        )
+        .expect("auth");
+        assert_eq!(
+            super::delegate_external_runtime_admitted(Some(&tmp.0), 1),
+            cfg!(unix)
+        );
         assert!(!super::delegate_external_runtime_admitted(Some(&tmp.0), 2));
-        std::fs::write(tmp.0.join("config/auth.json"), json!({"mode": "multi_user"}).to_string())
-            .expect("auth");
+        std::fs::write(
+            tmp.0.join("config/auth.json"),
+            json!({"mode": "multi_user"}).to_string(),
+        )
+        .expect("auth");
         assert!(!super::delegate_external_runtime_admitted(Some(&tmp.0), 1));
     }
 

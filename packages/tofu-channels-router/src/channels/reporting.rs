@@ -717,6 +717,16 @@ struct TopicLiveness {
     last_emitted_ms: i64,
 }
 
+/// Canonical logical topic key for the owner's unified fleet progress &
+/// liveness notifications (`channels.v1` key `u{owner}/reporting/progress_dedup`).
+pub const OWNER_PROGRESS_TOPIC: &str = "owner_progress";
+
+/// Canonical `channels.v1` record key for an owner's persisted
+/// [`ReportDeduplicator`] state.
+pub fn progress_dedup_storage_key(owner: u64) -> String {
+    format!("u{owner}/reporting/progress_dedup")
+}
+
 /// Pure exact state-change deduplicator keyed by logical topic (e.g. `"digest"`,
 /// `"incident:wecom:disconnected"`, `"decision:<id>"`). Zero magic caps; the only
 /// time-derived behaviour is the single named [`PROGRESS_LIVENESS_CONTRACT_MS`]
@@ -726,6 +736,18 @@ pub struct ReportDeduplicator {
     fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     liveness: BTreeMap<String, TopicLiveness>,
+    /// Timestamp (Unix ms) of the latest substantive owner-facing message sent
+    /// to any command chat by the Global Router or reporting pipeline.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    last_router_im_ms: i64,
+    /// Per-thread canonical SHA-256 of the latest autonomous (nonhuman-notice)
+    /// outbound text, preventing back-to-back identical alert loops.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_autonomous_hashes: BTreeMap<String, String>,
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 impl ReportDeduplicator {
@@ -826,6 +848,82 @@ impl ReportDeduplicator {
             .get(topic_key)
             .map(|state| now_ms.saturating_sub(state.last_emitted_ms))
     }
+
+    /// Timestamp (Unix ms) of the latest substantive owner-facing IM message.
+    pub fn last_router_im_ms(&self) -> i64 {
+        self.last_router_im_ms
+    }
+
+    /// Record that the Global Router or reporting pipeline just delivered a
+    /// substantive message to the owner's command chat, advancing both
+    /// `last_router_im_ms` and the topic's liveness clock so a routine 30-min
+    /// liveness ping does not immediately follow an active update.
+    pub fn record_owner_im_sent(&mut self, topic_key: &str, now_ms: i64) {
+        if now_ms > self.last_router_im_ms {
+            self.last_router_im_ms = now_ms;
+        }
+        let entry = self.liveness.entry(topic_key.to_owned()).or_default();
+        if now_ms > entry.last_emitted_ms {
+            entry.last_emitted_ms = now_ms;
+        }
+    }
+
+    /// Silently record the current state fingerprint (and advance the liveness
+    /// watermark if `watermark_ms > 0`) without emitting a duplicate message.
+    /// Used when initializing a baseline or when the Global Router already
+    /// notified the owner after the newest substantive event.
+    pub fn record_state_observed(
+        &mut self,
+        topic_key: &str,
+        envelope: Option<&ReportEnvelope>,
+        watermark_ms: i64,
+    ) {
+        match envelope.filter(|env| env.has_substantive_content()) {
+            Some(env) => {
+                self.fingerprints
+                    .insert(topic_key.to_owned(), env.state_fingerprint());
+            }
+            None => {
+                self.fingerprints.remove(topic_key);
+            }
+        }
+        if watermark_ms > 0 {
+            let entry = self.liveness.entry(topic_key.to_owned()).or_default();
+            if watermark_ms > entry.last_emitted_ms {
+                entry.last_emitted_ms = watermark_ms;
+            }
+        }
+    }
+
+    /// Check whether an autonomous (nonhuman-notice) message to `thread_key`
+    /// repeats the immediately preceding autonomous post verbatim (ignoring
+    /// whitespace runs). Returns `true` and records the hash when new; returns
+    /// `false` when it is an exact back-to-back duplicate.
+    pub fn check_and_record_autonomous_text(&mut self, thread_key: &str, text: &str) -> bool {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            return false;
+        }
+        let hash = sha256_hex(&normalized);
+        if self
+            .last_autonomous_hashes
+            .get(thread_key)
+            .map(String::as_str)
+            == Some(hash.as_str())
+        {
+            return false;
+        }
+        self.last_autonomous_hashes
+            .insert(thread_key.to_owned(), hash);
+        true
+    }
+
+    /// Clear the last autonomous hash for `thread_key` when a human-authored
+    /// exchange occurs, so a future autonomous alert after human interaction is
+    /// never suppressed as a back-to-back repeat.
+    pub fn clear_autonomous_hash(&mut self, thread_key: &str) {
+        self.last_autonomous_hashes.remove(thread_key);
+    }
 }
 
 // ── Owner-facing noise sanitization ─────────────────────────────────────────
@@ -844,20 +942,21 @@ fn internal_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:attempt_?id|turn_?id|tool_?call_?id|assignment_?id|conversation_?id|signal_?id|event_?id|item_?id|req_?id)\s*[=:]\s*[A-Za-z0-9_:/-]{4,}",
+            r"(?i)\b(?:attempt_?id|turn_?id|tool_?call_?id|assignment_?id|conversation_?id|signal_?id|event_?id|item_?id|req_?id|steer_?id|guidance_?id|queue_?id)\s*[=:]\s*[A-Za-z0-9_:/-]{4,}",
         )
         .expect("valid internal kv regex")
     })
 }
 
-/// Internal work/assignment/conversation/branch codes in every spelling:
+/// Internal work/assignment/conversation/branch/relay codes in every spelling:
 /// `ASGN9BAB0F3AE` (no separator uppercase), `asgn-...`, `conv-...`,
+/// `coordinator-...`, `coordinator-report:...`, `router-relay:...`,
 /// `worker/...`, `att_...`, `turn-...`, `hg_...`, `sig-...`, etc.
 fn internal_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b(?:ASGN|CONV|ATT|TURN|CALL|SIG|DEC|MEMO|TASK|JOB|WORK|HG|OB)[0-9A-F]{5,64}\b|\b(?i:asgn|assignment|conv|conversation|att|attempt|turn|call|sig|signal|ob|dec|memo|hg|work|worker|task|job)[0-9a-f]{6,64}\b|\b(?i:asgn|assignment|conv|conversation|att|attempt|turn|call|sig|signal|ob|dec|memo|hg|work|worker|task|job)[_/-][A-Za-z0-9][A-Za-z0-9._-]{2,}\b",
+            r"\b(?:ASGN|CONV|ATT|TURN|CALL|SIG|DEC|MEMO|TASK|JOB|WORK|HG|OB)[0-9A-F]{5,64}\b|\b(?i:asgn|assignment|conv|conversation|coordinator|att|attempt|turn|call|sig|signal|ob|dec|memo|hg|work|worker|task|job)[0-9a-f]{6,64}\b|\b(?i:coordinator-report|router-relay|sched-wake|wd-recheck|relay-q|asgn|assignment|conv|conversation|coordinator|att|attempt|turn|call|sig|signal|ob|dec|memo|hg|work|worker|task|job)[_:/-][A-Za-z0-9][A-Za-z0-9._:-]{2,}\b",
         )
         .expect("valid internal token regex")
     })
@@ -1053,11 +1152,33 @@ fn basename_of_path(path: &str) -> String {
         .to_owned()
 }
 
+fn end_turn_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\[END_TURN(?:\s*:\s*[^\]]*)?\]").expect("valid end_turn regex")
+    })
+}
+
+/// Strip internal engine turn-control tokens (`[END_TURN]`, `[END_TURN: ...]`,
+/// and bare `[SILENT]`) from assistant text before publishing to external IM.
+pub fn strip_control_markers(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("[SILENT]") {
+        return String::new();
+    }
+    end_turn_marker_re()
+        .replace_all(trimmed, "")
+        .trim()
+        .to_owned()
+}
+
 /// Extract clean human text from raw JSON error envelopes, strip internal
 /// boilerplate headers, and scrub raw UUIDs, work/assignment/conversation/branch
-/// codes, long hex keys, paths, tool names and English internal jargon.
+/// codes, long hex keys, paths, tool names and English internal jargon while
+/// preserving readable paragraph breaks and list indentation for IM screens.
 pub fn sanitize_owner_copy(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let stripped = strip_control_markers(raw);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -1075,8 +1196,22 @@ pub fn sanitize_owner_copy(raw: &str) -> String {
     });
 
     let mut cleaned_lines: Vec<String> = Vec::new();
-    for line in no_path.lines() {
-        let plain = plain_language_copy(line.trim());
+    let mut prev_blank = false;
+    for raw_line in no_path.lines() {
+        if raw_line.trim().is_empty() {
+            if !cleaned_lines.is_empty() && !prev_blank {
+                cleaned_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        let leading_spaces = raw_line.chars().take_while(|c| *c == ' ').count().min(4);
+        let indent = if leading_spaces >= 2 {
+            &raw_line[..leading_spaces]
+        } else {
+            ""
+        };
+        let plain = plain_language_copy(raw_line.trim());
         let collapsed = multi_space_re().replace_all(plain.trim(), " ");
         // Clean dangling empty parens or trailing separators left after scrubbing IDs.
         let tidied = collapsed
@@ -1091,8 +1226,16 @@ pub fn sanitize_owner_copy(raw: &str) -> String {
             .trim()
             .to_owned();
         if !tidied.is_empty() {
-            cleaned_lines.push(tidied);
+            if indent.is_empty() {
+                cleaned_lines.push(tidied);
+            } else {
+                cleaned_lines.push(format!("{indent}{tidied}"));
+            }
+            prev_blank = false;
         }
+    }
+    while cleaned_lines.last().is_some_and(String::is_empty) {
+        cleaned_lines.pop();
     }
     cleaned_lines.join("\n")
 }
@@ -1378,5 +1521,79 @@ mod tests {
         assert!(!is_idle_heartbeat_or_noise(
             "构建完成，全部 42 项测试通过。"
         ));
+    }
+
+    #[test]
+    fn sanitize_owner_copy_preserves_paragraphs_indentation_urls_and_strips_coordinator_ids() {
+        let raw = "结论：ToFu 已完成上线验证（coordinator-7728e23a72f5ad6e842ba337184aafa8，router-relay:b9878d18479bd10d，steer_id=st_12345）。\n\n\
+                   关键改动：\n\
+                   - 修复微信推送：详见 https://example.com/docs/v1/report\n  - 保留子项缩进，清理 /mnt/rangehow/github-recovery-2026-11/ToFu 路径\n\n\
+                   需要你做什么：无需操作。[END_TURN: complete]";
+        let clean = sanitize_owner_copy(raw);
+        assert!(
+            clean.contains("\n\n关键改动：\n"),
+            "paragraph break must be preserved for mobile readability: {clean:?}"
+        );
+        assert!(
+            clean.contains("\n  - 保留子项缩进"),
+            "nested list indentation must be preserved: {clean:?}"
+        );
+        assert!(
+            clean.contains("https://example.com/docs/v1/report"),
+            "URL must remain intact: {clean:?}"
+        );
+        for leaked in [
+            "coordinator-7728e23a72f5ad6e842ba337184aafa8",
+            "router-relay:b9878d18479bd10d",
+            "steer_id=st_12345",
+            "/mnt/rangehow/github-recovery-2026-11/ToFu",
+            "[END_TURN",
+        ] {
+            assert!(!clean.contains(leaked), "leaked {leaked:?} in {clean:?}");
+        }
+        assert!(
+            clean.contains("ToFu 路径"),
+            "basename should remain: {clean:?}"
+        );
+    }
+
+    #[test]
+    fn report_deduplicator_tracks_router_watermark_and_suppresses_consecutive_autonomous_repeats() {
+        let mut dedup = ReportDeduplicator::new();
+        let thread = "wechat:uid:abc";
+        assert!(dedup.check_and_record_autonomous_text(thread, "里程碑已完成，无需操作。"));
+        assert!(
+            !dedup.check_and_record_autonomous_text(thread, "里程碑已完成，无需操作。  "),
+            "back-to-back identical autonomous message must be suppressed"
+        );
+        dedup.clear_autonomous_hash(thread);
+        assert!(
+            dedup.check_and_record_autonomous_text(thread, "里程碑已完成，无需操作。"),
+            "after human exchange clears hash, fresh autonomous message is allowed again"
+        );
+
+        let t0 = 1_760_000_000_000_i64;
+        dedup.record_owner_im_sent(OWNER_PROGRESS_TOPIC, t0);
+        assert_eq!(dedup.last_router_im_ms(), t0);
+        let active = ProgressActivity::active("ToFu 推进中", None);
+        assert_eq!(
+            dedup.evaluate_progress(
+                OWNER_PROGRESS_TOPIC,
+                None,
+                Some(&active),
+                t0 + PROGRESS_LIVENESS_CONTRACT_MS - 1_000
+            ),
+            ProgressEmission::Suppressed,
+            "recent Global Router IM message must reset the 30-min liveness timer"
+        );
+        assert_eq!(
+            dedup.evaluate_progress(
+                OWNER_PROGRESS_TOPIC,
+                None,
+                Some(&active),
+                t0 + PROGRESS_LIVENESS_CONTRACT_MS
+            ),
+            ProgressEmission::Liveness
+        );
     }
 }

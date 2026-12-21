@@ -8,9 +8,7 @@ use tofu_storage_client::trading_replay_job::{self as replay_job, WorkerOutcome}
 
 use super::*;
 use crate::engine::tools::command::{scrubbed_child_environment, COMMAND_POLL_MS, REAP_GRACE_MS};
-use crate::engine::tools::command_background::{
-    read_pipe_bounded_and_drain, wait_child_for_reap_grace, JoinableTask, PIPE_CAPTURE_MAX_BYTES,
-};
+use crate::engine::tools::command_background::PIPE_CAPTURE_MAX_BYTES;
 
 pub(super) struct Runner {
     executable: PathBuf,
@@ -60,78 +58,22 @@ impl Runner {
     }
 }
 
-/// Run `cmd` with `Stdio::null()` stdin, a wall-clock `timeout`, and concurrent
-/// stdout/stderr draining capped at `max_stream_bytes` per stream via the
-/// engine's shared pipe-drain and reap helpers.
+/// Run `cmd` in an isolated Unix process group with `Stdio::null()` stdin,
+/// a wall-clock `timeout`, `-pgid` SIGTERM -> SIGKILL reaping, and bounded
+/// stdout/stderr draining via [`tofu_process_identity::exec::run_bounded_output`].
 pub(super) fn run_bounded_command(
     cmd: &mut Command,
     timeout: Duration,
     max_stream_bytes: usize,
     context: &str,
 ) -> io::Result<std::process::Output> {
-    let deadline = Instant::now() + timeout;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|out| JoinableTask::spawn(move || read_pipe_bounded_and_drain(out, max_stream_bytes)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|err| JoinableTask::spawn(move || read_pipe_bounded_and_drain(err, max_stream_bytes)));
-    let poll = Duration::from_millis(COMMAND_POLL_MS);
-    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
-    let status_res = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = child.kill();
-                    let _ = wait_child_for_reap_grace(&mut child, context);
-                    break Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{context} timed out"),
-                    ));
-                }
-                thread::sleep(remaining.min(poll));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = wait_child_for_reap_grace(&mut child, context);
-                break Err(err);
-            }
-        }
-    };
-    let join_deadline = Instant::now() + reap_grace;
-    match status_res {
-        Ok(status) => {
-            let stdout = stdout_task
-                .and_then(|task| task.join_until(join_deadline, context, "stdout"))
-                .unwrap_or_default();
-            let stderr = stderr_task
-                .and_then(|task| task.join_until(join_deadline, context, "stderr"))
-                .unwrap_or_default();
-            Ok(std::process::Output {
-                status,
-                stdout,
-                stderr,
-            })
-        }
-        Err(err) => {
-            if let Some(task) = stdout_task {
-                let _ = task.join_until(join_deadline, context, "stdout");
-            }
-            if let Some(task) = stderr_task {
-                let _ = task.join_until(join_deadline, context, "stderr");
-            }
-            Err(err)
-        }
-    }
+    tofu_process_identity::exec::run_bounded_output(
+        cmd,
+        timeout,
+        max_stream_bytes,
+        Duration::from_millis(REAP_GRACE_MS),
+        context,
+    )
 }
 
 fn compatible(path: &Path) -> bool {

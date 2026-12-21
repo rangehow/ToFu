@@ -4,10 +4,12 @@ use http::Uri;
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
+    oauth::OAuthTokenManager,
     ports::ProviderRequest,
     provider_routing::{ProviderDialect, ResolvedProviderRoute},
     provider_wire::{
-        ResilientStreamingProvider, RetryBackoffConfig, StreamingTransportPort, WireEndpointTarget,
+        ProviderCircuitBreaker, ResilientStreamingProvider, RetryBackoffConfig,
+        StreamingTransportPort, WireEndpointTarget,
     },
     types::{Message, ProviderOutcome},
 };
@@ -47,8 +49,11 @@ pub(crate) struct InvokeRequest<'a> {
     pub(crate) trace_id: String,
     pub(crate) messages: Vec<Message>,
     pub(crate) cancel: &'a CancelToken,
+    pub(crate) circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    pub(crate) oauth_manager: Option<Arc<OAuthTokenManager>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_provider(
     owner_user_id: u64,
     route: ResolvedProviderRoute,
@@ -56,6 +61,8 @@ fn build_provider(
     transport: Arc<dyn StreamingTransportPort>,
     lineage: &str,
     trace_id: String,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 ) -> (
     String,
     ResilientStreamingProvider<Arc<dyn StreamingTransportPort>>,
@@ -75,9 +82,9 @@ fn build_provider(
         working_dir: String::new(),
         trace_id,
         sleep_fn: None,
-        circuit_breaker: None,
+        circuit_breaker,
         wire_extras: None,
-        oauth_manager: None,
+        oauth_manager,
         owner_user_id,
         lazy_fallback_routes: None,
     };
@@ -92,6 +99,8 @@ pub(crate) fn invoke(request: InvokeRequest<'_>) -> (ProviderOutcome, bool) {
         request.transport,
         request.lineage,
         request.trace_id,
+        request.circuit_breaker,
+        request.oauth_manager,
     );
     let (outcome, evidence) = provider.stream_metered_chat_with_evidence(
         &ProviderRequest::new(model, request.messages, 1, true),
@@ -206,6 +215,8 @@ mod tests {
             Arc::clone(&transport),
             "metered_test",
             "trace-owner-42".into(),
+            None,
+            None,
         );
         assert_eq!(model, "local-chat");
         assert_eq!(provider.owner_user_id, 42);
@@ -220,6 +231,8 @@ mod tests {
             trace_id: "trace-owner-42".into(),
             messages: vec![Message::text(Role::User, "ping")],
             cancel: &cancel,
+            circuit_breaker: None,
+            oauth_manager: None,
         });
         assert!(entered);
         assert!(matches!(outcome, ProviderOutcome::Cancelled { .. }));

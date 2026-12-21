@@ -105,6 +105,51 @@ pub fn normalize_relative_repo_path(raw: &str) -> Result<String, ProjectMemoryEr
     Ok(parts.join("/"))
 }
 
+/// True when a project-relative path lives inside a generated build, log,
+/// runtime data, dependency, VCS, or scratch tree rather than repository
+/// source code. Shared between automated distillation (which must not anchor
+/// rolling logs or compiled binaries) and hot-path staleness hydration (which
+/// skips legacy non-source anchors so Turn startup never hashes build outputs).
+pub fn is_non_source_artifact_path(raw: &str) -> bool {
+    let norm = match normalize_relative_repo_path(raw) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let mut parts = norm.split('/');
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    if matches!(
+        first,
+        "target"
+            | "logs"
+            | "data"
+            | "node_modules"
+            | ".git"
+            | ".tofu"
+            | "dist"
+            | "build"
+            | "uploads"
+            | ".venv"
+            | "__pycache__"
+            | ".cache"
+    ) {
+        return true;
+    }
+    if norm == "static/vite" || norm.starts_with("static/vite/") {
+        return true;
+    }
+    for seg in parts {
+        if matches!(
+            seg,
+            "target" | "node_modules" | ".git" | ".tofu" | "__pycache__"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn check_no_secrets(fields: &[(&str, &str)]) -> Result<(), ProjectMemoryError> {
     let findings = all_secret_findings_slices(fields);
     if !findings.is_empty() {

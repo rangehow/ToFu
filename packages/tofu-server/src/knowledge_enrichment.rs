@@ -13,7 +13,7 @@ use tofu_core_rs::engine::{
     provider_routing::{
         ModelRoutingStore, ResolvedProviderRoute, RouteLookup, StorageProviderResolver,
     },
-    provider_wire::StreamingTransportPort,
+    provider_wire::{ProviderCircuitBreaker, StreamingTransportPort},
     serve::load_claimed_knowledge_image,
     types::{Message, ProviderOutcome, Role},
 };
@@ -31,6 +31,7 @@ use crate::{logging::Logger, metered_text, timer_schedule::Stop};
 pub(crate) struct KnowledgeEnrichment {
     storage: Arc<StorageV2Client>,
     data_dir: PathBuf,
+    circuit_breaker: Arc<ProviderCircuitBreaker>,
     pub(crate) wake: Arc<Notify>,
 }
 
@@ -60,6 +61,7 @@ impl KnowledgeEnrichment {
         Self {
             storage,
             data_dir,
+            circuit_breaker: ProviderCircuitBreaker::new(3, Duration::from_secs(30)),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -258,6 +260,8 @@ impl KnowledgeEnrichment {
                     trace_id: format!("knowledge-vision:{owner}:{intent}"),
                     messages,
                     cancel,
+                    circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
+                    oauth_manager: None,
                 }))
             } else {
                 None

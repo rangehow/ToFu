@@ -438,12 +438,7 @@ fn html_response(method: &Method, html: String) -> Response<BoxBody> {
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> (String, bool) {
-    let count = s.chars().count();
-    if count <= max_chars {
-        (s.to_owned(), false)
-    } else {
-        (s.chars().take(max_chars).collect(), true)
-    }
+    tofu_bytes_util::truncate_chars_with_flag(s, max_chars)
 }
 
 fn optional_dict_field(

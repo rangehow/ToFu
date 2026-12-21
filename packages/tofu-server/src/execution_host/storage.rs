@@ -94,6 +94,8 @@ pub struct NativeEnginePortsFactory {
     compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
     push_hub: Option<Arc<PushHub>>,
     storage_fence: Arc<StorageReadinessFence>,
+    circuit_breaker: Arc<tofu_core_rs::engine::provider_wire::ProviderCircuitBreaker>,
+    oauth_managers: Mutex<HashMap<u64, Arc<tofu_core_rs::engine::oauth::OAuthTokenManager>>>,
     pending_lifecycle_tails: Mutex<
         HashMap<
             String,
@@ -129,6 +131,7 @@ struct SearchHosts {
 struct LazyCompactionSpec {
     config: NativeEngineConfig,
     provider_networks: Arc<ProviderNetworks>,
+    circuit_breaker: Arc<tofu_core_rs::engine::provider_wire::ProviderCircuitBreaker>,
     model_routing_config_dir: PathBuf,
     client: Arc<StorageV2Client>,
     identity: TaskIdentity,
@@ -201,6 +204,7 @@ impl LazyCompactionSpec {
         Self {
             config: factory.config.clone(),
             provider_networks: Arc::clone(&factory.provider_networks),
+            circuit_breaker: Arc::clone(&factory.circuit_breaker),
             model_routing_config_dir: factory.model_routing_config_dir(),
             client: Arc::clone(client),
             identity: task.identity.clone(),
@@ -235,10 +239,7 @@ impl LazyCompactionSpec {
         let resolver =
             StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
                 .with_oauth_manager(Arc::clone(&oauth));
-        let circuit_breaker = tofu_core_rs::engine::provider_wire::ProviderCircuitBreaker::new(
-            3,
-            std::time::Duration::from_secs(30),
-        );
+        let circuit_breaker = Arc::clone(&self.circuit_breaker);
         let cheap = if let Some(model) = self.explicit_model.as_deref() {
             let lookup = RouteLookup {
                 tenant_id: tenant.clone(),
@@ -348,6 +349,7 @@ impl LazyCompactionSpec {
             let mut fallback_factory = NativeEnginePortsFactory::new(self.config)
                 .with_model_routing_config_dir(self.model_routing_config_dir);
             fallback_factory.provider_networks = self.provider_networks;
+            fallback_factory.circuit_breaker = self.circuit_breaker;
             let provider = fallback_factory
                 .provider_with_tools(&summary_task, false)
                 .ok()?;
@@ -454,8 +456,47 @@ impl NativeEnginePortsFactory {
             compaction_pool: std::sync::OnceLock::new(),
             push_hub: None,
             storage_fence: StorageReadinessFence::shared(),
+            circuit_breaker: tofu_core_rs::engine::provider_wire::ProviderCircuitBreaker::new(
+                3,
+                std::time::Duration::from_secs(30),
+            ),
+            oauth_managers: Mutex::new(HashMap::new()),
             pending_lifecycle_tails: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn oauth_manager_for_owner(
+        &self,
+        owner_user_id: u64,
+    ) -> Option<Arc<tofu_core_rs::engine::oauth::OAuthTokenManager>> {
+        let client = self.config.storage_client.as_ref()?;
+        let mut cache = self
+            .oauth_managers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(existing) = cache.get(&owner_user_id) {
+            return Some(Arc::clone(existing));
+        }
+        let config_dir = self.model_routing_config_dir();
+        let transport: Arc<dyn tofu_core_rs::engine::oauth::OAuthRefreshTransport> =
+            if let Ok(network) = self.provider_networks.get(owner_user_id, config_dir.clone()) {
+                Arc::new(tofu_core_rs::engine::oauth::RoutedOAuthRefreshTransport {
+                    web_config: Default::default(),
+                    owner_id: owner_user_id,
+                    route_service: network.routes,
+                })
+            } else {
+                Arc::new(tofu_core_rs::engine::oauth::RustlsOAuthRefreshTransport {
+                    web_config: Default::default(),
+                })
+            };
+        let mgr = tofu_core_rs::engine::oauth::OAuthTokenManager::new(
+            Arc::new(Arc::clone(client)),
+            transport,
+            tofu_core_rs::engine::provider_routing::SecretKeySource::ConfigDir(config_dir),
+        );
+        cache.insert(owner_user_id, Arc::clone(&mgr));
+        Some(mgr)
     }
 
     fn shared_compaction_pool(
@@ -1206,9 +1247,9 @@ impl NativeEnginePortsFactory {
                 working_dir: self.workspace(task).to_string_lossy().into_owned(),
                 trace_id: format!("native-{}", task.identity.attempt_id),
                 sleep_fn: None,
-                circuit_breaker: None,
+                circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
                 wire_extras,
-                oauth_manager: None,
+                oauth_manager: self.oauth_manager_for_owner(task.identity.owner_user_id),
                 owner_user_id: task.identity.owner_user_id,
                 lazy_fallback_routes: None,
             }),

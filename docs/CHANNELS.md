@@ -2189,7 +2189,7 @@ tokens and had no audit for residual jargon or missing owner status.
   residual `InternalIdentifier`, `InternalBoilerplate`, `RawPath`,
   `InternalToolName`, `InternalJargon`, and `MissingOwnerStatus`; `has_owner_status_cue`
   backs the status check. Unit tests in `reporting.rs` and the end-to-end spec in
-  `tests/channels_reporting_and_protocol.rs` assert behavior (not mere string
+  `packages/tofu-channels-router/tests/channels_reporting_and_protocol.rs` assert behavior (not mere string
   presence): real leak samples (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`,
   `conv-...`, long hex) are scrubbed or rejected, all four `ReportKind`
   variants rendered across channels pass the gate even when constructed by
@@ -2243,6 +2243,67 @@ configurable cooldown/threshold (rejected: Standing Principle 5 — the constant
 is a named liveness contract, not a tuning hyperparameter); relying only on the
 LLM to remember to send pings (rejected: non-deterministic and already failed
 during continuous work).
+
+### C16. End-to-End Lead → IM Unification, Multi-Channel Health Routing, Causal Anti-Duplication & Live Progress Wiring (2026-12-21)
+
+**Problem:** Production forensics of live Global Router & WeChat sessions revealed
+six gaps between the C14/C15 reporting contracts and live runtime execution:
+(1) `ReportDeduplicator::evaluate_progress` and `PROGRESS_LIVENESS_CONTRACT_MS`
+were never wired into `ChannelSupervisor` or `project_dispatch_service`;
+`run_proactive_digest_task` hardcoded `"language": "en"`, left `deliveries`/`silent`
+empty, and never enqueued to the IM outbox (nor did `run_proactive_quiet_release_task`).
+(2) `tool_request_user_decision` (`coordination_runtime.rs`) hardcoded the retired
+`u{owner}/account/dx` key, so WeChat/WeCom/Feishu/QQ/Telegram owners never passed
+their active command chat to Global Router decision relays; `find_owner_command_chat`
+(`execute_job.rs`) returned only the first channel regardless of `status.state`,
+allowing a `needs_login`/`disconnected` account to shadow a `connected` WeChat.
+(3) Live outbound paths (`tool_channel_send`, `settle_channel_outbox_delivery`,
+`spawn_command_turn_settlement_watcher`) bypassed `gate_owner_copy` and
+`is_idle_heartbeat_or_noise`; `sanitize_owner_copy` collapsed paragraph breaks
+and list indentation and missed `coordinator-*`/`router-relay:*`/`steer_id=`
+tokens; and `spawn_command_turn_settlement_watcher` emitted a second generic
+failure notice under `{turn_id}` beside `execute_job`'s `{turn_id}:terminal:failed`.
+(4) The Global Router role prompt lacked an explicit IM notify-vs-`[SILENT]`
+decision matrix, causing live `[SILENT]` suppression on critical Watchdog alerts.
+
+**Decision:**
+- **Canonical multi-channel health-aware command-chat selector**
+  (`packages/tofu-channels-router/src/channels/policy.rs::select_healthy_command_chats`):
+  excludes retired/disabled/unbound/`needs_login`/`kicked`/`logged_out`/
+  `runtime_unavailable` accounts, returns all actively `connected` command chats
+  in registry order (falling back to transiently `starting`/`disconnected` bound
+  accounts so outbox items queue safely). Wired into `execute_job.rs`,
+  `coordination_runtime.rs`, `owner_progress.rs`, and `project_dispatch_service.rs`.
+- **Single publish gate + readable mobile formatting**
+  (`packages/tofu-channels-router/src/channels/reporting.rs`, `channel_send.rs`,
+  `execute_job.rs`, `inbound_delivery.rs`): `sanitize_owner_copy` preserves
+  single blank paragraph lines, list indentation, and URLs while scrubbing
+  `coordinator-*`/`router-relay:*`/`coordinator-report:*`/`steer_id=`/`[END_TURN]`;
+  enforced on every owner command-chat send (leaving manual third-party drafts
+  untouched), with consecutive identical autonomous-notice suppression and
+  unified `{turn_id}:terminal:{status}` failure dedup between `execute_job.rs`
+  and `inbound_delivery.rs`.
+- **Live C15 progress/liveness driver with causal anti-duplication**
+  (`packages/tofu-front-rs/host/src/routes/channels/owner_progress.rs`, wired
+  into `ChannelSupervisor`'s existing 30 s reconcile tick and
+  `project_dispatch_service.rs`): baselines pre-existing backlog silently on
+  first init; classifies `blocking == true` questions individually and summarizes
+  `blocking == false` backlog semantically (zero magic count caps); defers when
+  Global Router is actively running; absorbs substantive state silently when
+  Global Router already messaged the owner (`last_router_im_ms >= newest_event_ms`);
+  respects owner quiet hours (`report_quiet_end_ms`) for routine liveness updates;
+  and resets the 30-min liveness clock on every substantive Global Router IM send.
+- **Explicit Global Router IM decision matrix** (`role_policy.rs`, `surface.rs`):
+  MUST notify immediately on milestones/deliveries, owner decisions/blockers, and
+  critical unrecovered faults; MUST emit `[SILENT]` on routine mid-stage churn,
+  self-healed retries, unchanged repeats, and polite acknowledgements.
+
+**Alternatives considered:** Adding a separate background polling daemon or
+per-platform cooldown timers (rejected: duplicates `ChannelSupervisor`'s 30 s
+tick and violates Standing Principles 4 & 5); blindly mirroring every Project
+Coordinator `report_to_user` directly to IM (rejected: fragments owner chat
+across concurrent leads instead of funneling through the Global Router +
+deterministic backstop).
 
 ## Durable state
 

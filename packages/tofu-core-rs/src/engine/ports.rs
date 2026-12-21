@@ -612,13 +612,17 @@ impl CommandVerificationHook {
             outcome.command
         );
         if !outcome.stdout.trim().is_empty() {
+            let bounded =
+                super::tool_output_budget::bound_and_redact(outcome.stdout.trim_end(), 16_384, 40, &[]);
             msg.push_str("\n--- stdout ---\n");
-            msg.push_str(outcome.stdout.trim_end());
+            msg.push_str(&bounded.text);
             msg.push('\n');
         }
         if !outcome.stderr.trim().is_empty() {
+            let bounded =
+                super::tool_output_budget::bound_and_redact(outcome.stderr.trim_end(), 16_384, 40, &[]);
             msg.push_str("\n--- stderr ---\n");
-            msg.push_str(outcome.stderr.trim_end());
+            msg.push_str(&bounded.text);
             msg.push('\n');
         }
         msg.push_str(

@@ -18,6 +18,8 @@
 //! control request (demand-driven, never sized from the host) and the joined
 //! children of a preparation. Nothing here reads the CPU count.
 
+pub use tofu_process_identity::exec as process_exec;
+
 pub mod certification;
 pub mod child;
 pub mod datapaths;

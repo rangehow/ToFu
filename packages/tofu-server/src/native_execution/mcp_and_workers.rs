@@ -81,11 +81,13 @@ impl NativeExecution {
         owner: i64,
         request: tofu_front_host::routes::execution::ResearchDraftRequest,
     ) -> Result<String, TaskExecutionFailure> {
-        crate::research_protocol_draft::execute(
+        crate::research_protocol_draft::execute_with_resilience(
             self.compaction_storage.as_ref(),
             owner,
             request,
             self.compaction_transport(),
+            Some(self.circuit_breaker()),
+            self.oauth_manager(),
         )
     }
 

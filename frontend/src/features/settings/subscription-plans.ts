@@ -20,6 +20,7 @@ import {enableProviderDisabledOfferings, toggleProviderOfferingEnabled} from './
 import {summarizeProviderSupply} from './provider-settings-projection';
 import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 import {mountOpencodeCliCard, prepareOpencodeDetail} from './opencode-card';
+import {mountExternalCliCard} from './external-cli-card';
 import {renderSubscriptionGuide, subscriptionDisplayName} from './subscription-guides';
 import type {LifecycleScope} from '../../lifecycle';
 
@@ -390,8 +391,8 @@ function card(spec: subscription): HTMLElement {
     query: '', filter: 'all', feedback: '', busy: false,
   };
 
-  // 4. Optional Local CLI sibling card (OpenCode dual-mode).
-  const cliHost = spec.provider === 'opencode_go' ? (() => {
+  // 4. Optional Local CLI sibling card (OpenCode & Command Code dual-mode).
+  const cliHost = (spec.provider === 'opencode_go' || spec.provider === 'command_code') ? (() => {
     const el = document.createElement('section');
     el.className = 'oauth-cli-host';
     el.id = `oauthPlanCli-${spec.provider}`;
@@ -422,14 +423,21 @@ function card(spec: subscription): HTMLElement {
       if (!cliCardScopes.has(spec.provider)) {
         const session = currentSettingsReadSession();
         if (session?.isCurrent()) {
-          const scope = mountOpencodeCliCard(cliHost, session);
+          const scope = spec.provider === 'opencode_go'
+            ? mountOpencodeCliCard(cliHost, session)
+            : mountExternalCliCard(cliHost, session, {
+                subscription: 'command_code',
+                driver: 'command_code_acp',
+                title: 'Command Code (CLI)',
+                brand: 'commandcode',
+              });
           cliCardScopes.set(spec.provider, scope);
           scope.add(() => {
             if (cliCardScopes.get(spec.provider) === scope) cliCardScopes.delete(spec.provider);
           });
         }
       }
-      prepareOpencodeDetail();
+      if (spec.provider === 'opencode_go') prepareOpencodeDetail();
     }
     if (accounts.dataset.mounted === '1') return;
     accounts.dataset.mounted = '1';

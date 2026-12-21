@@ -544,6 +544,8 @@ async fn enqueue_outbox_item_with_store(
     } else {
         "owner_request"
     };
+    let origin_kind = origin.get("kind").and_then(Value::as_str).unwrap_or("");
+    let updates_router_im_watermark = !matches!(origin_kind, "router_receipt" | "router_progress");
     let built = outbox::build_enqueue_record(outbox::EnqueueRecordParams {
         item_id: &item_id,
         thread: &canonical,
@@ -587,6 +589,9 @@ async fn enqueue_outbox_item_with_store(
         Err(err) => return Err(format!("outbox active index write failed: {}", err.message)),
     }
 
+    if is_cmd && updates_router_im_watermark {
+        super::owner_progress::record_owner_im_sent(store, owner, now).await;
+    }
     outbox_wake.notify_one();
     Ok(item_id)
 }
@@ -2510,15 +2515,78 @@ fn spawn_command_turn_settlement_watcher(
             }
             let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "completed" | "failed" | "interrupted" | "truncated") {
-                let content = extract_turn_reply_text(turn);
-                let answer = if content.is_empty() {
-                    if matches!(status, "completed" | "truncated") {
-                        "（总负责人没有返回文本，请到 Tofu 查看详情。）".to_owned()
+                if turn
+                    .pointer("/settlement/silent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                let raw_content = extract_turn_reply_text(turn);
+                let stripped =
+                    tofu_channels_router::channels::reporting::strip_control_markers(&raw_content);
+                let gated = tofu_channels_router::channels::reporting::gate_owner_copy(&stripped);
+                let is_success = matches!(status, "completed" | "truncated");
+                if !is_success {
+                    // `tofu-engine` owns terminal error delivery under canonical
+                    // keys `{turn_id}:terminal:failed` / `{turn_id}:terminal:cancelled`.
+                    // Yield briefly so the engine's localized, specific error wins;
+                    // emit a fallback ONLY under the exact same canonical key if
+                    // neither terminal alert exists, preventing double failure spam.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let terminal_status = if status == "interrupted" {
+                        "cancelled"
                     } else {
-                        "总负责人处理失败，请重新发送或到 Tofu 查看详情。".to_owned()
+                        "failed"
+                    };
+                    let canonical_key = format!("{turn_id}:terminal:{terminal_status}");
+                    if let Ok(tk) = model::ThreadKey::parse(&thread_key) {
+                        let canonical_thread = tk.as_str_repr();
+                        for candidate in [
+                            canonical_key.as_str(),
+                            &format!("{turn_id}:terminal:failed"),
+                            &format!("{turn_id}:terminal:cancelled"),
+                        ] {
+                            let existing_id =
+                                runtime::outbox_item_id(owner, &canonical_thread, candidate);
+                            if let Ok((Some(_), _)) =
+                                store_get_with(&store, &format!("u{owner}/outbox/{existing_id}"))
+                                    .await
+                            {
+                                return;
+                            }
+                        }
                     }
+                    let fallback_msg = if !gated.trim().is_empty() {
+                        gated
+                    } else {
+                        "⚠️ 总负责人处理失败，请重新发送或到 Tofu 查看详情。".to_owned()
+                    };
+                    let _ = enqueue_outbox_item_with_store(
+                        &store,
+                        &outbox_wake,
+                        owner,
+                        &thread_key,
+                        &fallback_msg,
+                        &canonical_key,
+                        json!({
+                            "kind": "router_status",
+                            "conversationId": conversation_id,
+                            "turnId": turn_id,
+                            "terminalStatus": terminal_status,
+                        }),
+                        "owner",
+                    )
+                    .await;
+                    return;
+                }
+                let answer = if gated.trim().is_empty() {
+                    if raw_content.trim().eq_ignore_ascii_case("[SILENT]") {
+                        return;
+                    }
+                    "（总负责人没有返回文本，请到 Tofu 查看详情。）".to_owned()
                 } else {
-                    content
+                    gated
                 };
                 let _ = enqueue_outbox_item_with_store(
                     &store,

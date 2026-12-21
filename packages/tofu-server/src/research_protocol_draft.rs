@@ -12,8 +12,9 @@ use std::{path::PathBuf, sync::Arc};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,
+    oauth::OAuthTokenManager,
     provider_routing::{ModelRoutingStore, RouteLookup, StorageProviderResolver},
-    provider_wire::StreamingTransportPort,
+    provider_wire::{ProviderCircuitBreaker, StreamingTransportPort},
     types::{Message, ProviderOutcome, Role},
 };
 use tofu_front_host::routes::execution::research_draft_contract::{
@@ -147,11 +148,23 @@ fn settle(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn execute(
     storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
     owner: i64,
     request: ResearchDraftRequest,
     network: Option<Arc<dyn StreamingTransportPort>>,
+) -> Result<String, TaskExecutionFailure> {
+    execute_with_resilience(storage, owner, request, network, None, None)
+}
+
+pub(crate) fn execute_with_resilience(
+    storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
+    owner: i64,
+    request: ResearchDraftRequest,
+    network: Option<Arc<dyn StreamingTransportPort>>,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 ) -> Result<String, TaskExecutionFailure> {
     let owner = u64::try_from(owner)
         .ok()
@@ -217,9 +230,12 @@ pub(crate) fn execute(
         .ok()
         .flatten()
         .ok_or_else(unavailable)?;
-    let route = StorageProviderResolver::for_storage_client(client.clone(), config_dir.clone())
-        .resolve(&lookup)
-        .map_err(|_| unavailable())?;
+    let mut resolver =
+        StorageProviderResolver::for_storage_client(client.clone(), config_dir.clone());
+    if let Some(oauth) = oauth_manager.as_ref() {
+        resolver = resolver.with_oauth_manager(Arc::clone(oauth));
+    }
+    let route = resolver.resolve(&lookup).map_err(|_| unavailable())?;
     if !metered_text::verified_chat_route(&route, authority["revision"].as_u64()) {
         return Err(unavailable());
     }
@@ -336,6 +352,8 @@ pub(crate) fn execute(
         trace_id: identity.clone(),
         messages: prompt,
         cancel: &cancel,
+        circuit_breaker,
+        oauth_manager,
     });
     let unknown_usage = || {
         if billing.is_some() {

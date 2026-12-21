@@ -9,6 +9,53 @@ use crate::engine::types::ToolRun;
 use super::channel_threads::*;
 use super::*;
 
+/// Best-effort CAS update of the owner's unified IM progress/liveness watermark
+/// (`u{owner}/reporting/progress_dedup`) whenever the Global Router or a Lead
+/// sends a substantive message to the owner's command chat.
+fn record_owner_im_watermark(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    now_ms: u64,
+) {
+    let key = tofu_channels_router::channels::reporting::progress_dedup_storage_key(owner);
+    let now_i64 = i64::try_from(now_ms).unwrap_or(0);
+    for attempt in 0..4u32 {
+        let row = record_get(client, owner, CHANNELS_NAMESPACE, &key).ok();
+        let ver = row
+            .as_ref()
+            .and_then(|r| r.get("version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut dedup: tofu_channels_router::channels::reporting::ReportDeduplicator = row
+            .as_ref()
+            .and_then(|r| r.get("value"))
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        dedup.record_owner_im_sent(
+            tofu_channels_router::channels::reporting::OWNER_PROGRESS_TOPIC,
+            now_i64,
+        );
+        let Ok(val) = serde_json::to_value(&dedup) else {
+            return;
+        };
+        let cmd = format!("im-watermark:{owner}:{now_ms}:{attempt}");
+        match record_put(
+            client,
+            owner,
+            CHANNELS_NAMESPACE,
+            &key,
+            val,
+            Some(ver),
+            &cmd,
+        ) {
+            Ok(_) => return,
+            Err(err) if err.contains("database_conflict") => continue,
+            Err(_) => return,
+        }
+    }
+}
+
 pub(in crate::engine::tools) fn tool_channel_send(
     cc: &CoordinationContext<'_>,
     args: &Value,
@@ -169,6 +216,45 @@ pub(in crate::engine::tools) fn tool_channel_send(
         .map(Value::String)
         .unwrap_or(Value::Null);
 
+    // Owner command-chat publish gate (docs/CHANNELS.md C15/C16):
+    // suppress empty/idle heartbeats and normalize internal IDs/paths/jargon
+    // while leaving manual third-party drafts untouched.
+    let gated_text_owned: String;
+    let effective_text: &str = if command {
+        if tofu_channels_router::channels::reporting::is_idle_heartbeat_or_noise(text) {
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "suppressed": true,
+                    "reason": "idle_heartbeat_suppressed",
+                    "thread": canonical,
+                })
+                .to_string(),
+                is_error: false,
+            };
+        }
+        gated_text_owned = tofu_channels_router::channels::reporting::gate_owner_copy(text);
+        if gated_text_owned.trim().is_empty()
+            || tofu_channels_router::channels::reporting::is_idle_heartbeat_or_noise(
+                &gated_text_owned,
+            )
+        {
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "suppressed": true,
+                    "reason": "idle_heartbeat_suppressed",
+                    "thread": canonical,
+                })
+                .to_string(),
+                is_error: false,
+            };
+        }
+        gated_text_owned.as_str()
+    } else {
+        text
+    };
+
     // Deterministic `ob<24 hex>` id so `approval_code(&item_id)` is canonical 6-char hex
     // and idempotency retries resolve the same canonical key `u{owner}/outbox/{item_id}`.
     let item_id = format!(
@@ -184,7 +270,7 @@ pub(in crate::engine::tools) fn tool_channel_send(
             let stored = &existing_row["value"];
             if let Err(err) = tofu_channels_router::channels::outbox::check_idempotency(
                 stored,
-                text,
+                effective_text,
                 reply_to,
                 &attachments,
             ) {
@@ -248,7 +334,7 @@ pub(in crate::engine::tools) fn tool_channel_send(
         tofu_channels_router::channels::outbox::EnqueueRecordParams {
             item_id: &item_id,
             thread: &canonical,
-            text,
+            text: effective_text,
             idempotency_key: &idempotency_key,
             state,
             decided_by,
@@ -341,6 +427,9 @@ pub(in crate::engine::tools) fn tool_channel_send(
     }
 
     if state == "queued" {
+        if command {
+            record_owner_im_watermark(cc.storage.client, owner, now_ms);
+        }
         trigger_channel_outbox_wake(cc);
     }
 

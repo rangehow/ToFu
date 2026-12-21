@@ -466,6 +466,24 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         "Install the official OpenCode CLI on the Tofu host",
     )
     .handler(OAUTH, "oauth_opencode_install"),
+    v4("GET", "/api/v4/oauth/external-clis", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_external_clis_get")
+        .describe(
+            &["capabilities"],
+            "List all registered local coding CLIs, install status, and cached model catalogs",
+        )
+        .handler(OAUTH, "oauth_external_clis_status"),
+    v4(
+        "POST",
+        "/api/v4/oauth/external-clis/probe",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_external_clis_probe_post")
+    .describe(
+        &["capabilities"],
+        "Probe a registered local coding CLI and sync its model catalog into model routing",
+    )
+    .handler(OAUTH, "oauth_external_clis_probe"),
     v4(
         "POST",
         "/api/v4/oauth/antigravity/login",

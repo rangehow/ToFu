@@ -223,6 +223,7 @@ mod assignment_delivery;
 
 mod antigravity;
 mod durable_wake;
+mod external_mcp_bridge;
 mod external_runtime;
 
 mod integration;

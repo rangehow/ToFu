@@ -20,16 +20,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const HUB_CONTRACT: &str = "tofu.resource-hub/v1";
 pub const HUB_ITEMS_NAMESPACE: &str = "resource_hub.items.v1";
 pub const HUB_SECRET_PURPOSE: &str = "resource_hub.item_secret";
+pub const HUB_CREDENTIALS_NAMESPACE: &str = "resource_hub.credentials.v1";
+pub const HUB_CREDENTIAL_SECRET_PURPOSE: &str = "resource_hub.shared_credential";
 
 pub const MAX_CUSTOM_ITEMS_PER_OWNER: usize = 256;
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_SUBTYPE_LEN: usize = 64;
+pub const MAX_PROVIDER_FAMILY_LEN: usize = 64;
 pub const MAX_PROVIDER_LEN: usize = 128;
 pub const MAX_ENDPOINT_LEN: usize = 2048;
 pub const MAX_MOUNT_PATH_LEN: usize = 1024;
 pub const MAX_NOTES_LEN: usize = 1024;
 pub const MAX_SUBSCRIPTION_LEN: usize = 128;
 pub const MAX_REGION_LEN: usize = 64;
+pub const MAX_ACCOUNT_HINT_LEN: usize = 128;
 pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_LEN: usize = 48;
 
@@ -277,6 +281,10 @@ pub struct HubResourceItem {
     #[serde(default)]
     pub has_secret: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe: Option<HubProbeSnapshot>,
@@ -379,10 +387,192 @@ pub struct HubPresetBlueprint {
     pub setup_guide: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_family: Option<String>,
     #[serde(default)]
     pub native_browse: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub badges: Vec<String>,
+}
+
+/// Map a Resource Center subtype onto its canonical credential-sharing family.
+/// Resources in the same family automatically discover and reuse shared
+/// credentials (e.g. Google Colab & Google Drive share `google`; multiple
+/// S3/OSS/COS/R2 buckets share `s3_oss`; multiple NAS/WebDAV/Nutstore folders
+/// share `webdav`).
+pub fn provider_family_for_subtype(subtype: &str) -> &'static str {
+    match subtype.trim().to_ascii_lowercase().as_str() {
+        "google_colab" | "google_drive" | "gdrive" | "google" => "google",
+        "s3_oss" | "s3" | "oss" | "cos" | "r2" | "minio" | "obs" | "tos" | "kodo" => "s3_oss",
+        "webdav" | "nutstore" | "cn_cloud_bridge" | "dav" => "webdav",
+        "alist" | "openlist" => "alist",
+        "baidu_pan" | "baidupan" => "baidu_pan",
+        "quark_pan" | "quark" => "quark_pan",
+        "aliyun_drive" | "alipan" => "aliyun_drive",
+        "pan123" => "pan123",
+        "onedrive" | "sharepoint" | "microsoft" => "onedrive",
+        "dropbox" => "dropbox",
+        "cloud_compute" | "cn_cloud_gpu" | "cn_gpu_cloud" | "gpu_cloud" => "cloud_compute",
+        "ollama" | "local_llm_serve" | "vllm" | "lmstudio" | "local_llm" => "local_llm",
+        "container_runtime" | "docker" | "kubernetes" => "container_runtime",
+        "feishu_docs" | "feishu" | "yuque" | "dingtalk" | "feishu_yuque" => "feishu_yuque",
+        "notion" => "notion",
+        "zotero_library" | "zotero" => "zotero",
+        "git_forge" | "github" | "gitlab" | "gitee" | "gitea" => "git_forge",
+        "model_hub" | "modelscope" | "huggingface" => "model_hub",
+        "database_conn" | "postgres" | "postgresql" | "mysql" | "redis" | "qdrant" | "database" => {
+            "database"
+        }
+        "search_api" => "search_api",
+        "network_endpoint" => "network_endpoint",
+        _ => "generic",
+    }
+}
+
+pub fn valid_credential_id(id: &str) -> bool {
+    valid_item_id(id)
+}
+
+pub fn clean_provider_family(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > MAX_PROVIDER_FAMILY_LEN {
+        return Err("provider_family must be 1..=64 characters.".to_owned());
+    }
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(
+            "provider_family may only contain lowercase letters, digits, '-' or '_'.".to_owned(),
+        );
+    }
+    Ok(normalized)
+}
+
+/// Derive a safe, non-secret display hint from a credential string without ever
+/// exposing passwords, secret keys, or raw short tokens.
+pub fn redact_secret_hint(secret: &str) -> Option<String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Pair formats (`email:app_password`, `AccessKeyId:SecretKey`, `user:pass`):
+    // keep only the public identifier side before the first ':'.
+    if let Some((left, right)) = trimmed.split_once(':') {
+        let left = left.trim();
+        let right = right.trim();
+        if !left.is_empty()
+            && !right.is_empty()
+            && !left.contains('=')
+            && !left.contains(';')
+            && !left.eq_ignore_ascii_case("bearer")
+            && !left.eq_ignore_ascii_case("basic")
+        {
+            let chars: Vec<char> = left.chars().collect();
+            if chars.len() <= 24 {
+                return Some(left.to_owned());
+            }
+            let head: String = chars[..8].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            return Some(format!("{head}…{tail}"));
+        }
+    }
+    // Recognizable structured token prefixes: reveal only prefix + last 4 chars when long.
+    let chars: Vec<char> = trimmed.chars().collect();
+    for prefix in [
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "hf_",
+        "ms-",
+        "ntn_",
+        "sk-",
+        "sl.",
+        "alist-",
+    ] {
+        if trimmed.starts_with(prefix) && chars.len() >= prefix.len() + 12 {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            return Some(format!("{prefix}••••{tail}"));
+        }
+    }
+    None
+}
+
+/// Durable owner-scoped reusable credential record stored under
+/// `resource_hub.credentials.v1` with key `{owner}:{id}`.
+///
+/// `sealed_secret` is Fernet-encrypted and bound to
+/// `(owner, HUB_CREDENTIAL_SECRET_PURPOSE, id)`. It is NEVER projected to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceCredentialRecord {
+    pub id: String,
+    pub name: String,
+    pub provider_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    pub sealed_secret: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl ResourceCredentialRecord {
+    pub fn storage_key(owner: i64, id: &str) -> String {
+        format!("{owner}:{id}")
+    }
+
+    pub fn to_summary(
+        &self,
+        version: i64,
+        linked_resource_ids: Vec<String>,
+        linked_resource_names: Vec<String>,
+    ) -> ResourceCredentialSummary {
+        ResourceCredentialSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider_family: self.provider_family.clone(),
+            kind: "shared_secret".into(),
+            account_hint: self.account_hint.clone(),
+            notes: self.notes.clone(),
+            managed: true,
+            linked_resource_ids,
+            linked_resource_names,
+            scopes: Vec::new(),
+            version: Some(version),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
+/// Safe redacted summary of a shared Resource Center credential (custom secret
+/// or unified Google OAuth client) projected to clients and Hub snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceCredentialSummary {
+    pub id: String,
+    pub name: String,
+    pub provider_family: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_resource_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_resource_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +605,8 @@ pub struct HubSnapshot {
     pub sources: BTreeMap<String, String>,
     pub items: Vec<HubResourceItem>,
     pub presets: Vec<HubPresetBlueprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ResourceCredentialSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supply_waterfall: Vec<SupplyWaterfallTier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -503,6 +695,8 @@ pub struct CustomResourceRecord {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe: Option<HubProbeSnapshot>,
@@ -556,6 +750,14 @@ impl CustomResourceRecord {
     }
 
     pub fn to_hub_item(&self, version: i64) -> HubResourceItem {
+        self.to_hub_item_with_credential(version, None)
+    }
+
+    pub fn to_hub_item_with_credential(
+        &self,
+        version: i64,
+        credential_name: Option<&str>,
+    ) -> HubResourceItem {
         let driver = self.cloud_driver();
         let browsable = self.supports_file_browser();
         let status = if !self.enabled {
@@ -646,7 +848,13 @@ impl CustomResourceRecord {
                 }
             }
         }
-        if self.has_secret() {
+        if let Some(cred_name) = credential_name.filter(|s| !s.is_empty()) {
+            metrics.push(
+                HubMetric::text("Credential", format!("Shared · {cred_name}")).with_tone("success"),
+            );
+        } else if self.credential_id.is_some() {
+            metrics.push(HubMetric::text("Credential", "Shared").with_tone("success"));
+        } else if self.has_secret() {
             metrics.push(HubMetric::text("Credential", "Sealed").with_tone("success"));
         }
 
@@ -682,6 +890,8 @@ impl CustomResourceRecord {
             managed: true,
             enabled: self.enabled,
             has_secret: self.has_secret(),
+            credential_id: self.credential_id.clone(),
+            credential_name: credential_name.map(str::to_owned),
             version: Some(version),
             last_probe: self.last_probe.clone(),
             action,
@@ -689,6 +899,8 @@ impl CustomResourceRecord {
             free_quota: None,
             meta: Some(serde_json::json!({
                 "custom_id": self.id,
+                "provider_family": provider_family_for_subtype(&self.subtype),
+                "credential_id": self.credential_id,
                 "native_browse": browsable,
                 "cloud_driver": driver.map(CloudDriveDriver::as_str),
                 "domestic_cn": is_domestic_drive_subtype(&self.subtype),
@@ -699,9 +911,13 @@ impl CustomResourceRecord {
     }
 
     pub fn has_secret(&self) -> bool {
-        self.sealed_secret
+        self.credential_id
             .as_deref()
-            .is_some_and(|secret| !secret.is_empty())
+            .is_some_and(|id| !id.is_empty())
+            || self
+                .sealed_secret
+                .as_deref()
+                .is_some_and(|secret| !secret.is_empty())
     }
 }
 
@@ -983,6 +1199,7 @@ fn preset(
         secret_placeholder: None,
         setup_guide: None,
         console_url: None,
+        provider_family: Some(provider_family_for_subtype(subtype).into()),
         native_browse: false,
         badges: Vec::new(),
     }
@@ -1472,6 +1689,7 @@ mod tests {
             tags: vec!["cloud".into(), "cn".into()],
             notes: None,
             enabled: true,
+            credential_id: None,
             sealed_secret: Some("gAAAAA_TOP_SECRET_CIPHERTEXT".into()),
             last_probe: Some(HubProbeSnapshot {
                 status: HubHealthStatus::Online,
@@ -1521,6 +1739,7 @@ mod tests {
                 tags: vec!["cn".into()],
                 notes: None,
                 enabled: true,
+                credential_id: None,
                 sealed_secret: Some("sealed".into()),
                 last_probe: Some(HubProbeSnapshot {
                     status: HubHealthStatus::Online,
@@ -1551,6 +1770,7 @@ mod tests {
                 tags: vec!["notes".into()],
                 notes: None,
                 enabled: true,
+                credential_id: None,
                 sealed_secret: None,
                 last_probe: None,
                 created_at_ms: 1,
@@ -1584,5 +1804,63 @@ mod tests {
         assert!(presets.iter().any(|p| p.id == "alist" && p.native_browse));
         assert!(presets.iter().any(|p| p.id == "obsidian_vault"));
         assert!(presets.iter().any(|p| p.id == "cn_cloud_gpu"));
+        assert!(presets
+            .iter()
+            .all(|p| p.provider_family.as_deref().is_some_and(|f| !f.is_empty())));
+    }
+
+    #[test]
+    fn shared_resource_credentials_map_families_redact_secrets_and_enable_native_browse() {
+        assert_eq!(provider_family_for_subtype("google_colab"), "google");
+        assert_eq!(provider_family_for_subtype("google_drive"), "google");
+        assert_eq!(provider_family_for_subtype("s3_oss"), "s3_oss");
+        assert_eq!(provider_family_for_subtype("nutstore"), "webdav");
+        assert_eq!(provider_family_for_subtype("webdav"), "webdav");
+        assert_eq!(provider_family_for_subtype("postgres"), "database");
+
+        // Never expose secret key / password portion in account_hint.
+        let s3_hint = redact_secret_hint("LTAI5tKeyId1234:SuperSecretKey9999").unwrap();
+        assert_eq!(s3_hint, "LTAI5tKeyId1234");
+        assert!(!s3_hint.contains("SuperSecret"));
+
+        let webdav_hint = redact_secret_hint("alice@example.com:my-app-pass").unwrap();
+        assert_eq!(webdav_hint, "alice@example.com");
+        assert!(!webdav_hint.contains("my-app-pass"));
+
+        let pat_hint = redact_secret_hint("ghp_1234567890abcdef1234567890ABCD").unwrap();
+        assert_eq!(pat_hint, "ghp_••••ABCD");
+        assert!(!pat_hint.contains("1234567890abcdef"));
+
+        assert_eq!(redact_secret_hint("shortpass"), None);
+
+        let rec = CustomResourceRecord {
+            id: "oss-datasets".into(),
+            category: HubCategory::Storage,
+            subtype: "s3_oss".into(),
+            name: "OSS Datasets".into(),
+            provider: Some("Aliyun OSS".into()),
+            endpoint: Some("https://datasets.oss-cn-hangzhou.aliyuncs.com".into()),
+            mount_path: None,
+            region: Some("cn-hangzhou".into()),
+            access_mode: Some(HubAccessMode::ReadWrite),
+            linked_subscription: None,
+            tags: vec![],
+            notes: None,
+            enabled: true,
+            credential_id: Some("cred-oss-main".into()),
+            sealed_secret: None,
+            last_probe: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        assert!(rec.has_secret());
+        assert!(rec.supports_file_browser());
+        let item = rec.to_hub_item_with_credential(2, Some("Aliyun OSS Main"));
+        assert_eq!(item.credential_id.as_deref(), Some("cred-oss-main"));
+        assert_eq!(item.credential_name.as_deref(), Some("Aliyun OSS Main"));
+        assert!(item
+            .metrics
+            .iter()
+            .any(|m| m.label == "Credential" && m.value == "Shared · Aliyun OSS Main"));
     }
 }

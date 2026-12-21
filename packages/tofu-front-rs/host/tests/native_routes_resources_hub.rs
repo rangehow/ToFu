@@ -651,7 +651,10 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     );
 }
 
-struct FakeColabTransport;
+#[derive(Default)]
+struct FakeColabTransport {
+    created_runtimes: std::sync::Mutex<Vec<Value>>,
+}
 
 impl tofu_front_host::routes::colab::ColabTransport for FakeColabTransport {
     fn send<'a>(
@@ -682,12 +685,14 @@ impl tofu_front_host::routes::colab::ColabTransport for FakeColabTransport {
                 })
             } else if path == "/v1beta/runtimes" {
                 match request.body {
-                    tofu_front_host::routes::colab::ColabBody::Empty => json!({ "runtimes": [] }),
+                    tofu_front_host::routes::colab::ColabBody::Empty => {
+                        let runtimes = self.created_runtimes.lock().unwrap().clone();
+                        json!({ "runtimes": runtimes })
+                    }
                     tofu_front_host::routes::colab::ColabBody::Json(_)
                     | tofu_front_host::routes::colab::ColabBody::Form(_)
-                    | tofu_front_host::routes::colab::ColabBody::Delete => json!({
-                        "done": true,
-                        "response": {
+                    | tofu_front_host::routes::colab::ColabBody::Delete => {
+                        let runtime = json!({
                             "name": "runtimes/gpu-t4-direct",
                             "runtimeSpec": {
                                 "variant": "VARIANT_GPU",
@@ -695,8 +700,13 @@ impl tofu_front_host::routes::colab::ColabTransport for FakeColabTransport {
                                 "shape": "SHAPE_STANDARD"
                             },
                             "version": "v1"
-                        }
-                    }),
+                        });
+                        self.created_runtimes.lock().unwrap().push(runtime.clone());
+                        json!({
+                            "done": true,
+                            "response": runtime
+                        })
+                    }
                 }
             } else if path.starts_with("/v1beta/runtimes/") {
                 return Ok(tofu_front_host::routes::colab::ColabReply {
@@ -733,7 +743,7 @@ async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
     let tmp = tempfile::tempdir().unwrap();
     let routes = NativeRoutes::with_store(store)
         .with_data_dir(tmp.path().to_path_buf())
-        .with_colab_transport(Arc::new(FakeColabTransport));
+        .with_colab_transport(Arc::new(FakeColabTransport::default()));
     let admin = principal(1, &["capabilities", "admin"]);
 
     // 1. Unconfigured GET returns suggested_redirect_uri for GUI setup form.
@@ -952,7 +962,7 @@ async fn gdrive_oauth_reuse_colab_browse_preview_and_hub_projection() {
         .with_gdrive_transport(Arc::new(FakeGdriveTransport));
     let admin = principal(1, &["capabilities", "admin"]);
 
-    // 1. Initial status advertises reusable Colab config.
+    // 1. Initial status automatically shares the existing Colab Google OAuth client.
     let (status, initial) = send(
         &routes,
         Method::GET,
@@ -963,7 +973,8 @@ async fn gdrive_oauth_reuse_colab_browse_preview_and_hub_projection() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(initial["data"]["configured"], false);
+    assert_eq!(initial["data"]["configured"], true);
+    assert_eq!(initial["data"]["shared_google_client"], true);
     assert_eq!(initial["data"]["colab_config_available"], true);
 
     // 2. Reuse Colab OAuth credentials with zero secret echo.
@@ -1929,6 +1940,7 @@ fn seed_local_mount(store: &HubMockStore, owner: i64, id: &str, mount_path: &std
         tags: Vec::new(),
         notes: None,
         enabled: true,
+        credential_id: None,
         sealed_secret: None,
         last_probe: None,
         created_at_ms: 1_700_000_000_000,
@@ -2874,7 +2886,7 @@ async fn colab_config_and_callback_errors_are_owner_bound_and_actionable() {
     let tmp = tempfile::tempdir().unwrap();
     let routes = NativeRoutes::with_store(Arc::new(HubMockStore::default()))
         .with_data_dir(tmp.path().to_owned())
-        .with_colab_transport(Arc::new(FakeColabTransport));
+        .with_colab_transport(Arc::new(FakeColabTransport::default()));
     let admin = principal(1, &["admin"]);
     let config = "/api/v4/resources/colab/config";
     let callback = "/api/v4/resources/colab/oauth/callback";
@@ -2982,4 +2994,510 @@ async fn colab_config_and_callback_errors_are_owner_bound_and_actionable() {
         .await;
         assert!(other["data"]["flow_id"].is_null());
     }
+}
+
+#[tokio::test]
+async fn shared_resource_credentials_crud_reuse_rotation_and_delete_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path().to_owned());
+    let admin = principal(1, &["admin", "capabilities"]);
+    let other_owner = principal(2, &["admin", "capabilities"]);
+
+    // 1. Create a reusable shared credential for S3/OSS.
+    let (code, created) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/credentials",
+        None,
+        &admin,
+        Some(json!({
+            "name": "Aliyun OSS Main",
+            "provider_family": "s3_oss",
+            "secret": "LTAI5tKeyId1234:SuperSecretKeyV1",
+            "notes": "Primary research buckets"
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{created}");
+    assert!(!created.to_string().contains("SuperSecretKeyV1"));
+    let cred_id = created["data"]["credential"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        created["data"]["credential"]["account_hint"],
+        "LTAI5tKeyId1234"
+    );
+
+    // 2. Register two separate S3/OSS buckets reusing the same credential_id (zero secret re-entry).
+    for (id, name, bucket) in [
+        (
+            "oss-datasets",
+            "OSS Datasets",
+            "https://datasets.oss-cn-hangzhou.aliyuncs.com",
+        ),
+        (
+            "oss-backups",
+            "OSS Backups",
+            "https://backups.oss-cn-hangzhou.aliyuncs.com",
+        ),
+    ] {
+        let (st, item_res) = send(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &admin,
+            Some(json!({
+                "id": id,
+                "category": "storage",
+                "subtype": "s3_oss",
+                "name": name,
+                "endpoint": bucket,
+                "credential_id": cred_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{item_res}");
+        assert_eq!(item_res["data"]["item"]["has_secret"], true);
+        assert_eq!(item_res["data"]["item"]["credential_id"], cred_id);
+        assert_eq!(
+            item_res["data"]["item"]["credential_name"],
+            "Aliyun OSS Main"
+        );
+    }
+
+    // 3. Creating a WebDAV item with save_credential_name automatically saves a reusable shared credential.
+    let (st, dav_res) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items",
+        None,
+        &admin,
+        Some(json!({
+            "id": "nas-papers",
+            "category": "storage",
+            "subtype": "webdav",
+            "name": "NAS Papers",
+            "endpoint": "https://nas.local:5006/papers",
+            "secret": "researcher:nas-secret-1",
+            "save_credential_name": "Lab NAS Account"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{dav_res}");
+    assert!(!dav_res.to_string().contains("nas-secret-1"));
+    assert_eq!(
+        dav_res["data"]["item"]["credential_name"],
+        "Lab NAS Account"
+    );
+    let nas_cred_id = dav_res["data"]["item"]["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Hub snapshot and /api/v4/resources/credentials project both shared credentials with linked resources.
+    let (st, creds_list) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/credentials",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{creds_list}");
+    let creds = creds_list["data"]["credentials"].as_array().unwrap();
+    let oss_cred = creds.iter().find(|c| c["id"] == cred_id).unwrap();
+    let linked_names: Vec<&str> = oss_cred["linked_resource_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(linked_names, vec!["OSS Backups", "OSS Datasets"]);
+
+    // Cross-owner isolation: owner 2 cannot read or reference owner 1's shared credentials.
+    let (st, other_list) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/credentials",
+        None,
+        &other_owner,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(other_list["data"]["credentials"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 5. Rotating the shared credential once updates its secret cleanly without leaking plaintext.
+    let (st, rotated) = send(
+        &routes,
+        Method::PATCH,
+        &format!("/api/v4/resources/credentials/{cred_id}"),
+        None,
+        &admin,
+        Some(json!({
+            "name": "Aliyun OSS Main (Rotated)",
+            "secret": "LTAI5tKeyId9999:SuperSecretKeyV2",
+            "expected_version": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rotated}");
+    assert!(!rotated.to_string().contains("SuperSecretKeyV2"));
+    assert_eq!(
+        rotated["data"]["credential"]["account_hint"],
+        "LTAI5tKeyId9999"
+    );
+
+    // 6. Deleting an in-use shared credential is refused with 409 unless force=true.
+    let (st, conflict) = send(
+        &routes,
+        Method::DELETE,
+        &format!("/api/v4/resources/credentials/{cred_id}"),
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "credential_in_use");
+
+    let (st, forced) = send(
+        &routes,
+        Method::DELETE,
+        &format!("/api/v4/resources/credentials/{cred_id}"),
+        Some("force=true"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{forced}");
+    assert_eq!(forced["data"]["deleted"], true);
+
+    // Clean up second credential (after force unlink)
+    let (st, _) = send(
+        &routes,
+        Method::DELETE,
+        &format!("/api/v4/resources/credentials/{nas_cred_id}"),
+        Some("force=true"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+struct UnifiedGoogleFakeTransport;
+
+impl tofu_front_host::routes::colab::ColabTransport for UnifiedGoogleFakeTransport {
+    fn send<'a>(
+        &'a self,
+        _owner: u64,
+        request: tofu_front_host::routes::colab::ColabRequest,
+        _bearer: Option<&'a str>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tofu_front_host::routes::colab::ColabReply,
+                        tofu_front_host::routes::colab::ColabNetworkError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let path = request.url.path().to_owned();
+            let body = if path == "/token" {
+                json!({
+                    "access_token": "unified-google-access",
+                    "refresh_token": "unified-google-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                    "scope": "https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email"
+                })
+            } else if path == "/v1beta/runtimes" {
+                json!({
+                    "runtimes": [{
+                        "name": "runtimes/tofu-live",
+                        "runtimeSpec": {
+                            "variant": "VARIANT_GPU",
+                            "accelerator": "A100",
+                            "shape": "SHAPE_STANDARD"
+                        },
+                        "version": "v1"
+                    }]
+                })
+            } else {
+                json!({ "runtimeSpecs": [] })
+            };
+            Ok(tofu_front_host::routes::colab::ColabReply {
+                status: StatusCode::OK,
+                body,
+            })
+        })
+    }
+}
+
+impl GdriveTransport for UnifiedGoogleFakeTransport {
+    fn send<'a>(
+        &'a self,
+        _owner: u64,
+        request: GdriveRequest,
+        _bearer: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<GdriveReply, GdriveNetworkError>> + Send + 'a>> {
+        Box::pin(async move {
+            let bytes = if request.url.contains("oauth2.googleapis.com/token") {
+                serde_json::to_vec(&json!({
+                    "access_token": "unified-google-access",
+                    "refresh_token": "unified-google-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                    "scope": "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email"
+                }))
+                .unwrap()
+            } else {
+                serde_json::to_vec(&json!({
+                    "user": {
+                        "emailAddress": "researcher@example.edu",
+                        "displayName": "Researcher"
+                    },
+                    "storageQuota": {
+                        "usage": "1048576",
+                        "limit": "10737418240"
+                    }
+                }))
+                .unwrap()
+            };
+            Ok(GdriveReply {
+                status: StatusCode::OK,
+                bytes,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn unified_google_oauth_shares_client_callback_and_grant_across_colab_and_drive_and_prunes_stale_allocations(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(HubMockStore::default());
+    let transport = Arc::new(UnifiedGoogleFakeTransport);
+    let routes = NativeRoutes::with_store(
+        Arc::clone(&store) as Arc<dyn tofu_front_host::routes::ApiStoragePort>
+    )
+    .with_data_dir(tmp.path().to_owned())
+    .with_colab_transport(transport.clone())
+    .with_gdrive_transport(transport);
+    let admin = principal(1, &["admin", "capabilities"]);
+
+    // 1. Configure Google OAuth ONCE via Colab.
+    let (code, cfg_res) = send(
+        &routes,
+        Method::PUT,
+        "/api/v4/resources/colab/config",
+        None,
+        &admin,
+        Some(json!({
+            "client_id": "shared-google-client.apps.googleusercontent.com",
+            "client_secret": "GOCSPX-shared-secret"
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{cfg_res}");
+
+    // 2. Google Drive IMMEDIATELY sees configured=true using the exact same client & callback URI.
+    let (code, gd_before) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{gd_before}");
+    assert_eq!(gd_before["data"]["configured"], true);
+    assert_eq!(gd_before["data"]["shared_google_client"], true);
+    assert_eq!(gd_before["data"]["client_source"], "shared");
+    assert!(gd_before["data"]["redirect_uri"]
+        .as_str()
+        .unwrap()
+        .ends_with("/api/v4/resources/colab/oauth/callback"));
+
+    // 3. Authorize ONCE from Colab with include_drive=true -> BOTH Colab & Drive connect!
+    let (code, start) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/colab/oauth/authorize",
+        None,
+        &admin,
+        Some(json!({ "mode": "custom_byo", "popup": true, "include_drive": true })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{start}");
+    let auth_url = url::Url::parse(start["data"]["authorization_url"].as_str().unwrap()).unwrap();
+    let params: BTreeMap<_, _> = auth_url.query_pairs().into_owned().collect();
+    assert_eq!(params["include_granted_scopes"], "true");
+    assert!(params["scope"].contains("https://www.googleapis.com/auth/colaboratory"));
+    assert!(params["scope"].contains("https://www.googleapis.com/auth/drive"));
+
+    let (cb_code, _, _) = send_full(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/colab/oauth/callback",
+        Some(&format!("state={}&code=auth-code-123", params["state"])),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(cb_code, StatusCode::SEE_OTHER);
+
+    let (code, colab_cfg) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/colab/config",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(colab_cfg["data"]["connected"], true);
+    assert_eq!(colab_cfg["data"]["gdrive_connected"], true);
+    assert_eq!(colab_cfg["data"]["account_email"], "researcher@example.edu");
+    let grant_id = colab_cfg["data"]["flow_id"].as_str().unwrap().to_owned();
+
+    let (code, gd_after) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{gd_after}");
+    assert_eq!(gd_after["data"]["connected"], true);
+    assert_eq!(gd_after["data"]["colab_connected"], true);
+    assert_eq!(gd_after["data"]["account_email"], "researcher@example.edu");
+
+    // 4. Seed stale & duplicate local Ready allocations -> GET /api/v4/resources/colab reconciles & prunes them!
+    use tofu_resource_fabric::changes::{
+        change_key, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement,
+        NAMESPACE as CHANGES_NAMESPACE,
+    };
+    use tofu_resource_fabric::colab::{Runtime, RuntimeRequirement, RuntimeSpec};
+    let spec = RuntimeSpec {
+        variant: "VARIANT_GPU".into(),
+        accelerator: "A100".into(),
+        shape: "SHAPE_STANDARD".into(),
+    };
+    for (alloc_id, rt_name) in [
+        ("rch-dead1111111111111111111111111111", "runtimes/tofu-dead"),
+        ("rch-dead2222222222222222222222222222", "runtimes/tofu-dead"),
+        ("rch-live1111111111111111111111111111", "runtimes/tofu-live"),
+        ("rch-live2222222222222222222222222222", "runtimes/tofu-live"),
+    ] {
+        let rec = ChangeRecord {
+            owner: 1,
+            id: alloc_id.into(),
+            base_revision: 0,
+            conversation_id: None,
+            intent: ChangeIntent::PrepareColab {
+                requirements: RuntimeRequirement::default(),
+            },
+            workspace_move_review: None,
+            paired_workspace_review: None,
+            workspace_execution_review: None,
+            named_service_request: None,
+            settlement: Settlement::Colab {
+                allocation: ColabAllocation::Ready {
+                    grant_id: grant_id.clone(),
+                    runtime: Runtime {
+                        name: rt_name.into(),
+                        runtime_spec: spec.clone(),
+                        version: "v1".into(),
+                    },
+                    outcome: ColabOutcome::Reused,
+                    approver: Some("owner:1".into()),
+                },
+            },
+        };
+        store.records.lock().unwrap().insert(
+            (CHANGES_NAMESPACE.to_owned(), change_key(1, alloc_id)),
+            (serde_json::to_value(rec).unwrap(), 1),
+        );
+    }
+
+    let (code, inv) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/colab",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{inv}");
+    let active = inv["data"]["active_allocations"].as_array().unwrap();
+    assert_eq!(
+        active.len(),
+        1,
+        "stale dead and duplicate ready allocations must be pruned: {active:?}"
+    );
+    assert_eq!(active[0]["runtime"]["name"], "runtimes/tofu-live");
+
+    // 5. Cross-callback delegation: Drive authorizes using Colab's already-registered callback URI!
+    let _ = send(
+        &routes,
+        Method::DELETE,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    let (code, gd_start) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/gdrive/oauth/authorize",
+        None,
+        &admin,
+        Some(json!({ "access_scope": "read_write", "include_colab": true })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{gd_start}");
+    let gd_url = url::Url::parse(gd_start["data"]["authorization_url"].as_str().unwrap()).unwrap();
+    let gd_params: BTreeMap<_, _> = gd_url.query_pairs().into_owned().collect();
+    assert!(gd_params["redirect_uri"].ends_with("/api/v4/resources/colab/oauth/callback"));
+    let (cb_code, cb_headers, _) = send_full(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/colab/oauth/callback",
+        Some(&format!("state={}&code=drive-code-456", gd_params["state"])),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(cb_code, StatusCode::SEE_OTHER);
+    assert_eq!(cb_headers[http::header::LOCATION], "/#/devices/gdrive");
+
+    let (code, gd_reconnected) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(gd_reconnected["data"]["connected"], true);
 }

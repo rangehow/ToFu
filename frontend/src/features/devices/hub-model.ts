@@ -133,6 +133,8 @@ export interface HubResourceItem {
   managed?: boolean;
   enabled?: boolean;
   has_secret?: boolean;
+  credential_id?: string;
+  credential_name?: string;
   version?: number;
   last_probe?: HubProbeSnapshot;
   action?: HubActionHint;
@@ -200,8 +202,70 @@ export interface HubPresetBlueprint {
   secret_placeholder?: string;
   setup_guide?: string;
   console_url?: string;
+  provider_family?: string;
   native_browse?: boolean;
   badges?: string[];
+}
+
+export interface ResourceCredentialSummary {
+  id: string;
+  name: string;
+  provider_family: string;
+  kind: 'shared_secret' | 'google_oauth' | string;
+  account_hint?: string;
+  notes?: string;
+  managed: boolean;
+  linked_resource_ids: string[];
+  linked_resource_names: string[];
+  scopes?: string[];
+  version?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ResourceCredentialCreatePayload {
+  id?: string;
+  name: string;
+  provider_family: string;
+  secret: string;
+  account_hint?: string;
+  notes?: string;
+}
+
+export interface ResourceCredentialPatchPayload {
+  name?: string;
+  provider_family?: string;
+  secret?: string;
+  account_hint?: string;
+  notes?: string;
+  expected_version?: number;
+}
+
+export function providerFamilyForSubtype(subtype: string): string {
+  switch (subtype.trim().toLowerCase()) {
+    case 'google_colab': case 'google_drive': case 'gdrive': case 'google': return 'google';
+    case 's3_oss': case 's3': case 'oss': case 'cos': case 'r2': case 'minio': case 'obs': case 'tos': case 'kodo': return 's3_oss';
+    case 'webdav': case 'nutstore': case 'cn_cloud_bridge': case 'dav': return 'webdav';
+    case 'alist': case 'openlist': return 'alist';
+    case 'baidu_pan': case 'baidupan': return 'baidu_pan';
+    case 'quark_pan': case 'quark': return 'quark_pan';
+    case 'aliyun_drive': case 'alipan': return 'aliyun_drive';
+    case 'pan123': return 'pan123';
+    case 'onedrive': case 'sharepoint': case 'microsoft': return 'onedrive';
+    case 'dropbox': return 'dropbox';
+    case 'cloud_compute': case 'cn_cloud_gpu': case 'cn_gpu_cloud': case 'gpu_cloud': return 'cloud_compute';
+    case 'ollama': case 'local_llm_serve': case 'vllm': case 'lmstudio': case 'local_llm': return 'local_llm';
+    case 'container_runtime': case 'docker': case 'kubernetes': return 'container_runtime';
+    case 'feishu_docs': case 'feishu': case 'yuque': case 'dingtalk': case 'feishu_yuque': return 'feishu_yuque';
+    case 'notion': return 'notion';
+    case 'zotero_library': case 'zotero': return 'zotero';
+    case 'git_forge': case 'github': case 'gitlab': case 'gitee': case 'gitea': return 'git_forge';
+    case 'model_hub': case 'modelscope': case 'huggingface': return 'model_hub';
+    case 'database_conn': case 'postgres': case 'postgresql': case 'mysql': case 'redis': case 'qdrant': case 'database': return 'database';
+    case 'search_api': return 'search_api';
+    case 'network_endpoint': return 'network_endpoint';
+    default: return 'generic';
+  }
 }
 
 export interface HubDiscoveryCandidate {
@@ -288,6 +352,7 @@ export interface HubSnapshot {
   sources: Record<string, string>;
   items: HubResourceItem[];
   presets: HubPresetBlueprint[];
+  credentials?: ResourceCredentialSummary[];
   supply_waterfall?: SupplyWaterfallTier[];
   opportunities?: ResourceOpportunity[];
   resilience?: SupplyHealthRecord[];
@@ -309,9 +374,12 @@ export interface CustomResourceCreatePayload {
   notes?: string;
   enabled?: boolean;
   secret?: string;
+  credential_id?: string;
+  save_credential_name?: string;
 }
 
-export interface CustomResourcePatchPayload extends Partial<Omit<CustomResourceCreatePayload, 'id'>> {
+export interface CustomResourcePatchPayload extends Partial<Omit<CustomResourceCreatePayload, 'id' | 'credential_id'>> {
+  credential_id?: string | null;
   clear_secret?: boolean;
   expected_version?: number;
 }

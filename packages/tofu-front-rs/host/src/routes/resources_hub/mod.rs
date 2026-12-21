@@ -14,6 +14,7 @@
 mod charter_supply;
 #[path = "../resources_hub_cloud.rs"]
 mod cloud_ops;
+mod credentials;
 mod custom_items;
 mod snapshot;
 mod snapshot_infra;
@@ -40,6 +41,10 @@ use serde_json::{Map, Value};
 use tofu_resource_fabric::hub::{clean_tags, HubAccessMode, HubHealthStatus};
 
 use charter_supply::{handle_get_charter, handle_put_charter, handle_reset_supply_health};
+use credentials::{
+    handle_create_credential, handle_delete_credential, handle_list_credentials,
+    handle_patch_credential,
+};
 use custom_items::{
     handle_create_item, handle_delete_item, handle_discover, handle_get_item, handle_list_items,
     handle_patch_item, handle_probe_all, handle_probe_item,
@@ -51,6 +56,8 @@ pub(super) const DISCOVER_PATH: &str = "/api/v4/resources/hub/discover";
 pub(super) const PROBE_ALL_PATH: &str = "/api/v4/resources/hub/probe-all";
 pub(super) const ITEMS_PATH: &str = "/api/v4/resources/hub/items";
 pub(super) const ITEMS_PREFIX: &str = "/api/v4/resources/hub/items/";
+pub(super) const CREDENTIALS_PATH: &str = "/api/v4/resources/credentials";
+pub(super) const CREDENTIALS_PREFIX: &str = "/api/v4/resources/credentials/";
 pub(super) const CHARTER_PATH: &str = "/api/v4/resources/charter";
 pub(super) const SUPPLY_RESET_PATH: &str = "/api/v4/resources/supply/reset-health";
 pub(super) const GIB: f64 = (1u64 << 30) as f64;
@@ -69,6 +76,10 @@ pub(super) enum HubRoute {
     FilesRead(String),
     FilesWrite(String),
     FilesImportKnowledge(String),
+    ListCredentials,
+    CreateCredential,
+    PatchCredential(String),
+    DeleteCredential(String),
     GetCharter,
     PutCharter,
     ResetSupplyHealth,
@@ -93,6 +104,24 @@ pub(super) fn match_route(method: &Method, path: &str) -> Option<HubRoute> {
     }
     if path == SUPPLY_RESET_PATH {
         return (*method == Method::POST).then_some(HubRoute::ResetSupplyHealth);
+    }
+    if path == CREDENTIALS_PATH {
+        return match *method {
+            Method::GET | Method::HEAD => Some(HubRoute::ListCredentials),
+            Method::POST => Some(HubRoute::CreateCredential),
+            _ => None,
+        };
+    }
+    if let Some(rest) = path.strip_prefix(CREDENTIALS_PREFIX) {
+        if !rest.is_empty() && !rest.contains('/') {
+            let credential_id = percent_decode_segment(rest)?;
+            return match *method {
+                Method::PATCH => Some(HubRoute::PatchCredential(credential_id)),
+                Method::DELETE => Some(HubRoute::DeleteCredential(credential_id)),
+                _ => None,
+            };
+        }
+        return None;
     }
     if path == ITEMS_PATH {
         return match *method {
@@ -165,6 +194,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 | HubRoute::FilesRead(_)
                 | HubRoute::FilesWrite(_)
                 | HubRoute::FilesImportKnowledge(_)
+                | HubRoute::CreateCredential
+                | HubRoute::PatchCredential(_)
+                | HubRoute::DeleteCredential(_)
                 | HubRoute::PutCharter
                 | HubRoute::ResetSupplyHealth
         )
@@ -238,6 +270,23 @@ pub(crate) async fn handle(
                 routes, method, path, &item_id, headers, body, principal, request_id,
             )
             .await,
+        ),
+        HubRoute::ListCredentials => Some(
+            handle_list_credentials(routes, method, path, headers, principal, request_id).await,
+        ),
+        HubRoute::CreateCredential => Some(
+            handle_create_credential(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        HubRoute::PatchCredential(cred_id) => Some(
+            handle_patch_credential(
+                routes, method, path, &cred_id, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        HubRoute::DeleteCredential(cred_id) => Some(
+            handle_delete_credential(routes, method, path, query, &cred_id, principal, request_id)
+                .await,
         ),
         HubRoute::GetCharter => Some(
             handle_get_charter(routes, method, path, query, headers, principal, request_id).await,

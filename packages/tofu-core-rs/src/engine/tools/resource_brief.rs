@@ -663,7 +663,7 @@ pub fn execute(
         .is_some();
 
     let gdrive_grant = data_root
-        .is_some_and(|r| r.join("config").join("gdrive-oauth.json").is_file())
+        .is_some_and(|r| tofu_resource_fabric::gdrive::has_client(&r.join("config")))
         .then(|| {
             record_get(
                 ctx.client,

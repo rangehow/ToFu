@@ -149,6 +149,8 @@ pub(super) async fn collect_model_supply(
                         managed: false,
                         enabled: true,
                         has_secret: true,
+                        credential_id: None,
+                        credential_name: None,
                         version: None,
                         last_probe: None,
                         action: Some(HubActionHint {
@@ -277,6 +279,8 @@ pub(super) async fn collect_model_supply(
                     managed: false,
                     enabled: true,
                     has_secret: false,
+                    credential_id: None,
+                    credential_name: None,
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {
@@ -389,6 +393,8 @@ pub(super) async fn collect_model_supply(
                         managed: false,
                         enabled: true,
                         has_secret: false,
+                        credential_id: None,
+                        credential_name: None,
                         version: None,
                         last_probe: None,
                         action: Some(HubActionHint {
@@ -560,6 +566,8 @@ pub(super) fn append_provider_supply_from_doc(doc: &Value, acc: &mut SnapshotAcc
             managed: false,
             enabled: true,
             has_secret: !local,
+            credential_id: None,
+            credential_name: None,
             version: None,
             last_probe: None,
             action: Some(HubActionHint {

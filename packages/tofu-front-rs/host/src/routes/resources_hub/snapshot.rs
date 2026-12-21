@@ -16,6 +16,9 @@ use tofu_resource_fabric::supply::{
 };
 
 use super::charter_supply::{load_charter, load_routing_doc};
+use super::credentials::{
+    build_credential_summaries, credential_name_map, list_credential_records,
+};
 use super::custom_items::list_custom_records;
 use super::snapshot_infra::{collect_browsers_and_proxies, collect_fabric_and_storage};
 use super::snapshot_services::collect_cloud_services;
@@ -73,6 +76,7 @@ pub(super) async fn handle_snapshot(
     let (
         fabric_res,
         custom_res,
+        creds_res,
         colab_res,
         gdrive_res,
         remote_res,
@@ -87,6 +91,7 @@ pub(super) async fn handle_snapshot(
     ) = tokio::join!(
         devices::fabric::hub_resource_center(routes, owner),
         list_custom_records(routes, owner),
+        list_credential_records(routes, owner),
         colab::hub_summary(routes, owner),
         gdrive::hub_summary(routes, owner),
         remote_access::hub_summary(routes, owner),
@@ -120,6 +125,16 @@ pub(super) async fn handle_snapshot(
         .map(|n| n.get())
         .unwrap_or(0);
 
+    let colab_summary_clone = colab_res.as_ref().ok().cloned();
+    let gdrive_summary_clone = gdrive_res.as_ref().ok().map(|g| gdrive::GdriveHubSummary {
+        configured: g.configured,
+        connected: g.connected,
+        pending: g.pending,
+        access_scope: g.access_scope,
+        account_email: g.account_email.clone(),
+        storage_usage_bytes: g.storage_usage_bytes,
+        storage_limit_bytes: g.storage_limit_bytes,
+    });
     collect_fabric_and_storage(routes, fabric_res, home_disk, home_cpus, &mut acc);
     collect_cloud_services(colab_res, gdrive_res, remote_res, &mut acc);
     collect_browsers_and_proxies(routes, browser_res, &mut acc);
@@ -187,6 +202,8 @@ pub(super) async fn handle_snapshot(
                 managed: false,
                 enabled,
                 has_secret: false,
+                credential_id: None,
+                credential_name: None,
                 version: None,
                 last_probe: None,
                 action: Some(HubActionHint {
@@ -200,19 +217,41 @@ pub(super) async fn handle_snapshot(
         }
     }
 
+    let stored_creds = creds_res.unwrap_or_default();
+    let cred_names = credential_name_map(&stored_creds);
+    let custom_records_for_creds = custom_res.as_ref().ok().cloned().unwrap_or_default();
+
     // 8. Owner-registered custom resources (Baidu/Quark/Aliyun/123Pan/Nutstore/AList/WebDAV/S3/OSS/OneDrive/Dropbox/Cloud GPU/Knowledge/DB/Network)
     match custom_res {
         Ok(records) => {
             sources.insert("cloud_registry".into(), "ok".into());
             for (record, version) in records {
                 aggregate_rev = aggregate_rev.saturating_add(version);
-                items.push(record.to_hub_item(version));
+                let cname = record
+                    .credential_id
+                    .as_deref()
+                    .and_then(|id| cred_names.get(id))
+                    .map(String::as_str);
+                items.push(record.to_hub_item_with_credential(version, cname));
             }
         }
         Err(_) => {
             sources.insert("cloud_registry".into(), "degraded".into());
         }
     }
+
+    for (_, ver) in &stored_creds {
+        aggregate_rev = aggregate_rev.saturating_add(*ver);
+    }
+    let credentials = build_credential_summaries(
+        routes,
+        owner,
+        &stored_creds,
+        &custom_records_for_creds,
+        colab_summary_clone.as_ref(),
+        gdrive_summary_clone.as_ref(),
+    )
+    .await;
 
     // 9. Tofu Knowledge Base (local document & paper RAG library)
     if let Some(kb) = knowledge_item {
@@ -325,6 +364,7 @@ pub(super) async fn handle_snapshot(
         sources,
         items: filtered,
         presets: builtin_presets(),
+        credentials,
         supply_waterfall,
         opportunities,
         resilience: active_incidents,

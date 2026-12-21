@@ -27,6 +27,8 @@ import {
   type CustomResourceCreatePayload, type CustomResourcePatchPayload, type HubDiscoveryCandidate,
   type HubProbeSnapshot, type HubResourceItem, type HubSnapshot, type ProbeAllResult,
   type ResourceCharter, type ResourceCharterPatchPayload,
+  type ResourceCredentialCreatePayload, type ResourceCredentialPatchPayload,
+  type ResourceCredentialSummary,
 } from './hub-model';
 
 export type Request = <T = unknown>(path: string, options?: RequestOptions) => Promise<T>;
@@ -52,6 +54,10 @@ export interface DevicesClient {
   createHubItem?(payload: CustomResourceCreatePayload): Promise<{ item: HubResourceItem }>;
   updateHubItem?(id: string, payload: CustomResourcePatchPayload): Promise<{ item: HubResourceItem }>;
   deleteHubItem?(id: string): Promise<{ deleted: boolean; id: string }>;
+  listResourceCredentials?(signal?: AbortSignal): Promise<{ credentials: ResourceCredentialSummary[] }>;
+  createResourceCredential?(payload: ResourceCredentialCreatePayload): Promise<{ credential: ResourceCredentialSummary }>;
+  updateResourceCredential?(id: string, payload: ResourceCredentialPatchPayload): Promise<{ credential: ResourceCredentialSummary }>;
+  deleteResourceCredential?(id: string, force?: boolean): Promise<{ deleted: boolean; id: string }>;
   probeHubItem?(id: string): Promise<{ item: HubResourceItem; probe: HubProbeSnapshot }>;
   probeAllHubItems?(): Promise<ProbeAllResult>;
   discoverHubResources?(signal?: AbortSignal): Promise<{ candidates: HubDiscoveryCandidate[]; scanned_at_ms: number }>;
@@ -97,11 +103,18 @@ export interface DevicesClient {
   releaseColab?(runtimeName: string): Promise<{ released: string }>;
   cancelColabWait?(allocationId: string): Promise<{ cancelled: string }>;
   colabStatus?(signal: AbortSignal): Promise<ColabInventory>;
-  authorizeColab?(mode: ColabMode, popup: boolean): Promise<{ authorization_url: string; flow_id: string }>;
+  authorizeColab?(
+    mode: ColabMode,
+    popup: boolean,
+    options?: { include_drive?: boolean; drive_access_scope?: 'read_write' | 'read_only' },
+  ): Promise<{ authorization_url: string; flow_id: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
   gdriveStatus?(signal: AbortSignal): Promise<GdriveStatus>;
   configureGdrive?(payload: GdriveConfigPayload): Promise<GdriveConfigResult>;
-  authorizeGdrive?(accessScope?: 'read_write' | 'read_only'): Promise<{ authorization_url: string }>;
+  authorizeGdrive?(
+    accessScope?: 'read_write' | 'read_only',
+    includeColab?: boolean,
+  ): Promise<{ authorization_url: string }>;
   disconnectGdrive?(): Promise<{ connected: boolean }>;
   gdriveFiles?(params: { folder_id?: string; q?: string; page_size?: number }, signal: AbortSignal): Promise<GdriveFileListResult>;
   gdriveReadFile?(fileId: string, maxBytes?: number): Promise<GdriveFileReadResult>;
@@ -193,6 +206,24 @@ export function createDevicesClient(request: Request = transportRequest): Device
     createHubItem: payload => send<{ item: HubResourceItem }>('/api/v4/resources/hub/items', 'POST', payload),
     updateHubItem: (id, payload) => send<{ item: HubResourceItem }>(`/api/v4/resources/hub/items/${path(id)}`, 'PATCH', payload),
     deleteHubItem: id => request<{ deleted: boolean; id: string }>(`/api/v4/resources/hub/items/${path(id)}`, { method: 'DELETE', onError: 'throw' }),
+    listResourceCredentials: signal => request<{ credentials: ResourceCredentialSummary[] }>(
+      '/api/v4/resources/credentials',
+      { method: 'GET', signal, onError: 'throw' },
+    ),
+    createResourceCredential: payload => send<{ credential: ResourceCredentialSummary }>(
+      '/api/v4/resources/credentials',
+      'POST',
+      payload,
+    ),
+    updateResourceCredential: (id, payload) => send<{ credential: ResourceCredentialSummary }>(
+      `/api/v4/resources/credentials/${path(id)}`,
+      'PATCH',
+      payload,
+    ),
+    deleteResourceCredential: (id, force) => request<{ deleted: boolean; id: string }>(
+      `/api/v4/resources/credentials/${path(id)}`,
+      { method: 'DELETE', query: force ? { force: 'true' } : undefined, onError: 'throw' },
+    ),
     probeHubItem: id => send<{ item: HubResourceItem; probe: HubProbeSnapshot }>(`/api/v4/resources/hub/items/${path(id)}/probe`, 'POST', {}),
     probeAllHubItems: () => send<ProbeAllResult>('/api/v4/resources/hub/probe-all', 'POST', {}),
     discoverHubResources: signal => request<{ candidates: HubDiscoveryCandidate[]; scanned_at_ms: number }>(
@@ -247,13 +278,20 @@ export function createDevicesClient(request: Request = transportRequest): Device
     releaseColab: runtimeName => send('/api/v4/resources/colab/release', 'POST', { runtime_name: runtimeName }),
     cancelColabWait: allocationId => send('/api/v4/resources/colab/allocations', 'POST', { allocation_id: allocationId }),
     colabStatus: signal => get('/api/v4/resources/colab/config', signal),
-    authorizeColab: (mode, popup) => send('/api/v4/resources/colab/oauth/authorize', 'POST', { mode, popup }),
+    authorizeColab: (mode, popup, options) => send(
+      '/api/v4/resources/colab/oauth/authorize',
+      'POST',
+      options ? { mode, popup, ...options } : { mode, popup },
+    ),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),
     gdriveStatus: signal => get('/api/v4/resources/gdrive', signal),
     configureGdrive: payload => send('/api/v4/resources/gdrive/config', 'PUT', payload),
-    authorizeGdrive: accessScope => send(
+    authorizeGdrive: (accessScope, includeColab) => send(
       '/api/v4/resources/gdrive/oauth/authorize', 'POST',
-      accessScope ? { access_scope: accessScope } : {},
+      {
+        ...(accessScope ? { access_scope: accessScope } : {}),
+        ...(typeof includeColab === 'boolean' ? { include_colab: includeColab } : {}),
+      },
     ),
     disconnectGdrive: () => send('/api/v4/resources/gdrive', 'DELETE'),
     gdriveFiles: (params, signal) => get('/api/v4/resources/gdrive/files', signal, params),

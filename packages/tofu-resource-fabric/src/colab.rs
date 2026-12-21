@@ -38,6 +38,19 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    pub fn granted_scopes(&self) -> Vec<String> {
+        self.scope
+            .as_deref()
+            .map(|s| s.split_ascii_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn has_scope(&self, needle: &str) -> bool {
+        self.scope
+            .as_deref()
+            .is_some_and(|scope| scope.split_ascii_whitespace().any(|item| item == needle))
+    }
+
     pub fn from_google(body: Value, new_grant: bool) -> Result<Self, &'static str> {
         let tokens: Self =
             serde_json::from_value(body).map_err(|_| "Google returned an invalid Colab grant.")?;

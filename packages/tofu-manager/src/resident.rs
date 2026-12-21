@@ -10,7 +10,6 @@ use crate::datapaths;
 use crate::envpolicy::Env;
 use crate::flock::FlockLease;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
-#[cfg(unix)]
 use crate::log_retention::LOG_FILE_MODE;
 use crate::process_owner::{self, RecordExitError};
 use crate::procfs;
@@ -261,7 +260,7 @@ pub fn owned_control_descriptor(_record: &Object) -> Option<i32> {
 }
 
 fn host_matches_kind(record: &Object, allow_rust_engine: bool, allow_rust_storage: bool) -> bool {
-    if record.str_of("host") != procfs::hostname() {
+    if !procfs::same_host(&record.str_of("host"), &procfs::hostname()) {
         return false;
     }
     let Some(pid) = record.i64_of("pid").filter(|&pid| pid > 0) else {
@@ -1885,7 +1884,8 @@ impl ResidentService {
 
     fn stop_refusal(&self, record: &Object) -> String {
         let host = record.get("host");
-        if !matches!(host, None | Some(Value::Null)) && record.str_of("host") != procfs::hostname()
+        if !matches!(host, None | Some(Value::Null))
+            && !procfs::same_host(&record.str_of("host"), &procfs::hostname())
         {
             return format!("{} service belongs to another host", self.service_name());
         }
@@ -1907,7 +1907,8 @@ impl ResidentService {
 
     fn ensure_refusal(&self, plan: &Value, record: &Object) -> String {
         let host = record.get("host");
-        if !matches!(host, None | Some(Value::Null)) && record.str_of("host") != procfs::hostname()
+        if !matches!(host, None | Some(Value::Null))
+            && !procfs::same_host(&record.str_of("host"), &procfs::hostname())
         {
             return format!("{} service belongs to another host", self.service_name());
         }

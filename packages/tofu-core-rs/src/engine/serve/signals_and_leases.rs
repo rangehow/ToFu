@@ -77,28 +77,7 @@ pub(super) fn install_redactor(
 }
 
 pub(super) fn current_hostname() -> String {
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: `gethostname` writes a NUL-terminated hostname into `buf`.
-        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
-            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            let s = String::from_utf8_lossy(&buf[..len]).trim().to_owned();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    "localhost".to_owned()
+    crate::local_hostname()
 }
 
 pub(super) fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {

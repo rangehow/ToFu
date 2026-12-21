@@ -200,6 +200,46 @@ mod imp {
         avail_extended_virtual: u64,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcpRowOwnerPid {
+        state: u32,
+        local_addr: u32,
+        local_port: u32,
+        remote_addr: u32,
+        remote_port: u32,
+        owning_pid: u32,
+    }
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const MIB_TCP_STATE_LISTEN: u32 = 2;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(security_attributes: *const c_void, name: *const u16) -> Handle;
@@ -266,6 +306,34 @@ mod imp {
             handler: Option<extern "system" fn(u32) -> Bool>,
             add: Bool,
         ) -> Bool;
+        fn GetStdHandle(std_handle: u32) -> Handle;
+        fn SetStdHandle(std_handle: u32, handle: Handle) -> Bool;
+        fn AttachConsole(process_id: u32) -> Bool;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandle(
+            file: Handle,
+            information: *mut ByHandleFileInformation,
+        ) -> Bool;
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            table: *mut c_void,
+            size: *mut u32,
+            order: Bool,
+            address_family: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
     }
 
     /// An owned Win32 Job Object configured with
@@ -676,6 +744,154 @@ mod imp {
             )))
         }
     }
+
+    fn valid_handle(handle: Handle) -> bool {
+        !handle.is_null() && handle as isize != -1
+    }
+
+    fn open_console_device(name: &str) -> Option<Handle> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and all other arguments are valid
+        // constant flags for opening a console device.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        valid_handle(handle).then_some(handle)
+    }
+
+    /// Give a GUI-subsystem CLI invocation usable std handles when a parent
+    /// console exists (cmd.exe / PowerShell). Launched from Explorer or an
+    /// installer there is no parent console and no window is allocated.
+    pub fn ensure_console_handles() {
+        let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if valid_handle(stdout) && valid_handle(stderr) && valid_handle(stdin) {
+            return;
+        }
+        // SAFETY: attaching to the parent process's console is a standard
+        // console setup call; failure simply means there is no parent console.
+        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+            if !valid_handle(stdin) {
+                if let Some(handle) = open_console_device("CONIN$") {
+                    unsafe {
+                        SetStdHandle(STD_INPUT_HANDLE, handle);
+                    }
+                }
+            }
+            if !valid_handle(stdout) {
+                if let Some(handle) = open_console_device("CONOUT$") {
+                    unsafe {
+                        SetStdHandle(STD_OUTPUT_HANDLE, handle);
+                    }
+                }
+            }
+            if !valid_handle(stderr) {
+                if let Some(handle) = open_console_device("CONOUT$") {
+                    unsafe {
+                        SetStdHandle(STD_ERROR_HANDLE, handle);
+                    }
+                }
+            }
+            return;
+        }
+        // Even without a console, redirected std handles remain usable.
+    }
+
+    /// True when `STD_ERROR_HANDLE` already refers to `file`, so a file sink
+    /// need not mirror the same line to stderr a second time.
+    pub fn stderr_is_file(file: &File) -> bool {
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        if !valid_handle(stderr) {
+            return false;
+        }
+        let mut left = ByHandleFileInformation::default();
+        let mut right = ByHandleFileInformation::default();
+        // SAFETY: both handles are valid for the duration of the call and the
+        // output structures are writable.
+        let ok = unsafe {
+            GetFileInformationByHandle(stderr, &mut left) != 0
+                && GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut right) != 0
+        };
+        ok && left.volume_serial_number == right.volume_serial_number
+            && left.file_index_high == right.file_index_high
+            && left.file_index_low == right.file_index_low
+    }
+
+    /// PIDs listening on IPv4 TCP `port` (`GetExtendedTcpTable`), matching the
+    /// Linux `/proc` attribution used for worker port conflict checks.
+    pub fn tcp_listener_pids(port: u16) -> Option<Vec<i64>> {
+        let mut size: u32 = 0;
+        // SAFETY: null table with zero size asks for the required buffer size.
+        let first = unsafe {
+            GetExtendedTcpTable(
+                null_mut(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if first != ERROR_INSUFFICIENT_BUFFER && first != 0 {
+            return None;
+        }
+        if size < std::mem::size_of::<u32>() as u32 {
+            return Some(Vec::new());
+        }
+        let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+        let mut buffer = vec![0u32; words];
+        // SAFETY: `buffer` is writable for `size` bytes and properly aligned.
+        let status = unsafe {
+            GetExtendedTcpTable(
+                buffer.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let bytes = (size as usize).min(buffer.len() * std::mem::size_of::<u32>());
+        if bytes < std::mem::size_of::<u32>() {
+            return Some(Vec::new());
+        }
+        // SAFETY: first DWORD is dwNumEntries in MIB_TCPTABLE_OWNER_PID.
+        let entries = unsafe { *buffer.as_ptr() } as usize;
+        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+        let table = buffer.as_ptr().cast::<u8>();
+        let mut pids = Vec::new();
+        for index in 0..entries {
+            let offset = std::mem::size_of::<u32>() + index * row_size;
+            if offset + row_size > bytes {
+                break;
+            }
+            // SAFETY: bounds checked above; read_unaligned copies the DWORD layout.
+            let row =
+                unsafe { std::ptr::read_unaligned(table.add(offset).cast::<MibTcpRowOwnerPid>()) };
+            if row.state != MIB_TCP_STATE_LISTEN || row.owning_pid == 0 {
+                continue;
+            }
+            let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
+            if local_port == port {
+                pids.push(i64::from(row.owning_pid));
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        Some(pids)
+    }
 }
 
 #[cfg(windows)]
@@ -710,5 +926,17 @@ mod tests {
         } else {
             assert_eq!(exe_name("tofu-server"), "tofu-server");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tcp_listener_pids_finds_this_process_listener() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let pids = tcp_listener_pids(port).expect("query tcp table");
+        assert!(
+            pids.contains(&i64::from(std::process::id())),
+            "expected own pid in {pids:?}"
+        );
     }
 }

@@ -21,7 +21,9 @@ impl LifecycleManager {
             return false;
         };
         let host = worker.str_of("host");
-        if (!host.is_empty() && host != hostname()) || !lockstatus::pid_is_server(pid) {
+        if (!host.is_empty() && !procfs::same_host(&host, &hostname()))
+            || !lockstatus::pid_is_server(pid)
+        {
             return false;
         }
         match (worker.i64_of("processStartTime"), procfs::start_ticks(pid)) {
@@ -150,7 +152,7 @@ impl LifecycleManager {
         } else {
             worker.str_of("host").to_owned()
         };
-        if host != hostname() || !procfs::pid_is_alive(pid) {
+        if !procfs::same_host(&host, &hostname()) || !procfs::pid_is_alive(pid) {
             return None;
         }
         let cwd = procfs::cwd(pid);
@@ -303,7 +305,7 @@ impl LifecycleManager {
         let here = hostname();
         let worker = Self::worker(s);
         let host = worker.str_of("host");
-        if worker.truthy("pid") && !host.is_empty() && host != here {
+        if worker.truthy("pid") && !host.is_empty() && !procfs::same_host(&host, &here) {
             let pid = value_text(&worker["pid"]);
             return format!(
                 "worker pid {pid} runs on host {host}; this Supervisor on {here} cannot observe it, so it neither records its exit nor starts another worker (start explicitly here only after {host} stopped serving this checkout)"

@@ -500,10 +500,14 @@ pub fn sanitize_environment_path(env: &mut Env) {
 pub fn process_environment() -> Env {
     let mut env: Env = std::env::vars_os()
         .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
+            let mut key = key.to_string_lossy().into_owned();
+            // Windows environment names are case-insensitive; store one
+            // canonical uppercase key so map lookups below (`PATH`,
+            // `LOCALAPPDATA`, `TOFU_*`) see values such as `Path`.
+            if cfg!(windows) {
+                key.make_ascii_uppercase();
+            }
+            (key, value.to_string_lossy().into_owned())
         })
         .collect();
     sanitize_environment_path(&mut env);

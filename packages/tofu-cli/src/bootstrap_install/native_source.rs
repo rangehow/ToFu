@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tofu_manager::{
     datapaths, envpolicy, log_retention,
     native_engine::{
@@ -158,17 +158,27 @@ pub(crate) fn initialize_storage(
     }
     let mut command = Command::new(&binary);
     command
+        .stdin(Stdio::null())
         .current_dir(project)
         .envs(environment)
         .arg("init")
         .arg("--data-dir")
         .arg(&authority);
     tofu_manager::win32::configure_background_command(&mut command);
-    let status = command
-        .status()
+    let output = command
+        .output()
         .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
-    if !status.success() {
-        return Err(format!("Native storage initialization failed ({status})"));
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("Native storage initialization failed ({})", output.status)
+        } else {
+            format!(
+                "Native storage initialization failed ({}): {detail}",
+                output.status
+            )
+        });
     }
     if !matches!(
         inspect_tofudb_authority(&authority)?,

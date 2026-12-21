@@ -240,7 +240,7 @@ impl LifecycleManager {
             }
             return Ok(true);
         }
-        if record.str_of("host") != hostname()
+        if !procfs::same_host(&record.str_of("host"), &hostname())
             || resident::process_matches(
                 record.i64_of("managerPid"),
                 record.i64_of("managerStartTime"),

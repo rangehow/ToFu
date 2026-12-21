@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 const PROTECTED_REF_NAMESPACES: [&str; 4] =
     ["refs/heads", "refs/tags", "refs/remotes", "refs/stash"];
 
-const COMMIT_IDENTITY: [(&str, &str); 4] = [
+pub(crate) const COMMIT_IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "tofu-wip-snapshot"),
     ("GIT_AUTHOR_EMAIL", "wip-snapshot@tofu.invalid"),
     ("GIT_COMMITTER_NAME", "tofu-wip-snapshot"),
@@ -57,10 +57,10 @@ pub fn parse_args(args: &[String]) -> Result<WipSnapshotOptions, String> {
     Ok(options)
 }
 
-struct ScratchIndex(PathBuf);
+pub(crate) struct ScratchIndex(PathBuf);
 
 impl ScratchIndex {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let base = std::env::temp_dir();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -79,7 +79,7 @@ impl ScratchIndex {
         Err("scratch index directory names exhausted".into())
     }
 
-    fn index_file(&self) -> PathBuf {
+    pub(crate) fn index_file(&self) -> PathBuf {
         self.0.join("index")
     }
 }
@@ -90,13 +90,18 @@ impl Drop for ScratchIndex {
     }
 }
 
-struct Git<'a> {
-    top: &'a Path,
-    index: Option<PathBuf>,
+pub(crate) struct Git<'a> {
+    pub(crate) top: &'a Path,
+    pub(crate) index: Option<PathBuf>,
 }
 
 impl Git<'_> {
-    fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    /// Run git and return `(exit_code, stdout, stderr)` without judging the exit status.
+    pub(crate) fn run_raw(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<(Option<i32>, Vec<u8>, String), String> {
         let mut command = Command::new("git");
         command
             .arg("-C")
@@ -115,23 +120,28 @@ impl Git<'_> {
         let output = command
             .output()
             .map_err(|error| format!("running git {}: {error}", args.join(" ")))?;
-        if !output.status.success() {
-            return Err(format!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(output.stdout)
+        Ok((
+            output.status.code(),
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
     }
 
-    fn text(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+        let (code, stdout, stderr) = self.run_raw(args, extra_env)?;
+        if code != Some(0) {
+            return Err(format!("git {} failed: {stderr}", args.join(" ")));
+        }
+        Ok(stdout)
+    }
+
+    pub(crate) fn text(&self, args: &[&str]) -> Result<String, String> {
         let bytes = self.run(args, &[])?;
         Ok(String::from_utf8_lossy(&bytes).trim_end().to_string())
     }
 }
 
-fn split_nul(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn split_nul(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())

@@ -60,6 +60,7 @@ mod bench;
 mod conversation_sync;
 mod docs_paths;
 mod events;
+mod execution_spec;
 mod git_changes;
 mod json;
 mod json_schema_ts;
@@ -227,6 +228,11 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             media_generation::TS_OUTPUT,
             media_generation::render_typescript(&read(root, media_generation::CONTRACT)?)?,
         ),
+        // Unified execution specification v1 Rust
+        Output::borrowed(
+            execution_spec::RUST_OUTPUT,
+            execution_spec::render_rust(&read(root, execution_spec::CONTRACT)?)?,
+        ),
         // Unified supply resilience v1 Rust + TS
         Output::borrowed(
             supply_resilience::RUST_OUTPUT,
@@ -388,6 +394,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
         project_contracts::DELIVERY_MANIFEST_RS_OUTPUT,
         media_generation::RUST_OUTPUT,
+        execution_spec::RUST_OUTPUT,
         supply_resilience::RUST_OUTPUT,
         model_catalog_bundle::RUST_OUTPUT,
         storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,

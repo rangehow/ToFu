@@ -1250,6 +1250,14 @@ pub fn is_zero_cost_offering(
     if pid.strip_prefix(LOCAL_CLI_PROVIDER_PREFIX) == Some("opencode") || pid == "opencode" {
         return mid.contains("free");
     }
+    if pid == "glm"
+        && matches!(
+            mid.as_str(),
+            "glm-4-flash" | "glm-4.5-flash" | "glm-4-flash-250414"
+        )
+    {
+        return true;
+    }
     if let (Some(inp), Some(out)) = (input_price, output_price) {
         if inp.is_finite() && out.is_finite() && inp == 0.0 && out == 0.0 {
             return true;
@@ -1616,7 +1624,8 @@ pub fn project_routing_provider_supply(
     out
 }
 
-/// Well-known free-tier provider IDs already supported in ToFu's `lib/model_info/data/`.
+/// Well-known free-tier API provider IDs supported in ToFu's provider catalogue
+/// and free-quota discovery surfaces.
 pub const FREE_TIER_PROVIDER_IDS: &[&str] = &[
     "openrouter",
     "gemini",
@@ -1627,6 +1636,10 @@ pub const FREE_TIER_PROVIDER_IDS: &[&str] = &[
     "siliconflow",
     "modelscope",
     "huggingface",
+    "mistral",
+    "glm",
+    "cloudflare",
+    "ovhcloud",
 ];
 
 #[cfg(test)]
@@ -1839,6 +1852,15 @@ mod tests {
             "openrouter",
             Some("https://openrouter.ai/api/v1"),
         ));
+        assert!(is_zero_cost_offering("glm", "glm-4-flash", None, None));
+        assert!(is_zero_cost_offering("glm", "glm-4.5-flash", None, None));
+        assert!(!is_zero_cost_offering("glm", "glm-5.3", None, None));
+        for expected in ["mistral", "glm", "cloudflare", "ovhcloud", "modelscope"] {
+            assert!(
+                FREE_TIER_PROVIDER_IDS.contains(&expected),
+                "missing free provider {expected}"
+            );
+        }
     }
 
     #[test]

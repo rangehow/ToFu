@@ -9,10 +9,16 @@
 use http::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::StatusCode;
 use serde_json::{json, Map, Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tofu_core_rs::stream::{self, StreamOutcome};
 use tofu_core_rs::wire::Protocol;
 use tofu_front_host::routes::execution::{
     HeadlessTextFuture, HeadlessTextRequest, HeadlessTextResponse, TaskExecutionFailure,
+};
+use tofu_model_routing::rate_limit::parse_upstream_response_meta;
+use tofu_model_routing::resilience::{
+    classify_supply_signal, FailureClass, FailureVerdict, ObservationSource, RawFailureSignal,
+    RouteIdentity, SupplyObservation, SHARED_BACKOFF_LADDER_MS,
 };
 
 use super::NativeExecution;
@@ -521,7 +527,78 @@ fn direct_loopback_client() -> Result<reqwest::Client, TaskExecutionFailure> {
         })
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Decide whether a single-turn headless HTTP failure is eligible for one inline
+/// cancel-preemptible retry, anchored strictly to protocol `reset_at_ms` or
+/// `SHARED_BACKOFF_LADDER_MS` (zero magic tuning constants).
+fn headless_retry_delay_ms(verdict: &FailureVerdict, now_ms: u64) -> Option<u64> {
+    if !matches!(
+        verdict.class,
+        FailureClass::RateLimitBurst | FailureClass::TransportOrUpstream
+    ) {
+        return None;
+    }
+    match verdict.reset_at_ms {
+        Some(reset_ms) => {
+            let delta = reset_ms.saturating_sub(now_ms);
+            // Only wait inline up to the second shared ladder rung (15 s); longer
+            // waits fail promptly while SupplyHealthAuthority records the exact reset.
+            (delta <= SHARED_BACKOFF_LADDER_MS[1]).then_some(delta)
+        }
+        None => Some(SHARED_BACKOFF_LADDER_MS[0]),
+    }
+}
+
 impl NativeExecution {
+    fn publish_supply_observation_best_effort(
+        &self,
+        owner_user_id: i64,
+        tenant_id: String,
+        observation: SupplyObservation,
+    ) {
+        let Some(resident_control) = self.resident_control.clone() else {
+            return;
+        };
+        let Ok(owner) = u64::try_from(owner_user_id) else {
+            return;
+        };
+        if owner == 0 {
+            return;
+        }
+        let Ok(obs_json) = serde_json::to_value(&observation) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn_blocking(move || {
+            let Ok(endpoint) =
+                crate::execution_host::engine::ControlEndpoint::from_current_service_state(
+                    &resident_control,
+                )
+            else {
+                return;
+            };
+            let _ = crate::execution_host::engine::CommandControlClient::call(
+                &endpoint,
+                "supply_health_ingest",
+                "",
+                owner,
+                json!({
+                    "tenantId": tenant_id,
+                    "observation": obs_json,
+                }),
+                None,
+            );
+        });
+    }
+
     pub(super) fn execute_headless_text_impl(
         &self,
         owner_user_id: i64,
@@ -545,127 +622,230 @@ impl NativeExecution {
             let protocol = protocol_for_target(&request.target.protocol);
             let (url, headers, payload) = build_provider_request(&request, protocol, &wire_model)?;
             let mut cancel_rx = request.cancel.take();
+            let owner_u64 = u64::try_from(owner_user_id).unwrap_or(0);
+            let route_identity = RouteIdentity {
+                provider_id: request.target.provider_id.clone(),
+                connection_id: request.target.provider_id.clone(),
+                deployment_id: wire_model.clone(),
+                logical_model_id: logical_model.clone(),
+                wire_model_id: wire_model.clone(),
+                ..Default::default()
+            };
 
-            let mut response = if is_loopback_url(&url) {
-                let client = direct_loopback_client()?;
-                let send_fut = client.post(&url).headers(headers).body(payload).send();
-                tokio::select! {
-                    biased;
-                    _ = wait_for_cancel(&mut cancel_rx) => return Ok(None),
-                    res = send_fut => res.map_err(|err| {
-                        TaskExecutionFailure::new(
-                            StatusCode::BAD_GATEWAY,
-                            "headless_text_network_error",
-                            "Upstream provider network error",
-                            format!("Upstream local provider request failed: {err}"),
-                        )
-                    })?,
-                }
-            } else {
-                if self
-                    .compaction_storage
-                    .as_ref()
-                    .is_some_and(|(storage, _)| {
-                        u64::try_from(owner_user_id).ok() != Some(storage.owner_id())
-                    })
-                {
-                    return Err(TaskExecutionFailure::new(
-                        StatusCode::FORBIDDEN,
-                        "headless_text_network_owner_mismatch",
-                        "Headless text network owner mismatch",
-                        "The provider network belongs to another owner.",
-                    ));
-                }
-                let Some(network) = self.outbound_network() else {
-                    return Err(TaskExecutionFailure::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "headless_text_network_unavailable",
-                        "Headless text network unavailable",
-                        "The native outbound network binding is unavailable.",
-                    ));
-                };
-                let client = network.exact_client(Some("subscription".into()));
-                let send_fut = client.send(&url, |http_client| {
-                    http_client
+            let mut attempt: u8 = 0;
+            loop {
+                let mut response = if is_loopback_url(&url) {
+                    let client = direct_loopback_client()?;
+                    let send_fut = client
                         .post(&url)
                         .headers(headers.clone())
                         .body(payload.clone())
-                });
-                tokio::select! {
-                    biased;
-                    _ = wait_for_cancel(&mut cancel_rx) => return Ok(None),
-                    res = send_fut => res.map_err(|err| {
-                        TaskExecutionFailure::new(
-                            StatusCode::BAD_GATEWAY,
-                            "headless_text_network_error",
-                            "Upstream provider network error",
-                            format!("Upstream provider request failed: {err}"),
-                        )
-                    })?,
-                }
-            };
-
-            let status = response.status();
-            let content_type = response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            let mut body_bytes = Vec::new();
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = wait_for_cancel(&mut cancel_rx) => {
-                        drop(response);
-                        return Ok(None);
+                        .send();
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&mut cancel_rx) => return Ok(None),
+                        res = send_fut => res.map_err(|err| {
+                            TaskExecutionFailure::new(
+                                StatusCode::BAD_GATEWAY,
+                                "headless_text_network_error",
+                                "Upstream provider network error",
+                                format!("Upstream local provider request failed: {err}"),
+                            )
+                        })?,
                     }
-                    chunk = response.chunk() => chunk,
-                };
-                match next {
-                    Ok(Some(chunk)) => body_bytes.extend_from_slice(&chunk),
-                    Ok(None) => break,
-                    Err(err) => {
-                        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-                            return Ok(None);
-                        }
+                } else {
+                    if self
+                        .compaction_storage
+                        .as_ref()
+                        .is_some_and(|(storage, _)| {
+                            u64::try_from(owner_user_id).ok() != Some(storage.owner_id())
+                        })
+                    {
                         return Err(TaskExecutionFailure::new(
-                            StatusCode::BAD_GATEWAY,
-                            "headless_text_stream_error",
-                            "Upstream response read failed",
-                            format!("Upstream provider response read failed: {err}"),
+                            StatusCode::FORBIDDEN,
+                            "headless_text_network_owner_mismatch",
+                            "Headless text network owner mismatch",
+                            "The provider network belongs to another owner.",
                         ));
                     }
+                    let Some(network) = self.outbound_network() else {
+                        return Err(TaskExecutionFailure::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "headless_text_network_unavailable",
+                            "Headless text network unavailable",
+                            "The native outbound network binding is unavailable.",
+                        ));
+                    };
+                    let client = network.exact_client(Some("subscription".into()));
+                    let send_fut = client.send(&url, |http_client| {
+                        http_client
+                            .post(&url)
+                            .headers(headers.clone())
+                            .body(payload.clone())
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&mut cancel_rx) => return Ok(None),
+                        res = send_fut => res.map_err(|err| {
+                            TaskExecutionFailure::new(
+                                StatusCode::BAD_GATEWAY,
+                                "headless_text_network_error",
+                                "Upstream provider network error",
+                                format!("Upstream provider request failed: {err}"),
+                            )
+                        })?,
+                    }
+                };
+
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let resp_headers: Vec<(String, String)> = response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|val| (name.as_str().to_owned(), val.to_owned()))
+                    })
+                    .collect();
+                let mut body_bytes = Vec::new();
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&mut cancel_rx) => {
+                            drop(response);
+                            return Ok(None);
+                        }
+                        chunk = response.chunk() => chunk,
+                    };
+                    match next {
+                        Ok(Some(chunk)) => body_bytes.extend_from_slice(&chunk),
+                        Ok(None) => break,
+                        Err(err) => {
+                            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                                return Ok(None);
+                            }
+                            return Err(TaskExecutionFailure::new(
+                                StatusCode::BAD_GATEWAY,
+                                "headless_text_stream_error",
+                                "Upstream response read failed",
+                                format!("Upstream provider response read failed: {err}"),
+                            ));
+                        }
+                    }
                 }
-            }
 
-            if !status.is_success() {
-                let detail = String::from_utf8_lossy(&body_bytes);
-                return Err(upstream_failure(status, &detail));
-            }
+                let now_ms = now_unix_ms();
+                if !status.is_success() {
+                    let detail = String::from_utf8_lossy(&body_bytes);
+                    let verdict = classify_supply_signal(&RawFailureSignal {
+                        source: ObservationSource::LiveHttp,
+                        http_status: Some(status.as_u16()),
+                        headers: &resp_headers,
+                        error_code: None,
+                        body_or_detail: &detail,
+                        route: &route_identity,
+                        now_ms,
+                        oauth_refresh_exhausted: false,
+                    });
+                    if owner_u64 > 0 && !route_identity.provider_id.is_empty() {
+                        self.circuit_breaker.authority().record_verdict(
+                            &request.tenant_id,
+                            owner_u64,
+                            &verdict,
+                            ObservationSource::LiveHttp,
+                            now_ms,
+                        );
+                        self.publish_supply_observation_best_effort(
+                            owner_user_id,
+                            request.tenant_id.clone(),
+                            SupplyObservation::Failure {
+                                scope: verdict.scope.clone(),
+                                class: verdict.class,
+                                horizon: verdict.horizon,
+                                source: ObservationSource::LiveHttp,
+                                upstream_code: verdict.upstream_code.clone(),
+                                detail: Some(verdict.detail.clone()),
+                                persist_durable: verdict.persist_durable,
+                                observed_at_ms: now_ms,
+                            },
+                        );
+                    }
+                    if attempt == 0 {
+                        if let Some(delay_ms) = headless_retry_delay_ms(&verdict, now_ms) {
+                            attempt = 1;
+                            if delay_ms > 0 {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_cancel(&mut cancel_rx) => return Ok(None),
+                                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    return Err(upstream_failure(status, &detail));
+                }
 
-            let (text, input_tokens, output_tokens) = decode_response_body(
-                protocol,
-                &logical_model,
-                request.max_output_tokens,
-                &content_type,
-                &body_bytes,
-            )
-            .map_err(|detail| {
-                TaskExecutionFailure::new(
-                    StatusCode::BAD_GATEWAY,
-                    "headless_text_decode_error",
-                    "Upstream response decode error",
-                    detail,
+                let (text, input_tokens, output_tokens) = decode_response_body(
+                    protocol,
+                    &logical_model,
+                    request.max_output_tokens,
+                    &content_type,
+                    &body_bytes,
                 )
-            })?;
+                .map_err(|detail| {
+                    TaskExecutionFailure::new(
+                        StatusCode::BAD_GATEWAY,
+                        "headless_text_decode_error",
+                        "Upstream response decode error",
+                        detail,
+                    )
+                })?;
 
-            Ok(Some(HeadlessTextResponse {
-                text,
-                model: logical_model,
-                input_tokens,
-                output_tokens,
-            }))
+                if owner_u64 > 0 && !route_identity.provider_id.is_empty() {
+                    let (_, meta) = parse_upstream_response_meta(
+                        resp_headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                        now_ms,
+                    );
+                    self.circuit_breaker.authority().record_route_success(
+                        &request.tenant_id,
+                        owner_u64,
+                        &route_identity,
+                        &url,
+                        &request.lineage,
+                        &logical_model,
+                        false,
+                        &meta,
+                        now_ms,
+                    );
+                    if attempt > 0 {
+                        self.publish_supply_observation_best_effort(
+                            owner_user_id,
+                            request.tenant_id.clone(),
+                            SupplyObservation::Success {
+                                scope: route_identity.deployment_scope(),
+                                observed_at_ms: now_ms,
+                            },
+                        );
+                    }
+                }
+
+                return Ok(Some(HeadlessTextResponse {
+                    text,
+                    model: logical_model,
+                    input_tokens,
+                    output_tokens,
+                }));
+            }
         })
     }
 }
@@ -745,5 +925,138 @@ mod tests {
             .expect("client must time out promptly against an accepting-but-silent listener")
             .expect_err("silent listener must yield a request error");
         assert!(err.is_timeout(), "expected timeout error, got: {err}");
+    }
+
+    #[test]
+    fn headless_retry_delay_respects_failure_class_and_protocol_reset() {
+        use tofu_model_routing::resilience::{
+            FailureClass, FailureVerdict, OutageHorizon, SupplyScope, SHARED_BACKOFF_LADDER_MS,
+        };
+
+        let make = |class, reset_at_ms| FailureVerdict {
+            class,
+            scope: SupplyScope::Deployment {
+                provider_id: "p".into(),
+                connection_id: "p".into(),
+                deployment_id: "m".into(),
+            },
+            horizon: OutageHorizon::TransientBackoff,
+            persist_durable: false,
+            upstream_code: None,
+            reset_at_ms,
+            quota_snapshot: None,
+            detail: String::new(),
+        };
+
+        let now = 1_000_000;
+        assert_eq!(
+            super::headless_retry_delay_ms(&make(FailureClass::RateLimitBurst, Some(now + 250)), now),
+            Some(250)
+        );
+        assert_eq!(
+            super::headless_retry_delay_ms(
+                &make(FailureClass::RateLimitBurst, Some(now + 60_000)),
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            super::headless_retry_delay_ms(&make(FailureClass::TransportOrUpstream, None), now),
+            Some(SHARED_BACKOFF_LADDER_MS[0])
+        );
+        assert_eq!(
+            super::headless_retry_delay_ms(&make(FailureClass::QuotaExhausted, Some(now + 500)), now),
+            None
+        );
+        assert_eq!(
+            super::headless_retry_delay_ms(&make(FailureClass::AuthInvalid, None), now),
+            None
+        );
+        assert_eq!(
+            super::headless_retry_delay_ms(&make(FailureClass::RequestInvalid, None), now),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_text_retries_transient_429_and_heals_supply_health() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = if n == 0 {
+                    let body = r#"{"error":{"message":"rate limit"}}"#;
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"choices":[{"message":{"content":"recovered"}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        struct UnusedLauncher;
+        impl crate::execution_host::SessionLauncher for UnusedLauncher {
+            fn launch(
+                &self,
+                _task: &crate::execution_host::StartRequest,
+                _control: Arc<crate::execution_host::TaskControl>,
+                _cancel: crate::execution_host::CancelToken,
+                _sink: Arc<dyn crate::execution_host::EventSink>,
+            ) -> Result<crate::execution_host::SessionReport, crate::execution_host::HostError>
+            {
+                Err(crate::execution_host::HostError::LaunchFailed {
+                    detail: "unused".into(),
+                })
+            }
+        }
+        let host = Arc::new(crate::execution_host::NativeExecutionHost::new(Arc::new(
+            UnusedLauncher,
+        )));
+        let exec = crate::native_execution::NativeExecution::new(host);
+        let req = tofu_front_host::routes::execution::HeadlessTextRequest {
+            tenant_id: "default".into(),
+            lineage: "test-headless".into(),
+            target: tofu_front_host::routes::execution::HeadlessTextTarget {
+                model_id: "m1".into(),
+                wire_model: "m1".into(),
+                provider_id: "p1".into(),
+                base_url: format!("http://{addr}/v1"),
+                protocol: "openai".into(),
+                api_key: String::new(),
+                extra_headers: vec![],
+            },
+            system_prompt: None,
+            messages: vec![serde_json::json!({"role": "user", "content": "hi"})],
+            temperature: None,
+            max_output_tokens: None,
+            cancel: None,
+        };
+        let out = exec
+            .execute_headless_text_impl(7, req)
+            .await
+            .expect("should recover on second attempt")
+            .expect("should not cancel");
+        assert_eq!(out.text, "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
     }
 }

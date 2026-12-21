@@ -1245,54 +1245,19 @@ fn apply_native_supply_failover(
     trail: Vec<Value>,
     worktree_status: &str,
 ) -> String {
-    attempt_config.remove("externalRuntime");
-    attempt_config.remove(tofu_oauth::antigravity::ATTEMPT_ACCOUNT);
-    for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
-        attempt_config.remove(stale_pin);
-    }
-    for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
-        if attempt_config
-            .get(provider_key)
-            .and_then(Value::as_str)
-            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-        {
-            attempt_config.remove(provider_key);
-        }
-    }
-    let stale_model_ref = attempt_config
-        .get("modelRef")
-        .and_then(Value::as_object)
-        .is_some_and(|mr| {
-            mr.get("provider_id")
-                .or_else(|| mr.get("providerId"))
-                .and_then(Value::as_str)
-                .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-                || mr
-                    .get("model_id")
-                    .or_else(|| mr.get("modelId"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|mid| !mid.is_empty() && mid != native_model)
-        });
-    if stale_model_ref {
-        attempt_config.remove("modelRef");
-    }
-    attempt_config.insert("model".into(), json!(native_model));
-    attempt_config.insert(
-        "_freeSupplyFailover".into(),
-        json!({
-            "trail": trail,
-            "worktreeStatus": worktree_status,
-        }),
-    );
-    native_model
+    super::super::execution_spec::apply_native_failover(
+        attempt_config,
+        native_model,
+        trail,
+        worktree_status,
+    )
 }
 
 pub(super) const SUPPLY_RESUME_AFTER_MS_KEY: &str = "_supplyResumeAfterMs";
 pub(super) const SUPPLY_RESUME_ROUTING_REVISION_KEY: &str = "_supplyResumeRoutingRevision";
 pub(super) const SUPPLY_RESUME_SOURCE_ATTEMPT_KEY: &str = "_supplyResumeSourceAttemptId";
-/// Protocol ceiling matching TofuDB's `MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS`
-/// (24h) for a single `worker_job.defer` step.
-const MAX_SUPPLY_DEFER_STEP_MS: u64 = 86_400_000;
+#[cfg(test)]
+const MAX_SUPPLY_DEFER_STEP_MS: u64 = super::durable_wake::MAX_WORKER_JOB_DEFER_STEP_MS;
 
 /// Compute the durable `worker_job.defer` deadline for a pending supply-recovery
 /// successor attempt, or `None` when the attempt should enter immediately
@@ -1328,7 +1293,10 @@ fn compute_supply_resume_defer_until_ms(
         owner_user_id,
         now_ms,
     )?;
-    Some(resume_after_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS)))
+    Some(super::durable_wake::clamp_defer_available_at_ms(
+        now_ms,
+        resume_after_ms,
+    ))
 }
 
 /// True when a settled failed Turn is an autonomous/background execution whose
@@ -1344,25 +1312,13 @@ fn is_background_supply_resume_eligible(
     if super::bootstrap_turn::is_attended_checkpoint_recovery(attempt, attempt_config) {
         return false;
     }
-    if attempt_config
-        .get(SUPPLY_RESUME_AFTER_MS_KEY)
-        .and_then(Value::as_u64)
-        == Some(wake_at_ms)
-    {
+    let spec = super::super::execution_spec::parse_execution_spec(attempt_config, "", None, 0);
+    if spec.continuity.supply_resume_after_ms == Some(wake_at_ms) {
         return false;
     }
-    let is_delegated_worker = attempt_config
-        .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY);
-    let is_goal = attempt_config
-        .get("goalRunId")
-        .is_some_and(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true));
-    let is_autopilot = attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true);
-    let is_automation = attempt_config
-        .get(tofu_contracts::automation_agent::ATTEMPT_FIELD)
-        .is_some_and(Value::is_object);
     let is_nonhuman_origin =
         turn_origin_initiator.is_some_and(|init| !init.is_empty() && init != "human");
-    is_delegated_worker || is_goal || is_autopilot || is_automation || is_nonhuman_origin
+    super::super::execution_spec::is_autonomous_background(&spec.continuity) || is_nonhuman_origin
 }
 
 /// Lazy `ProviderPort` for scheduled background compaction so plain chats never
@@ -1503,22 +1459,20 @@ fn execute_conversation_attempt(
         now_unix_ms(),
     ) {
         let now_ms = now_unix_ms();
-        let bounded_until = defer_until_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS));
+        let bounded_until =
+            super::durable_wake::clamp_defer_available_at_ms(now_ms, defer_until_ms);
         if bounded_until > now_ms {
-            let args = json!({
-                "task_id": task_id,
-                "worker_id": claim.worker_id,
-                "fencing_token": claim.fencing_token,
-                "now_ms": now_ms,
-                "available_at_ms": bounded_until,
-                "replay_cursor": job["replayCursor"],
-                "observed_cancel_sequence": job["cancelSequence"],
-                "observed_wake_sequence": job["wakeSequence"],
-            });
-            if let Ok(reply) = ctx
-                .client
-                .command("worker_job.defer", args.as_object(), None, None)
-            {
+            if let Ok(reply) = super::durable_wake::defer_worker_job_bounded(
+                &ctx.client,
+                task_id,
+                &claim,
+                &job,
+                now_ms,
+                bounded_until,
+                None,
+                None,
+                &[],
+            ) {
                 if reply["ok"] == true {
                     eprintln!(
                         "tofu-engine serve: deferred background supply-recovery attempt {attempt_id} until {bounded_until}ms"

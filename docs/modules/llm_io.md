@@ -174,6 +174,27 @@ models existed.
   a deferred recovery successor via `worker_job.defer` (clamped to TofuDB's 24h
   protocol step) so zero worker threads block while waiting for quota reset.
 
+- **Non-session & bypassed LLM callers + Swarm external runtime bridge**:
+  `packages/tofu-core-rs/src/engine/supply_broker.rs` exposes
+  `FailoverProviderPort::stream_with_model` and `invoke_text_with_failover` for
+  unbilled non-interactive pipelines (`research_document.rs`), while metered
+  single-attempt paths (`metered_text.rs`, paid `manual_compaction.rs`,
+  `research_protocol_draft.rs`, `timer_model_check.rs`, `personal_timer.rs`,
+  `knowledge_enrichment.rs`) wire `ProviderCircuitBreaker` + `OAuthTokenManager`
+  without weakening single-attempt direct-billing holds; free/unbilled
+  `manual_compaction.rs` resolves verified sibling targets for automatic failover,
+  and `headless_text.rs` records `SupplyHealthAuthority` verdicts + cross-process
+  `supply_health_ingest` observations with one cancel-preemptible retry on
+  protocol-bounded `RateLimitBurst` / `TransportOrUpstream`.
+  `packages/tofu-core-rs/src/engine/serve/external_runtime.rs` unifies external
+  CLI/ACP health tracking and dynamic native fallback across both direct/worker
+  Turns (`antigravity.rs`) and Swarm external sub-agents (`swarm_native.rs`),
+  which automatically fall back to `FailoverProviderPort` native execution when
+  an external CLI fails or is cooling.
+  `packages/tofu-core-rs/src/engine/tool_output_budget.rs` enforces redaction
+  before UTF-8-safe head/tail truncation across verification feedback and
+  delegated worker summaries.
+
 **Alternatives considered.** Per-path ad-hoc retry loops with numeric score
 weights or retry caps (rejected: violates Standing Principles 4 and 5 and
 creates split-brain cooldowns); blindly replaying partial visible text on

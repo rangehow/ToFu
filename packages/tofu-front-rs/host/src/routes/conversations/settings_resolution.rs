@@ -48,15 +48,24 @@ pub(in crate::routes) fn normalize_tool_profile(raw: Option<&Value>) -> &'static
 fn normalize_external_runtime(raw: Option<&Value>) -> Option<Value> {
     let obj = raw?.as_object()?;
     let runtime = py_truthy_str(obj.get("runtime")).trim().to_owned();
-    let subscription = py_truthy_str(obj.get("subscription")).trim().to_owned();
-    if matches!(
-        (runtime.as_str(), subscription.as_str()),
-        ("acp", "antigravity") | ("opencode_acp", "opencode")
-    ) {
-        Some(json!({"runtime": runtime, "subscription": subscription}))
-    } else {
-        None
+    let subscription_raw = py_truthy_str(obj.get("subscription")).trim().to_owned();
+    let sub_opt = (!subscription_raw.is_empty()).then_some(subscription_raw.as_str());
+    let spec = tofu_agent_runtime::registry::resolve_pair(&runtime, sub_opt)?;
+    let mut out = Map::new();
+    out.insert("runtime".to_owned(), Value::String(spec.driver.to_owned()));
+    out.insert(
+        "subscription".to_owned(),
+        Value::String(spec.subscription.to_owned()),
+    );
+    if let Some(exe) = obj
+        .get("executable")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("executable".to_owned(), Value::String(exe.to_owned()));
     }
+    Some(Value::Object(out))
 }
 
 pub(in crate::routes) fn normalize_model_ref(raw: Option<&Value>) -> Option<Map<String, Value>> {

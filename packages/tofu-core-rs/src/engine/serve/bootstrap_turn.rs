@@ -947,19 +947,7 @@ pub(super) fn load_initial_messages(
 }
 
 fn sanitize_successor_config(source_config: &Map<String, Value>) -> Value {
-    let mut clean = Map::new();
-    for (key, value) in source_config {
-        if key == WORKER_EXECUTION_CONFIG_KEY
-            || key == "_resumeSource"
-            || key == super::execute_job::SUPPLY_RESUME_AFTER_MS_KEY
-            || key == super::execute_job::SUPPLY_RESUME_ROUTING_REVISION_KEY
-            || key == super::execute_job::SUPPLY_RESUME_SOURCE_ATTEMPT_KEY
-        {
-            continue;
-        }
-        clean.insert(key.clone(), value.clone());
-    }
-    Value::Object(clean)
+    super::super::execution_spec::strip_for_successor(source_config)
 }
 
 pub(super) fn build_lookup_from_config(
@@ -967,49 +955,7 @@ pub(super) fn build_lookup_from_config(
     attempt_config: &Map<String, Value>,
     model: &str,
 ) -> RouteLookup {
-    let mut lookup = RouteLookup::for_model(owner_user_id, model);
-    let model_ref = attempt_config.get("modelRef").and_then(Value::as_object);
-    if let Some(creator) = attempt_config
-        .get("creatorId")
-        .or_else(|| attempt_config.get("creator_id"))
-        .or_else(|| model_ref.and_then(|r| r.get("creator_id").or_else(|| r.get("creatorId"))))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.creator_id = Some(creator.to_owned());
-    }
-    if let Some(preferred) = attempt_config
-        .get("preferredProviderId")
-        .or_else(|| attempt_config.get("providerId"))
-        .or_else(|| {
-            attempt_config
-                .get("routing")
-                .and_then(|r| r.get("preferred_provider_id"))
-        })
-        .or_else(|| model_ref.and_then(|r| r.get("provider_id").or_else(|| r.get("providerId"))))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.preferred_provider_id = Some(preferred.to_owned());
-    }
-    if let Some(offering) = attempt_config
-        .get("offeringId")
-        .or_else(|| attempt_config.get("offering_id"))
-        .or_else(|| model_ref.and_then(|r| r.get("offering_id").or_else(|| r.get("offeringId"))))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.offering_id = Some(offering.to_owned());
-    }
-    if let Some(deployment) = attempt_config
-        .get("deploymentId")
-        .or_else(|| attempt_config.get("deployment_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.deployment_id = Some(deployment.to_owned());
-    }
-    lookup
+    super::super::execution_spec::build_route_lookup(owner_user_id, attempt_config, model)
 }
 
 pub(super) fn build_provider_from_config(
@@ -2775,16 +2721,12 @@ fn restart_reissue_command_id(
 }
 
 fn successor_initial_command_id(prefix: &str, attempt_id: &str) -> String {
-    let candidate = format!("{prefix}:{attempt_id}");
-    if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
-        <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
-        candidate
-    } else {
-        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("{prefix}:h:{digest}")
-    }
+    tofu_bytes_util::command_id::bounded_command_id_with_suffix_budget(
+        format!("{prefix}:{attempt_id}"),
+        &format!("{prefix}:h:"),
+        RESTART_DISPATCH_SUFFIX.len(),
+        super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES,
+    )
 }
 
 fn successor_reissue_command_id(

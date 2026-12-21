@@ -380,19 +380,18 @@ pub(super) fn defer_claimed_effect(ctx: &ServeContext, job: &Value, claim: &Work
     let mut retry_sleep_ms = FAILURE_BACKOFF_MS;
     loop {
         let now = now_unix_ms();
-        let args = json!({
-            "task_id":id,"worker_id":claim.worker_id,
-            "fencing_token":claim.fencing_token,"now_ms":now,
-            "available_at_ms":now.saturating_add(defer_delay_ms),
-            "replay_cursor":job["replayCursor"],
-            "observed_cancel_sequence":job["cancelSequence"],
-            "observed_wake_sequence":job["wakeSequence"],
-        });
         let command = format!("integration-defer:{}:{}:{now}", id, claim.fencing_token);
-        match ctx
-            .client
-            .command("worker_job.defer", args.as_object(), Some(&command), None)
-        {
+        match super::durable_wake::defer_worker_job_bounded(
+            &ctx.client,
+            id,
+            claim,
+            job,
+            now,
+            now.saturating_add(defer_delay_ms),
+            Some(&command),
+            None,
+            &[],
+        ) {
             Ok(_) => break,
             Err(error) if error.retryable && !ctx.shutdown.load(Ordering::SeqCst) => {
                 thread::sleep(Duration::from_millis(retry_sleep_ms));

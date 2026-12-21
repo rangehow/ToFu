@@ -638,10 +638,7 @@ pub(super) fn read_conversation_doc_tail_window(
 }
 
 fn bounded_final_content(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .take(FINAL_ANSWER_SUMMARY_CHARS)
-        .collect()
+    crate::engine::tool_output_budget::bound_summary_chars(raw, FINAL_ANSWER_SUMMARY_CHARS)
 }
 
 fn extract_assistant_content_from_messages(
@@ -2657,12 +2654,16 @@ pub(super) fn tool_delegate_project_work(
     .unwrap_or_else(|| "default".to_owned());
     let mut worker_model = native_fallback_model.clone();
 
-    // External ACP free worker pool:
-    // - Explicit `settings.workerRuntime == opencode_acp` keeps its pinned behavior.
+    // External CLI worker pool:
+    // - Explicit `runtime` arg (or `settings.workerRuntime`) resolves through the
+    //   single `tofu_agent_runtime::registry` (supporting `opencode_acp`, `acp`
+    //   for Antigravity, `codex_app_server`, `claude_code`, `command_code_acp`,
+    //   `qwen_acp`, `kiro_acp`, `copilot_acp`, `gemini_acp`, or `"native"`).
     // - Otherwise, when the owner/project Resource Charter enables free external
     //   workers and prefers free-first for this `work_class`, automatically pick
-    //   the best healthy (non-cooled) OpenCode free model with full rotation AND
-    //   automatic failover back to `native_fallback_model` if free models fail!
+    //   the best healthy zero-cost CLI pool (OpenCode Free -> verified
+    //   Antigravity CLI) with sibling-model rotation AND automatic failover back
+    //   to `native_fallback_model` if free/CLI models fail!
     let opencode_selection = json!({
         "runtime": "opencode_acp",
         "subscription": "opencode",
@@ -2684,36 +2685,39 @@ pub(super) fn tool_delegate_project_work(
             .and_then(Value::as_object)
             .and_then(|settings| settings.get("workerRuntime").cloned())
     });
-    let settings_opencode = settings_runtime.as_ref() == Some(&opencode_selection);
-    let settings_codex = settings_runtime
-        .as_ref()
-        .and_then(|v| v.get("runtime"))
-        .and_then(Value::as_str)
-        == Some("codex_app_server");
-    let settings_claude = settings_runtime
-        .as_ref()
-        .and_then(|v| v.get("runtime"))
-        .and_then(Value::as_str)
-        == Some("claude_code");
-    let charter_prefers_opencode = runtime_arg.is_none()
-        && !settings_codex
-        && !settings_claude
-        && charter.prefers_free_external_worker(work_class);
-    let (requested_opencode_explicit, requested_vendor_runtime) = match runtime_arg {
-        Some("opencode_acp") => (true, None),
-        Some("codex_app_server") => (false, Some(("codex_app_server", "codex"))),
-        Some("claude_code") => (false, Some(("claude_code", "claude"))),
-        Some(other) => {
-            return ToolRun::Finished {
-                output: format!("Error: unsupported worker runtime `{other}`"),
-                is_error: true,
-            };
-        }
-        None => (false, None),
+    let settings_runtime_spec = settings_runtime.as_ref().and_then(|v| {
+        let obj = v.as_object()?;
+        let drv = obj.get("runtime").and_then(Value::as_str)?;
+        let sub = obj.get("subscription").and_then(Value::as_str);
+        tofu_agent_runtime::registry::resolve_pair(drv, sub)
+    });
+    let settings_opencode = settings_runtime_spec.is_some_and(|s| s.driver == "opencode_acp");
+    let force_native = runtime_arg == Some("native");
+    let requested_spec = match runtime_arg {
+        None | Some("native") => None,
+        Some(other) => match tofu_agent_runtime::registry::find_spec_by_driver(other) {
+            Some(spec) => Some(spec),
+            None => {
+                return ToolRun::Finished {
+                    output: format!("Error: unsupported worker runtime `{other}`"),
+                    is_error: true,
+                };
+            }
+        },
     };
+    let effective_pinned_spec = if force_native {
+        None
+    } else {
+        requested_spec.or(settings_runtime_spec)
+    };
+    let requested_opencode_explicit = requested_spec.is_some_and(|s| s.driver == "opencode_acp");
+    let charter_prefers_opencode = !force_native
+        && effective_pinned_spec.is_none()
+        && charter.prefers_free_external_worker(work_class);
     let mut use_opencode = false;
     let mut external_runtime_driver: Option<&'static str> = None;
     let mut external_runtime_selection: Option<Value> = None;
+    let mut external_antigravity_account: Option<String> = None;
     let mut opencode_fallback_models: Vec<String> = Vec::new();
     let mut skipped_cooled_free: Vec<String> = Vec::new();
     let mut supply_resolution = "native_owner_route";
@@ -2726,33 +2730,146 @@ pub(super) fn tool_delegate_project_work(
     let route_external_admitted =
         delegate_external_runtime_admitted(cc.data_root, cc.storage.owner_user_id);
 
-    let settings_vendor_runtime = if settings_codex {
-        Some(("codex_app_server", "codex"))
-    } else if settings_claude {
-        Some(("claude_code", "claude"))
-    } else {
-        None
+    let load_verified_antigravity_account = || -> Option<String> {
+        cc.storage
+            .client
+            .query(
+                "model_routing.get",
+                json!({
+                    "owner_user_id": cc.storage.owner_user_id,
+                    "tenant_id": "",
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|row| tofu_oauth::antigravity::verified_account(&row).map(str::to_owned))
     };
-    if let Some((driver, subscription)) = requested_vendor_runtime.or(settings_vendor_runtime) {
-        external_runtime_driver = Some(driver);
-        external_runtime_selection = Some(json!({
-            "runtime": driver,
-            "subscription": subscription,
-        }));
-        if let Some(chosen) = explicit_model.clone() {
-            worker_model = chosen;
-        } else if worker_model == "default" {
-            worker_model = if driver == "codex_app_server" {
-                "gpt-5.3-codex".to_owned()
-            } else {
-                "claude-sonnet-4-6".to_owned()
-            };
-        }
-        supply_resolution = if driver == "codex_app_server" {
-            "codex_app_server_cli"
+
+    if let Some(spec) = effective_pinned_spec.filter(|s| s.driver != "opencode_acp") {
+        let source_label = if requested_spec.is_some() {
+            "runtime_arg"
         } else {
-            "claude_code_cli"
+            "conversation_settings"
         };
+        if !route_external_admitted {
+            if requested_spec.is_some() && !charter.auto_fallback_on_free_failure {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error: external runtime `{}` is not admitted on this host",
+                        spec.driver
+                    ),
+                    is_error: true,
+                };
+            }
+            route_skipped.push(json!({
+                "runtime": spec.driver,
+                "source": source_label,
+                "reason": "external_runtime_not_admitted_on_host",
+            }));
+        } else if spec.driver == "acp" {
+            let cli_ok = tofu_oauth::antigravity::find_cli().is_some();
+            let account = cli_ok.then(load_verified_antigravity_account).flatten();
+            if let Some(account_id) = account {
+                let (healthy, skipped) = cc
+                    .data_root
+                    .map(|root| {
+                        super::resource_brief::select_healthy_antigravity_models(
+                            root,
+                            cc.storage.client,
+                            cc.storage.owner_user_id,
+                            explicit_model.as_deref(),
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or_default();
+                skipped_cooled_free = skipped;
+                if let Some(chosen) = healthy.first().cloned().or_else(|| explicit_model.clone()) {
+                    external_runtime_driver = Some(spec.driver);
+                    external_runtime_selection = Some(json!({
+                        "runtime": spec.driver,
+                        "subscription": spec.subscription,
+                    }));
+                    external_antigravity_account = Some(account_id);
+                    worker_model = chosen.clone();
+                    opencode_fallback_models =
+                        healthy.into_iter().filter(|id| id != &chosen).collect();
+                    supply_resolution = "antigravity_cli_pool";
+                    route_chosen_provider = Some(spec.display_name.to_owned());
+                    route_chosen_tier = Some("free");
+                } else if charter.auto_fallback_on_free_failure {
+                    route_skipped.push(json!({
+                        "runtime": spec.driver,
+                        "source": source_label,
+                        "reason": "no_healthy_cached_antigravity_model",
+                    }));
+                    supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+                } else {
+                    return ToolRun::Finished {
+                        output: "Error: no Antigravity model supplied and no healthy model in runtime-catalog-cache/antigravity_u1.json; open Settings → Subscription Login → Antigravity to verify first".into(),
+                        is_error: true,
+                    };
+                }
+            } else if requested_spec.is_some() && !charter.auto_fallback_on_free_failure {
+                return ToolRun::Finished {
+                    output: "Error: Antigravity CLI (`agy`) requires a verified personal CLI account in Settings → Subscription Login → Antigravity".into(),
+                    is_error: true,
+                };
+            } else {
+                route_skipped.push(json!({
+                    "runtime": spec.driver,
+                    "source": source_label,
+                    "reason": if cli_ok { "antigravity_account_unverified" } else { "antigravity_cli_missing" },
+                }));
+            }
+        } else if tofu_agent_runtime::registry::find_cli_executable(spec).is_none() {
+            if requested_spec.is_some() && !charter.auto_fallback_on_free_failure {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error: {} binary (`{}`) is not installed on this host",
+                        spec.display_name, spec.executable
+                    ),
+                    is_error: true,
+                };
+            }
+            route_skipped.push(json!({
+                "runtime": spec.driver,
+                "source": source_label,
+                "reason": spec.missing_cli_issue,
+            }));
+        } else {
+            external_runtime_driver = Some(spec.driver);
+            external_runtime_selection = Some(json!({
+                "runtime": spec.driver,
+                "subscription": spec.subscription,
+            }));
+            if let Some(chosen) = explicit_model.clone() {
+                worker_model = chosen;
+            } else if worker_model == "default" {
+                if !spec.default_worker_model.is_empty() {
+                    worker_model = spec.default_worker_model.to_owned();
+                } else {
+                    worker_model = "auto".to_owned();
+                }
+            }
+            supply_resolution = match spec.driver {
+                "codex_app_server" => "codex_app_server_cli",
+                "claude_code" => "claude_code_cli",
+                "command_code_acp" => "command_code_cli",
+                "qwen_acp" => "qwen_code_cli",
+                "kiro_acp" => "kiro_cli",
+                "copilot_acp" => "copilot_cli",
+                "gemini_acp" => "gemini_cli",
+                _ => "external_cli",
+            };
+            route_chosen_provider = Some(spec.display_name.to_owned());
+            route_chosen_tier = Some(if spec.has_free_or_cli_quota {
+                "free"
+            } else {
+                "subscription"
+            });
+        }
     } else if requested_opencode_explicit || settings_opencode {
         if !settings_opencode && !charter.allow_free_external_workers {
             return ToolRun::Finished {
@@ -2827,28 +2944,66 @@ pub(super) fn tool_delegate_project_work(
     } else if charter_prefers_opencode {
         if !route_external_admitted {
             route_skipped.push(opencode_admission_skipped_entry("charter_auto", work_class));
-        } else if tofu_oauth::opencode::find_cli().is_some() {
-            let (healthy, skipped) = cc
-                .data_root
-                .map(|root| {
-                    super::resource_brief::select_healthy_opencode_models(
-                        root,
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        None,
-                        now_ms,
-                    )
-                })
-                .unwrap_or_default();
-            skipped_cooled_free = skipped;
-            if let Some((first, rest)) = healthy.split_first() {
-                worker_model = first.clone();
-                opencode_fallback_models = rest.to_vec();
-                use_opencode = true;
-                supply_resolution = "opencode_free_charter_auto";
-                route_chosen_provider = Some("OpenCode CLI".to_owned());
-                route_chosen_tier = Some("free");
-            } else if !skipped_cooled_free.is_empty() {
+        } else {
+            if tofu_oauth::opencode::find_cli().is_some() {
+                let (healthy, skipped) = cc
+                    .data_root
+                    .map(|root| {
+                        super::resource_brief::select_healthy_opencode_models(
+                            root,
+                            cc.storage.client,
+                            cc.storage.owner_user_id,
+                            None,
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or_default();
+                skipped_cooled_free = skipped;
+                if let Some((first, rest)) = healthy.split_first() {
+                    worker_model = first.clone();
+                    opencode_fallback_models = rest.to_vec();
+                    use_opencode = true;
+                    supply_resolution = "opencode_free_charter_auto";
+                    route_chosen_provider = Some("OpenCode CLI".to_owned());
+                    route_chosen_tier = Some("free");
+                }
+            }
+            // Secondary zero-marginal-cost CLI pool: if OpenCode free is missing or
+            // all cooled, automatically use verified Antigravity CLI when available.
+            if !use_opencode && tofu_oauth::antigravity::find_cli().is_some() {
+                if let Some(account_id) = load_verified_antigravity_account() {
+                    let (ag_healthy, ag_skipped) = cc
+                        .data_root
+                        .map(|root| {
+                            super::resource_brief::select_healthy_antigravity_models(
+                                root,
+                                cc.storage.client,
+                                cc.storage.owner_user_id,
+                                None,
+                                now_ms,
+                            )
+                        })
+                        .unwrap_or_default();
+                    skipped_cooled_free.extend(ag_skipped);
+                    if let Some((first, rest)) = ag_healthy.split_first() {
+                        external_runtime_driver = Some("acp");
+                        external_runtime_selection = Some(json!({
+                            "runtime": "acp",
+                            "subscription": "antigravity",
+                        }));
+                        external_antigravity_account = Some(account_id);
+                        worker_model = first.clone();
+                        opencode_fallback_models = rest.to_vec();
+                        supply_resolution = "antigravity_cli_charter_auto";
+                        route_chosen_provider = Some("Antigravity (CLI)".to_owned());
+                        route_chosen_tier = Some("free");
+                    }
+                }
+            }
+            if !use_opencode
+                && external_runtime_selection.is_none()
+                && !skipped_cooled_free.is_empty()
+            {
                 supply_resolution = "native_fallback_prelaunch_all_free_cooled";
             }
         }
@@ -3011,7 +3166,9 @@ pub(super) fn tool_delegate_project_work(
             "use_opencode": use_opencode,
             "external_runtime_driver": external_runtime_driver,
             "external_runtime_selection": external_runtime_selection,
+            "external_antigravity_account": external_antigravity_account,
             "opencode_fallback_models": opencode_fallback_models,
+            "external_fallback_models": opencode_fallback_models,
             "auto_fallback_on_free_failure": charter.auto_fallback_on_free_failure,
             "review_spec": review_spec,
             "review_loop_id": review_loop_id,
@@ -3170,9 +3327,27 @@ pub(super) fn tool_delegate_project_work(
                 "opencodeFallbackModels".into(),
                 json!(opencode_fallback_models),
             );
+            worker_cfg.insert(
+                "externalFallbackModels".into(),
+                json!(opencode_fallback_models),
+            );
         }
     } else if let Some(ref ext_sel) = external_runtime_selection {
         worker_cfg.insert("externalRuntime".into(), ext_sel.clone());
+        if let Some(ref acct) = external_antigravity_account {
+            worker_cfg.insert(tofu_oauth::antigravity::ATTEMPT_ACCOUNT.into(), json!(acct));
+        }
+        worker_cfg.insert("nativeFallbackModel".into(), json!(native_fallback_model));
+        worker_cfg.insert(
+            "autoFallbackOnFreeFailure".into(),
+            json!(charter.auto_fallback_on_free_failure),
+        );
+        if !opencode_fallback_models.is_empty() {
+            worker_cfg.insert(
+                "externalFallbackModels".into(),
+                json!(opencode_fallback_models),
+            );
+        }
     }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
@@ -3947,9 +4122,16 @@ fn launch_claimed_dependent_assignment(
         .get("external_runtime_selection")
         .filter(|v| v.is_object())
         .cloned();
-    if pending["use_opencode"].as_bool() == Some(true) {
+    if pending["use_opencode"].as_bool() == Some(true) || ext_sel.is_some() {
         if let Some(ref sel) = ext_sel {
             worker_cfg.insert("externalRuntime".into(), sel.clone());
+        }
+        if let Some(acct) = pending
+            .get("external_antigravity_account")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            worker_cfg.insert(tofu_oauth::antigravity::ATTEMPT_ACCOUNT.into(), json!(acct));
         }
         if let Some(nf) = pending.get("native_fallback_model").and_then(Value::as_str) {
             worker_cfg.insert("nativeFallbackModel".into(), json!(nf));
@@ -3961,14 +4143,16 @@ fn launch_claimed_dependent_assignment(
                 .unwrap_or(true)),
         );
         if let Some(fb) = pending
-            .get("opencode_fallback_models")
+            .get("external_fallback_models")
+            .or_else(|| pending.get("opencode_fallback_models"))
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
         {
-            worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
+            worker_cfg.insert("externalFallbackModels".into(), Value::Array(fb.clone()));
+            if pending["use_opencode"].as_bool() == Some(true) {
+                worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
+            }
         }
-    } else if let Some(ref sel) = ext_sel {
-        worker_cfg.insert("externalRuntime".into(), sel.clone());
     }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
@@ -6561,16 +6745,11 @@ fn worker_config_external_runtime_known(config: &Map<String, Value>) -> bool {
     let Some(raw) = config.get("externalRuntime").and_then(Value::as_object) else {
         return false;
     };
-    matches!(
-        (
-            raw.get("runtime").and_then(Value::as_str),
-            raw.get("subscription").and_then(Value::as_str)
-        ),
-        (Some("acp"), Some("antigravity"))
-            | (Some("opencode_acp"), Some("opencode"))
-            | (Some("codex_app_server"), Some("codex" | "openai") | None)
-            | (Some("claude_code"), Some("claude" | "anthropic") | None)
-    )
+    let Some(driver) = raw.get("runtime").and_then(Value::as_str) else {
+        return false;
+    };
+    let subscription = raw.get("subscription").and_then(Value::as_str);
+    tofu_agent_runtime::registry::resolve_pair(driver, subscription).is_some()
 }
 
 /// Predicate used at worker turn construction time, before any durable Attempt
@@ -6613,12 +6792,21 @@ fn worker_external_runtime_admitted(
             .get("workerReadOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let subscription = config
-        .get("externalRuntime")
-        .and_then(Value::as_object)
-        .and_then(|ext| ext.get("subscription"))
-        .and_then(Value::as_str);
-    (!read_only || matches!(subscription, Some("opencode" | "codex" | "claude")))
+    let ext = config.get("externalRuntime").and_then(Value::as_object);
+    let spec = ext.and_then(|obj| {
+        tofu_agent_runtime::registry::resolve_pair(
+            obj.get("runtime").and_then(Value::as_str)?,
+            obj.get("subscription").and_then(Value::as_str),
+        )
+    });
+    let read_only_ok = !read_only || spec.is_some_and(|s| s.supports_read_only_worker);
+    let account_ok = !spec.is_some_and(|s| s.requires_verified_account)
+        || config
+            .get(tofu_oauth::antigravity::ATTEMPT_ACCOUNT)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    read_only_ok
+        && account_ok
         && scope.get("owner").and_then(Value::as_u64) == Some(1)
         && scope
             .get("assignmentId")

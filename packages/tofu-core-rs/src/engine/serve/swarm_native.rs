@@ -63,8 +63,8 @@ pub(super) fn specification() -> Value {
                     "project_path":{"type":"string","description":"Optional per-agent target project directory (enables one Swarm to develop multiple repositories in parallel)."},
                     "isolation":{"type":"string","enum":["auto","worktree","read_only","shared"],"description":"Workspace isolation mode. `auto` (default) assigns an isolated git worktree for writable roles (`coder`, `worker`, `verifier`) and read-only access for inspection roles."},
                     "auto_land":{"type":"boolean","description":"Override Swarm-level `auto_land` for this agent."},
-                    "runtime":{"type":"string","enum":["native","opencode_acp","codex_app_server","claude_code"],"description":"Execution runtime (default `native`). External coding CLIs run inside the agent's isolated worktree."},
-                    "model":{"type":"string","description":"Optional model override used only when `runtime` is an external CLI (`opencode_acp`, `codex_app_server`, `claude_code`). Ignored on native routes."},
+                    "runtime":{"type":"string","enum":["native","opencode_acp","acp","codex_app_server","claude_code","command_code_acp","qwen_acp","kiro_acp","copilot_acp","gemini_acp"],"description":"Execution runtime (default `native`). External coding CLIs (`opencode_acp`, `acp`/Antigravity, `codex_app_server`, `claude_code`, `command_code_acp`, `qwen_acp`, `kiro_acp`, `copilot_acp`, `gemini_acp`) run inside the agent's isolated worktree and automatically fail over to native on quota/transport failure when the worktree is clean."},
+                    "model":{"type":"string","description":"Optional model override used only when `runtime` is an external CLI. Ignored on native routes; omit to use the CLI's healthy cached catalog or default model."},
                     "verification_command":{"type":"string","description":"Optional concrete verification/test command deterministically enforced by `before_settle` before completion and strictly required to exit 0 before `auto_land`."}
                 }
             }}
@@ -485,16 +485,15 @@ fn parse_subagent_roster(args: &Value) -> Result<Vec<ParsedSubagentSpec>, String
         let runtime = match obj.get("runtime") {
             None | Some(Value::Null) => "native".to_owned(),
             Some(Value::String(s))
-                if matches!(
-                    s.as_str(),
-                    "native" | "opencode_acp" | "codex_app_server" | "claude_code"
-                ) =>
+                if s == "native"
+                    || tofu_agent_runtime::registry::find_spec_by_driver(s).is_some() =>
             {
                 s.clone()
             }
             Some(_) => {
                 return Err(
-                    "runtime must be native, opencode_acp, codex_app_server, or claude_code".into(),
+                    "runtime must be native or a registered external CLI driver (opencode_acp, acp, codex_app_server, claude_code, command_code_acp, qwen_acp, kiro_acp, copilot_acp, gemini_acp)"
+                        .into(),
                 )
             }
         };
@@ -1216,13 +1215,40 @@ impl LaunchPort {
             let effective_model = if spec.runtime == "native" {
                 selected_model.clone()
             } else {
-                spec.external_model
-                    .clone()
-                    .unwrap_or_else(|| match spec.runtime.as_str() {
-                        "codex_app_server" => "gpt-5.3-codex".to_owned(),
-                        "claude_code" => "claude-sonnet-4-6".to_owned(),
-                        _ => selected_model.clone(),
-                    })
+                spec.external_model.clone().unwrap_or_else(|| {
+                    let now_i64 = now as i64;
+                    match spec.runtime.as_str() {
+                        "opencode_acp" => {
+                            super::super::tools::resource_brief::select_healthy_opencode_models(
+                                &self.data_root,
+                                &self.client,
+                                self.owner_user_id,
+                                None,
+                                now_i64,
+                            )
+                            .0
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default()
+                        }
+                        "acp" => {
+                            super::super::tools::resource_brief::select_healthy_antigravity_models(
+                                &self.data_root,
+                                &self.client,
+                                self.owner_user_id,
+                                None,
+                                now_i64,
+                            )
+                            .0
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default()
+                        }
+                        other => tofu_agent_runtime::registry::find_spec_by_driver(other)
+                            .map(|s| s.default_worker_model.to_owned())
+                            .unwrap_or_default(),
+                    }
+                })
             };
             let target_proj = spec
                 .project_path
@@ -1605,6 +1631,7 @@ impl LaunchPort {
 
                             let agent_task_id = format!("{run_id}:{}", spec.agent_id);
                             let writable = spec.is_writable();
+                            let native_model_for_exec = primary_model_for_fb.clone();
                             let mut agent_routes = fallback_routes;
                             agent_routes.insert(model.clone(), targets);
                             let mut agent_fallbacks = Vec::new();
@@ -1615,6 +1642,7 @@ impl LaunchPort {
                                 agent_fallbacks.push(primary_model_for_fb);
                             }
                             agent_fallbacks.extend(fallback_models);
+                            let cb_for_external = Arc::clone(&circuit_breaker);
                             let native_provider =
                                 super::super::supply_broker::FailoverProviderPort::new(
                                     ResilientStreamingProvider {
@@ -1642,9 +1670,14 @@ impl LaunchPort {
                                     Some(circuit_breaker),
                                     owner_user_id,
                                 );
+                            let mut effective_runtime_label = spec.runtime.clone();
+                            let mut effective_model_label = model.clone();
+                            let mut external_failover_note: Option<String> = None;
                             let exec = if spec.runtime != "native" {
-                                run_external_subagent_session(
+                                let ext_outcome = run_external_subagent_session(
                                     &spec.runtime,
+                                    &client,
+                                    &cb_for_external,
                                     owner_user_id,
                                     &conversation_id,
                                     &agent_task_id,
@@ -1655,7 +1688,48 @@ impl LaunchPort {
                                     writable,
                                     spec.verification_command.as_deref(),
                                     &agent_cancel,
-                                )
+                                );
+                                // Automatic Swarm resilience: if an external CLI is already
+                                // cooling in SupplyHealthAuthority or fails operationally
+                                // (quota / 429 / missing CLI / transport crash) before modifying
+                                // the worktree, seamlessly fail over to ToFu's native FailoverProviderPort.
+                                let should_failover_native = ext_outcome.outcome.status == "failed"
+                                    && ext_outcome.allows_native_failover
+                                    && !agent_cancel.is_cancelled()
+                                    && worktree_dirty_files(&prepared_ws.workspace).is_empty();
+                                if should_failover_native {
+                                    external_failover_note =
+                                        ext_outcome.outcome.error_message.clone();
+                                    effective_runtime_label = "native (failover)".to_owned();
+                                    effective_model_label = native_model_for_exec.clone();
+                                    run_subagent_session(SubagentExecArgs {
+                                        provider: &native_provider,
+                                        client: Arc::clone(&client),
+                                        registry: Arc::clone(&registry),
+                                        redactor: redactor.as_ref(),
+                                        owner_user_id,
+                                        conversation_id: &conversation_id,
+                                        workspace: &prepared_ws.workspace,
+                                        data_root: &data_root,
+                                        task_id: &agent_task_id,
+                                        model: &native_model_for_exec,
+                                        role: &spec.role,
+                                        objective: &objective,
+                                        writable,
+                                        verification_command: spec.verification_command.as_deref(),
+                                        child_frame_id,
+                                        cancel: &agent_cancel,
+                                        claim_check: None,
+                                        progress_binding: Some(SubagentProgressBinding {
+                                            swarms: Arc::clone(&swarms),
+                                            swarm_key: swarm_key.clone(),
+                                            run_id: run_id.clone(),
+                                            agent_id: spec.agent_id.clone(),
+                                        }),
+                                    })
+                                } else {
+                                    ext_outcome.outcome
+                                }
                             } else {
                                 run_subagent_session(SubagentExecArgs {
                                     provider: &native_provider,
@@ -1685,9 +1759,13 @@ impl LaunchPort {
                             };
 
                             // Capture git checkpoint, diff summary, and verified/self-healing auto_land for worktrees.
-                            let mut result_val = exec.to_result_json(&model);
+                            let mut result_val = exec.to_result_json(&effective_model_label);
                             if let Some(obj) = result_val.as_object_mut() {
-                                obj.insert("runtime".into(), json!(spec.runtime));
+                                obj.insert("runtime".into(), json!(effective_runtime_label));
+                                if let Some(ref note) = external_failover_note {
+                                    obj.insert("external_failover_from".into(), json!(spec.runtime));
+                                    obj.insert("external_failover_reason".into(), json!(note));
+                                }
                                 obj.insert("project_path".into(), json!(prepared_ws.project_path));
                                 obj.insert("workspace".into(), json!(ws_str));
                                 if let Some(ref b) = prepared_ws.branch {
@@ -2057,9 +2135,16 @@ fn persist_admitted_agent_outcome(
     }
 }
 
+struct ExternalSubagentOutcome {
+    outcome: SubagentRunOutcome,
+    allows_native_failover: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_external_subagent_session(
     runtime: &str,
+    client: &StorageV2Client,
+    circuit_breaker: &ProviderCircuitBreaker,
     owner_user_id: u64,
     conversation_id: &str,
     task_id: &str,
@@ -2070,19 +2155,16 @@ fn run_external_subagent_session(
     writable: bool,
     verification_command: Option<&str>,
     cancel: &CancelToken,
-) -> SubagentRunOutcome {
+) -> ExternalSubagentOutcome {
     let verify_cmd = verification_command
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let subscription = match runtime {
-        "opencode_acp" => "opencode",
-        "codex_app_server" => "codex",
-        "claude_code" => "claude",
-        other => {
-            return SubagentRunOutcome {
+    let Some(spec) = tofu_agent_runtime::registry::find_spec_by_driver(runtime) else {
+        return ExternalSubagentOutcome {
+            outcome: SubagentRunOutcome {
                 status: "failed",
                 final_answer: None,
-                error_message: Some(format!("Unsupported Swarm external runtime `{other}`")),
+                error_message: Some(format!("Unsupported Swarm external runtime `{runtime}`")),
                 rounds_used: 0,
                 usage_json: json!({}),
                 model_terminal: false,
@@ -2090,13 +2172,74 @@ fn run_external_subagent_session(
                 verification_runs: 0,
                 verification_command: verify_cmd.map(str::to_owned),
                 verification_error: None,
+            },
+            allows_native_failover: false,
+        };
+    };
+    let subscription = spec.subscription;
+    if spec.requires_verified_account {
+        let verified = client
+            .query(
+                "model_routing.get",
+                json!({"owner_user_id": owner_user_id, "tenant_id": ""}).as_object(),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|row| tofu_oauth::antigravity::verified_account(&row).map(str::to_owned));
+        if verified.is_none() {
+            return ExternalSubagentOutcome {
+                outcome: SubagentRunOutcome {
+                    status: "failed",
+                    final_answer: None,
+                    error_message: Some(format!(
+                        "external_runtime_not_connected: {} requires a verified local CLI account",
+                        spec.display_name
+                    )),
+                    rounds_used: 0,
+                    usage_json: json!({}),
+                    model_terminal: false,
+                    verification_passed: verify_cmd.map(|_| false),
+                    verification_runs: 0,
+                    verification_command: verify_cmd.map(str::to_owned),
+                    verification_error: None,
+                },
+                allows_native_failover: true,
             };
         }
-    };
+    }
+    if !super::external_runtime::is_external_runtime_admissible(
+        &circuit_breaker.authority(),
+        "",
+        owner_user_id,
+        spec.driver,
+        subscription,
+        model,
+        now_unix_ms(),
+    ) {
+        return ExternalSubagentOutcome {
+            outcome: SubagentRunOutcome {
+                status: "failed",
+                final_answer: None,
+                error_message: Some(format!(
+                    "external_runtime_cooling: External runtime `{}` is cooling in SupplyHealthAuthority",
+                    spec.driver
+                )),
+                rounds_used: 0,
+                usage_json: json!({}),
+                model_terminal: false,
+                verification_passed: verify_cmd.map(|_| false),
+                verification_runs: 0,
+                verification_command: verify_cmd.map(str::to_owned),
+                verification_error: None,
+            },
+            allows_native_failover: true,
+        };
+    }
     let sys_prompt = subagent_system_prompt(role, writable, true);
     let sub_conv_id = format!("{conversation_id}::swarm::{task_id}");
     match super::antigravity::run_swarm_external_turn(
-        runtime,
+        spec.driver,
         subscription,
         owner_user_id,
         &sub_conv_id,
@@ -2120,6 +2263,16 @@ fn run_external_subagent_session(
                 .unwrap_or_else(|| json!({}));
             match status {
                 tofu_agent_runtime::contracts::TurnStatus::Completed => {
+                    super::external_runtime::record_external_runtime_success(
+                        &circuit_breaker.authority(),
+                        client,
+                        "",
+                        owner_user_id,
+                        spec.driver,
+                        subscription,
+                        model,
+                        now_unix_ms(),
+                    );
                     let answer = if text.trim().is_empty() {
                         "External runtime sub-agent completed.".to_owned()
                     } else {
@@ -2131,88 +2284,144 @@ fn run_external_subagent_session(
                         let check = hook.run_check(1, cancel);
                         if !check.passed {
                             let verr = CommandVerificationHook::format_failure_feedback(&check);
-                            return SubagentRunOutcome {
-                                status: "failed",
+                            return ExternalSubagentOutcome {
+                                outcome: SubagentRunOutcome {
+                                    status: "failed",
+                                    final_answer: Some(answer),
+                                    error_message: Some(verr.clone()),
+                                    rounds_used: 1,
+                                    usage_json,
+                                    model_terminal: true,
+                                    verification_passed: Some(false),
+                                    verification_runs: hook.runs(),
+                                    verification_command: Some(cmd.to_owned()),
+                                    verification_error: Some(verr),
+                                },
+                                allows_native_failover: false,
+                            };
+                        }
+                        return ExternalSubagentOutcome {
+                            outcome: SubagentRunOutcome {
+                                status: "completed",
                                 final_answer: Some(answer),
-                                error_message: Some(verr.clone()),
+                                error_message: None,
                                 rounds_used: 1,
                                 usage_json,
                                 model_terminal: true,
-                                verification_passed: Some(false),
+                                verification_passed: Some(true),
                                 verification_runs: hook.runs(),
                                 verification_command: Some(cmd.to_owned()),
-                                verification_error: Some(verr),
-                            };
-                        }
-                        return SubagentRunOutcome {
+                                verification_error: None,
+                            },
+                            allows_native_failover: false,
+                        };
+                    }
+                    ExternalSubagentOutcome {
+                        outcome: SubagentRunOutcome {
                             status: "completed",
                             final_answer: Some(answer),
                             error_message: None,
                             rounds_used: 1,
                             usage_json,
                             model_terminal: true,
-                            verification_passed: Some(true),
-                            verification_runs: hook.runs(),
-                            verification_command: Some(cmd.to_owned()),
+                            verification_passed: None,
+                            verification_runs: 0,
+                            verification_command: None,
                             verification_error: None,
-                        };
-                    }
-                    SubagentRunOutcome {
-                        status: "completed",
-                        final_answer: Some(answer),
-                        error_message: None,
-                        rounds_used: 1,
-                        usage_json,
-                        model_terminal: true,
-                        verification_passed: None,
-                        verification_runs: 0,
-                        verification_command: None,
-                        verification_error: None,
+                        },
+                        allows_native_failover: false,
                     }
                 }
                 tofu_agent_runtime::contracts::TurnStatus::Cancelled
-                | tofu_agent_runtime::contracts::TurnStatus::Interrupted => SubagentRunOutcome {
-                    status: "cancelled",
+                | tofu_agent_runtime::contracts::TurnStatus::Interrupted => {
+                    ExternalSubagentOutcome {
+                        outcome: SubagentRunOutcome {
+                            status: "cancelled",
+                            final_answer: None,
+                            error_message: Some(
+                                "The external runtime Swarm sub-agent was stopped".into(),
+                            ),
+                            rounds_used: 1,
+                            usage_json,
+                            model_terminal: false,
+                            verification_passed: verify_cmd.map(|_| false),
+                            verification_runs: 0,
+                            verification_command: verify_cmd.map(str::to_owned),
+                            verification_error: None,
+                        },
+                        allows_native_failover: false,
+                    }
+                }
+                tofu_agent_runtime::contracts::TurnStatus::Failed => {
+                    let detail = format!("External runtime `{runtime}` sub-agent failed");
+                    let (verdict, failure_class) =
+                        super::external_runtime::record_external_runtime_failure(
+                            &circuit_breaker.authority(),
+                            client,
+                            "",
+                            owner_user_id,
+                            spec.driver,
+                            subscription,
+                            model,
+                            "external_runtime_turn_failed",
+                            &detail,
+                            now_unix_ms(),
+                        );
+                    ExternalSubagentOutcome {
+                        outcome: SubagentRunOutcome {
+                            status: "failed",
+                            final_answer: (!text.trim().is_empty()).then_some(text),
+                            error_message: Some(detail),
+                            rounds_used: 1,
+                            usage_json,
+                            model_terminal: true,
+                            verification_passed: verify_cmd.map(|_| false),
+                            verification_runs: 0,
+                            verification_command: verify_cmd.map(str::to_owned),
+                            verification_error: None,
+                        },
+                        allows_native_failover: verdict.class.allows_cross_model_failover()
+                            && failure_class.allows_automatic_failover(),
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let (verdict, failure_class) =
+                super::external_runtime::record_external_runtime_failure(
+                    &circuit_breaker.authority(),
+                    client,
+                    "",
+                    owner_user_id,
+                    spec.driver,
+                    subscription,
+                    model,
+                    &err.code,
+                    &err.message,
+                    now_unix_ms(),
+                );
+            ExternalSubagentOutcome {
+                outcome: SubagentRunOutcome {
+                    status: if cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    },
                     final_answer: None,
-                    error_message: Some("The external runtime Swarm sub-agent was stopped".into()),
+                    error_message: Some(format!("{}: {}", err.code, err.message)),
                     rounds_used: 1,
-                    usage_json,
+                    usage_json: json!({}),
                     model_terminal: false,
                     verification_passed: verify_cmd.map(|_| false),
                     verification_runs: 0,
                     verification_command: verify_cmd.map(str::to_owned),
                     verification_error: None,
                 },
-                tofu_agent_runtime::contracts::TurnStatus::Failed => SubagentRunOutcome {
-                    status: "failed",
-                    final_answer: (!text.trim().is_empty()).then_some(text),
-                    error_message: Some(format!("External runtime `{runtime}` sub-agent failed")),
-                    rounds_used: 1,
-                    usage_json,
-                    model_terminal: true,
-                    verification_passed: verify_cmd.map(|_| false),
-                    verification_runs: 0,
-                    verification_command: verify_cmd.map(str::to_owned),
-                    verification_error: None,
-                },
+                allows_native_failover: !cancel.is_cancelled()
+                    && verdict.class.allows_cross_model_failover()
+                    && failure_class.allows_automatic_failover(),
             }
         }
-        Err(err) => SubagentRunOutcome {
-            status: if cancel.is_cancelled() {
-                "cancelled"
-            } else {
-                "failed"
-            },
-            final_answer: None,
-            error_message: Some(format!("{}: {}", err.code, err.message)),
-            rounds_used: 1,
-            usage_json: json!({}),
-            model_terminal: false,
-            verification_passed: verify_cmd.map(|_| false),
-            verification_runs: 0,
-            verification_command: verify_cmd.map(str::to_owned),
-            verification_error: None,
-        },
     }
 }
 
@@ -3077,6 +3286,23 @@ mod tests {
             parsed[3].verification_command.as_deref(),
             Some("cargo test")
         );
+
+        // Unified external CLI registry drivers are accepted in Swarm rosters.
+        let ext_roster = json!({
+            "agents": [
+                {"agent_id": "ag", "role": "coder", "objective": "fix", "runtime": "acp"},
+                {"agent_id": "cmd", "role": "coder", "objective": "fix", "runtime": "command_code_acp"},
+                {"agent_id": "qw", "role": "worker", "objective": "check", "runtime": "qwen_acp"},
+                {"agent_id": "ki", "role": "worker", "objective": "check", "runtime": "kiro_acp"},
+                {"agent_id": "cp", "role": "worker", "objective": "check", "runtime": "copilot_acp"},
+                {"agent_id": "gm", "role": "worker", "objective": "check", "runtime": "gemini_acp"}
+            ]
+        });
+        let ext_parsed = parse_subagent_roster(&ext_roster).expect("all registered CLI drivers");
+        assert_eq!(ext_parsed.len(), 6);
+        assert_eq!(ext_parsed[0].runtime, "acp");
+        assert_eq!(ext_parsed[1].runtime, "command_code_acp");
+        assert_eq!(ext_parsed[2].runtime, "qwen_acp");
 
         // Reject missing dependency.
         let bad_dep = json!({

@@ -69,10 +69,22 @@ pub(crate) fn resolve_cli_executable(
     executable_name: &str,
     environment: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {
+    resolve_cli_executable_with_extra_dirs(explicit, executable_name, environment, &[])
+}
+
+pub(crate) fn resolve_cli_executable_with_extra_dirs(
+    explicit: &str,
+    executable_name: &str,
+    environment: &BTreeMap<String, String>,
+    extra_home_bins: &[&str],
+) -> Option<PathBuf> {
     let trimmed = explicit.trim();
     if !trimmed.is_empty() {
         let path = PathBuf::from(trimmed);
         return path.is_file().then_some(path);
+    }
+    if executable_name.trim().is_empty() {
+        return None;
     }
 
     let env_dir = |key: &str| -> Option<&Path> {
@@ -94,6 +106,12 @@ pub(crate) fn resolve_cli_executable(
     if let Some(h) = home {
         push_unique_dir(&mut search, h.join(".local/bin"));
         push_unique_dir(&mut search, h.join(".opencode/bin"));
+        for rel in extra_home_bins {
+            let clean = rel.trim().trim_start_matches('/');
+            if !clean.is_empty() {
+                push_unique_dir(&mut search, h.join(clean));
+            }
+        }
     }
     if let Some(fnm) = env_dir("FNM_DIR") {
         push_unique_dir(&mut search, fnm.join("aliases/default/bin"));

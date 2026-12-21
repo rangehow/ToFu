@@ -207,6 +207,23 @@ recovery while the outgoing worker keeps its full drain time.
 The manager reads the outgoing lock before changing directories and refuses
 a restart if another host or a running worker holds the destination lock.
 
+The quiescence gate holds a restart while the serving engine reports live
+attempts, bounded by its budget. When the budget expires with a measured
+positive count still in flight, it releases as outcome `deadline` with
+settlement `live_attempts_force_settled` and proceedReason
+`deadline-live-attempts-force-settled`; an engine whose attempt count cannot be
+read releases as `deadline-unobserved`/`planned_restart_engine_unobserved`.
+There is no separate "cooperative-handoff" outcome: the gate never claims a
+handoff it does not own. The engine's stop path owns the drain — for a
+supervisor's planned restart it quiesces new admissions, waits one
+`HEARTBEAT_INTERVAL_MS` (20 s) cooperative window for in-flight attempts to
+settle or report a resumable boundary, then cancels unmarked attempts with
+`planned_restart` and waits up to `WORKER_LEASE_MS` (60 s) for cancellation and
+unwind inside the 100 s `SUPERVISOR_STOP_CONTRACT`. Attempts at a resumable
+boundary are left for the successor (`resumableAtBoundary`); cancelled unmarked
+attempts are named in `forceSettledAttempts`/`forceSettled`; the restart
+requester's own attempt and command session are preserved.
+
 ### Self-referential restart requester (`ship` inside an active attempt)
 
 **Problem (2026-12-20 14:36–14:39).** `tofu-xtask ship` ran as a

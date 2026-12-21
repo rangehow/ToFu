@@ -681,6 +681,7 @@ pub fn prepare_with_extras(
                 &mut row,
                 message,
                 options.protocol,
+                &request.model,
                 responses_account_hint.as_deref(),
                 omit_encrypted_reasoning,
             );
@@ -801,22 +802,26 @@ fn apply_reasoning_blocks(
     message: &mut Value,
     source: &Message,
     protocol: Protocol,
+    model: &str,
     responses_account_hint: Option<&str>,
     omit_encrypted_reasoning: bool,
 ) {
     let signed_gemini = source
         .reasoning_blocks
         .iter()
+        .filter(|block| {
+            !block.provider_hint.as_deref().is_some_and(|h| {
+                h.starts_with(PERSISTENT_OUTPUT) || h.starts_with(TOOL_CALL_EXTRA)
+            })
+        })
         .find_map(|block| block.signature.clone());
     match protocol {
         Protocol::Anthropic => {
             let mut blocks = Vec::new();
             for block in &source.reasoning_blocks {
-                if block
-                    .provider_hint
-                    .as_deref()
-                    .is_some_and(|h| h.starts_with(PERSISTENT_OUTPUT))
-                {
+                if block.provider_hint.as_deref().is_some_and(|h| {
+                    h.starts_with(PERSISTENT_OUTPUT) || h.starts_with(TOOL_CALL_EXTRA)
+                }) {
                     continue;
                 }
                 if let Some(text) = &block.text {
@@ -847,6 +852,11 @@ fn apply_reasoning_blocks(
             }
             let mut items = Vec::new();
             for block in &source.reasoning_blocks {
+                if block.provider_hint.as_deref().is_some_and(|h| {
+                    h.starts_with(PERSISTENT_OUTPUT) || h.starts_with(TOOL_CALL_EXTRA)
+                }) {
+                    continue;
+                }
                 let Some(encrypted) = block.redacted_data.as_deref().filter(|s| !s.is_empty())
                 else {
                     continue;
@@ -881,35 +891,94 @@ fn apply_reasoning_blocks(
             }
         }
         Protocol::Gemini => {
-            if let Some(signature) = signed_gemini {
-                if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
-                    if let Some(Value::Object(first)) = calls.first_mut() {
-                        let mut extra = first
-                            .get("extra_content")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        let mut google = extra
-                            .get("google")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        google.insert("thought_signature".to_owned(), json!(signature));
-                        extra.insert("google".to_owned(), Value::Object(google));
-                        first.insert("extra_content".to_owned(), Value::Object(extra));
-                    }
-                }
-            }
+            attach_gemini_tool_call_extras(message, source, signed_gemini.as_deref());
         }
         _ => {
             let text: String = source
                 .reasoning_blocks
                 .iter()
+                .filter(|block| {
+                    !block.provider_hint.as_deref().is_some_and(|h| {
+                        h.starts_with(PERSISTENT_OUTPUT) || h.starts_with(TOOL_CALL_EXTRA)
+                    })
+                })
                 .filter_map(|block| block.text.as_deref())
                 .collect::<Vec<_>>()
                 .join("\n");
             if !text.is_empty() {
                 message["reasoning_content"] = json!(text);
+            }
+            if protocol == Protocol::OpenAi && crate::family::is_gemini(model) {
+                attach_gemini_tool_call_extras(message, source, signed_gemini.as_deref());
+            }
+        }
+    }
+}
+
+/// Re-attaches stored per-call Gemini `extra_content` (such as
+/// `google.thought_signature`) onto matching tool calls, falling back to the
+/// message-level `signed_gemini` signature on the first call when absent.
+fn attach_gemini_tool_call_extras(
+    message: &mut Value,
+    source: &Message,
+    signed_gemini: Option<&str>,
+) {
+    let Some(Value::Array(calls)) = message.get_mut("tool_calls") else {
+        return;
+    };
+    let mut attached_signature = false;
+    for block in &source.reasoning_blocks {
+        let Some(call_id) = block
+            .provider_hint
+            .as_deref()
+            .and_then(|hint| hint.strip_prefix(TOOL_CALL_EXTRA))
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(raw) = block.redacted_data.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(Value::Object(extra_obj)) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if !extra_obj.contains_key("google") {
+            continue;
+        }
+        for call in calls.iter_mut() {
+            let Some(call_obj) = call.as_object_mut() else {
+                continue;
+            };
+            if call_obj.get("id").and_then(Value::as_str) == Some(call_id) {
+                if extra_obj
+                    .get("google")
+                    .and_then(|g| g.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    attached_signature = true;
+                }
+                call_obj.insert("extra_content".to_owned(), Value::Object(extra_obj.clone()));
+                break;
+            }
+        }
+    }
+    if !attached_signature {
+        if let Some(signature) = signed_gemini {
+            if let Some(Value::Object(first)) = calls.first_mut() {
+                let mut extra = first
+                    .get("extra_content")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut google = extra
+                    .get("google")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                google.insert("thought_signature".to_owned(), json!(signature));
+                extra.insert("google".to_owned(), Value::Object(google));
+                first.insert("extra_content".to_owned(), Value::Object(extra));
             }
         }
     }
@@ -1189,6 +1258,7 @@ pub struct ProviderReport {
 // distinct tag prevents this ordered output from becoming an encrypted blob
 // on other Responses accounts or a redacted_thinking block on Anthropic.
 const PERSISTENT_OUTPUT: &str = "persistent-output:";
+const TOOL_CALL_EXTRA: &str = "tool-call-extra:";
 
 fn reasoning_from_finished(
     done: &stream::Finished,
@@ -1271,15 +1341,143 @@ fn reasoning_from_finished_message(
         .and_then(Value::as_str)
         .filter(|data| !data.is_empty())
         .map(str::to_owned);
-    if text.is_none() && signature.is_none() && redacted_data.is_none() {
-        return Vec::new();
+    let mut blocks = Vec::new();
+    if text.is_some() || signature.is_some() || redacted_data.is_some() {
+        blocks.push(ReasoningBlock {
+            text,
+            signature,
+            redacted_data,
+            provider_hint: None,
+        });
     }
-    vec![ReasoningBlock {
-        text,
-        signature,
-        redacted_data,
-        provider_hint: None,
-    }]
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let Some(call_obj) = call.as_object() else {
+                continue;
+            };
+            let Some(call_id) = call_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let Some(extra) = call_obj
+                .get("extra_content")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            else {
+                continue;
+            };
+            blocks.push(ReasoningBlock {
+                text: None,
+                signature: None,
+                redacted_data: Some(extra.to_string()),
+                provider_hint: Some(format!("{TOOL_CALL_EXTRA}{call_id}")),
+            });
+        }
+    }
+    blocks
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishReasonAction {
+    /// Normal completion mapped to canonical engine finish reason (`"stop"`,
+    /// `"tool_calls"`, or `"length"`).
+    Complete(&'static str),
+    /// Provider halted because the request/response exceeded context capacity.
+    ContextOverflow,
+    /// Provider refused or safety-filtered the output.
+    ContentFilter,
+    /// Provider closed the stream with an abnormal/interrupted upstream status
+    /// (e.g. DeepSeek `insufficient_system_resource`, gateway `error`/`abort`).
+    AbnormalDrop,
+    /// Unrecognized finish reason outside the engine contract.
+    Unsupported,
+}
+
+fn classify_finish_reason(raw: &str) -> FinishReasonAction {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return FinishReasonAction::Unsupported;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "stop" | "end_turn" | "stop_sequence" | "pause_turn" | "eos" | "completed" => {
+            FinishReasonAction::Complete("stop")
+        }
+        "tool_calls" | "tool_use" | "function_call" => FinishReasonAction::Complete("tool_calls"),
+        "length" | "max_tokens" | "max_output_tokens" => FinishReasonAction::Complete("length"),
+        "model_context_window_exceeded" | "context_length_exceeded" | "context_limit" => {
+            FinishReasonAction::ContextOverflow
+        }
+        "content_filter"
+        | "refusal"
+        | "sensitive"
+        | "safety"
+        | "recitation"
+        | "blocklist"
+        | "prohibited_content"
+        | "spii"
+        | "image_safety"
+        | "image_prohibited_content"
+        | "image_recitation" => FinishReasonAction::ContentFilter,
+        "insufficient_system_resource"
+        | "error"
+        | "network_error"
+        | "server_error"
+        | "internal_error"
+        | "upstream_error"
+        | "overloaded"
+        | "timeout"
+        | "timed_out"
+        | "abort"
+        | "aborted"
+        | "cancelled"
+        | "canceled"
+        | "failed"
+        | "incomplete"
+        | "unknown"
+        | "other"
+        | "malformed_function_call"
+        | "unexpected_tool_call"
+        | "too_many_tool_calls"
+        | "language"
+        | "no_image"
+        | "image_other" => FinishReasonAction::AbnormalDrop,
+        _ => FinishReasonAction::Unsupported,
+    }
+}
+
+fn format_unsupported_replay_detail(
+    unsupported_finish_reason: Option<&str>,
+    unexpected_message_keys: &[String],
+    unexpected_tool_call_keys: &[String],
+) -> String {
+    let mut causes = Vec::new();
+    if let Some(reason) = unsupported_finish_reason {
+        let bounded: String = reason
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(64)
+            .collect();
+        causes.push(format!("finish_reason={bounded:?}"));
+    }
+    if !unexpected_message_keys.is_empty() {
+        causes.push(format!("message_keys=[{}]", unexpected_message_keys.join(",")));
+    }
+    if !unexpected_tool_call_keys.is_empty() {
+        causes.push(format!(
+            "tool_call_keys=[{}]",
+            unexpected_tool_call_keys.join(",")
+        ));
+    }
+    if causes.is_empty() {
+        "unsupported engine replay metadata; inspect ProviderReport.parsed".into()
+    } else {
+        format!(
+            "unsupported engine replay metadata ({}); inspect ProviderReport.parsed",
+            causes.join(", ")
+        )
+    }
 }
 
 fn classify_http_error_outcome(status: u16, detail: String) -> ProviderOutcome {
@@ -1354,8 +1552,36 @@ fn map_parsed_outcome(
             }
         }
         Ok(StreamOutcome::Finished(done)) => {
+            let raw_finish = done.finish_reason();
+            let finish_action = classify_finish_reason(raw_finish);
+            match finish_action {
+                FinishReasonAction::ContextOverflow => {
+                    return ProviderOutcome::ContextOverflow {
+                        detail: format!("provider stopped with finish_reason={raw_finish}"),
+                    };
+                }
+                FinishReasonAction::ContentFilter => {
+                    return ProviderOutcome::ContentFilter {
+                        partial_text,
+                        detail: done
+                            .model_refusal
+                            .as_ref()
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| raw_finish.to_owned()),
+                    };
+                }
+                FinishReasonAction::AbnormalDrop => {
+                    return ProviderOutcome::Dropped {
+                        partial_text,
+                        detail: format!(
+                            "provider stream terminated abnormally (finish_reason={raw_finish})"
+                        ),
+                    };
+                }
+                FinishReasonAction::Complete(_) | FinishReasonAction::Unsupported => {}
+            }
             let calls = done.message.get("tool_calls").and_then(Value::as_array);
-            let tool_calls = calls
+            let tool_calls: Vec<ToolCall> = calls
                 .into_iter()
                 .flatten()
                 .map(|call| {
@@ -1377,8 +1603,10 @@ fn map_parsed_outcome(
                 .collect();
             // Buffered `decode` rejects provider-private reasoning metadata because
             // engine `Message` does not replay it; incremental `stream_decode`
-            // projects thinking live through `StreamItem::Thinking` so reasoning
-            // models (Anthropic thinking, OpenAI Responses reasoning, Chat reasoning)
+            // projects thinking live through `StreamItem::Thinking` and preserves
+            // protocol-scoped reasoning/tool-call extras (Anthropic thinking,
+            // OpenAI Responses reasoning, Gemini `extra_content.google.thought_signature`,
+            // OpenAI/Responses `caller`) so reasoning and multi-gateway models
             // complete cleanly.
             let key_allowed = |key: &str| {
                 matches!(key, "role" | "content" | "tool_calls")
@@ -1388,24 +1616,59 @@ fn map_parsed_outcome(
                             "reasoning_content" | "thinking_signature" | "redacted_thinking"
                         ))
             };
-            if !matches!(done.finish_reason(), "stop" | "tool_calls" | "length")
-                || done.message.keys().any(|key| !key_allowed(key.as_str()))
-                || calls.into_iter().flatten().any(|call| {
-                    call.as_object().is_some_and(|map| {
-                        map.keys()
-                            .any(|key| !["id", "type", "function"].contains(&key.as_str()))
-                    })
+            let tool_call_key_allowed = |key: &str, value: &Value| {
+                matches!(key, "id" | "type" | "function")
+                    || (key == "caller" && value.is_null())
+                    || (allow_thinking_projection && matches!(key, "extra_content" | "caller"))
+            };
+            let mut unexpected_message_keys: Vec<String> = done
+                .message
+                .keys()
+                .filter(|key| !key_allowed(key.as_str()))
+                .cloned()
+                .collect();
+            unexpected_message_keys.sort();
+            unexpected_message_keys.dedup();
+            let mut unexpected_tool_call_keys: Vec<String> = calls
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .flat_map(|map| {
+                    map.iter()
+                        .filter(|(key, val)| !tool_call_key_allowed(key.as_str(), val))
+                        .map(|(key, _)| key.clone())
                 })
+                .collect();
+            unexpected_tool_call_keys.sort();
+            unexpected_tool_call_keys.dedup();
+            let unsupported_finish =
+                matches!(finish_action, FinishReasonAction::Unsupported).then_some(raw_finish);
+            if unsupported_finish.is_some()
+                || !unexpected_message_keys.is_empty()
+                || !unexpected_tool_call_keys.is_empty()
             {
                 ProviderOutcome::Internal {
-                    detail: "unsupported engine replay metadata; inspect ProviderReport.parsed"
-                        .into(),
+                    detail: format_unsupported_replay_detail(
+                        unsupported_finish,
+                        &unexpected_message_keys,
+                        &unexpected_tool_call_keys,
+                    ),
                 }
             } else {
+                let canonical_finish = match finish_action {
+                    FinishReasonAction::Complete(reason) => reason,
+                    _ => unreachable!("non-Complete actions returned above"),
+                };
+                if canonical_finish == "tool_calls" && tool_calls.is_empty() {
+                    return ProviderOutcome::Dropped {
+                        partial_text,
+                        detail: format!("tool_payload_missing (finish_reason={raw_finish})"),
+                    };
+                }
                 ProviderOutcome::Completed {
                     text: partial_text,
                     tool_calls,
-                    finish_reason: done.finish_reason().to_owned(),
+                    finish_reason: canonical_finish.to_owned(),
                     usage: Value::Object(done.usage.clone()),
                     reasoning_blocks: reasoning_from_finished(done, responses_account_hint),
                 }

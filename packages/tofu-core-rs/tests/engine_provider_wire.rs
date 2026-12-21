@@ -451,6 +451,78 @@ fn refuses_unrepresentable_replay_and_checks_late_cancellation() {
 }
 
 #[test]
+fn per_call_wire_extras_complete_and_replay_the_gemini_signature() {
+    // `caller` (programmatic callers) and `extra_content.google.
+    // thought_signature` (Gemini) are fields the stream parser itself
+    // converges into the finished message; refusing the round for them
+    // settled a live Turn as `internal`. They must complete, and the
+    // signature must fold into the reasoning channel prepare() already
+    // replays onto the first tool call.
+    let body = frame(json!({"choices":[{"delta":{"tool_calls":[
+        {"index":"1","id":"call_s","type":"function",
+         "function":{"name":"read_files","arguments":"{}"},
+         "caller":{"type":"program"},
+         "extra_content":{"google":{"thought_signature":"sig"}}}]},"finish_reason":null}]}))
+        + &finish_frame("tool_calls");
+    let report = decoded(body);
+    let ProviderOutcome::Completed {
+        tool_calls,
+        reasoning_blocks,
+        ..
+    } = &report.outcome
+    else {
+        panic!(
+            "per-call wire extras must complete, got {:?}",
+            report.outcome
+        );
+    };
+    assert_eq!(
+        tool_calls,
+        &[ToolCall {
+            id: "call_s".into(),
+            name: "read_files".into(),
+            arguments: "{}".into()
+        }]
+    );
+    assert_eq!(reasoning_blocks.len(), 1);
+    assert_eq!(reasoning_blocks[0].signature.as_deref(), Some("sig"));
+
+    // The folded signature replays onto the first tool call for Gemini.
+    let mut next = request();
+    let mut assistant = Message::text(Role::Assistant, "");
+    assistant.tool_calls = tool_calls.clone();
+    assistant.reasoning_blocks = reasoning_blocks.clone();
+    next.messages.push(std::sync::Arc::new(assistant));
+    next.messages.push(std::sync::Arc::new(Message::tool_result(
+        "call_s", "result",
+    )));
+    let prepared = prepare(&next, &options(Protocol::Gemini)).unwrap();
+    let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+    let first_call = &payload["contents"][1]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part.get("functionCall").is_some())
+        .expect("functionCall part")["functionCall"];
+    assert_eq!(first_call["thoughtSignature"], "sig");
+}
+
+#[test]
+fn replay_refusal_names_the_offending_finish_reason() {
+    let report = decoded(text_frame("x") + &finish_frame("invented"));
+    assert!(
+        matches!(
+            &report.outcome,
+            ProviderOutcome::Internal { detail }
+                if detail.contains("finish_reason=invented")
+                    && detail.contains("message_keys=[role,content]")
+        ),
+        "{:?}",
+        report.outcome
+    );
+}
+
+#[test]
 fn fixed_route_rejects_model_switch_before_transport() {
     struct NoSend;
     impl TransportPort for NoSend {

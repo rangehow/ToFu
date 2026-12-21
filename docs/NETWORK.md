@@ -76,8 +76,13 @@ configured candidates are all unhealthy or quota-exhausted. Policy failures
 remain distinct typed `Policy` errors. The engine maps these pre-dispatch
 failures to a typed retryable `RouteUnavailable` transport/provider outcome,
 never an ambiguous post-write transport failure, within the route layer itself.
-The provider retry owner may reissue a complete model request after a lost
-response head under the no-output policy below. `tofu_core_lib::network_auth::route_service`
+The provider retry owner never reissues a complete model request after a lost
+response head: a request that finished writing (or sent its full body) and then
+lost the connection before any response head is
+`TransportFailure::DeliveryUnknown`, which the delivery policy below settles
+terminally. Only a provably `TransportFailure::NotDelivered` failure is
+eligible for replay under that policy.
+`tofu_core_lib::network_auth::route_service`
 composes these owners for authenticated host callbacks `network.route_candidates` and
 `network.report`. It races probes through an injected transport and binds a
 report to the admitted origin, route and one-use ticket.

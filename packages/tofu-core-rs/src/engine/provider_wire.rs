@@ -10,7 +10,8 @@
 //! Transport is explicitly injected: production bindings must supply route and
 //! proxy selection from the shared network authority (`docs/NETWORK.md`); this
 //! module never performs ambient env-var route selection, and its retries stay
-//! bounded to the provider policy before any response output is observed.
+//! bounded to the provider policy without replaying a request whose delivery is
+//! unknown.
 //! `Http1LoopbackTransport` enforces loopback-only socket addresses for local
 //! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
 //! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
@@ -2070,8 +2071,10 @@ pub struct StreamingHttpBody {
 
 /// Streaming transport port: opens one live response body without buffering to
 /// EOF. Production callers inject the shared network authority (`docs/NETWORK.md`);
-/// failures before a response head are retryable by the provider policy, while
-/// response/read failures after a head must never cause a blind resend.
+/// only a provably `NotDelivered` failure is eligible for provider retry: a
+/// request that finished writing and then lost the connection before any
+/// response head is `DeliveryUnknown` and is never reissued, and response/read
+/// failures after a head must never cause a blind resend.
 pub trait StreamingTransportPort: Send + Sync {
     /// Whether provider policy may issue a new request after a transient HTTP response.
     fn allows_response_retry(&self) -> bool {
@@ -3509,8 +3512,10 @@ enum H2SendError {
     ClosedBeforeBodyComplete(String),
     Cancelled,
     /// The connection or stream closed after the request body was sent but
-    /// before any response head arrived. The provider may evict the pooled
-    /// connection and reissue the identical request before any output exists.
+    /// before any response head arrived. Delivery is unknown: the pooled
+    /// connection is evicted and the caller classifies this as
+    /// `TransportFailure::DeliveryUnknown`, so the identical request is never
+    /// reissued.
     Dropped(String),
     Internal(String),
 }
@@ -3817,8 +3822,9 @@ fn send_on_h2(
             Err(err) => {
                 let _ = head_tx.send(Err(if body_complete {
                     // The full request body was buffered/sent, but no response
-                    // head or provider output arrived. Evict this connection and
-                    // let the provider retry policy reissue on a fresh one.
+                    // head or provider output arrived. Delivery is unknown, so
+                    // evict this connection and let the caller classify it as
+                    // `DeliveryUnknown` instead of reissuing the request.
                     H2SendError::Dropped(format!("h2 response head failed: {err}"))
                 } else {
                     H2SendError::ClosedBeforeBodyComplete(format!(

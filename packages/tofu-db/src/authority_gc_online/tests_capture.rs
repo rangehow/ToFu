@@ -193,6 +193,8 @@ pub(super) fn unmarked_epoch(
     Epoch {
         started: Instant::now(),
         capture,
+        authority_admission: None,
+        deferred_foreground: false,
         marks: None,
         suspects_directory,
         suspects_next: None,

@@ -71,7 +71,7 @@ data: {"type":"message_stop"}
 
 * Accepts both `Authorization: Bearer tofu_live_…` (RFC 6750) and `x-api-key: tofu_live_…` (Anthropic SDK / Claude Code convention). Requires scope `chat` or `admin`.
 * Enforces per-key `rate_limit_rpm` and `rate_limit_tpd` (`packages/tofu-front-rs/host/src/rate_limit.rs`), returning Anthropic error JSON with `Retry-After` and `X-RateLimit-*` headers on HTTP 429.
-* Records real usage to `<config_dir>/usage.json` (visible via `GET /api/v4/usage`).
+* Records real usage to `<config_dir>/usage.json` (visible via `GET /api/v4/usage`), including optional `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, and `uncached_input_tokens` (missing stays unknown). Anthropic `input_tokens` is the uncached residual; cache read/creation tokens are additive and never subtracted from it, matching the shared `cost_engine` normalization (`normalize_usage` + `usage_field_presence`; aliases listed in `docs/contracts/HEADLESS_API.md` §7.1) used by non-streaming and streaming paths. Missing or `null` fields stay unknown while a reported `0` is preserved, and client-facing SSE frame `total_tokens` stays `input + output` (cache read/write are never double-counted into it).
 
 A streaming request waits for an upstream success before committing the SSE
 response. If every route fails before that point, the client receives the

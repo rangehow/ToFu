@@ -591,6 +591,55 @@ pub fn observed_cache_read(usage: &Value) -> Option<i64> {
     observed
 }
 
+/// Presence of canonical usage counters after resolving the shared alias tables.
+/// A key that is absent or `null` is unreported (`false`); a reported zero is `true`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageFieldPresence {
+    pub input: bool,
+    pub output: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+}
+
+fn canonical_field_reported(u_map: &Map<String, Value>, canonical: &str) -> bool {
+    let Some((_, aliases)) = USAGE_KEY_ALIASES
+        .iter()
+        .find(|(name, _)| *name == canonical)
+    else {
+        return false;
+    };
+    if aliases
+        .iter()
+        .any(|key| u_map.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        return true;
+    }
+    USAGE_NESTED_ALIASES
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .is_some_and(|(_, nested)| {
+            nested.iter().any(|(parent_key, child_key)| {
+                u_map
+                    .get(*parent_key)
+                    .and_then(Value::as_object)
+                    .and_then(|parent| parent.get(*child_key))
+                    .is_some_and(|value| !value.is_null())
+            })
+        })
+}
+
+pub fn usage_field_presence(usage: &Value) -> UsageFieldPresence {
+    let Some(u_map) = usage.as_object() else {
+        return UsageFieldPresence::default();
+    };
+    UsageFieldPresence {
+        input: canonical_field_reported(u_map, "input"),
+        output: canonical_field_reported(u_map, "output"),
+        cache_read: canonical_field_reported(u_map, "cache_read"),
+        cache_write: canonical_field_reported(u_map, "cache_write"),
+    }
+}
+
 pub fn canonicalize_usage_cache_keys(usage: &Value) -> Value {
     let Some(u_map) = usage.as_object() else {
         return usage.clone();
@@ -2556,5 +2605,168 @@ mod tests {
         let taken = evidence_take(&st, &conflicting, false).unwrap();
         assert_eq!(taken["partial"], true);
         assert_eq!(taken["allocated"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn usage_field_presence_distinguishes_missing_and_null_from_reported_zero() {
+        // Absent keys and explicit null are unreported; a reported zero is reported.
+        let missing = usage_field_presence(&json!({}));
+        assert_eq!(missing, UsageFieldPresence::default());
+        assert!(!missing.input && !missing.output && !missing.cache_read && !missing.cache_write);
+
+        let nulls = usage_field_presence(&json!({
+            "prompt_tokens": null,
+            "completion_tokens": null,
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "prompt_tokens_details": { "cached_tokens": null, "cache_write_tokens": null },
+            "input_tokens_details": { "cached_tokens": null, "cache_creation_input_tokens": null }
+        }));
+        assert_eq!(nulls, UsageFieldPresence::default());
+
+        let zeros = usage_field_presence(&json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+        }));
+        assert_eq!(
+            zeros,
+            UsageFieldPresence {
+                input: true,
+                output: true,
+                cache_read: true,
+                cache_write: true,
+            }
+        );
+
+        // Every shared flat alias and nested detail path reports presence the same way.
+        for alias in [
+            "prompt_tokens",
+            "input_tokens",
+            "inputTokens",
+            "promptTokenCount",
+        ] {
+            let presence = usage_field_presence(&json!({ alias: 0 }));
+            assert!(presence.input, "input alias {alias} must be reported");
+            let presence = usage_field_presence(&json!({ alias: null }));
+            assert!(
+                !presence.input,
+                "null input alias {alias} must stay unreported"
+            );
+        }
+        for alias in [
+            "completion_tokens",
+            "output_tokens",
+            "outputTokens",
+            "candidatesTokenCount",
+        ] {
+            let presence = usage_field_presence(&json!({ alias: 0 }));
+            assert!(presence.output, "output alias {alias} must be reported");
+            let presence = usage_field_presence(&json!({ alias: null }));
+            assert!(
+                !presence.output,
+                "null output alias {alias} must stay unreported"
+            );
+        }
+        for alias in [
+            "cache_read_tokens",
+            "cache_read_input_tokens",
+            "cached_tokens",
+            "effectiveCachedTokens",
+            "prompt_cache_hit_tokens",
+            "cached_content_token_count",
+            "cachedContentTokenCount",
+            "cacheReadTokens",
+        ] {
+            let presence = usage_field_presence(&json!({ alias: 0 }));
+            assert!(
+                presence.cache_read,
+                "cache_read alias {alias} must be reported"
+            );
+            let presence = usage_field_presence(&json!({ alias: null }));
+            assert!(
+                !presence.cache_read,
+                "null cache_read alias {alias} must stay unreported"
+            );
+        }
+        for alias in [
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+        ] {
+            let presence = usage_field_presence(&json!({ alias: 0 }));
+            assert!(
+                presence.cache_write,
+                "cache_write alias {alias} must be reported"
+            );
+            let presence = usage_field_presence(&json!({ alias: null }));
+            assert!(
+                !presence.cache_write,
+                "null cache_write alias {alias} must stay unreported"
+            );
+        }
+        for parent in ["prompt_tokens_details", "input_tokens_details"] {
+            let reported = usage_field_presence(&json!({ parent: { "cached_tokens": 0 } }));
+            assert!(
+                reported.cache_read,
+                "nested {parent}.cached_tokens=0 must be reported"
+            );
+            let nulled = usage_field_presence(&json!({ parent: { "cached_tokens": null } }));
+            assert!(
+                !nulled.cache_read,
+                "nested {parent}.cached_tokens=null must stay unreported"
+            );
+            for child in ["cache_write_tokens", "cache_creation_input_tokens"] {
+                let reported = usage_field_presence(&json!({ parent: { child: 0 } }));
+                assert!(
+                    reported.cache_write,
+                    "nested {parent}.{child}=0 must be reported"
+                );
+                let nulled = usage_field_presence(&json!({ parent: { child: null } }));
+                assert!(
+                    !nulled.cache_write,
+                    "nested {parent}.{child}=null must stay unreported"
+                );
+            }
+        }
+        // Non-object usage reports nothing.
+        assert_eq!(
+            usage_field_presence(&Value::Null),
+            UsageFieldPresence::default()
+        );
+        assert_eq!(
+            usage_field_presence(&json!([1, 2])),
+            UsageFieldPresence::default()
+        );
+    }
+
+    #[test]
+    fn usage_field_presence_names_match_normalized_metric_semantics() {
+        // The canonical metric names (input/output/cache_read/cache_write) are shared by
+        // normalize_usage and UsageFieldPresence; total_tokens is derived separately from
+        // split_input_tokens (total input) + output and never adds cache twice.
+        let norm = normalize_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "cache_write_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        }));
+        for key in ["input", "output", "cache_read", "cache_write"] {
+            assert!(norm.contains_key(key), "normalize_usage must expose {key}");
+        }
+        assert_eq!(norm["input"], 1000);
+        assert_eq!(norm["output"], 50);
+        assert_eq!(norm["cache_read"], 600);
+        assert_eq!(norm["cache_write"], 100);
+        let (uncached, total_input) = split_input_tokens(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "cache_write_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        }));
+        assert_eq!(uncached, 300);
+        assert_eq!(total_input, 1000);
+        assert_eq!(total_input + 50, 1050);
     }
 }

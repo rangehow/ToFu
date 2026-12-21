@@ -1543,10 +1543,43 @@ curl -H "Authorization: Bearer tofu_admin_…" \
 ```
 
 Each daily bucket carries `requests`, `tokens`, and a `by_model`
-breakdown. Retention is 90 days rolling, with at most 1,024 key buckets per
-day and 128 model buckets per key. Higher-cardinality telemetry is accumulated
-under `_overflow` / `_other`, so aggregate request and token totals remain
-available without unbounded analytics state.
+breakdown. `/api/v4/usage` keeps legacy numeric `by_model[model]` values and
+adds `by_model_detail[model]` objects with the per-model breakdown. Both
+endpoints may also expose the optional token breakdown
+`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, and
+`uncached_input_tokens` on daily buckets (`days[]`), `total`, `per_key`, and
+`background` rows; `/api/v4/usage` also carries them under `background` and
+`by_model_detail`. Missing fields are omitted (unknown), never synthesized as
+zero, so legacy `usage.json` rows (including numeric `by_model` values) remain
+compatible; an explicit reported `0` is preserved and stays distinct from a
+missing or `null` field.
+
+`total_tokens` is always split total input + output: client-facing SSE frames
+report `input + output` and never add cache read/write a second time, while
+persisted accounting keeps the additive cache split. Streaming and
+non-streaming compatibility calls resolve the canonical metrics
+`input`/`output`/`cache_read`/`cache_write` through the shared `cost_engine`
+alias tables (`normalize_usage` + `usage_field_presence`):
+
+* `input` ← `prompt_tokens`, `input_tokens`, `inputTokens`, `promptTokenCount`
+* `output` ← `completion_tokens`, `output_tokens`, `outputTokens`,
+  `candidatesTokenCount`
+* `cache_read` ← `cache_read_tokens`, `cache_read_input_tokens`,
+  `cached_tokens`, `effectiveCachedTokens`, `prompt_cache_hit_tokens`,
+  `cached_content_token_count`, `cachedContentTokenCount`, `cacheReadTokens`,
+  plus nested `prompt_tokens_details.cached_tokens` /
+  `input_tokens_details.cached_tokens`
+* `cache_write` ← `cache_write_tokens`, `cache_creation_input_tokens`,
+  `cacheWriteTokens`, plus nested `prompt_tokens_details` /
+  `input_tokens_details` `cache_write_tokens` and `cache_creation_input_tokens`
+
+Anthropic `input_tokens` is the uncached residual (never subtract cache from
+it), while OpenAI Chat `prompt_tokens` and Responses `input_tokens` are total
+inputs from which both cache read and cache write are derived. Retention is 90
+days rolling, with at most 1,024 key buckets per day and 128 model buckets per
+key. Higher-cardinality telemetry is accumulated under `_overflow` / `_other`,
+so aggregate request and token totals remain available without unbounded
+analytics state.
 
 ### 7.2 Prometheus metrics
 

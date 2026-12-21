@@ -39,7 +39,7 @@ use tofu_conversation_sync::execution_identity::{
 use tofu_oauth::antigravity;
 use tofu_tasks::external_runtime::{
     check_external_runtime_interactive_only, extract_turn_prompt_and_handoff,
-    map_external_runtime_error_for,
+    map_external_runtime_error_with_retry,
 };
 
 pub(super) fn selected(config: &Value) -> bool {
@@ -131,7 +131,7 @@ impl ExternalSessionCoordinator {
         req: &ExternalDispatchRequest<'_>,
         cancel: &CancelToken,
         events: &mut dyn FnMut(&RuntimeEvent),
-    ) -> Result<ExternalDispatchResult, StoreError> {
+    ) -> Result<ExternalDispatchResult, ExternalFailure> {
         let err = |error: RuntimeError| runtime_error_for(req.subscription, error);
         let runtime_instance_id =
             Self::runtime_instance_id(req.driver, req.subscription, &req.owner_id);
@@ -183,7 +183,7 @@ impl ExternalSessionCoordinator {
                     "Target external runtime transition configuration is invalid",
                 ),
             };
-            return Err(failure(code, detail));
+            return Err(ExternalFailure::from(failure(code, detail)));
         }
 
         let resume_id: Option<String> = match &transition {
@@ -485,10 +485,10 @@ impl ExternalSessionCoordinator {
                 if req.subscription == "opencode" && !req.model.trim().is_empty() {
                     let catalog = runtime.models();
                     if !catalog.is_empty() && !catalog.iter().any(|model| model.id == req.model) {
-                        return Err(failure(
+                        return Err(ExternalFailure::from(failure(
                             "external_runtime_model_unavailable",
                             "The selected OpenCode model is not in the CLI catalog",
-                        ));
+                        )));
                     }
                 }
                 let result = runtime
@@ -754,6 +754,45 @@ pub(super) fn admitted(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ExternalFailure {
+    pub code: String,
+    pub message: String,
+    pub hint: String,
+    pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
+    pub raw_kind: String,
+    pub rpc_code: Option<i64>,
+}
+
+impl ExternalFailure {
+    fn simple(code: &str, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: detail.into(),
+            hint: String::new(),
+            retryable: false,
+            retry_after_ms: None,
+            raw_kind: code.into(),
+            rpc_code: None,
+        }
+    }
+}
+
+impl From<StoreError> for ExternalFailure {
+    fn from(error: StoreError) -> Self {
+        Self {
+            raw_kind: error.code.clone(),
+            code: error.code,
+            message: error.message,
+            hint: String::new(),
+            retryable: error.transient,
+            retry_after_ms: None,
+            rpc_code: None,
+        }
+    }
+}
+
 fn failure(code: &str, detail: impl Into<String>) -> StoreError {
     StoreError {
         code: code.into(),
@@ -793,20 +832,37 @@ fn verify_account(
     Ok(())
 }
 
-fn runtime_error_for(vendor: &str, error: RuntimeError) -> StoreError {
-    let kind = match &error {
-        RuntimeError::Unavailable { kind } => kind.clone(),
-        other => other.kind().to_owned(),
+fn runtime_error_for(vendor: &str, error: RuntimeError) -> ExternalFailure {
+    let retry_after_ms = error.retry_after_ms();
+    let rpc_code = match &error {
+        RuntimeError::Rpc { code } => Some(*code),
+        _ => None,
     };
-    let safe = map_external_runtime_error_for(vendor, &kind, "");
-    failure(
-        safe["kind"]
+    let (raw_kind, local_msg) = match &error {
+        RuntimeError::Unavailable { kind, .. } => (kind.clone(), String::new()),
+        RuntimeError::AuthRequired { kind } => (kind.clone(), String::new()),
+        RuntimeError::Unsupported { capability } => {
+            ("runtime_unsupported".to_owned(), capability.clone())
+        }
+        RuntimeError::Rpc { code } => ("runtime_rpc_error".to_owned(), format!("code {code}")),
+        other => (other.kind().to_owned(), String::new()),
+    };
+    let safe = map_external_runtime_error_with_retry(vendor, &raw_kind, &local_msg, retry_after_ms);
+    ExternalFailure {
+        code: safe["kind"]
             .as_str()
-            .unwrap_or("external_runtime_unavailable"),
-        safe["detail"]
+            .unwrap_or("external_runtime_unavailable")
+            .to_owned(),
+        message: safe["detail"]
             .as_str()
-            .unwrap_or("The external runtime could not execute the request"),
-    )
+            .unwrap_or("The external runtime could not execute the request")
+            .to_owned(),
+        hint: safe["hint"].as_str().unwrap_or("").to_owned(),
+        retryable: safe["retryable"].as_bool().unwrap_or(false),
+        retry_after_ms,
+        raw_kind,
+        rpc_code,
+    }
 }
 
 fn resolve_workspace_for_handoff(config: &Map<String, Value>) -> Option<&str> {
@@ -1013,14 +1069,14 @@ fn execute(
     cancel: &CancelToken,
     bridge_events: Option<external_mcp_bridge::BridgeEventCallback>,
     events: &mut dyn FnMut(&tofu_agent_runtime::contracts::RuntimeEvent),
-) -> Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> {
+) -> Result<(TurnStatus, Option<RuntimeUsage>, String), ExternalFailure> {
     let (driver, subscription) =
         selection(&Value::Object(config.clone())).unwrap_or(("acp", "antigravity"));
     if turn["actor"] != "assistant"
         || turn["laneId"] != "main"
         || turn["currentAttemptId"] != identity.attempt_id
     {
-        return Err(failure(
+        return Err(ExternalFailure::simple(
             "external_runtime_admission_required",
             "The external runtime requires the original Turn",
         ));
@@ -1123,7 +1179,7 @@ fn execute(
                 )
             })?;
         if !Path::new(workspace).is_dir() {
-            return Err(failure(
+            return Err(ExternalFailure::simple(
                 "external_runtime_unavailable",
                 "Delegated worker workspace is missing",
             ));
@@ -1289,7 +1345,7 @@ pub(super) fn run_swarm_external_turn(
     objective: &str,
     allow_writes: bool,
     cancel: &CancelToken,
-) -> Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> {
+) -> Result<(TurnStatus, Option<RuntimeUsage>, String), ExternalFailure> {
     let options = if allow_writes {
         BTreeMap::from([("approval_mode".to_owned(), json!("allow"))])
     } else {
@@ -1546,8 +1602,8 @@ pub(super) fn run(
 
     let mut trail: Vec<Value> = Vec::new();
     let mut round_num: u32 = 0;
-    let mut last_result: Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> =
-        Err(failure(
+    let mut last_result: Result<(TurnStatus, Option<RuntimeUsage>, String), ExternalFailure> =
+        Err(ExternalFailure::simple(
             "external_runtime_turn_failed",
             "The external runtime did not complete the Turn",
         ));
@@ -1880,13 +1936,13 @@ pub(super) fn run(
         // Failure or empty output on external CLI supply: classify through the
         // single unified external_runtime bridge and record in SupplyHealthAuthority!
         let err = if empty_output {
-            failure(
+            ExternalFailure::simple(
                 "external_runtime_empty_output",
                 format!("{subscription} external CLI completed with empty output"),
             )
         } else {
             result.err().unwrap_or_else(|| {
-                failure(
+                ExternalFailure::simple(
                     "external_runtime_turn_failed",
                     "The external runtime did not complete the Turn",
                 )
@@ -1903,7 +1959,26 @@ pub(super) fn run(
             candidate_model,
             &err.code,
             &err.message,
+            err.retry_after_ms,
             now_ms,
+        );
+        eprintln!(
+            "tofu-engine serve: attempt {} external runtime error owner={} conversation_id={} turn_id={} task_id={} driver={} subscription={} model={} kind={} raw_kind={} rpc_code={:?} retry_after_ms={:?} retryable={} verdict_class={} detail={}",
+            identity.attempt_id,
+            identity.owner_user_id,
+            identity.conversation_id,
+            identity.turn_id,
+            identity.task_id,
+            driver,
+            subscription,
+            candidate_model,
+            err.code,
+            err.raw_kind,
+            err.rpc_code,
+            err.retry_after_ms,
+            err.retryable,
+            verdict.class.as_str(),
+            err.message,
         );
         trail.push(json!({
             "runtime": driver,
@@ -2102,17 +2177,33 @@ pub(super) fn run(
         }
         Ok(_) | Err(_) => {
             let error = last_result.err().unwrap_or_else(|| {
-                failure(
+                ExternalFailure::simple(
                     "external_runtime_turn_failed",
                     "The external runtime did not complete the Turn",
                 )
             });
+            let mut err_obj = Map::new();
+            err_obj.insert("kind".into(), json!(error.code));
+            err_obj.insert("detail".into(), json!(error.message));
+            if !error.hint.is_empty() {
+                err_obj.insert("hint".into(), json!(error.hint));
+            }
+            err_obj.insert("retryable".into(), json!(error.retryable));
+            if let Some(secs) = error
+                .retry_after_ms
+                .filter(|ms| *ms > 0)
+                .map(|ms| ms.div_ceil(1_000))
+            {
+                err_obj.insert("retryAfterSeconds".into(), json!(secs));
+                let resets_at = (now_unix_ms() / 1_000).saturating_add(secs);
+                err_obj.insert("resetsAt".into(), json!(resets_at));
+            }
             (
-                json!({"finishReason":"error","model":model,"error":{"kind":error.code,"detail":error.message}}),
+                json!({"finishReason":"error","model":model,"error":Value::Object(err_obj)}),
                 "failed",
                 "error",
                 "error",
-                json!({"code":error.code}),
+                json!({"code":error.code,"message":error.message}),
             )
         }
     };
@@ -3016,5 +3107,33 @@ done
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn runtime_error_for_preserves_go_limit_hint_retry_after_and_rpc_code() {
+        let go_err = runtime_error_for(
+            "opencode",
+            RuntimeError::unavailable_with_retry("go_limit_exceeded", Some(404_229_000)),
+        );
+        assert_eq!(go_err.code, "go_limit_exceeded");
+        assert!(go_err.message.contains("4 天 16 小时"));
+        assert!(go_err.hint.contains("Extra Usage"));
+        assert!(!go_err.retryable);
+        assert_eq!(go_err.retry_after_ms, Some(404_229_000));
+        assert_eq!(go_err.raw_kind, "go_limit_exceeded");
+
+        let rl_err = runtime_error_for(
+            "opencode",
+            RuntimeError::unavailable_with_retry("rate_limit_exceeded", Some(15_000)),
+        );
+        assert_eq!(rl_err.code, "ratelimit");
+        assert!(rl_err.retryable);
+        assert_eq!(rl_err.retry_after_ms, Some(15_000));
+
+        let rpc_err = runtime_error_for("opencode", RuntimeError::Rpc { code: -32601 });
+        assert_eq!(rpc_err.code, "external_runtime_unavailable");
+        assert!(rpc_err.message.contains("code -32601"));
+        assert_eq!(rpc_err.rpc_code, Some(-32601));
+        assert!(!rpc_err.retryable);
     }
 }

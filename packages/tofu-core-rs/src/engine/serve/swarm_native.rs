@@ -2543,6 +2543,7 @@ fn run_external_subagent_session(
                             model,
                             "external_runtime_turn_failed",
                             &detail,
+                            None,
                             now_unix_ms(),
                         );
                     ExternalSubagentOutcome {
@@ -2565,19 +2566,19 @@ fn run_external_subagent_session(
             }
         }
         Err(err) => {
-            let (verdict, failure_class) =
-                super::external_runtime::record_external_runtime_failure(
-                    &circuit_breaker.authority(),
-                    client,
-                    "",
-                    owner_user_id,
-                    spec.driver,
-                    subscription,
-                    model,
-                    &err.code,
-                    &err.message,
-                    now_unix_ms(),
-                );
+            let (verdict, failure_class) = super::external_runtime::record_external_runtime_failure(
+                &circuit_breaker.authority(),
+                client,
+                "",
+                owner_user_id,
+                spec.driver,
+                subscription,
+                model,
+                &err.code,
+                &err.message,
+                err.retry_after_ms,
+                now_unix_ms(),
+            );
             ExternalSubagentOutcome {
                 outcome: SubagentRunOutcome {
                     status: if cancel.is_cancelled() {

@@ -237,6 +237,7 @@ pub fn is_model_unsupported_detail(status: Option<u16>, code: Option<&str>, deta
                 | "deployment_not_found"
                 | "upstream_model_not_found"
                 | "model_unavailable"
+                | "external_runtime_model_unavailable"
                 | "model_removed"
                 | "distributor_no_channel"
                 | "modelroutemissingerror"
@@ -492,15 +493,18 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
         || sig.oauth_refresh_exhausted
         || is_credential_rejection_http_error(status.unwrap_or(400), detail_raw)
         || sig.error_code.is_some_and(|c| {
+            let lc = c.trim().to_ascii_lowercase();
             matches!(
-                c.trim().to_ascii_lowercase().as_str(),
+                lc.as_str(),
                 "credential_revoked"
                     | "credential_secret_missing"
                     | "credential_secret_invalid"
                     | "invalid_api_key"
                     | "oauth_reauth"
                     | "unauthorized"
-            )
+                    | "runtime_auth_required"
+                    | "external_runtime_not_connected"
+            ) || lc.ends_with("_login_required")
         });
     if auth_rejected {
         let scope = if sig.route.has_credential_identity() || sig.route.external_runtime.is_some() {
@@ -531,7 +535,15 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
         || sig.error_code.is_some_and(|c| {
             matches!(
                 c.trim().to_ascii_lowercase().as_str(),
-                "quota" | "quota_exhausted" | "insufficient_quota" | "payment_required"
+                "quota"
+                    | "quota_exhausted"
+                    | "quota_exceeded"
+                    | "insufficient_quota"
+                    | "payment_required"
+                    | "free_limit_exceeded"
+                    | "go_limit_exceeded"
+                    | "budget_limit_exceeded"
+                    | "usage_limit_exceeded"
             )
         });
     if is_quota {
@@ -714,7 +726,14 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
     }
 
     // 10. Genuine payload/schema 400/422 (after quota/auth/geo/model/context checks!).
-    if matches!(status, Some(400 | 422)) {
+    if matches!(status, Some(400 | 422))
+        || sig.error_code.is_some_and(|c| {
+            matches!(
+                c.trim().to_ascii_lowercase().as_str(),
+                "bad_request" | "invalid_request"
+            )
+        })
+    {
         return FailureVerdict {
             class: FailureClass::RequestInvalid,
             scope: sig.route.deployment_scope(),
@@ -1086,5 +1105,52 @@ mod tests {
                 model_id: "opencode/qwen-free".into(),
             }
         );
+
+        let now = 1_797_869_626_000u64;
+        let retry_hdrs = vec![("retry-after".to_owned(), "404229".to_owned())];
+        let go_limit = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::ExternalCli,
+            http_status: None,
+            headers: &retry_hdrs,
+            error_code: Some("go_limit_exceeded"),
+            body_or_detail: "OpenCode Go 用量已达上限（预计 4 天 16 小时后重置）。",
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(go_limit.class, FailureClass::QuotaExhausted);
+        assert_eq!(
+            go_limit.horizon,
+            OutageHorizon::KnownResetAt {
+                reset_at_ms: now + 404_229_000,
+                is_quota_window: true,
+            }
+        );
+        assert!(go_limit.persist_durable);
+
+        let auth = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::ExternalCli,
+            http_status: None,
+            headers: &[],
+            error_code: Some("opencode_login_required"),
+            body_or_detail: "OpenCode 本机登录已失效。",
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(auth.class, FailureClass::AuthInvalid);
+
+        let bad_req = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::ExternalCli,
+            http_status: None,
+            headers: &[],
+            error_code: Some("bad_request"),
+            body_or_detail: "OpenCode 拒绝了本次请求参数。",
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(bad_req.class, FailureClass::RequestInvalid);
+        assert!(!bad_req.class.allows_cross_model_failover());
     }
 }

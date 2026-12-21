@@ -645,6 +645,51 @@ background prewarm/monitor while the current generation keeps serving.
   remote install scripts from the server (security risk; Settings only
   displays copyable official install commands and docs links).
 
+**Structured ACP JSON-RPC Error Classification, Reset Propagation & Diagnostics (2026-12-22).**
+- **Problem.** `JsonLineProcess::read_loop` (`packages/tofu-agent-runtime/src/process.rs`)
+  ignored `error.data` (`errorName`, `status`, `retryAfterMs`, `details`) and
+  relied on three brittle message substrings (`"go usage limit"`, etc.). When
+  `opencode acp` returned `ACPServiceFailureError` with
+  `data: { errorName: "provider.go-limit", status: 429, retryAfterMs: 404229000 }`
+  and `"OpenCode Go monthly usage limit reached"`, it fell through to generic
+  `RuntimeError::Rpc { code: -32603 }` → opaque `external_runtime_unavailable`
+  (`"OpenCode 运行时调用失败（runtime_rpc_error）"`). Downstream,
+  `runtime_error_for` dropped `hint`, `retryable`, and `retryAfterMs`;
+  `classify_supply_signal` and `classify_supply_failure` did not recognize
+  `go_limit_exceeded`/`free_limit_exceeded`/`budget_limit_exceeded` or
+  `*_login_required` codes (misclassifying quota exhaustion as transient
+  transport errors without the exact reset horizon); `adapters.rs` discarded
+  `hint`/`retryAfterSeconds`/`resetsAt` from terminal `done.error`; and failed
+  external runtime attempts emitted no diagnostic line to `server-console.log`.
+- **Decision.**
+  - Extended `RuntimeError::Unavailable` with optional non-secret
+    `retry_after_ms: Option<u64>` (`RuntimeError::unavailable_with_retry`) and
+    updated `RuntimeError::retryable()` to distinguish terminal quota/policy/model
+    kinds from transient failures without forwarding raw vendor text.
+  - Upgraded `classify_rpc_error_value` in `process.rs` to inspect structured
+    `error.data` (`errorName`, `type`, `status`, `retryAfterMs`, `details`) before
+    text fallback, covering OpenCode ACP `provider.*` error names, `output-limit`,
+    `permission.rejected`, `CatalogNotReady`, `ServerUnavailable`, and
+    `ACPInvalidModelError` (`-32602`), while preserving `-32000` (`AUTH_REQUIRED`)
+    handling in `AcpRuntime` (`open_session` and `run_turn`) and mapping empty
+    `stopReason: "refusal"` to `content_filter`.
+  - Expanded `map_external_runtime_error_with_retry` (`tofu-tasks`) to format
+    reset countdowns, map typed rate-limit/quota/timeout/network/upstream/policy/
+    model errors, and emit `retryable` + `retryAfterSeconds`.
+  - Added typed external-runtime quota/auth/model/bad-request codes to
+    `classify_supply_signal` (`tofu-model-routing`) and `classify_supply_failure`
+    (`tofu-resource-fabric`), forwarded `retry_after_ms` through
+    `record_external_runtime_failure` (synthesizing standard `retry-after`
+    seconds for `SupplyHealthAuthority` + passing exact ms to `SupplyHealthLedger`),
+    preserved `hint`, explicit `retryable`, `retryAfterSeconds`, and `resetsAt`
+    through `antigravity.rs` → `done.error` → `adapters.rs` → `settlement.error`,
+    and logged secret-free structured diagnostics on external runtime failures.
+- **Alternatives rejected.** Forwarding raw child JSON-RPC `error.message` or
+  `error.data` directly to Turn settlement (violates the adapter diagnostics
+  boundary and leaks org URLs or provider internals) or hardcoding synthetic
+  cooldown durations instead of propagating upstream `retryAfterMs` (violates
+  Standing Principle 5).
+
 ## Verification
 
 ```sh

@@ -86,13 +86,18 @@ pub(super) fn record_external_runtime_failure(
     model_id: &str,
     error_code: &str,
     detail: &str,
+    retry_after_ms: Option<u64>,
     now_ms: u64,
 ) -> (FailureVerdict, SupplyFailureClass) {
     let route = external_route_identity(driver, subscription, model_id);
+    let retry_after_ms = retry_after_ms.filter(|ms| *ms > 0);
+    let retry_headers: Vec<(String, String)> = retry_after_ms
+        .map(|ms| vec![("retry-after".to_owned(), ms.div_ceil(1_000).to_string())])
+        .unwrap_or_default();
     let verdict = classify_supply_signal(&RawFailureSignal {
         source: ObservationSource::ExternalCli,
         http_status: None,
-        headers: &[],
+        headers: &retry_headers,
         error_code: Some(error_code),
         body_or_detail: detail,
         route: &route,
@@ -115,7 +120,7 @@ pub(super) fn record_external_runtime_failure(
             &format!("{subscription}:{model_id}"),
             failure_class,
             detail,
-            None,
+            retry_after_ms.and_then(|ms| i64::try_from(ms).ok()),
             now_ms as i64,
         );
     }

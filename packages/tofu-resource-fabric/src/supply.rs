@@ -182,6 +182,12 @@ pub fn classify_supply_failure(
     // rate-limit classification: providers such as Bailian Token Plan return
     // HTTP 429 with `insufficient_quota` and a multi-day reset timestamp.
     if http_status == Some(402)
+        || code.trim().eq_ignore_ascii_case("quota")
+        || combined.contains("free_limit_exceeded")
+        || combined.contains("go_limit_exceeded")
+        || combined.contains("budget_limit_exceeded")
+        || combined.contains("usage_limit_exceeded")
+        || combined.contains("quota_exceeded")
         || combined.contains("insufficient_quota")
         || combined.contains("quota_exhausted")
         || combined.contains("quota has been exhausted")
@@ -212,6 +218,8 @@ pub fn classify_supply_failure(
         || combined.contains("unauthorized")
         || combined.contains("forbidden")
         || combined.contains("not_connected")
+        || combined.contains("login_required")
+        || combined.contains("runtime_auth_required")
     {
         return SupplyFailureClass::AuthOrPolicy;
     }
@@ -1796,6 +1804,30 @@ mod tests {
         );
         assert_eq!(
             classify_supply_failure("external_runtime_admission_required", "denied", None),
+            SupplyFailureClass::AuthOrPolicy
+        );
+        assert_eq!(
+            classify_supply_failure(
+                "go_limit_exceeded",
+                "OpenCode Go 用量已达上限（预计 4 天 16 小时后重置）。",
+                None,
+            ),
+            SupplyFailureClass::QuotaExhausted
+        );
+        assert_eq!(
+            classify_supply_failure(
+                "budget_limit_exceeded",
+                "OpenCode Console 预算已用完。",
+                None
+            ),
+            SupplyFailureClass::QuotaExhausted
+        );
+        assert_eq!(
+            classify_supply_failure("free_limit_exceeded", "OpenCode 免费额度已用完。", None),
+            SupplyFailureClass::QuotaExhausted
+        );
+        assert_eq!(
+            classify_supply_failure("opencode_login_required", "本机登录已失效。", None),
             SupplyFailureClass::AuthOrPolicy
         );
         assert!(!SupplyFailureClass::AuthOrPolicy.allows_automatic_failover());

@@ -42,7 +42,7 @@ done
         )
         .unwrap_err();
     assert!(
-        matches!(error, RuntimeError::Unavailable { kind } if kind == "agent_cli_request_timeout")
+        matches!(error, RuntimeError::Unavailable { kind, .. } if kind == "agent_cli_request_timeout")
     );
     let result = process
         .request_until("logout", json!({}), Instant::now() + Duration::from_secs(5))
@@ -103,7 +103,7 @@ fn a_prompt_deadline_covers_streaming_after_session_setup() {
         .prompt_once("One text turn".into(), deadline, deadline)
         .unwrap_err();
     assert!(
-        matches!(error, RuntimeError::Unavailable { kind } if kind == "agent_cli_request_timeout")
+        matches!(error, RuntimeError::Unavailable { kind, .. } if kind == "agent_cli_request_timeout")
     );
     assert!(storage.path().join("prompted").is_file());
     drop(runtime);
@@ -119,7 +119,7 @@ fn a_prompt_deadline_covers_a_child_that_stops_reading_stdin() {
         .unwrap_err();
     assert!(storage.path().join("opened").is_file());
     assert!(
-        matches!(&error, RuntimeError::Unavailable { kind } if kind == "agent_cli_request_timeout"),
+        matches!(&error, RuntimeError::Unavailable { kind, .. } if kind == "agent_cli_request_timeout"),
         "{error:?}"
     );
     drop(runtime);

@@ -67,3 +67,67 @@ fn opencode_driver_selects_model_and_completes_turn() {
     assert!(model_request.contains("session/set_config_option"));
     assert!(model_request.contains("opencode/big-pickle"));
 }
+
+#[test]
+fn opencode_driver_classifies_structured_go_limit_rpc_error_with_retry_after() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use tofu_agent_runtime::contracts::RuntimeError;
+
+    let storage = tempfile::tempdir().unwrap();
+    let script_path = storage.path().join("opencode_go_limit.sh");
+    let script = r#"#!/bin/sh
+set -eu
+read -r _init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}'
+read -r _new
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_go_limit","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opencode-go/muse-ember-1.1","options":[{"value":"opencode-go/muse-ember-1.1","name":"OpenCode Go / Muse Ember 1.1"}]}]}}'
+read -r _prompt
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error: OpenCode Go monthly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.","data":{"service":"session","errorName":"provider.go-limit","status":429,"retryAfterMs":404229000}}}'
+"#;
+    {
+        let mut f = std::fs::File::create(&script_path).unwrap();
+        f.write_all(script.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+    }
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let cwd = storage.path().to_str().unwrap().to_owned();
+    let mut runtime = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "opencode-go-limit-test".into(),
+        driver: "opencode_acp".into(),
+        environment_id: "local".into(),
+        executable: script_path.to_str().unwrap().into(),
+        cwd: cwd.clone(),
+        model_provider: "opencode".into(),
+        options: BTreeMap::new(),
+    })
+    .unwrap();
+
+    let session = runtime
+        .open_session("conv-go-limit", &cwd, &BTreeMap::new())
+        .unwrap();
+    let err = runtime
+        .run_turn(
+            &session,
+            &TurnRequest {
+                text: "hi".into(),
+                model: "opencode-go/muse-ember-1.1".into(),
+                workspace: cwd,
+                approval_policy: "never".into(),
+                metadata: BTreeMap::new(),
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+    runtime.close();
+
+    assert_eq!(
+        err,
+        RuntimeError::unavailable_with_retry("go_limit_exceeded", Some(404_229_000))
+    );
+    assert_eq!(err.retry_after_ms(), Some(404_229_000));
+    assert!(!err.retryable());
+}

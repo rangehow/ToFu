@@ -8,6 +8,10 @@ import type {
 } from '../presentation/conversation-view-model';
 import { selectRoundOutline } from '../presentation/round-outline';
 import {
+  QUEUE_EXPANDED_PAGE_SIZE,
+  summarizeQueueBreakdown,
+} from '../presentation/queued-turn-presentation';
+import {
   entryRegions,
   groupedTurnEntries,
   groupedTurnLayout,
@@ -32,6 +36,7 @@ import {
   type ManagedQueueElement,
   type ManagedTurnElement,
   type SurfaceRegionWindow,
+  directPart,
   placeAt,
   regionWindowSignature,
 } from './surface-dom';
@@ -128,6 +133,10 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
   );
   /* The narration well is the same card's last fold, under the same rule. */
   const narrationChoices = new Map<string, boolean>();
+  /* Explicit reader toggle for the collapsible pending-queue drawer; null
+   * follows the summary's defaultCollapsed rule (collapsed when > 3 items). */
+  let queueExpandedChoice: boolean | null = null;
+  let queueVisibleLimit = QUEUE_EXPANDED_PAGE_SIZE;
   const narrationOpen = (turn: ConversationTurnViewModel): boolean => (
     narrationChoices.get(turn.presentationId || turn.turnId)
       ?? groupedTurnLayout(turn)?.narrationDefaultOpen ?? false
@@ -428,17 +437,53 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     queue: ReadonlyArray<ConversationQueueItemViewModel>,
   ): void => {
     const existing = directKeyedChildren(queueContainer, 'queueId');
+    if (queue.length === 0) {
+      const staleHeader = directPart(queueContainer, 'queue-header');
+      if (staleHeader) removeRenderedNode(staleHeader);
+      const staleMore = directPart(queueContainer, 'queue-more');
+      if (staleMore) removeRenderedNode(staleMore);
+      for (const stale of existing.values()) removeRenderedNode(stale);
+      if ('queueCount' in queueContainer.dataset) delete queueContainer.dataset.queueCount;
+      if ('queueCollapsed' in queueContainer.dataset) delete queueContainer.dataset.queueCollapsed;
+      return;
+    }
+
+    const summary = summarizeQueueBreakdown(queue);
+    const showHeader = queue.length >= 2;
+    const expanded = !showHeader || (queueExpandedChoice ?? !summary.defaultCollapsed);
+    setStableData(queueContainer, 'queueCount', String(queue.length));
+    setStableData(queueContainer, 'queueCollapsed', String(!expanded));
+
+    if (showHeader) {
+      const header = ensurePart(queueContainer, 'queue-header', 'header');
+      design.queueHeader(header, summary, expanded);
+      placeAt(queueContainer, header, 0);
+    } else {
+      const staleHeader = directPart(queueContainer, 'queue-header');
+      if (staleHeader) removeRenderedNode(staleHeader);
+    }
+
+    if (!expanded) {
+      for (const stale of existing.values()) removeRenderedNode(stale);
+      const staleMore = directPart(queueContainer, 'queue-more');
+      if (staleMore) removeRenderedNode(staleMore);
+      return;
+    }
+
+    const visibleQueue = queue.length > queueVisibleLimit ? queue.slice(0, queueVisibleLimit) : queue;
+    const offset = showHeader ? 1 : 0;
+
     // Scan each contiguous completion run once. Keep every row as a direct
     // queueId child; ordinary instructions break the shared visual surface.
     let groupStart = 0;
     let groupEnd = 0;
-    queue.forEach((item, index) => {
+    visibleQueue.forEach((item, index) => {
       let context: ConversationQueueItemRenderContext | undefined;
       if (item.source.backgroundCommand) {
         if (index >= groupEnd) {
           groupStart = index;
           groupEnd = index + 1;
-          while (groupEnd < queue.length && queue[groupEnd].source.backgroundCommand) groupEnd++;
+          while (groupEnd < visibleQueue.length && visibleQueue[groupEnd].source.backgroundCommand) groupEnd++;
         }
         context = { backgroundCommandGroup: { count: groupEnd - groupStart, index: index - groupStart } };
       }
@@ -459,10 +504,20 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
       }
       node._tofuQueueItem = item;
       setStableData(node, 'queueId', item.queueId);
-      placeAt(queueContainer, node, index);
+      placeAt(queueContainer, node, offset + index);
       existing.delete(item.queueId);
     });
     for (const stale of existing.values()) removeRenderedNode(stale);
+
+    const remaining = queue.length - visibleQueue.length;
+    if (remaining > 0) {
+      const moreNode = ensurePart(queueContainer, 'queue-more', 'div');
+      design.queueMoreButton(moreNode, remaining);
+      placeAt(queueContainer, moreNode, offset + visibleQueue.length);
+    } else {
+      const staleMore = directPart(queueContainer, 'queue-more');
+      if (staleMore) removeRenderedNode(staleMore);
+    }
   };
 
   const commitLatest = (): void => {
@@ -568,6 +623,23 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     commit();
   };
 
+  const toggleQueueExpanded = (): void => {
+    if (state.disposed) return;
+    const queue = state.latestViewModel?.queue ?? [];
+    if (queue.length < 2) return;
+    const summary = summarizeQueueBreakdown(queue);
+    const currentlyExpanded = queueExpandedChoice ?? !summary.defaultCollapsed;
+    queueExpandedChoice = !currentlyExpanded;
+    queueVisibleLimit = QUEUE_EXPANDED_PAGE_SIZE;
+    commit();
+  };
+
+  const showMoreQueue = (): void => {
+    if (state.disposed) return;
+    queueVisibleLimit += QUEUE_EXPANDED_PAGE_SIZE;
+    commit();
+  };
+
   return {
     blockWindows,
     blockWindowEnds,
@@ -577,6 +649,8 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     clearInteractionChoices() {
       toolPanelChoices.clear();
       narrationChoices.clear();
+      queueExpandedChoice = null;
+      queueVisibleLimit = QUEUE_EXPANDED_PAGE_SIZE;
     },
     clearDomState() {
       syncTurnContextRailHost(false);
@@ -592,6 +666,8 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     commit,
     toggleToolPanel,
     toggleNarration,
+    toggleQueueExpanded,
+    showMoreQueue,
     noteToolPanelEngaged(presentationId: string) {
       if (presentationId && !toolPanelChoices.has(presentationId)) toolPanelChoices.set(presentationId, true);
     },

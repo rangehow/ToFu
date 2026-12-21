@@ -2,6 +2,7 @@
  * transport or state authority. The composition chooses one design per mount. */
 import type { ConversationTurnViewModel } from '../presentation/conversation-view-model';
 import type { ToolPanelEntry } from '../presentation/grouped-turn-layout';
+import type { QueueSummaryPresentation } from '../presentation/queued-turn-presentation';
 import type { ConversationSurfaceRenderers } from './surface-contracts';
 import type { RoundOutline } from './round-outline';
 
@@ -38,6 +39,11 @@ export interface ConversationSurfaceDesign {
   toolPanelBoundary(node: HTMLElement, direction: SurfaceHistoryDirection, count: number): HTMLButtonElement;
   windowBoundary(node: HTMLElement, direction: SurfaceHistoryDirection, count: number,
     status?: SurfaceHistoryStatus): HTMLButtonElement;
+  /** Paint the collapsible queue drawer summary header (count, breakdown pills,
+   * expand/collapse toggle, and 1-click clear-pending-queue action). */
+  queueHeader(node: HTMLElement, summary: QueueSummaryPresentation, expanded: boolean): HTMLButtonElement;
+  /** Paint the bounded queue drawer's "show more" footer button. */
+  queueMoreButton(node: HTMLElement, remaining: number): HTMLButtonElement;
   /** Consume image-specific markup; navigation policy remains in the engine. */
   imagePreview(event: Event, target: Element, open?: (source: string) => void): boolean;
   isImagePreviewTarget(target: Element): boolean;

@@ -121,6 +121,12 @@
 .coordinator-conversations-count { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .coordinator-conversations-live { color: var(--accent); font-size: var(--font-size-xs); white-space: nowrap; }
 .coordinator-conversations-live:empty { display: none; }
+.coordinator-conversations-failed { color: var(--error-text); font-size: var(--font-size-xs); font-weight: var(--weight-semibold); white-space: nowrap; }
+.coordinator-conversations-failed:empty { display: none; }
+.coordinator-conversations-error {
+  color: var(--error-text); font-size: var(--font-size-xs); line-height: var(--leading-tight);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .coordinator-conversations-body {
   max-height: 40vh; overflow-y: auto; overscroll-behavior: contain;
   margin-inline-start: var(--space-3); padding-inline-start: var(--space-2);
@@ -370,6 +376,7 @@
 .coordinator-progress-workers[open] { flex-basis: 100%; margin-inline-start: 0; }
 .coordinator-progress-worker-list { display: flex; flex-direction: column; gap: var(--space-1); padding-block-start: var(--space-1); }
 .coordinator-progress-worker-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; color: var(--text-secondary); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.coordinator-progress-worker-error { color: var(--error-text); font-size: var(--font-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .coordinator-progress-worker-time { color: var(--text-tertiary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
 /* Evidence is a footnote to the tasks, never the first thing read. */
 .coordinator-progress-evidence-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); padding-block-start: var(--space-2); border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }

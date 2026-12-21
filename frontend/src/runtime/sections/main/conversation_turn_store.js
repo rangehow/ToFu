@@ -1691,6 +1691,10 @@ const _conversationSurfaceController = createConversationSurfaceControllerCore({
       void _removeNativeQueueItem(conv, intent.queueId);
       return;
     }
+    if (intent.type === 'clear-pending-queue') {
+      void runtimeScope.clearPendingQueue?.(conv.id);
+      return;
+    }
     if (intent.type === 'open-project-brain') {
         if (typeof runtimeScope.openProjectBrain === 'function') {
           runtimeScope.openProjectBrain();

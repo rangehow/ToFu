@@ -96,10 +96,85 @@ export interface AttentionCounts {
   readonly total: number;
 }
 
+export type AttentionLeadRole = 'global_router' | 'project_coordinator' | 'watchdog';
+
+export type AttentionLeadPhase =
+  | 'running'
+  | 'waiting_human_gate'
+  | 'blocked_dirty_checkout'
+  | 'blocked_owner_decision'
+  | 'blocked_external'
+  | 'queue_jammed'
+  | 'goal_gap_ready'
+  | 'idle_clean'
+  | 'stalled_fault';
+
+export interface AttentionQueueBreakdownItem {
+  readonly kind: string;
+  readonly count: number;
+}
+
+export interface AttentionLeadHealth {
+  readonly conversationId: string;
+  readonly role: AttentionLeadRole;
+  readonly title: string;
+  readonly projectPath: string;
+  readonly phase: AttentionLeadPhase;
+  readonly phaseReason: string;
+  readonly queueDepth: number;
+  readonly inboxUnreadCount: number;
+  readonly queueBreakdown: readonly AttentionQueueBreakdownItem[];
+  readonly activeWorkers: number;
+  readonly failedWorkers: number;
+  readonly openQuestions: number;
+  readonly dirtyCheckout: boolean;
+  readonly integrationAhead: number;
+  readonly availableActions: readonly string[];
+}
+
+export type AttentionWorkerFailureStatus = 'failed' | 'orphaned' | 'stalled';
+
+export interface AttentionWorkerFailure {
+  readonly assignmentId: string;
+  readonly workerConversationId: string;
+  readonly coordinatorConversationId: string;
+  readonly projectPath: string;
+  readonly title: string;
+  readonly status: AttentionWorkerFailureStatus;
+  readonly errorClass: string;
+  readonly errorSummary: string;
+  readonly updatedAtMs: number;
+}
+
+export type AttentionQueueBacklogRole =
+  | 'global_router'
+  | 'project_coordinator'
+  | 'watchdog'
+  | 'chat';
+
+export type AttentionQueueHeadStatus = 'running' | 'leased' | 'idle' | 'blocked_gate';
+
+export interface AttentionQueueBacklog {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly role: AttentionQueueBacklogRole;
+  readonly queueDepth: number;
+  readonly inboxUnreadCount: number;
+  readonly headStatus: AttentionQueueHeadStatus;
+  readonly breakdown: readonly AttentionQueueBreakdownItem[];
+}
+
+export interface AttentionOperationsSnapshot {
+  readonly leads: readonly AttentionLeadHealth[];
+  readonly workerFailures: readonly AttentionWorkerFailure[];
+  readonly queueBacklogs: readonly AttentionQueueBacklog[];
+}
+
 export interface AttentionSnapshot {
   readonly generatedAt: number;
   readonly items: readonly AttentionItem[];
   readonly counts: AttentionCounts;
+  readonly operations?: AttentionOperationsSnapshot;
 }
 
 export type AttentionActRequest =
@@ -177,6 +252,49 @@ export type AttentionActRequest =
       readonly kind: 'owner_attention_record';
       readonly action: 'acknowledge';
       readonly recordId: string;
+    }
+  | {
+      readonly action: 'clear_pending_queue';
+      readonly conversationId: string;
+    }
+  | {
+      readonly action: 'dismiss_question';
+      readonly questionId: string;
+      readonly conversationId?: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly action: 'bulk_confirm_default';
+      readonly questionIds?: readonly string[];
+      readonly conversationId?: string;
+    }
+  | {
+      readonly action: 'bulk_dismiss_questions';
+      readonly questionIds?: readonly string[];
+      readonly conversationId?: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly action: 'retry_failed_worker';
+      readonly assignmentId: string;
+      readonly projectPath: string;
+      readonly coordinatorConversationId?: string;
+    }
+  | {
+      readonly action: 'archive_failed_worker';
+      readonly assignmentId: string;
+      readonly projectPath: string;
+      readonly coordinatorConversationId?: string;
+    }
+  | {
+      readonly action: 'revive_lead';
+      readonly projectPath: string;
+      readonly conversationId: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly action: 'sync_integration_branch';
+      readonly projectPath: string;
     };
 
 export const EMPTY_ATTENTION_COUNTS: AttentionCounts = Object.freeze({
@@ -190,10 +308,17 @@ export const EMPTY_ATTENTION_COUNTS: AttentionCounts = Object.freeze({
   total: 0,
 });
 
+export const EMPTY_ATTENTION_OPERATIONS: AttentionOperationsSnapshot = Object.freeze({
+  leads: Object.freeze([]),
+  workerFailures: Object.freeze([]),
+  queueBacklogs: Object.freeze([]),
+});
+
 export const EMPTY_ATTENTION_SNAPSHOT: AttentionSnapshot = Object.freeze({
   generatedAt: 0,
   items: Object.freeze([]),
   counts: EMPTY_ATTENTION_COUNTS,
+  operations: EMPTY_ATTENTION_OPERATIONS,
 });
 
 export function createAttentionEndpoints(ports: EndpointPorts) {

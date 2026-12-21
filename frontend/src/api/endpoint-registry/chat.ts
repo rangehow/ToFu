@@ -1,5 +1,13 @@
 /** chat endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
 import type { EndpointPorts, JsonObject } from './contracts';
+
+export interface QueueClearPendingResponse {
+  readonly ok: boolean;
+  readonly scope: string;
+  readonly removedCount: number;
+  readonly remainingActiveCount: number;
+}
+
 export function createChatEndpoints(ports: EndpointPorts) {
   const { request, get, post, del, taskStartAffinityOptions, _bindTaskAffinity } = ports;
   const chat = {
@@ -27,6 +35,9 @@ export function createChatEndpoints(ports: EndpointPorts) {
                                        { parse: 'response', onError: 'null', convId }),
     queueClear:   (convId: string)      => del<Response | null>(`/api/v4/chat/queue/${encodeURIComponent(convId)}`,
                                        { parse: 'response', onError: 'null', convId }),
+    queueClearPending: (convId: string) => del<QueueClearPendingResponse | null>(
+      `/api/v4/chat/queue/${encodeURIComponent(convId)}`,
+      { query: { scope: 'pending' }, onError: 'throw', convId }),
     // Arm Goal Mode mid-stream. The backend queues one explicit, durable
     // continuation behind the accepted turn; it never changes that turn's
     // already-selected interpreter.

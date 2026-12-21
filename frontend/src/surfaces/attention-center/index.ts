@@ -84,6 +84,27 @@ function findMatchingItem(
   return undefined;
 }
 
+function syntheticNavItem(
+  conversationId: string,
+  meta?: { title?: string; projectPath?: string },
+): AttentionItem {
+  return {
+    id: `ops:nav:${conversationId}`,
+    tier: 'exception',
+    kind: 'owner_attention_record',
+    blocking: false,
+    headline: meta?.title || conversationId,
+    createdAt: 0,
+    source: {
+      scope: meta?.projectPath ? 'project' : 'conversation',
+      scopeLabel: meta?.title || conversationId,
+      conversationId,
+      ...(meta?.projectPath ? { projectPath: meta.projectPath } : {}),
+    },
+    actions: ['open_conversation'],
+  };
+}
+
 export function mountAttentionCenter(
   host: HTMLElement,
   ports: AttentionCenterHostPorts = {},
@@ -118,6 +139,12 @@ export function mountAttentionCenter(
     if (target.tab) {
       activeTab = target.tab;
       scopeFilter = 'all';
+      if (!target.itemId && !target.guidanceId && !target.taskKey && !target.conversationId) {
+        focusedItemId = null;
+        pendingFocus = null;
+        paint();
+        return true;
+      }
     }
     const matched = findMatchingItem(storeState.snapshot.items, target);
     if (!matched) return false;
@@ -130,19 +157,19 @@ export function mountAttentionCenter(
     return true;
   };
 
-  const runAction = async (
-    item: AttentionItem,
+  const runActionByKey = async (
+    busyKey: string,
     payload: AttentionActRequest,
     successKey: string,
     opts?: { clearDraft?: boolean; closeReply?: boolean },
   ): Promise<void> => {
-    itemErrors.delete(item.id);
+    itemErrors.delete(busyKey);
     paint();
     try {
-      await store.act(item.id, payload);
+      await store.act(busyKey, payload);
       if (disposed) return;
-      if (opts?.clearDraft) drafts.delete(item.id);
-      if (opts?.closeReply) openReplyIds.delete(item.id);
+      if (opts?.clearDraft) drafts.delete(busyKey);
+      if (opts?.closeReply) openReplyIds.delete(busyKey);
       toast(translate(successKey), { variant: 'success' });
       paint();
     } catch (err) {
@@ -150,11 +177,18 @@ export function mountAttentionCenter(
       const message = err instanceof Error && err.message
         ? err.message
         : translate('attention.actionFailed');
-      itemErrors.set(item.id, message);
+      itemErrors.set(busyKey, message);
       toast(message, { variant: 'warning' });
       paint();
     }
   };
+
+  const runAction = (
+    item: AttentionItem,
+    payload: AttentionActRequest,
+    successKey: string,
+    opts?: { clearDraft?: boolean; closeReply?: boolean },
+  ): Promise<void> => runActionByKey(item.id, payload, successKey, opts);
 
   const actions: AttentionCenterActions = {
     onSelectTab: (tab) => {
@@ -224,6 +258,41 @@ export function mountAttentionCenter(
           guidanceId: item.source.guidanceId,
         },
         'attention.toast.defaultConfirmed',
+      );
+    },
+    onDismissQuestion: (item) => {
+      if (item.kind !== 'ask_human' && item.kind !== 'request_user_decision') return;
+      if (!item.source.guidanceId) return;
+      void runAction(
+        item,
+        {
+          action: 'dismiss_question',
+          questionId: item.source.guidanceId,
+          ...(item.source.conversationId ? { conversationId: item.source.conversationId } : {}),
+        },
+        'attention.toast.questionDismissed',
+      );
+    },
+    onBulkConfirmDefault: (questionIds, conversationId) => {
+      void runActionByKey(
+        'op:bulk_confirm_default',
+        {
+          action: 'bulk_confirm_default',
+          ...(questionIds.length ? { questionIds } : {}),
+          ...(conversationId ? { conversationId } : {}),
+        },
+        'attention.toast.bulkConfirmed',
+      );
+    },
+    onBulkDismissQuestions: (questionIds, conversationId) => {
+      void runActionByKey(
+        'op:bulk_dismiss_questions',
+        {
+          action: 'bulk_dismiss_questions',
+          ...(questionIds.length ? { questionIds } : {}),
+          ...(conversationId ? { conversationId } : {}),
+        },
+        'attention.toast.bulkDismissed',
       );
     },
     onApprove: (item) => {
@@ -372,7 +441,63 @@ export function mountAttentionCenter(
         'attention.toast.acknowledged',
       );
     },
+    onClearPendingQueue: (conversationId) => {
+      if (!conversationId) return;
+      void runActionByKey(
+        `op:clear_queue:${conversationId}`,
+        { action: 'clear_pending_queue', conversationId },
+        'attention.toast.queueCleared',
+      );
+    },
+    onReviveLead: (lead) => {
+      void runActionByKey(
+        `op:lead:${lead.conversationId}`,
+        {
+          action: 'revive_lead',
+          projectPath: lead.projectPath,
+          conversationId: lead.conversationId,
+        },
+        'attention.toast.leadRevived',
+      );
+    },
+    onSyncIntegrationBranch: (projectPath, busyKey) => {
+      if (!projectPath) return;
+      void runActionByKey(
+        busyKey,
+        { action: 'sync_integration_branch', projectPath },
+        'attention.toast.integrationSynced',
+      );
+    },
+    onRetryFailedWorker: (failure) => {
+      void runActionByKey(
+        `op:worker:${failure.assignmentId}`,
+        {
+          action: 'retry_failed_worker',
+          assignmentId: failure.assignmentId,
+          projectPath: failure.projectPath,
+          ...(failure.coordinatorConversationId ? { coordinatorConversationId: failure.coordinatorConversationId } : {}),
+        },
+        'attention.toast.workerRetried',
+      );
+    },
+    onArchiveFailedWorker: (failure) => {
+      void runActionByKey(
+        `op:worker:${failure.assignmentId}`,
+        {
+          action: 'archive_failed_worker',
+          assignmentId: failure.assignmentId,
+          projectPath: failure.projectPath,
+          ...(failure.coordinatorConversationId ? { coordinatorConversationId: failure.coordinatorConversationId } : {}),
+        },
+        'attention.toast.workerArchived',
+      );
+    },
     onOpenConversation: ports.onOpenConversation,
+    onOpenOpsConversation: ports.onOpenConversation
+      ? (conversationId, meta) => {
+          ports.onOpenConversation?.(syntheticNavItem(conversationId, meta));
+        }
+      : undefined,
     onLocatePerson: ports.onLocatePerson,
   };
 
@@ -392,6 +517,7 @@ export function mountAttentionCenter(
       error: storeState.error,
       items: storeState.snapshot.items,
       counts: storeState.counts,
+      operations: storeState.operations,
       now: now(),
       state: viewState,
       actions,

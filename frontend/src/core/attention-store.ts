@@ -12,11 +12,22 @@
 import { request as transportRequest } from '../api/transport';
 import {
   EMPTY_ATTENTION_COUNTS,
+  EMPTY_ATTENTION_OPERATIONS,
   EMPTY_ATTENTION_SNAPSHOT,
   type AttentionActRequest,
   type AttentionCounts,
   type AttentionItem,
+  type AttentionLeadHealth,
+  type AttentionLeadPhase,
+  type AttentionLeadRole,
+  type AttentionOperationsSnapshot,
+  type AttentionQueueBacklog,
+  type AttentionQueueBacklogRole,
+  type AttentionQueueBreakdownItem,
+  type AttentionQueueHeadStatus,
   type AttentionSnapshot,
+  type AttentionWorkerFailure,
+  type AttentionWorkerFailureStatus,
 } from '../api/endpoint-registry/attention';
 import { readLiveRuntimeBinding } from '../feature-registry';
 import { getSharedPageWakeCoordinator, type PageWakeCoordinator } from './page-wake-coordinator';
@@ -27,6 +38,7 @@ export interface AttentionStoreState {
   readonly status: AttentionStoreStatus;
   readonly snapshot: AttentionSnapshot;
   readonly counts: AttentionCounts;
+  readonly operations: AttentionOperationsSnapshot;
   readonly error: string | null;
   readonly busyItemIds: ReadonlySet<string>;
 }
@@ -49,6 +61,36 @@ export interface AttentionStore {
   connect(): void;
   refresh(force?: boolean): Promise<AttentionSnapshot | null>;
   act(itemId: string, payload: AttentionActRequest): Promise<Record<string, unknown> | null>;
+  clearPendingQueue(conversationId: string): Promise<Record<string, unknown> | null>;
+  dismissQuestion(
+    questionId: string,
+    opts?: { conversationId?: string; reason?: string; busyKey?: string },
+  ): Promise<Record<string, unknown> | null>;
+  bulkConfirmDefault(opts?: {
+    questionIds?: readonly string[];
+    conversationId?: string;
+  }): Promise<Record<string, unknown> | null>;
+  bulkDismissQuestions(opts?: {
+    questionIds?: readonly string[];
+    conversationId?: string;
+    reason?: string;
+  }): Promise<Record<string, unknown> | null>;
+  retryFailedWorker(
+    assignmentId: string,
+    projectPath: string,
+    coordinatorConversationId?: string,
+  ): Promise<Record<string, unknown> | null>;
+  archiveFailedWorker(
+    assignmentId: string,
+    projectPath: string,
+    coordinatorConversationId?: string,
+  ): Promise<Record<string, unknown> | null>;
+  reviveLead(
+    projectPath: string,
+    conversationId: string,
+    reason?: string,
+  ): Promise<Record<string, unknown> | null>;
+  syncIntegrationBranch(projectPath: string): Promise<Record<string, unknown> | null>;
   itemsForConversation(conversationId: string): readonly AttentionItem[];
   itemsForProject(projectPath: string): readonly AttentionItem[];
   itemForTask(conversationId: string, taskKey: string): AttentionItem | undefined;
@@ -57,6 +99,135 @@ export interface AttentionStore {
 }
 
 const normPath = (path: string | undefined): string => String(path || '').replace(/[/\\]+$/, '');
+
+const VALID_LEAD_ROLES: ReadonlySet<string> = new Set([
+  'global_router', 'project_coordinator', 'watchdog',
+]);
+
+const VALID_LEAD_PHASES: ReadonlySet<string> = new Set([
+  'running',
+  'waiting_human_gate',
+  'blocked_dirty_checkout',
+  'blocked_owner_decision',
+  'blocked_external',
+  'queue_jammed',
+  'goal_gap_ready',
+  'idle_clean',
+  'stalled_fault',
+]);
+
+const VALID_FAILURE_STATUSES: ReadonlySet<string> = new Set(['failed', 'orphaned', 'stalled']);
+const VALID_BACKLOG_ROLES: ReadonlySet<string> = new Set([
+  'global_router', 'project_coordinator', 'watchdog', 'chat',
+]);
+const VALID_HEAD_STATUSES: ReadonlySet<string> = new Set([
+  'running', 'leased', 'idle', 'blocked_gate',
+]);
+
+function normalizeBreakdown(raw: unknown): AttentionQueueBreakdownItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AttentionQueueBreakdownItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const kind = typeof obj.kind === 'string' ? obj.kind.trim() : '';
+    const count = Number(obj.count) || 0;
+    if (kind && count > 0) out.push({ kind, count });
+  }
+  return out;
+}
+
+function normalizeOperations(raw: unknown): AttentionOperationsSnapshot {
+  if (!raw || typeof raw !== 'object') return EMPTY_ATTENTION_OPERATIONS;
+  const obj = raw as Record<string, unknown>;
+
+  const leads: AttentionLeadHealth[] = [];
+  if (Array.isArray(obj.leads)) {
+    for (const item of obj.leads) {
+      if (!item || typeof item !== 'object') continue;
+      const row = item as Record<string, unknown>;
+      const conversationId = typeof row.conversationId === 'string' ? row.conversationId.trim() : '';
+      if (!conversationId) continue;
+      const role = typeof row.role === 'string' && VALID_LEAD_ROLES.has(row.role)
+        ? (row.role as AttentionLeadRole)
+        : 'project_coordinator';
+      const phase = typeof row.phase === 'string' && VALID_LEAD_PHASES.has(row.phase)
+        ? (row.phase as AttentionLeadPhase)
+        : 'idle_clean';
+      leads.push({
+        conversationId,
+        role,
+        title: typeof row.title === 'string' ? row.title : conversationId,
+        projectPath: typeof row.projectPath === 'string' ? row.projectPath : '',
+        phase,
+        phaseReason: typeof row.phaseReason === 'string' ? row.phaseReason : '',
+        queueDepth: Math.max(0, Number(row.queueDepth) || 0),
+        inboxUnreadCount: Math.max(0, Number(row.inboxUnreadCount) || 0),
+        queueBreakdown: normalizeBreakdown(row.queueBreakdown),
+        activeWorkers: Math.max(0, Number(row.activeWorkers) || 0),
+        failedWorkers: Math.max(0, Number(row.failedWorkers) || 0),
+        openQuestions: Math.max(0, Number(row.openQuestions) || 0),
+        dirtyCheckout: row.dirtyCheckout === true,
+        integrationAhead: Math.max(0, Number(row.integrationAhead) || 0),
+        availableActions: Array.isArray(row.availableActions)
+          ? row.availableActions.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+          : [],
+      });
+    }
+  }
+
+  const workerFailures: AttentionWorkerFailure[] = [];
+  if (Array.isArray(obj.workerFailures)) {
+    for (const item of obj.workerFailures) {
+      if (!item || typeof item !== 'object') continue;
+      const row = item as Record<string, unknown>;
+      const assignmentId = typeof row.assignmentId === 'string' ? row.assignmentId.trim() : '';
+      const workerConversationId = typeof row.workerConversationId === 'string' ? row.workerConversationId.trim() : '';
+      if (!assignmentId && !workerConversationId) continue;
+      const status = typeof row.status === 'string' && VALID_FAILURE_STATUSES.has(row.status)
+        ? (row.status as AttentionWorkerFailureStatus)
+        : 'failed';
+      workerFailures.push({
+        assignmentId: assignmentId || workerConversationId,
+        workerConversationId,
+        coordinatorConversationId: typeof row.coordinatorConversationId === 'string' ? row.coordinatorConversationId : '',
+        projectPath: typeof row.projectPath === 'string' ? row.projectPath : '',
+        title: typeof row.title === 'string' && row.title.trim() ? row.title : workerConversationId || assignmentId,
+        status,
+        errorClass: typeof row.errorClass === 'string' && row.errorClass.trim() ? row.errorClass.trim() : 'unknown',
+        errorSummary: typeof row.errorSummary === 'string' ? row.errorSummary : '',
+        updatedAtMs: Math.max(0, Number(row.updatedAtMs) || 0),
+      });
+    }
+  }
+
+  const queueBacklogs: AttentionQueueBacklog[] = [];
+  if (Array.isArray(obj.queueBacklogs)) {
+    for (const item of obj.queueBacklogs) {
+      if (!item || typeof item !== 'object') continue;
+      const row = item as Record<string, unknown>;
+      const conversationId = typeof row.conversationId === 'string' ? row.conversationId.trim() : '';
+      if (!conversationId) continue;
+      const role = typeof row.role === 'string' && VALID_BACKLOG_ROLES.has(row.role)
+        ? (row.role as AttentionQueueBacklogRole)
+        : 'chat';
+      const headStatus = typeof row.headStatus === 'string' && VALID_HEAD_STATUSES.has(row.headStatus)
+        ? (row.headStatus as AttentionQueueHeadStatus)
+        : 'idle';
+      queueBacklogs.push({
+        conversationId,
+        title: typeof row.title === 'string' && row.title.trim() ? row.title : conversationId,
+        role,
+        queueDepth: Math.max(0, Number(row.queueDepth) || 0),
+        inboxUnreadCount: Math.max(0, Number(row.inboxUnreadCount) || 0),
+        headStatus,
+        breakdown: normalizeBreakdown(row.breakdown),
+      });
+    }
+  }
+
+  return { leads, workerFailures, queueBacklogs };
+}
 
 function normalizeSnapshot(raw: unknown): AttentionSnapshot {
   if (!raw || typeof raw !== 'object') return EMPTY_ATTENTION_SNAPSHOT;
@@ -78,10 +249,12 @@ function normalizeSnapshot(raw: unknown): AttentionSnapshot {
         total: Number(rawCounts.total) || items.length,
       }
     : EMPTY_ATTENTION_COUNTS;
+  const operations = normalizeOperations(data.operations);
   return {
     generatedAt: Number(data.generatedAt) || 0,
     items,
     counts,
+    operations,
   };
 }
 
@@ -153,6 +326,7 @@ export function createAttentionStore(ports: AttentionStorePorts = {}): Attention
     status,
     snapshot,
     counts: snapshot.counts,
+    operations: snapshot.operations ?? EMPTY_ATTENTION_OPERATIONS,
     error,
     busyItemIds: new Set(busyItemIds),
   });
@@ -279,6 +453,65 @@ export function createAttentionStore(ports: AttentionStorePorts = {}): Attention
     connect,
     refresh,
     act,
+    clearPendingQueue(conversationId) {
+      return act(`op:clear_queue:${conversationId}`, {
+        action: 'clear_pending_queue',
+        conversationId,
+      });
+    },
+    dismissQuestion(questionId, opts) {
+      return act(opts?.busyKey ?? `op:dismiss_question:${questionId}`, {
+        action: 'dismiss_question',
+        questionId,
+        ...(opts?.conversationId ? { conversationId: opts.conversationId } : {}),
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      });
+    },
+    bulkConfirmDefault(opts) {
+      return act('op:bulk_confirm_default', {
+        action: 'bulk_confirm_default',
+        ...(opts?.questionIds?.length ? { questionIds: opts.questionIds } : {}),
+        ...(opts?.conversationId ? { conversationId: opts.conversationId } : {}),
+      });
+    },
+    bulkDismissQuestions(opts) {
+      return act('op:bulk_dismiss_questions', {
+        action: 'bulk_dismiss_questions',
+        ...(opts?.questionIds?.length ? { questionIds: opts.questionIds } : {}),
+        ...(opts?.conversationId ? { conversationId: opts.conversationId } : {}),
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      });
+    },
+    retryFailedWorker(assignmentId, projectPath, coordinatorConversationId) {
+      return act(`op:worker:${assignmentId}`, {
+        action: 'retry_failed_worker',
+        assignmentId,
+        projectPath,
+        ...(coordinatorConversationId ? { coordinatorConversationId } : {}),
+      });
+    },
+    archiveFailedWorker(assignmentId, projectPath, coordinatorConversationId) {
+      return act(`op:worker:${assignmentId}`, {
+        action: 'archive_failed_worker',
+        assignmentId,
+        projectPath,
+        ...(coordinatorConversationId ? { coordinatorConversationId } : {}),
+      });
+    },
+    reviveLead(projectPath, conversationId, reason) {
+      return act(`op:lead:${conversationId}`, {
+        action: 'revive_lead',
+        projectPath,
+        conversationId,
+        ...(reason ? { reason } : {}),
+      });
+    },
+    syncIntegrationBranch(projectPath) {
+      return act(`op:sync:${normPath(projectPath)}`, {
+        action: 'sync_integration_branch',
+        projectPath,
+      });
+    },
     itemsForConversation(conversationId) {
       if (!conversationId) return [];
       return snapshot.items.filter((item) => item.source.conversationId === conversationId);

@@ -10,12 +10,20 @@ import { html, nothing, type TemplateResult } from '../runtime';
 import type {
   AttentionCounts,
   AttentionItem,
+  AttentionLeadHealth,
+  AttentionLeadPhase,
+  AttentionOperationsSnapshot,
   AttentionOption,
+  AttentionQueueBacklog,
+  AttentionQueueBreakdownItem,
+  AttentionQueueHeadStatus,
   AttentionTier,
+  AttentionWorkerFailure,
+  AttentionWorkerFailureStatus,
 } from '../../api/endpoint-registry/attention';
 import type { AttentionStoreStatus } from '../../core/attention-store';
 
-export type AttentionTab = 'action' | 'updates';
+export type AttentionTab = 'action' | 'leads' | 'failures' | 'queues' | 'updates';
 export type AttentionSurfaceVariant = 'drawer' | 'embedded';
 
 export interface AttentionCenterViewState {
@@ -38,6 +46,9 @@ export interface AttentionCenterActions {
   readonly onAnswerOption: (item: AttentionItem, answerText: string) => void;
   readonly onAnswerFreeText: (item: AttentionItem) => void;
   readonly onConfirmDefault: (item: AttentionItem) => void;
+  readonly onDismissQuestion: (item: AttentionItem) => void;
+  readonly onBulkConfirmDefault: (questionIds: readonly string[], conversationId?: string) => void;
+  readonly onBulkDismissQuestions: (questionIds: readonly string[], conversationId?: string) => void;
   readonly onApprove: (item: AttentionItem) => void;
   readonly onDeny: (item: AttentionItem) => void;
   readonly onSendStdin: (item: AttentionItem, eof: boolean) => void;
@@ -46,7 +57,13 @@ export interface AttentionCenterActions {
   readonly onSendReply: (item: AttentionItem) => void;
   readonly onMarkRead: (item: AttentionItem) => void;
   readonly onAcknowledge: (item: AttentionItem) => void;
+  readonly onClearPendingQueue: (conversationId: string) => void;
+  readonly onReviveLead: (lead: AttentionLeadHealth) => void;
+  readonly onSyncIntegrationBranch: (projectPath: string, busyKey: string) => void;
+  readonly onRetryFailedWorker: (failure: AttentionWorkerFailure) => void;
+  readonly onArchiveFailedWorker: (failure: AttentionWorkerFailure) => void;
   readonly onOpenConversation?: (item: AttentionItem) => void;
+  readonly onOpenOpsConversation?: (conversationId: string, meta?: { title?: string; projectPath?: string }) => void;
   readonly onLocatePerson?: (conversationId: string) => void;
 }
 
@@ -56,6 +73,7 @@ export interface AttentionCenterViewProps {
   readonly error: string | null;
   readonly items: readonly AttentionItem[];
   readonly counts: AttentionCounts;
+  readonly operations: AttentionOperationsSnapshot;
   readonly now: number;
   readonly state: AttentionCenterViewState;
   readonly actions: AttentionCenterActions;
@@ -67,6 +85,13 @@ const ACTION_TIERS: ReadonlySet<AttentionTier> = new Set([
   'blocking_gate',
   'decision',
   'owner_action',
+]);
+
+const URGENT_LEAD_PHASES: ReadonlySet<AttentionLeadPhase> = new Set([
+  'stalled_fault',
+  'queue_jammed',
+  'blocked_dirty_checkout',
+  'waiting_human_gate',
 ]);
 
 export function tabForTier(tier: AttentionTier): AttentionTab {
@@ -105,6 +130,13 @@ function relativeTime(atMs: number, nowMs: number, translate: AttentionCenterVie
   return translate('attention.time.days', { count: Math.floor(hours / 24) });
 }
 
+function shortProjectName(projectPath: string): string {
+  const trimmed = String(projectPath || '').replace(/[/\\]+$/, '');
+  if (!trimmed) return '';
+  const parts = trimmed.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
+}
+
 function tierLabelKey(tier: AttentionTier): string {
   switch (tier) {
     case 'blocking_gate': return 'attention.tier.blocking_gate';
@@ -134,12 +166,88 @@ function kindLabelKey(kind: AttentionItem['kind']): string {
   }
 }
 
+function leadPhaseLabelKey(phase: AttentionLeadPhase): string {
+  switch (phase) {
+    case 'running': return 'attention.phase.running';
+    case 'waiting_human_gate': return 'attention.phase.waiting_human_gate';
+    case 'blocked_dirty_checkout': return 'attention.phase.blocked_dirty_checkout';
+    case 'blocked_owner_decision': return 'attention.phase.blocked_owner_decision';
+    case 'blocked_external': return 'attention.phase.blocked_external';
+    case 'queue_jammed': return 'attention.phase.queue_jammed';
+    case 'goal_gap_ready': return 'attention.phase.goal_gap_ready';
+    case 'idle_clean': return 'attention.phase.idle_clean';
+    case 'stalled_fault': return 'attention.phase.stalled_fault';
+  }
+}
+
+function leadPhaseTone(phase: AttentionLeadPhase): 'danger' | 'warn' | 'accent' | 'good' | 'muted' {
+  switch (phase) {
+    case 'stalled_fault':
+    case 'queue_jammed':
+    case 'blocked_dirty_checkout':
+      return 'danger';
+    case 'waiting_human_gate':
+    case 'blocked_owner_decision':
+    case 'blocked_external':
+      return 'warn';
+    case 'goal_gap_ready':
+      return 'accent';
+    case 'running':
+      return 'good';
+    case 'idle_clean':
+      return 'muted';
+  }
+}
+
+function roleLabelKey(role: AttentionLeadHealth['role'] | AttentionQueueBacklog['role']): string {
+  switch (role) {
+    case 'global_router': return 'attention.role.global_router';
+    case 'project_coordinator': return 'attention.role.project_coordinator';
+    case 'watchdog': return 'attention.role.watchdog';
+    case 'chat': return 'attention.role.chat';
+  }
+}
+
+function failureStatusLabelKey(status: AttentionWorkerFailureStatus): string {
+  switch (status) {
+    case 'failed': return 'attention.failure.status.failed';
+    case 'orphaned': return 'attention.failure.status.orphaned';
+    case 'stalled': return 'attention.failure.status.stalled';
+  }
+}
+
+function queueHeadLabelKey(headStatus: AttentionQueueHeadStatus): string {
+  switch (headStatus) {
+    case 'running': return 'attention.queue.head.running';
+    case 'leased': return 'attention.queue.head.leased';
+    case 'idle': return 'attention.queue.head.idle';
+    case 'blocked_gate': return 'attention.queue.head.blocked_gate';
+  }
+}
+
 function scopeKeyOf(item: AttentionItem): string {
   if (item.source.projectPath) return `proj:${item.source.projectPath}`;
   if (item.source.scope === 'system') return 'sys:lifecycle';
   if (item.source.scope === 'channel') return `ch:${item.source.thread || item.source.scopeLabel}`;
   if (item.source.conversationId) return `conv:${item.source.conversationId}`;
   return `scope:${item.source.scopeLabel || item.source.scope}`;
+}
+
+function isTriageableQuestion(item: AttentionItem): boolean {
+  return (item.kind === 'ask_human' || item.kind === 'request_user_decision')
+    && !item.blocking
+    && Boolean(item.source.guidanceId);
+}
+
+function renderBreakdownPills(breakdown: readonly AttentionQueueBreakdownItem[]): TemplateResult | typeof nothing {
+  if (!breakdown.length) return nothing;
+  return html`
+    <div class="ac-ops-pills" data-part="queue-breakdown">
+      ${breakdown.map(
+        (entry) => html`<span class="ac-ops-pill" data-queue-kind=${entry.kind}>${entry.kind} × ${entry.count}</span>`,
+      )}
+    </div>
+  `;
 }
 
 function renderReplyComposer(
@@ -198,6 +306,7 @@ function renderCardBody(
     const showConfirmDefault = item.actions.includes('confirm_default')
       && !item.blocking
       && Boolean(defaultVal || recVal);
+    const showDismiss = !item.blocking && Boolean(item.source.guidanceId);
 
     return html`
       ${questionText && questionText !== item.headline
@@ -253,6 +362,15 @@ function renderCardBody(
               ?disabled=${busy}
               @click=${() => actions.onToggleReplyBox(item.id)}
             >${translate('attention.action.customAnswer')}</button>`
+          : nothing}
+        ${showDismiss
+          ? html`<button
+              type="button"
+              class="ac-btn"
+              data-attention-action="dismiss-question"
+              ?disabled=${busy}
+              @click=${() => actions.onDismissQuestion(item)}
+            >${translate('attention.action.dismiss')}</button>`
           : nothing}
       </div>
       ${options.length === 0 || replyOpen
@@ -630,9 +748,389 @@ function renderCard(
   `;
 }
 
+function renderTriageBulkBar(
+  visibleItems: readonly AttentionItem[],
+  state: AttentionCenterViewState,
+  actions: AttentionCenterActions,
+  translate: AttentionCenterViewProps['t'],
+): TemplateResult | typeof nothing {
+  if (state.tab !== 'action') return nothing;
+  const openNonBlocking = visibleItems.filter(isTriageableQuestion);
+  if (openNonBlocking.length === 0) return nothing;
+  const questionIds = openNonBlocking
+    .map((it) => it.source.guidanceId)
+    .filter((id): id is string => Boolean(id));
+  const convIds = new Set(openNonBlocking.map((it) => it.source.conversationId).filter(Boolean));
+  const singleConvId = convIds.size === 1 ? [...convIds][0] : undefined;
+  const busyConfirm = state.busyItemIds.has('op:bulk_confirm_default');
+  const busyDismiss = state.busyItemIds.has('op:bulk_dismiss_questions');
+  const busy = busyConfirm || busyDismiss;
+  const bulkError = state.itemErrors.get('op:bulk_confirm_default') || state.itemErrors.get('op:bulk_dismiss_questions');
+
+  return html`
+    <div class="ac-triage-bar" data-part="triage-bar" role="region">
+      <span class="ac-triage-summary">${translate('attention.triage.summary', { count: questionIds.length })}</span>
+      <div class="ac-triage-actions">
+        <button
+          type="button"
+          class="ac-btn ac-btn--primary"
+          data-attention-action="bulk-confirm-default"
+          ?disabled=${busy}
+          @click=${() => actions.onBulkConfirmDefault(questionIds, singleConvId)}
+        >${translate('attention.action.bulkConfirmDefault')}</button>
+        <button
+          type="button"
+          class="ac-btn ac-btn--danger"
+          data-attention-action="bulk-dismiss-questions"
+          ?disabled=${busy}
+          @click=${() => actions.onBulkDismissQuestions(questionIds, singleConvId)}
+        >${translate('attention.action.bulkDismissQuestions')}</button>
+      </div>
+      ${bulkError ? html`<p class="ac-card-error" role="alert">${bulkError}</p>` : nothing}
+    </div>
+  `;
+}
+
+function renderLeadsTab(props: AttentionCenterViewProps): TemplateResult {
+  const { operations, state, actions, canLocatePerson, t: translate } = props;
+  const leads = operations.leads;
+  if (leads.length === 0) {
+    return html`
+      <div class="ac-empty" data-part="empty">
+        <p class="ac-empty-title">${translate('attention.empty.leadsTitle')}</p>
+        <p class="ac-empty-desc">${translate('attention.empty.leadsDesc')}</p>
+      </div>
+    `;
+  }
+  return html`
+    <div class="ac-list" role="list" data-part="leads-matrix">
+      ${leads.map((lead) => {
+        const tone = leadPhaseTone(lead.phase);
+        const clearKey = `op:clear_queue:${lead.conversationId}`;
+        const reviveKey = `op:lead:${lead.conversationId}`;
+        const syncKey = `op:sync:${lead.projectPath.replace(/[/\\]+$/, '')}`;
+        const busy = state.busyItemIds.has(clearKey)
+          || state.busyItemIds.has(reviveKey)
+          || state.busyItemIds.has(syncKey);
+        const leadError = state.itemErrors.get(clearKey)
+          || state.itemErrors.get(reviveKey)
+          || state.itemErrors.get(syncKey);
+        const canClearQueue = lead.availableActions.includes('clear_pending_queue') || lead.queueDepth > 0;
+        const canRevive = lead.availableActions.includes('revive_lead')
+          || lead.phase === 'goal_gap_ready'
+          || lead.phase === 'stalled_fault';
+        const canSync = Boolean(lead.projectPath)
+          && (lead.availableActions.includes('sync_integration_branch')
+            || lead.integrationAhead > 0
+            || lead.dirtyCheckout);
+        const projectName = shortProjectName(lead.projectPath);
+
+        return html`
+          <article
+            class="ac-card ac-ops-card"
+            data-lead-id=${lead.conversationId}
+            data-phase=${lead.phase}
+            data-phase-tone=${tone}
+            aria-busy=${busy ? 'true' : 'false'}
+          >
+            <header class="ac-card-head">
+              <div class="ac-card-badges">
+                <span class="ac-phase-pill" data-tone=${tone}>${translate(leadPhaseLabelKey(lead.phase))}</span>
+                <span class="ac-kind-tag">${translate(roleLabelKey(lead.role))}</span>
+                ${projectName ? html`<span class="ac-scope-tag">${projectName}</span>` : nothing}
+              </div>
+            </header>
+            <h3 class="ac-card-title">${lead.title || projectName || lead.conversationId}</h3>
+            ${lead.phaseReason ? html`<p class="ac-card-context">${lead.phaseReason}</p>` : nothing}
+            <div class="ac-ops-metrics">
+              <span class="ac-ops-metric" data-alert=${lead.queueDepth > 0 ? 'warn' : 'none'}>
+                ${translate('attention.ops.queueDepth', { count: lead.queueDepth })}
+              </span>
+              ${lead.inboxUnreadCount > 0
+                ? html`<span class="ac-ops-metric" data-alert="warn">
+                    ${translate('attention.ops.inboxUnread', { count: lead.inboxUnreadCount })}
+                  </span>`
+                : nothing}
+              <span class="ac-ops-metric" data-alert=${lead.activeWorkers > 0 ? 'accent' : 'none'}>
+                ${translate('attention.ops.activeWorkers', { count: lead.activeWorkers })}
+              </span>
+              ${lead.failedWorkers > 0
+                ? html`<span class="ac-ops-metric" data-alert="danger">
+                    ${translate('attention.ops.failedWorkers', { count: lead.failedWorkers })}
+                  </span>`
+                : nothing}
+              ${lead.openQuestions > 0
+                ? html`<span class="ac-ops-metric" data-alert="warn">
+                    ${translate('attention.ops.openQuestions', { count: lead.openQuestions })}
+                  </span>`
+                : nothing}
+              ${lead.integrationAhead > 0
+                ? html`<span class="ac-ops-metric" data-alert="accent">
+                    ${translate('attention.ops.integrationAhead', { count: lead.integrationAhead })}
+                  </span>`
+                : nothing}
+              ${lead.dirtyCheckout
+                ? html`<span class="ac-ops-metric" data-alert="danger">
+                    ${translate('attention.ops.dirtyCheckout')}
+                  </span>`
+                : nothing}
+            </div>
+            ${renderBreakdownPills(lead.queueBreakdown)}
+            ${canClearQueue || canRevive || canSync
+              ? html`<div class="ac-actions">
+                  ${canClearQueue
+                    ? html`<button
+                        type="button"
+                        class="ac-btn ac-btn--danger"
+                        data-attention-action="lead-clear-queue"
+                        ?disabled=${busy}
+                        @click=${() => actions.onClearPendingQueue(lead.conversationId)}
+                      >${translate('attention.action.clearPendingQueue')}</button>`
+                    : nothing}
+                  ${canRevive
+                    ? html`<button
+                        type="button"
+                        class="ac-btn ac-btn--primary"
+                        data-attention-action="lead-revive"
+                        ?disabled=${busy}
+                        @click=${() => actions.onReviveLead(lead)}
+                      >${translate('attention.action.reviveLead')}</button>`
+                    : nothing}
+                  ${canSync
+                    ? html`<button
+                        type="button"
+                        class="ac-btn"
+                        data-attention-action="lead-sync-integration"
+                        ?disabled=${busy}
+                        @click=${() => actions.onSyncIntegrationBranch(lead.projectPath, syncKey)}
+                      >${translate('attention.action.syncIntegration')}</button>`
+                    : nothing}
+                </div>`
+              : nothing}
+            ${leadError ? html`<p class="ac-card-error" role="alert">${leadError}</p>` : nothing}
+            <footer class="ac-card-foot">
+              ${actions.onOpenOpsConversation
+                ? html`<button
+                    type="button"
+                    class="ac-link-btn"
+                    data-attention-action="open-lead-conversation"
+                    @click=${() => actions.onOpenOpsConversation?.(lead.conversationId, {
+                      title: lead.title || projectName,
+                      projectPath: lead.projectPath,
+                    })}
+                  >${translate('attention.action.openConversation')}</button>`
+                : nothing}
+              ${canLocatePerson && actions.onLocatePerson
+                ? html`<button
+                    type="button"
+                    class="ac-link-btn"
+                    data-attention-action="locate-person"
+                    @click=${() => actions.onLocatePerson?.(lead.conversationId)}
+                  >${translate('attention.action.locatePerson')}</button>`
+                : nothing}
+            </footer>
+          </article>
+        `;
+      })}
+    </div>
+  `;
+}
+
+function renderFailuresTab(props: AttentionCenterViewProps): TemplateResult {
+  const { operations, state, actions, now, canLocatePerson, t: translate } = props;
+  const failures = operations.workerFailures;
+  if (failures.length === 0) {
+    return html`
+      <div class="ac-empty" data-part="empty">
+        <p class="ac-empty-title">${translate('attention.empty.failuresTitle')}</p>
+        <p class="ac-empty-desc">${translate('attention.empty.failuresDesc')}</p>
+      </div>
+    `;
+  }
+  const clusters = new Map<string, AttentionWorkerFailure[]>();
+  for (const item of failures) {
+    const key = item.errorClass || 'unknown';
+    const list = clusters.get(key);
+    if (list) list.push(item);
+    else clusters.set(key, [item]);
+  }
+  const sortedClusters = [...clusters.entries()].sort(
+    (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
+  );
+
+  return html`
+    <div class="ac-list" data-part="worker-failure-radar">
+      ${sortedClusters.map(([errorClass, members]) => html`
+        <section class="ac-cluster" data-error-class=${errorClass}>
+          <header class="ac-cluster-head">
+            <code class="ac-cluster-class">${errorClass}</code>
+            <span class="ac-cluster-count">${translate('attention.failure.clusterCount', { count: members.length })}</span>
+          </header>
+          <div class="ac-cluster-items">
+            ${members.map((failure) => {
+              const busyKey = `op:worker:${failure.assignmentId}`;
+              const busy = state.busyItemIds.has(busyKey);
+              const itemError = state.itemErrors.get(busyKey);
+              const projectName = shortProjectName(failure.projectPath);
+              const age = relativeTime(failure.updatedAtMs, now, translate);
+
+              return html`
+                <article
+                  class="ac-card ac-ops-card ac-ops-card--danger"
+                  data-assignment-id=${failure.assignmentId}
+                  data-worker-status=${failure.status}
+                  aria-busy=${busy ? 'true' : 'false'}
+                >
+                  <header class="ac-card-head">
+                    <div class="ac-card-badges">
+                      <span class="ac-phase-pill" data-tone="danger">
+                        ${translate(failureStatusLabelKey(failure.status))}
+                      </span>
+                      ${projectName ? html`<span class="ac-scope-tag">${projectName}</span>` : nothing}
+                    </div>
+                    ${age ? html`<time class="ac-card-time">${age}</time>` : nothing}
+                  </header>
+                  <h3 class="ac-card-title">${failure.title}</h3>
+                  ${failure.errorSummary
+                    ? html`<p class="ac-card-warning">${failure.errorSummary}</p>`
+                    : nothing}
+                  <div class="ac-actions">
+                    <button
+                      type="button"
+                      class="ac-btn ac-btn--primary"
+                      data-attention-action="retry-failed-worker"
+                      ?disabled=${busy}
+                      @click=${() => actions.onRetryFailedWorker(failure)}
+                    >${translate('attention.action.retryWorker')}</button>
+                    <button
+                      type="button"
+                      class="ac-btn"
+                      data-attention-action="archive-failed-worker"
+                      ?disabled=${busy}
+                      @click=${() => actions.onArchiveFailedWorker(failure)}
+                    >${translate('attention.action.archiveWorker')}</button>
+                  </div>
+                  ${itemError ? html`<p class="ac-card-error" role="alert">${itemError}</p>` : nothing}
+                  ${failure.workerConversationId
+                    ? html`<footer class="ac-card-foot">
+                        ${actions.onOpenOpsConversation
+                          ? html`<button
+                              type="button"
+                              class="ac-link-btn"
+                              data-attention-action="open-worker-conversation"
+                              @click=${() => actions.onOpenOpsConversation?.(failure.workerConversationId, {
+                                title: failure.title,
+                                projectPath: failure.projectPath,
+                              })}
+                            >${translate('attention.action.openConversation')}</button>`
+                          : nothing}
+                        ${canLocatePerson && actions.onLocatePerson
+                          ? html`<button
+                              type="button"
+                              class="ac-link-btn"
+                              data-attention-action="locate-person"
+                              @click=${() => actions.onLocatePerson?.(failure.workerConversationId)}
+                            >${translate('attention.action.locatePerson')}</button>`
+                          : nothing}
+                      </footer>`
+                    : nothing}
+                </article>
+              `;
+            })}
+          </div>
+        </section>
+      `)}
+    </div>
+  `;
+}
+
+function renderQueuesTab(props: AttentionCenterViewProps): TemplateResult {
+  const { operations, state, actions, t: translate } = props;
+  const backlogs = operations.queueBacklogs.filter(
+    (item) => item.queueDepth > 0 || item.inboxUnreadCount > 0,
+  );
+  if (backlogs.length === 0) {
+    return html`
+      <div class="ac-empty" data-part="empty">
+        <p class="ac-empty-title">${translate('attention.empty.queuesTitle')}</p>
+        <p class="ac-empty-desc">${translate('attention.empty.queuesDesc')}</p>
+      </div>
+    `;
+  }
+  return html`
+    <div class="ac-list" role="list" data-part="queue-backlogs">
+      ${backlogs.map((entry) => {
+        const busyKey = `op:clear_queue:${entry.conversationId}`;
+        const busy = state.busyItemIds.has(busyKey);
+        const itemError = state.itemErrors.get(busyKey);
+        const headTone = entry.headStatus === 'blocked_gate'
+          ? 'danger'
+          : entry.headStatus === 'running'
+            ? 'good'
+            : entry.headStatus === 'leased'
+              ? 'accent'
+              : 'muted';
+
+        return html`
+          <article
+            class="ac-card ac-ops-card"
+            data-backlog-conv=${entry.conversationId}
+            data-head-status=${entry.headStatus}
+            aria-busy=${busy ? 'true' : 'false'}
+          >
+            <header class="ac-card-head">
+              <div class="ac-card-badges">
+                <span class="ac-phase-pill" data-tone=${headTone}>
+                  ${translate(queueHeadLabelKey(entry.headStatus))}
+                </span>
+                <span class="ac-kind-tag">${translate(roleLabelKey(entry.role))}</span>
+              </div>
+              <div class="ac-ops-metrics">
+                <span class="ac-ops-metric" data-alert=${entry.queueDepth > 0 ? 'warn' : 'none'}>
+                  ${translate('attention.ops.queueDepth', { count: entry.queueDepth })}
+                </span>
+                ${entry.inboxUnreadCount > 0
+                  ? html`<span class="ac-ops-metric" data-alert="warn">
+                      ${translate('attention.ops.inboxUnread', { count: entry.inboxUnreadCount })}
+                    </span>`
+                  : nothing}
+              </div>
+            </header>
+            <h3 class="ac-card-title">${entry.title}</h3>
+            ${renderBreakdownPills(entry.breakdown)}
+            <div class="ac-actions">
+              <button
+                type="button"
+                class="ac-btn ac-btn--danger"
+                data-attention-action="clear-pending-queue"
+                ?disabled=${busy || entry.queueDepth === 0}
+                @click=${() => actions.onClearPendingQueue(entry.conversationId)}
+              >${translate('attention.action.clearPendingQueue')}</button>
+            </div>
+            ${itemError ? html`<p class="ac-card-error" role="alert">${itemError}</p>` : nothing}
+            ${actions.onOpenOpsConversation
+              ? html`<footer class="ac-card-foot">
+                  <button
+                    type="button"
+                    class="ac-link-btn"
+                    data-attention-action="open-backlog-conversation"
+                    @click=${() => actions.onOpenOpsConversation?.(entry.conversationId, {
+                      title: entry.title,
+                    })}
+                  >${translate('attention.action.openConversation')}</button>
+                </footer>`
+              : nothing}
+          </article>
+        `;
+      })}
+    </div>
+  `;
+}
+
 export function renderAttentionCenterView(props: AttentionCenterViewProps): TemplateResult {
-  const { variant, status, error, items, counts, state, actions, t: translate } = props;
-  const tabItems = items.filter((item) => tabForTier(item.tier) === state.tab);
+  const { variant, status, error, items, counts, operations, state, actions, t: translate } = props;
+  const isItemTab = state.tab === 'action' || state.tab === 'updates';
+  const tabItems = isItemTab ? items.filter((item) => tabForTier(item.tier) === state.tab) : [];
 
   const scopes = new Map<string, { label: string; count: number }>();
   for (const item of tabItems) {
@@ -647,6 +1145,23 @@ export function renderAttentionCenterView(props: AttentionCenterViewProps): Temp
   const visibleItems = activeFilter === 'all'
     ? tabItems
     : tabItems.filter((item) => scopeKeyOf(item) === activeFilter);
+
+  const leadsAlertCount = operations.leads.filter((lead) => lead.phase !== 'idle_clean').length;
+  const leadsUrgent = operations.leads.some(
+    (lead) => URGENT_LEAD_PHASES.has(lead.phase) || lead.failedWorkers > 0,
+  );
+  const failuresCount = operations.workerFailures.length;
+  const backlogsCount = operations.queueBacklogs.filter(
+    (b) => b.queueDepth > 0 || b.inboxUnreadCount > 0,
+  ).length;
+  const backlogsUrgent = operations.queueBacklogs.some(
+    (b) => b.headStatus === 'blocked_gate' || b.queueDepth > 3,
+  );
+
+  const hasAnyData = items.length > 0
+    || operations.leads.length > 0
+    || operations.workerFailures.length > 0
+    || operations.queueBacklogs.length > 0;
 
   return html`
     <div class="ac-shell" data-variant=${variant}>
@@ -699,6 +1214,45 @@ export function renderAttentionCenterView(props: AttentionCenterViewProps): Temp
           type="button"
           class="ac-tab"
           role="tab"
+          data-attention-tab="leads"
+          aria-selected=${state.tab === 'leads' ? 'true' : 'false'}
+          @click=${() => actions.onSelectTab('leads')}
+        >
+          <span>${translate('attention.tab.leads')}</span>
+          ${operations.leads.length > 0
+            ? html`<span class="ac-tab-count" data-urgent=${leadsUrgent ? 'true' : 'false'}>${leadsAlertCount || operations.leads.length}</span>`
+            : nothing}
+        </button>
+        <button
+          type="button"
+          class="ac-tab"
+          role="tab"
+          data-attention-tab="failures"
+          aria-selected=${state.tab === 'failures' ? 'true' : 'false'}
+          @click=${() => actions.onSelectTab('failures')}
+        >
+          <span>${translate('attention.tab.failures')}</span>
+          ${failuresCount > 0
+            ? html`<span class="ac-tab-count" data-urgent="true">${failuresCount}</span>`
+            : nothing}
+        </button>
+        <button
+          type="button"
+          class="ac-tab"
+          role="tab"
+          data-attention-tab="queues"
+          aria-selected=${state.tab === 'queues' ? 'true' : 'false'}
+          @click=${() => actions.onSelectTab('queues')}
+        >
+          <span>${translate('attention.tab.queues')}</span>
+          ${backlogsCount > 0
+            ? html`<span class="ac-tab-count" data-urgent=${backlogsUrgent ? 'true' : 'false'}>${backlogsCount}</span>`
+            : nothing}
+        </button>
+        <button
+          type="button"
+          class="ac-tab"
+          role="tab"
           data-attention-tab="updates"
           aria-selected=${state.tab === 'updates' ? 'true' : 'false'}
           @click=${() => actions.onSelectTab('updates')}
@@ -720,7 +1274,7 @@ export function renderAttentionCenterView(props: AttentionCenterViewProps): Temp
           : nothing}
       </div>
 
-      ${scopes.size > 1
+      ${isItemTab && scopes.size > 1
         ? html`
             <div class="ac-filters" data-part="filters">
               <button
@@ -744,9 +1298,9 @@ export function renderAttentionCenterView(props: AttentionCenterViewProps): Temp
         : nothing}
 
       <div class="ac-body" data-part="body">
-        ${status === 'loading' && items.length === 0
+        ${status === 'loading' && !hasAnyData
           ? html`<div class="ac-empty" role="status">${translate('common.loading')}</div>`
-          : error && items.length === 0
+          : error && !hasAnyData
             ? html`
                 <div class="ac-empty ac-empty--error" role="alert">
                   <p>${translate('attention.loadError')}</p>
@@ -755,22 +1309,31 @@ export function renderAttentionCenterView(props: AttentionCenterViewProps): Temp
                   </button>
                 </div>
               `
-            : visibleItems.length === 0
-              ? html`
-                  <div class="ac-empty" data-part="empty">
-                    <p class="ac-empty-title">
-                      ${translate(state.tab === 'action' ? 'attention.empty.actionTitle' : 'attention.empty.updatesTitle')}
-                    </p>
-                    <p class="ac-empty-desc">
-                      ${translate(state.tab === 'action' ? 'attention.empty.actionDesc' : 'attention.empty.updatesDesc')}
-                    </p>
-                  </div>
-                `
-              : html`
-                  <div class="ac-list" role="list">
-                    ${visibleItems.map((item) => renderCard(item, props))}
-                  </div>
-                `}
+            : state.tab === 'leads'
+              ? renderLeadsTab(props)
+              : state.tab === 'failures'
+                ? renderFailuresTab(props)
+                : state.tab === 'queues'
+                  ? renderQueuesTab(props)
+                  : html`
+                      ${renderTriageBulkBar(visibleItems, state, actions, translate)}
+                      ${visibleItems.length === 0
+                        ? html`
+                            <div class="ac-empty" data-part="empty">
+                              <p class="ac-empty-title">
+                                ${translate(state.tab === 'action' ? 'attention.empty.actionTitle' : 'attention.empty.updatesTitle')}
+                              </p>
+                              <p class="ac-empty-desc">
+                                ${translate(state.tab === 'action' ? 'attention.empty.actionDesc' : 'attention.empty.updatesDesc')}
+                              </p>
+                            </div>
+                          `
+                        : html`
+                            <div class="ac-list" role="list">
+                              ${visibleItems.map((item) => renderCard(item, props))}
+                            </div>
+                          `}
+                    `}
       </div>
     </div>
   `;

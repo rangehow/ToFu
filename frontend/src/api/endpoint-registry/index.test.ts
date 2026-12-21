@@ -371,6 +371,18 @@ describe('createEndpointRegistry lazy and eager domains', () => {
       options: { method: 'POST', json: { guidanceId: 'g-1', response: 'yes' }, convId: 'c-1' },
     });
 
+    setResponse({ ok: true, scope: 'pending', removedCount: 150, remainingActiveCount: 1 });
+    await expect(api.chat.queueClearPending('conv/1')).resolves.toEqual({
+      ok: true,
+      scope: 'pending',
+      removedCount: 150,
+      remainingActiveCount: 1,
+    });
+    expect(requests.at(-1)).toEqual({
+      path: '/api/v4/chat/queue/conv%2F1',
+      options: { method: 'DELETE', query: { scope: 'pending' }, onError: 'throw', convId: 'conv/1' },
+    });
+
     const translateProxy = api.translate;
     setResponse({ items: [{ id: 'tr-1' }] });
     await expect(api.translate.pollBatch(['tr-1'])).resolves.toEqual([{ id: 'tr-1' }]);

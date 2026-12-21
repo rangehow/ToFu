@@ -483,11 +483,6 @@
       "featureEntry": "frontend/src/features/myday.ts"
     },
     {
-      "path": "36-lead-office.css",
-      "responsibility": "Lead office team view beneath a lead's sidebar entry",
-      "featureEntry": "frontend/src/features/lead-office/office.ts"
-    },
-    {
       "path": "36-lead-deliverables.css",
       "responsibility": "Each task's reports and files expanded on the Coordinator task board, and the report reader",
       "featureEntry": "frontend/src/features/coordinator-task-deliverables.ts"

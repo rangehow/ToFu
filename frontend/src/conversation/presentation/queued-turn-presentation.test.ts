@@ -4,6 +4,11 @@ import type {
 } from '../../api/conversation-sync.generated';
 import { createTurnState, type TurnState } from '../domain/turn-store';
 import { selectConversationViewModel } from './conversation-view-model';
+import {
+  classifyQueueSource,
+  QUEUE_DEFAULT_COLLAPSE_THRESHOLD,
+  summarizeQueueBreakdown,
+} from './queued-turn-presentation';
 
 /* A queued Turn pair is durable before its attempt starts: the input Turn and a
  * pending output Turn whose attempt carries `queueBinding`. The queue ROW is a
@@ -109,5 +114,48 @@ describe('queued Turn presentation', () => {
     );
     const rendered = mainTurns(state).filter((turn) => turn.turnId !== 'in');
     expect(rendered).toEqual([]);
+  });
+
+  it('classifies queue sources and collapses queues exceeding the threshold into sorted breakdown pills', () => {
+    expect(classifyQueueSource(queueRow({ queueId: 'watch-1', kind: 'workflow_step', text: 'Conversation Watch Event: done' }))).toBe('watch');
+    expect(classifyQueueSource(queueRow({ kind: 'worker_settled', text: '[worker_settled] done' }))).toBe('worker_settled');
+    expect(classifyQueueSource(queueRow({ kind: 'real', text: 'follow up' }))).toBe('human');
+    expect(classifyQueueSource(queueRow({ isPeerMessage: true, isPeerHuman: true, text: 'operator note' }))).toBe('operator');
+    expect(classifyQueueSource(queueRow({ isPeerMessage: true, isPeerHuman: false, text: 'peer msg' }))).toBe('peer');
+    expect(classifyQueueSource(queueRow({ kind: 'goal_continuation', text: 'next step' }))).toBe('goal_continuation');
+    expect(classifyQueueSource(queueRow({
+      kind: 'workflow_step',
+      backgroundCommand: {
+        commandId: 'cmd-1', status: 'completed', command: 'echo ok',
+        resultPreview: 'ok', resultTruncated: false,
+      },
+    }))).toBe('background_command');
+
+    const small = Array.from({ length: QUEUE_DEFAULT_COLLAPSE_THRESHOLD }, (_, i) =>
+      queueRow({ queueId: `q-${i}`, position: i + 1 }));
+    expect(summarizeQueueBreakdown(small)).toEqual({
+      total: QUEUE_DEFAULT_COLLAPSE_THRESHOLD,
+      defaultCollapsed: false,
+      breakdown: [{ kind: 'human', count: QUEUE_DEFAULT_COLLAPSE_THRESHOLD }],
+    });
+
+    const flood: ConversationQueueItem[] = [
+      ...Array.from({ length: 150 }, (_, i) => queueRow({
+        queueId: `watch-${i + 1}`,
+        position: i + 1,
+        kind: 'workflow_step',
+        text: `Conversation Watch Event: update #${i + 1}`,
+      })),
+      queueRow({ queueId: 'human-1', position: 151, kind: 'real', text: 'First owner follow-up' }),
+      queueRow({ queueId: 'human-2', position: 152, kind: 'real', text: 'Second owner follow-up' }),
+    ];
+    expect(summarizeQueueBreakdown(flood)).toEqual({
+      total: 152,
+      defaultCollapsed: true,
+      breakdown: [
+        { kind: 'watch', count: 150 },
+        { kind: 'human', count: 2 },
+      ],
+    });
   });
 });

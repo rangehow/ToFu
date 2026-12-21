@@ -37,6 +37,7 @@ USAGE:
   tofu-project-cli prune-worktrees [--into <CHECKOUT>] [--dry-run | --apply] [--json]
   tofu-project-cli cancel-worktree <WORKTREE_PATH> [--into <CHECKOUT>] [--json]
   tofu-project-cli wip-snapshot [--into <CHECKOUT>] [--ref <refs/wip/...>] [--message <TEXT>]
+  tofu-project-cli wip-replay <refs/wip/...> [--into <CHECKOUT>] [--dry-run]
   tofu-project-cli version
 ";
 
@@ -522,6 +523,24 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
             Ok(report) => {
                 println!("{report}");
                 ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args[0] == "wip-replay" {
+        return match crate::wip_replay::parse_args(&args[1..])
+            .and_then(|options| crate::wip_replay::replay(&options))
+        {
+            Ok((report, applied)) => {
+                println!("{report}");
+                if applied {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
             Err(error) => {
                 eprintln!("{error}");

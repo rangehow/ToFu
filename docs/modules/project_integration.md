@@ -156,6 +156,43 @@ content identity). Recover with `git restore --source=<ref> --worktree -- <path>
 or `git read-tree`/`git checkout <ref> -- <path>` in a scratch worktree.
 Spec: `packages/tofu-project/tests/wip_snapshot.rs`.
 
+### Replaying preserved work: `wip-replay`
+
+`tofu-project-cli wip-replay <refs/wip/name> [--into <checkout>] [--dry-run]`
+re-applies a `wip-snapshot` onto the checkout's current working tree after
+`HEAD` moved or the tree was reset. Problem: `git stash pop` /
+`git checkout <ref> -- .` overwrite dirty files and rewrite the index.
+Decision: build the current working state `W` as a tree in a private scratch
+index (as `wip-snapshot` does) and wrap it in an unreferenced commit, then run
+`git merge-tree --write-tree --merge-base=<snapshot parent> W <snapshot>`.
+That is a real 3-way merge (disjoint hunks of one file merge; both sides
+changing the same lines, delete/modify, or a directory/file clash conflict)
+that writes objects only. A clean result `R` is applied as the `W -> R` file
+delta only; the checkout's index, `HEAD`, branches, stash and every ref are
+never written, and `reset`/`checkout`/`stash`/`clean` are never used. Replayed
+files therefore show as unstaged modifications/untracked files, not staged.
+
+Fail-closed rules (all exit `1`, JSON report on stdout, working tree, index,
+`HEAD` and refs byte-identical to before):
+
+- `conflict`: `conflicts` lists the paths; nothing is applied (no markers).
+- `blocked`: `blocked` lists reasons, e.g. a created path already exists on
+  disk but is not part of `W` (an ignored file), a parent is a file or
+  symlink, or the snapshot holds a submodule entry.
+- I/O error while applying: every touched path is restored from an in-memory
+  undo log (contents, mode, symlink target; created directories removed) and
+  the error says `rolled back`.
+- Ref refusal (no stdout): the ref must be `refs/wip/<non-empty name>` (so
+  `refs/heads|tags|remotes|stash`, bare namespaces, non-`refs/` names, and
+  invalid names are rejected), must exist, must not be symbolic, and must name
+  a commit with exactly one parent.
+
+`--dry-run` runs the same merge and preflight and reports `would_apply`. A
+second run after success reports `already_applied` (`W` already contains the
+snapshot, so `W -> R` is empty) and exits `0`. Success reports include
+`paths` (`{status, path}` of `W -> R`). Emptied directories are left in place.
+Spec: `packages/tofu-project/tests/wip_replay.rs`.
+
 ### Rust publication and recovery
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.

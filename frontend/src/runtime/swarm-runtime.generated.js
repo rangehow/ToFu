@@ -575,7 +575,7 @@ function _swarmUnwrapResultPayload(parsed) {
   if (!parsed || typeof parsed !== "object") return parsed;
   /* A bare payload carries its own fields at the top level — never unwrap it. */
   const barePayload = parsed.agent_id
-    || ["agents", "completed", "results"].some(key => Array.isArray(parsed[key]));
+    || ["agents", "spawned", "completed", "results"].some(key => Array.isArray(parsed[key]));
   const items = !barePayload && Array.isArray(parsed.items)
     && (parsed.contractVersion === "tofu.tool-result/v2"
         || (parsed.contractVersion === undefined
@@ -583,7 +583,7 @@ function _swarmUnwrapResultPayload(parsed) {
     ? parsed.items : null;
   if (!items) return parsed;
   const payload = items.find(item => item && typeof item === "object" && (
-    item.agent_id || ["agents", "completed", "results"].some(
+    item.agent_id || ["agents", "spawned", "completed", "results"].some(
       key => Array.isArray(item[key])
     )
   ));
@@ -690,12 +690,13 @@ function _recoverSwarmAgents(round, _allRounds) {
       return [];  /* tool result wasn't the JSON handle — nothing to recover */
     }
   }
-  const list = (handle && Array.isArray(handle.agents)) ? handle.agents : [];
+  const list = (handle && Array.isArray(handle.agents)) ? handle.agents
+    : (handle && Array.isArray(handle.spawned)) ? handle.spawned : [];
   /* Handle-only fallback when a brand-new launch receipt has not yet been
      hydrated with a server-side `_swarmSnapshot`. Authoritative settled and
      running rosters arrive directly on `round._swarmSnapshot` from Rust. */
   return list.map((a) => {
-    const id = a.id || "";
+    const id = a.id || a.agent_id || a.agentId || "";
     const status = "unknown";
     return {
       id,
@@ -1176,19 +1177,44 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
  * visible surface has demand. Both live and reloaded unresolved rosters
  * recover through the same bounded merge; parent liveness is not proof that
  * child pushes arrived. Settled snapshots always win over late responses. */
+function _swarmRoundExplicitSessionKey(round) {
+  if (!round) return "";
+  if (round._swarmKey) return String(round._swarmKey);
+  const snap = round._swarmSnapshot;
+  const snapKey = snap && (snap.swarm_key || snap.swarmKey);
+  if (snapKey) return String(snapKey);
+  if (round.toolContent) {
+    try {
+      const parsed = typeof round.toolContent === "string"
+        ? JSON.parse(round.toolContent) : round.toolContent;
+      const handle = _swarmUnwrapResultPayload(parsed);
+      const key = handle && (handle.swarm_key || handle.swarmKey);
+      if (key) return String(key);
+    } catch { /* Not a JSON handle; fall through to session aliases. */ }
+  }
+  if (Array.isArray(round.results)) {
+    for (const result of round.results) {
+      if (!result || typeof result !== "object") continue;
+      const receipt = result.swarmLaunchReceipt;
+      const key = result.swarm_key || result.swarmKey
+        || (receipt && (receipt.swarm_key || receipt.swarmKey));
+      if (key) return String(key);
+    }
+  }
+  if (snap && snap.task_id) return String(snap.task_id);
+  return "";
+}
+
 function _swarmRoundTaskId(msg, conv, round) {
   /* Probe-key precedence, most-authoritative first:
-     1. ``round._swarmKey`` — the backend-stamped session key (conv-scoped),
-        carried on the spawning event. ALWAYS resolves to the session.
-     2. ``conv.id`` — IS the swarm key for every conv-scoped session
-        (``swarm_key_for`` prefers convId). Covers panels persisted before
-        the _swarmKey stamp existed.
+     1. an explicit session key persisted on the launch (``round._swarmKey``,
+        snapshot, toolContent ``swarm_key``, or receipt). Native admitted
+        swarms use ``swarm:<owner>:<conversation>``, not the bare conv id.
+     2. ``conv.id`` — legacy conv-scoped sessions whose key was the conv id.
      3. the SPAWNING task id (``msg._taskId``) — resolves via the server-side
         alias table. ONLY a fallback: probing with a LATER turn's task id
-        misses the alias table and the route answers active:false for a LIVE
-        swarm — the false-settle
-        that froze panels into Unconfirmed with every agent 无结果. */
-  return (round && round._swarmKey) || (conv && conv.id)
+        misses the alias table and answers active:false for a LIVE swarm. */
+  return _swarmRoundExplicitSessionKey(round) || (conv && conv.id)
       || (msg && msg._taskId) || null;
 }
 
@@ -1435,10 +1461,10 @@ async function _reconcileStuckSwarmPanelsOnce() {
           const settledSnapshot = Boolean(
             round._swarmSnapshot?.settled,
           );
-          const unresolved = agents.some((agent) => !agent || !agent.status
+          const unresolved = agents.length === 0 || agents.some((agent) => !agent || !agent.status
             || ['pending', 'running', 'thinking', 'unknown', 'stalled',
               'waiting', 'queued'].includes(agent.status));
-          if (settledSnapshot || !agents.length || !unresolved) return;
+          if (settledSnapshot || !unresolved) return;
         }
         const taskId = _swarmRoundTaskId(messageView, conv, round);
         if (!taskId) return;

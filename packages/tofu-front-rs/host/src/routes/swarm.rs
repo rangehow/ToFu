@@ -862,6 +862,33 @@ async fn handle_status(
     ))
 }
 
+fn unwrap_swarm_lookup_payload(map: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    let is_payload = |m: &Map<String, Value>| {
+        m.get("swarm_key").is_some()
+            || m.get("swarmKey").is_some()
+            || m.get("agents").is_some()
+            || m.get("spawned").is_some()
+            || m.get("swarm_run_id").is_some()
+            || m.get("task_id").is_some()
+    };
+    if is_payload(map) {
+        return Some(map);
+    }
+    let is_v2 = map.get("contractVersion").and_then(Value::as_str) == Some("tofu.tool-result/v2")
+        || (map.get("contractVersion").is_none() && map.get("summary").is_some());
+    if !is_v2 {
+        return Some(map);
+    }
+    map.get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_object)
+                .find(|item| is_payload(item))
+        })
+}
+
 fn swarm_round_lookup_keys(round: &Map<String, Value>) -> Option<(String, String, Vec<String>)> {
     let tool_name = round.get("toolName").and_then(Value::as_str)?;
     if !matches!(tool_name, "spawn_agents" | "wait_agents") {
@@ -887,27 +914,39 @@ fn swarm_round_lookup_keys(round: &Map<String, Value>) -> Option<(String, String
                 None
             }
         }
+    }
+    .and_then(unwrap_swarm_lookup_payload);
+    let non_empty = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
-    let task_id = round
-        .get("taskId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            content_obj
-                .and_then(|c| c.get("swarm_key").or_else(|| c.get("task_id")))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })?
-        .to_owned();
+    // Prefer the session key persisted in the tool result. The spawning round's
+    // `taskId` is the producing attempt, not the Swarm session key.
+    let task_id = non_empty(content_obj.and_then(|c| c.get("swarm_key")))
+        .or_else(|| non_empty(content_obj.and_then(|c| c.get("swarmKey"))))
+        .or_else(|| non_empty(round.get("_swarmKey")))
+        .or_else(|| non_empty(round.get("taskId")))
+        .or_else(|| non_empty(content_obj.and_then(|c| c.get("task_id"))))?;
     let swarm_run_id = content_obj
-        .and_then(|c| c.get("swarm_run_id").or_else(|| c.get("run_id")))
+        .and_then(|c| {
+            c.get("swarm_run_id")
+                .or_else(|| c.get("swarmRunId"))
+                .or_else(|| c.get("run_id"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
     let mut agent_ids: Vec<String> = Vec::new();
     if let Some(arr) = content_obj
-        .and_then(|c| c.get("agents").or_else(|| c.get("agent_ids")))
+        .and_then(|c| {
+            c.get("agents")
+                .or_else(|| c.get("spawned"))
+                .or_else(|| c.get("agent_ids"))
+        })
         .and_then(Value::as_array)
     {
         for item in arr {
@@ -1171,5 +1210,54 @@ pub(crate) async fn hydrate_turn_swarm_snapshots(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swarm_round_lookup_prefers_tool_swarm_key_and_reads_spawned_roster() {
+        let round = json!({
+            "toolName": "spawn_agents",
+            "taskId": "conversation-attempt:producer",
+            "toolContent": {
+                "ok": true,
+                "swarm_key": "swarm:1:conv-a",
+                "swarm_run_id": "run-123",
+                "spawned": [
+                    {"agent_id": "coder-1", "role": "coder", "status": "pending"},
+                    {"agent_id": "verifier-1", "role": "verifier", "status": "pending"}
+                ]
+            }
+        });
+        let (task_id, run_id, agents) =
+            swarm_round_lookup_keys(round.as_object().unwrap()).expect("lookup keys");
+        assert_eq!(task_id, "swarm:1:conv-a");
+        assert_eq!(run_id, "run-123");
+        assert_eq!(agents, vec!["coder-1".to_owned(), "verifier-1".to_owned()]);
+    }
+
+    #[test]
+    fn swarm_round_lookup_supports_legacy_agents_and_v2_envelope() {
+        let round = json!({
+            "toolName": "wait_agents",
+            "taskId": "conversation-attempt:producer",
+            "toolContent": {
+                "contractVersion": "tofu.tool-result/v2",
+                "summary": "waited",
+                "items": [{
+                    "swarm_key": "swarm:1:conv-b",
+                    "swarm_run_id": "run-legacy",
+                    "agents": [{"id": "a1"}, {"agent_id": "a2"}]
+                }]
+            }
+        });
+        let (task_id, run_id, agents) =
+            swarm_round_lookup_keys(round.as_object().unwrap()).expect("lookup keys");
+        assert_eq!(task_id, "swarm:1:conv-b");
+        assert_eq!(run_id, "run-legacy");
+        assert_eq!(agents, vec!["a1".to_owned(), "a2".to_owned()]);
     }
 }

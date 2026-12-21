@@ -1587,7 +1587,7 @@ tokens and connection URLs. The assigned-runtime receipt authorizes Colab execut
 (`FAILED_PRECONDITION` and friends — see `colab::capacity_wait`), the
 allocation settles as `Waiting` instead of `Failed`, in both the direct
 allocate path and the approved-review path. A background grabber sweeps
-every 60 seconds (`GRAB_INTERVAL` in `routes/colab.rs`): each tick first
+every 60 seconds (`GRAB_INTERVAL` in `packages/tofu-front-rs/host/src/routes/colab.rs`): each tick first
 checks for an already-assigned matching runtime, then makes one creation
 attempt against the same deterministic runtime name. A retry after a
 completed refusal carries a fresh request UUID (`colab::next_request_id`)
@@ -2351,6 +2351,11 @@ silently (rejected: violates "observation is never authorization").
     (`packages/tofu-core-rs/src/engine/tools/resource_tools/storage.rs`) resolve
     `credential_id` dynamically so rotating a shared credential once updates
     every linked resource immediately.
+  - `contracts/resource_fabric_v1.schema.json` declares `gdrive_authorization`,
+    `hub_items`, and `hub_credentials` under `x-tofu-storage-records`, and
+    `packages/tofu-storage-client/src/sql_session/desktop_and_knowledge.rs`
+    enforces owner-scoped SQL Sidecar transport parity across both TofuDB and
+    SQL Sidecar authorities.
   - `frontend/src/surfaces/resource-hub/add-modal.ts` auto-selects matching
     shared credentials by `provider_family` (and defaults new secrets to
     reusable shared credentials), backed by the central Shared Credentials

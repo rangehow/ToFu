@@ -234,7 +234,11 @@ impl LazyCompactionSpec {
         );
         let resolver =
             StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
-                .with_oauth_manager(oauth);
+                .with_oauth_manager(Arc::clone(&oauth));
+        let circuit_breaker = tofu_core_rs::engine::provider_wire::ProviderCircuitBreaker::new(
+            3,
+            std::time::Duration::from_secs(30),
+        );
         let cheap = if let Some(model) = self.explicit_model.as_deref() {
             let lookup = RouteLookup {
                 tenant_id: tenant.clone(),
@@ -255,8 +259,9 @@ impl LazyCompactionSpec {
                 .ok()
                 .flatten()
         };
-        let (summary_model, summary_provider): (
+        let (summary_model, fallback_models, summary_provider): (
             String,
+            Vec<String>,
             Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
         ) = if let Some((cheap_model, routes)) = cheap {
             let targets: Vec<WireEndpointTarget> = routes
@@ -266,15 +271,47 @@ impl LazyCompactionSpec {
                     WireEndpointTarget::from_resolved(route, cap)
                 })
                 .collect();
+            let mut routes_map = HashMap::from([(cheap_model.clone(), targets)]);
+            let mut fallbacks = Vec::new();
+            let q = json!({
+                "owner_user_id": self.identity.owner_user_id,
+                "tenant_id": tenant,
+            });
+            if let Ok(row) = self
+                .client
+                .query("model_routing.get", q.as_object(), None, None)
+            {
+                if let Some(doc) = row.get("document") {
+                    let extra =
+                        tofu_core_rs::engine::supply_broker::resolve_healthy_fallback_models(
+                            &resolver,
+                            doc,
+                            self.identity.owner_user_id,
+                            &tenant,
+                            &cheap_model,
+                            "",
+                            Some(&self.model),
+                            true,
+                            vec!["text".to_owned()],
+                            2048,
+                            &circuit_breaker,
+                        );
+                    fallbacks = tofu_core_rs::engine::supply_broker::extend_routes_with_fallbacks(
+                        &mut routes_map,
+                        extra,
+                    );
+                }
+            }
             let transport = network.transport;
             (
-                cheap_model.clone(),
+                cheap_model,
+                fallbacks,
                 Arc::new(ResilientStreamingProvider {
-                    routes: HashMap::from([(cheap_model, targets)]),
+                    routes: routes_map,
                     transport,
                     retry: RetryBackoffConfig {
-                        max_retries_per_endpoint: 0,
-                        max_total_attempts: 1,
+                        max_retries_per_endpoint: 1,
+                        max_total_attempts: 4,
                         ..RetryBackoffConfig::default()
                     },
                     temperature: None,
@@ -284,9 +321,9 @@ impl LazyCompactionSpec {
                     working_dir: self.working_dir,
                     trace_id: format!("native-{}-ledger-compaction", self.identity.attempt_id),
                     sleep_fn: None,
-                    circuit_breaker: None,
+                    circuit_breaker: Some(circuit_breaker),
                     wire_extras: None,
-                    oauth_manager: None,
+                    oauth_manager: Some(oauth),
                     owner_user_id: self.identity.owner_user_id,
                 }),
             )
@@ -313,15 +350,16 @@ impl LazyCompactionSpec {
             let provider = fallback_factory
                 .provider_with_tools(&summary_task, false)
                 .ok()?;
-            (self.model, provider)
+            (self.model, Vec::new(), provider)
         };
         let owner = self.identity.owner_user_id;
         let conv = self.identity.conversation_id;
         let task_id = self.identity.task_id;
         let usage_client = self.client;
         Some(Arc::new(
-            ProviderCompactionSummarizer::new(summary_provider, summary_model).with_usage_hook(
-                Arc::new(move |used_model, usage| {
+            ProviderCompactionSummarizer::new(summary_provider, summary_model)
+                .with_fallback_models(fallback_models)
+                .with_usage_hook(Arc::new(move |used_model, usage| {
                     let prompt = usage
                         .get("prompt_tokens")
                         .and_then(Value::as_u64)
@@ -354,8 +392,7 @@ impl LazyCompactionSpec {
                         Some(&cmd_id),
                         None,
                     );
-                }),
-            ),
+                })),
         ))
     }
 }

@@ -244,6 +244,7 @@ pub struct ResidentControlHandler {
     shutdown_hook: OnceLock<ShutdownCallback>,
     pub(super) endpoint: OnceLock<ControlEndpoint>,
     browser: OnceLock<Arc<tofu_browser::bridge::BrowserBridge>>,
+    circuit_breaker: OnceLock<Arc<super::super::provider_wire::ProviderCircuitBreaker>>,
     pub(super) started_at_ms: u64,
     steer_seq: AtomicU64,
 }
@@ -271,6 +272,7 @@ impl ResidentControlHandler {
             shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
             browser: OnceLock::new(),
+            circuit_breaker: OnceLock::new(),
             started_at_ms: now_unix_ms(),
             steer_seq: AtomicU64::new(1),
         })
@@ -301,6 +303,7 @@ impl ResidentControlHandler {
             shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
             browser: OnceLock::new(),
+            circuit_breaker: OnceLock::new(),
             started_at_ms: now_unix_ms(),
             steer_seq: AtomicU64::new(1),
         })
@@ -357,6 +360,15 @@ impl ResidentControlHandler {
 
     pub fn bind_mcp_catalog(&self, client: Arc<super::super::tools::McpHostClient>) {
         Self::bind_once(&self.mcp_catalog, "mcp_catalog", client);
+    }
+
+    /// Bind the shared process-wide [`ProviderCircuitBreaker`] (and its unified
+    /// [`SupplyHealthAuthority`]) for live `supply_health_ingest` / `supply_health_snapshot` RPCs.
+    pub fn bind_circuit_breaker(
+        &self,
+        circuit_breaker: Arc<super::super::provider_wire::ProviderCircuitBreaker>,
+    ) {
+        Self::bind_once(&self.circuit_breaker, "circuit_breaker", circuit_breaker);
     }
 
     /// Bind an async MCP reconciliation worker callback (invoked on a fresh
@@ -979,6 +991,44 @@ impl ControlHandler for ResidentControlHandler {
                     "applied": true,
                 }))
             }
+            "supply_health_ingest" => {
+                let Some(cb) = self.circuit_breaker.get() else {
+                    return Ok(json!({ "applied": 0, "bound": false }));
+                };
+                let tenant = request
+                    .params
+                    .get("tenantId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let raw_obs = request
+                    .params
+                    .get("observation")
+                    .cloned()
+                    .ok_or("control_refused")?;
+                let obs: tofu_model_routing::resilience::SupplyObservation =
+                    serde_json::from_value(raw_obs).map_err(|_| "control_refused")?;
+                let applied = cb.ingest_observation(tenant, request.owner_id, obs);
+                Ok(json!({ "applied": applied, "bound": true }))
+            }
+            "supply_health_snapshot" => {
+                let Some(cb) = self.circuit_breaker.get() else {
+                    return Ok(json!({ "records": [], "bound": false }));
+                };
+                let tenant = request
+                    .params
+                    .get("tenantId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let rev = request
+                    .params
+                    .get("routingRevision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let records =
+                    cb.authority()
+                        .export_snapshot(tenant, request.owner_id, rev, cb.now_ms());
+                Ok(json!({ "records": records, "bound": true }))
+            }
             "channel_github_account_probe" => {
                 let probe = self
                     .github_account_probe
@@ -1333,6 +1383,26 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .get("conversation_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty() && id.chars().count() <= 160)
+        }
+        "supply_health_ingest" => {
+            params
+                .keys()
+                .all(|key| matches!(key.as_str(), "tenantId" | "observation"))
+                && params
+                    .get("tenantId")
+                    .is_none_or(|v| v.as_str().is_some_and(|s| s.len() <= 128))
+                && params.get("observation").is_some_and(Value::is_object)
+        }
+        "supply_health_snapshot" => {
+            params
+                .keys()
+                .all(|key| matches!(key.as_str(), "tenantId" | "routingRevision"))
+                && params
+                    .get("tenantId")
+                    .is_none_or(|v| v.as_str().is_some_and(|s| s.len() <= 128))
+                && params
+                    .get("routingRevision")
+                    .is_none_or(|v| v.as_u64().is_some())
         }
         _ => params.is_empty(),
     }

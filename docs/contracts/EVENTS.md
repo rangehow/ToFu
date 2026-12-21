@@ -739,6 +739,15 @@ attempt's partial text with `delta_reset(discard=true)`, then emits `retrying`
 model retries the round. Settlement semantics live in
 [TURN_SETTLEMENT.md](TURN_SETTLEMENT.md#content-filter-outcomes).
 
+When unified supply failover (`contracts/supply_resilience_v1.schema.json`) must
+pause briefly for an upstream rate-limit or rolling quota reset, the engine
+emits `supply_wait` (`reason`, `waitMs`, `wakeAtMs`, `resumingModel`,
+`resumingProvider`, `triedRoutes`). `LiveProjection` projects `supply_wait` into
+`livePhase` (`phase="retrying"`, `wakeAtMs`, `waitMs`, `statusCode=429`) without
+discarding already-streamed content; the next `delta` or `round_start` clears
+the phase. `model_fallback` additionally carries optional `fromProvider`,
+`toProvider`, `failureClass`, and `resetAtMs` metadata for route transitions.
+
 * `emit_phase(task, Phase.X, **fields)` = `build_phase(Phase.X, **fields)` +
   `append_event` — byte-identical to the old literal, same as `build_event`.
 * Delivering through a NON-manager append seam (a production channel's

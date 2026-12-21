@@ -442,6 +442,7 @@ pub struct NativeRoutes {
     storage_ready: AtomicBool,
     pub(crate) mcp_server: mcp_server::McpServerState,
     pub(crate) route_health: SharedOwnerRouteHealth,
+    pub(crate) supply_health: Arc<tofu_model_routing::resilience::SupplyHealthAuthority>,
     pub(crate) rate_limiter: Arc<crate::rate_limit::ApiKeyRateLimiter>,
     webhook_dispatcher_attached: OnceLock<()>,
     webhook_subscription_cache: crate::webhooks_engine::WebhookSubscriptionCache,
@@ -534,6 +535,7 @@ impl NativeRoutes {
             storage_ready: AtomicBool::new(true),
             mcp_server: mcp_server::McpServerState::default(),
             route_health: Arc::new(Mutex::new(OwnerRouteHealth::default())),
+            supply_health: Arc::new(tofu_model_routing::resilience::SupplyHealthAuthority::new()),
             rate_limiter: Arc::new(crate::rate_limit::ApiKeyRateLimiter::new()),
             webhook_dispatcher_attached: OnceLock::new(),
             webhook_subscription_cache: crate::webhooks_engine::WebhookSubscriptionCache::default(),
@@ -615,7 +617,124 @@ impl NativeRoutes {
             .unwrap_or_else(|poison| poison.into_inner())
             .snapshot_for_owner(tenant_id, owner_user_id, now_s);
         hydrate_health_table_from_ledger(&mut table, ledger, now_ms, now_s);
+        if let Ok(owner_u64) = u64::try_from(owner_user_id) {
+            if owner_u64 > 0 {
+                self.supply_health
+                    .merge_into_health_table(&mut table, tenant_id, owner_u64, 0, now_ms);
+                // Also merge observations ingested with default empty tenant so
+                // process-wide quota/reset events always reflect cleanly.
+                if !tenant_id.trim().is_empty() {
+                    self.supply_health
+                        .merge_into_health_table(&mut table, "", owner_u64, 0, now_ms);
+                }
+            }
+        }
         table
+    }
+
+    /// Ingest a [`SupplyObservation`] into the API host's unified
+    /// [`SupplyHealthAuthority`] and forward it asynchronously to the resident
+    /// `tofu-engine` via `supply_health_ingest` so both processes stay in lockstep.
+    pub(crate) fn push_supply_health_observation(
+        &self,
+        owner_user_id: i64,
+        tenant_id: &str,
+        obs: tofu_model_routing::resilience::SupplyObservation,
+    ) {
+        let Ok(owner_u64) = u64::try_from(owner_user_id) else {
+            return;
+        };
+        if owner_u64 == 0 {
+            return;
+        }
+        self.supply_health
+            .ingest_observation(tenant_id, owner_u64, obs.clone());
+        if let Some(execution) = self.task_execution.clone() {
+            if let Ok(obs_json) = serde_json::to_value(&obs) {
+                let tenant = tenant_id.to_owned();
+                crate::spawn_blocking(move || {
+                    let _ = execution.ingest_supply_health(owner_user_id, &tenant, &obs_json);
+                });
+            }
+        }
+    }
+
+    /// Synchronous cross-process ingestion used by operator reset endpoints so
+    /// the HTTP response guarantees `tofu-engine` has already cleared memory.
+    pub(crate) async fn ingest_supply_health_sync(
+        &self,
+        owner_user_id: i64,
+        tenant_id: &str,
+        obs: tofu_model_routing::resilience::SupplyObservation,
+    ) {
+        let Ok(owner_u64) = u64::try_from(owner_user_id) else {
+            return;
+        };
+        if owner_u64 == 0 {
+            return;
+        }
+        self.supply_health
+            .ingest_observation(tenant_id, owner_u64, obs.clone());
+        if !tenant_id.trim().is_empty() {
+            self.supply_health
+                .ingest_observation("", owner_u64, obs.clone());
+        }
+        if let Some(execution) = self.task_execution.clone() {
+            if let Ok(obs_json) = serde_json::to_value(&obs) {
+                let tenant = tenant_id.to_owned();
+                let _ = crate::spawn_blocking(move || {
+                    let _ = execution.ingest_supply_health(owner_user_id, &tenant, &obs_json);
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Snapshot live [`ScopeHealthRecord`]s merged across `tofu-engine` (via
+    /// `supply_health_snapshot`) and this API host's [`SupplyHealthAuthority`].
+    pub(crate) async fn snapshot_live_supply_health(
+        &self,
+        owner_user_id: i64,
+        tenant_id: &str,
+        routing_revision: u64,
+    ) -> Vec<tofu_model_routing::resilience::ScopeHealthRecord> {
+        let Ok(owner_u64) = u64::try_from(owner_user_id) else {
+            return Vec::new();
+        };
+        if owner_u64 == 0 {
+            return Vec::new();
+        }
+        let now_ms = u64::try_from(now_millis()).unwrap_or(0);
+        let local_scoped =
+            self.supply_health
+                .export_snapshot(tenant_id, owner_u64, routing_revision, now_ms);
+        let local = if tenant_id.trim().is_empty() {
+            local_scoped
+        } else {
+            let local_default =
+                self.supply_health
+                    .export_snapshot("", owner_u64, routing_revision, now_ms);
+            tofu_model_routing::resilience::SupplyHealthAuthority::merge_snapshots(
+                &local_scoped,
+                &local_default,
+            )
+        };
+        let Some(execution) = self.task_execution.clone() else {
+            return local;
+        };
+        let tenant = tenant_id.to_owned();
+        let remote_raw = crate::spawn_blocking(move || {
+            execution.snapshot_supply_health(owner_user_id, &tenant, routing_revision)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let remote: Vec<tofu_model_routing::resilience::ScopeHealthRecord> = remote_raw
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        tofu_model_routing::resilience::SupplyHealthAuthority::merge_snapshots(&remote, &local)
     }
 
     pub(super) fn record_route_failure(
@@ -1323,6 +1442,11 @@ impl NativeRoutes {
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))
             .and_then(Value::as_i64);
+        let command_tenant = payload
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let queue_owner = matches!(
             operation,
             "knowledge.settings.patch"
@@ -1343,6 +1467,20 @@ impl NativeRoutes {
         let result = self.store.command(operation, payload, command_id).await;
         self.note_storage_health(&result);
         let value = result?;
+        if operation == "model_routing.commit" {
+            if let Some(owner) = command_owner.filter(|&id| id > 0) {
+                if let Some(rev) = value.get("revision").and_then(Value::as_u64) {
+                    self.push_supply_health_observation(
+                        owner,
+                        &command_tenant,
+                        tofu_model_routing::resilience::SupplyObservation::ConfigRevisionAdvanced {
+                            new_revision: rev,
+                            observed_at_ms: u64::try_from(now_millis()).unwrap_or(0),
+                        },
+                    );
+                }
+            }
+        }
         if invalidates_office {
             self.office_reports.invalidate(command_owner);
         }
@@ -1623,6 +1761,10 @@ impl OwnerRouteHealth {
             subscription_account_id,
         );
         self.tables.push((key, table));
+    }
+
+    pub(super) fn clear_owner(&mut self, owner_user_id: i64) {
+        self.tables.retain(|((_, o), _)| *o != owner_user_id);
     }
 
     #[cfg(test)]

@@ -226,12 +226,48 @@ impl LazyCompactionSummarizer {
                 } else {
                     return None;
                 };
+                let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> =
+                    HashMap::from([(summary_model.clone(), targets)]);
+                let mut fallback_models: Vec<String> = Vec::new();
+                if !self.fallback_targets.is_empty() && !routes_map.contains_key(&self.model) {
+                    routes_map.insert(self.model.clone(), self.fallback_targets.clone());
+                    fallback_models.push(self.model.clone());
+                }
+                let q = json!({
+                    "owner_user_id": self.owner_user_id,
+                    "tenant_id": tenant,
+                });
+                if let Ok(row) = self
+                    .client
+                    .query("model_routing.get", q.as_object(), None, None)
+                {
+                    if let Some(doc) = row.get("document") {
+                        let extra = super::super::supply_broker::resolve_healthy_fallback_models(
+                            &resolver,
+                            doc,
+                            self.owner_user_id,
+                            &tenant,
+                            &summary_model,
+                            "",
+                            None,
+                            true,
+                            vec!["text".to_owned()],
+                            2048,
+                            &self.circuit_breaker,
+                        );
+                        let added = super::super::supply_broker::extend_routes_with_fallbacks(
+                            &mut routes_map,
+                            extra,
+                        );
+                        fallback_models.extend(added);
+                    }
+                }
                 let summary_provider = Arc::new(ResilientStreamingProvider {
-                    routes: HashMap::from([(summary_model.clone(), targets)]),
+                    routes: routes_map,
                     transport: Arc::clone(&self.transport),
                     retry: RetryBackoffConfig {
-                        max_retries_per_endpoint: 0,
-                        max_total_attempts: 1,
+                        max_retries_per_endpoint: 1,
+                        max_total_attempts: 4,
                         ..RetryBackoffConfig::default()
                     },
                     temperature: None,
@@ -258,6 +294,7 @@ impl LazyCompactionSummarizer {
                 let usage_conv = self.lineage.clone();
                 let usage_task = self.trace_id.clone();
                 let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+                    .with_fallback_models(fallback_models)
                     .with_cancel(self.cancel.clone())
                     .with_usage_hook(Arc::new(move |used_model, usage| {
                         let counts = super::super::cost::extract_usage_counts(usage);
@@ -911,7 +948,12 @@ pub(super) fn load_initial_messages(
 fn sanitize_successor_config(source_config: &Map<String, Value>) -> Value {
     let mut clean = Map::new();
     for (key, value) in source_config {
-        if key == WORKER_EXECUTION_CONFIG_KEY || key == "_resumeSource" {
+        if key == WORKER_EXECUTION_CONFIG_KEY
+            || key == "_resumeSource"
+            || key == super::execute_job::SUPPLY_RESUME_AFTER_MS_KEY
+            || key == super::execute_job::SUPPLY_RESUME_ROUTING_REVISION_KEY
+            || key == super::execute_job::SUPPLY_RESUME_SOURCE_ATTEMPT_KEY
+        {
             continue;
         }
         clean.insert(key.clone(), value.clone());
@@ -988,6 +1030,14 @@ pub(super) fn build_provider_from_config(
     .map(|(provider, _)| provider)
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct StartupFailover {
+    pub(super) from_model: String,
+    pub(super) to_model: String,
+    pub(super) to_provider: String,
+    pub(super) reason: String,
+}
+
 #[derive(Default)]
 pub(super) struct ResidentRouteContext {
     pub(super) window: Option<u64>,
@@ -996,6 +1046,8 @@ pub(super) struct ResidentRouteContext {
     pub(super) fallback_models: Vec<String>,
     pub(super) model_providers: HashMap<String, Vec<String>>,
     pub(super) model_capabilities: HashMap<String, Vec<String>>,
+    pub(super) model_context_windows: HashMap<String, u64>,
+    pub(super) startup_failover: Option<StartupFailover>,
 }
 
 pub(super) fn build_provider_with_context_window(
@@ -1137,11 +1189,117 @@ pub(super) fn build_provider_with_routing_store(
         )
         .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
         let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
-        let mut resolved_list = resolver
-            .resolve_all(&primary_lookup)
-            .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
-        context.model_routing_authority =
-            cached_store.cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id);
+        let mut effective_model = model.to_owned();
+        let mut resolved_list = match resolver.resolve_all(&primary_lookup) {
+            Ok(list) => list,
+            Err(primary_err) => {
+                // Record route-resolution failure in the unified SupplyHealthAuthority
+                // and attempt seamless startup failover to the owner's healthiest
+                // authorized fallback model instead of aborting before Round 1!
+                let now_ms = ctx.circuit_breaker.now_ms();
+                let primary_err_str = primary_err.to_string();
+                let fail_route = tofu_model_routing::resilience::RouteIdentity {
+                    provider_id: primary_lookup
+                        .preferred_provider_id
+                        .clone()
+                        .unwrap_or_default(),
+                    logical_model_id: model.to_owned(),
+                    wire_model_id: model.to_owned(),
+                    ..Default::default()
+                };
+                let verdict = tofu_model_routing::resilience::classify_supply_signal(
+                    &tofu_model_routing::resilience::RawFailureSignal {
+                        source: tofu_model_routing::resilience::ObservationSource::RouteResolution,
+                        http_status: None,
+                        headers: &[],
+                        error_code: Some("route_resolution_failed"),
+                        body_or_detail: &primary_err_str,
+                        route: &fail_route,
+                        now_ms,
+                        oauth_refresh_exhausted: false,
+                    },
+                );
+                ctx.circuit_breaker.authority().record_verdict(
+                    &primary_lookup.tenant_id,
+                    ctx.owner_user_id,
+                    &verdict,
+                    tofu_model_routing::resilience::ObservationSource::RouteResolution,
+                    now_ms,
+                );
+                let mut rescued: Option<(
+                    String,
+                    Vec<super::super::provider_routing::ResolvedProviderRoute>,
+                    String,
+                )> = None;
+                if !fallback_disabled {
+                    let auth_doc = cached_store
+                        .cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id)
+                        .or_else(|| {
+                            let q = json!({
+                                "owner_user_id": ctx.owner_user_id,
+                                "tenant_id": primary_lookup.tenant_id,
+                            });
+                            ctx.client
+                                .query("model_routing.get", q.as_object(), None, None)
+                                .ok()
+                                .and_then(|row| row.get("document").cloned())
+                        });
+                    if let Some(doc) = auth_doc {
+                        context.model_routing_authority = Some(doc.clone());
+                        let fallbacks =
+                            super::super::supply_broker::resolve_healthy_fallback_models(
+                                &resolver,
+                                &doc,
+                                ctx.owner_user_id,
+                                &primary_lookup.tenant_id,
+                                model,
+                                "",
+                                fallback_model,
+                                false,
+                                vec!["text".to_owned()],
+                                default_max_tokens,
+                                &ctx.circuit_breaker,
+                            );
+                        if let Some(first) = fallbacks.into_iter().next() {
+                            let rescue_lookup = RouteLookup {
+                                tenant_id: primary_lookup.tenant_id.clone(),
+                                ..RouteLookup::for_model(ctx.owner_user_id, &first.model_id)
+                            };
+                            if let Ok(list) = resolver.resolve_all(&rescue_lookup) {
+                                if !list.is_empty() {
+                                    rescued =
+                                        Some((first.model_id, list, first.primary_provider_id));
+                                }
+                            }
+                        }
+                    }
+                }
+                match rescued {
+                    Some((rescue_model, list, rescue_provider)) => {
+                        context.startup_failover = Some(StartupFailover {
+                            from_model: model.to_owned(),
+                            to_model: rescue_model.clone(),
+                            to_provider: rescue_provider,
+                            reason: format!("route_resolution: {primary_err}")
+                                .chars()
+                                .take(300)
+                                .collect(),
+                        });
+                        effective_model = rescue_model;
+                        list
+                    }
+                    None => {
+                        return Err(format!(
+                            "storage provider route failed for {model:?}: {primary_err}"
+                        ));
+                    }
+                }
+            }
+        };
+        if context.model_routing_authority.is_none() {
+            context.model_routing_authority =
+                cached_store.cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id);
+        }
         // When a caller (such as the Web chat picker) pins `offeringId` for the
         // user's preferred source of a confirmed canonical model, keep that
         // selected offering first at index 0 and append all remaining
@@ -1213,6 +1371,11 @@ pub(super) fn build_provider_with_routing_store(
             }
         }
         context.window = known_window(&resolved_list);
+        if let Some(win) = context.window {
+            context
+                .model_context_windows
+                .insert(effective_model.clone(), win);
+        }
         let config_max = attempt_config
             .get("maxTokens")
             .or_else(|| attempt_config.get("max_tokens"))
@@ -1252,7 +1415,7 @@ pub(super) fn build_provider_with_routing_store(
             .first()
             .map(|t| t.provider_id.clone())
             .unwrap_or_default();
-        routes.insert(model.to_owned(), primary_targets);
+        routes.insert(effective_model.clone(), primary_targets);
         // Hydrate durable SupplyHealthLedger quota resets AND live in-memory
         // credential cooldowns into the circuit breaker and `routing_health`,
         // keeping sibling OAuth accounts sharing one `credential_id` isolated.
@@ -1263,7 +1426,21 @@ pub(super) fn build_provider_with_routing_store(
         };
         let now_ms = ctx.circuit_breaker.now_ms();
         let now_s = (now_ms as f64) / 1000.0;
-        let mut routing_health = tofu_model_routing::health::HealthTable::new(1024, 3600.0);
+        let mut routing_health = ctx.circuit_breaker.authority().to_routing_health_table(
+            &primary_lookup.tenant_id,
+            ctx.owner_user_id,
+            0,
+            now_ms,
+        );
+        if !primary_lookup.tenant_id.trim().is_empty() {
+            ctx.circuit_breaker.authority().merge_into_health_table(
+                &mut routing_health,
+                "",
+                ctx.owner_user_id,
+                0,
+                now_ms,
+            );
+        }
         for (supply_id, rec) in &supply_ledger.entries {
             if rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted {
                 if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
@@ -1343,6 +1520,9 @@ pub(super) fn build_provider_with_routing_store(
                             .try_fold(u64::MAX, |smallest, (_, window)| {
                                 window.map(|w| smallest.min(w))
                             });
+                        if let Some(fb_win) = fb_window {
+                            context.model_context_windows.insert(fb.to_owned(), fb_win);
+                        }
                         context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
                         let mut fb_targets: Vec<WireEndpointTarget> =
                             admissible.into_iter().map(|(target, _)| target).collect();
@@ -1510,6 +1690,7 @@ pub(super) fn build_provider_with_routing_store(
                                 fb_lookup.creator_id = Some(cid.to_owned());
                             }
                             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                                let cand_win = known_window(&fb_list);
                                 let mut fb_targets: Vec<WireEndpointTarget> = fb_list
                                     .into_iter()
                                     .map(|fb_resolved| {
@@ -1534,6 +1715,11 @@ pub(super) fn build_provider_with_routing_store(
                                     });
                                 }
                                 if !fb_targets.is_empty() {
+                                    if let Some(w) = cand_win {
+                                        context
+                                            .model_context_windows
+                                            .insert(cand_model_id.to_owned(), w);
+                                    }
                                     if !cand_caps.is_empty() {
                                         context
                                             .model_capabilities
@@ -2140,8 +2326,22 @@ fn is_successor_create_conflict(code: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn restart_initial_command_id(attempt_id: &str) -> String {
-    let candidate = format!("restart-resume:{attempt_id}");
+    successor_initial_command_id("restart-resume", attempt_id)
+}
+
+#[cfg(test)]
+fn restart_reissue_command_id(
+    target: &RestartSuccessorTarget<'_>,
+    operation: &str,
+    expected_revision: u64,
+) -> String {
+    successor_reissue_command_id("restart-resume", target, operation, expected_revision)
+}
+
+fn successor_initial_command_id(prefix: &str, attempt_id: &str) -> String {
+    let candidate = format!("{prefix}:{attempt_id}");
     if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
         <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
         && !candidate.bytes().any(|b| b.is_ascii_control())
@@ -2149,11 +2349,12 @@ fn restart_initial_command_id(attempt_id: &str) -> String {
         candidate
     } else {
         let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("restart-resume:h:{digest}")
+        format!("{prefix}:h:{digest}")
     }
 }
 
-fn restart_reissue_command_id(
+fn successor_reissue_command_id(
+    prefix: &str,
     target: &RestartSuccessorTarget<'_>,
     operation: &str,
     expected_revision: u64,
@@ -2170,7 +2371,7 @@ fn restart_reissue_command_id(
     let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
     let short_digest = digest.get(..16).unwrap_or(&digest);
     let candidate = format!(
-        "restart-resume:{}:r{expected_revision}:{operation}:{short_digest}",
+        "{prefix}:{}:r{expected_revision}:{operation}:{short_digest}",
         target.attempt_id
     );
     if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
@@ -2179,7 +2380,7 @@ fn restart_reissue_command_id(
     {
         candidate
     } else {
-        format!("restart-resume:r:{digest}")
+        format!("{prefix}:r:{digest}")
     }
 }
 
@@ -2371,6 +2572,7 @@ fn reconcile_existing_successor(
 
 fn reconcile_successor_create_conflict(
     ctx: &ServeContext,
+    prefix: &str,
     target: &RestartSuccessorTarget<'_>,
     req: &AttemptCreateRequest<'_>,
     has_completed_checkpoint: &mut bool,
@@ -2472,7 +2674,8 @@ fn reconcile_successor_create_conflict(
                     .as_u64()
                     .filter(|r| *r >= req.expected_revision)
                 {
-                    let command_id = restart_reissue_command_id(target, "continue", next_revision);
+                    let command_id =
+                        successor_reissue_command_id(prefix, target, "continue", next_revision);
                     eprintln!(
                         "tofu-engine serve: info: restart successor for {} switching from {} to continue after turn_later_turns_unacknowledged (rev={next_revision})",
                         target.attempt_id, req.operation
@@ -2520,7 +2723,8 @@ fn reconcile_successor_create_conflict(
                 );
                 return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
             };
-            let command_id = restart_reissue_command_id(target, next_operation, next_revision);
+            let command_id =
+                successor_reissue_command_id(prefix, target, next_operation, next_revision);
             eprintln!(
                 "tofu-engine serve: info: restart successor for {} retrying once after {} on revision {} -> {} (op={next_operation})",
                 target.attempt_id, err.code, req.expected_revision, next_revision
@@ -2586,6 +2790,69 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
     fallback_projection_revision: Option<u64>,
     config_map: &Map<String, Value>,
 ) -> RestartSuccessorOutcome {
+    dispatch_or_reconcile_successor_inner(
+        ctx,
+        "restart-resume",
+        conversation_id,
+        turn_id,
+        attempt_id,
+        fallback_projection_revision,
+        config_map,
+        None,
+    )
+}
+
+/// Schedule a deferred background recovery successor for a non-interactive Turn
+/// whose entire supply fleet hit a known upstream quota reset (`wake_at_ms`).
+/// Reuses the exact same durable successor + `worker_job.defer` lifecycle as
+/// planned-restart continuation so zero worker threads block during long waits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_supply_recovery_successor(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    fallback_projection_revision: Option<u64>,
+    config_map: &Map<String, Value>,
+    wake_at_ms: u64,
+    routing_revision: u64,
+) -> RestartSuccessorOutcome {
+    let mut overrides = Map::new();
+    overrides.insert(
+        super::execute_job::SUPPLY_RESUME_AFTER_MS_KEY.to_owned(),
+        json!(wake_at_ms),
+    );
+    overrides.insert(
+        super::execute_job::SUPPLY_RESUME_ROUTING_REVISION_KEY.to_owned(),
+        json!(routing_revision),
+    );
+    overrides.insert(
+        super::execute_job::SUPPLY_RESUME_SOURCE_ATTEMPT_KEY.to_owned(),
+        json!(attempt_id),
+    );
+    dispatch_or_reconcile_successor_inner(
+        ctx,
+        "supply-resume",
+        conversation_id,
+        turn_id,
+        attempt_id,
+        fallback_projection_revision,
+        config_map,
+        Some(&overrides),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_or_reconcile_successor_inner(
+    ctx: &ServeContext,
+    cmd_prefix: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    fallback_projection_revision: Option<u64>,
+    config_map: &Map<String, Value>,
+    config_overrides: Option<&Map<String, Value>>,
+) -> RestartSuccessorOutcome {
     let config_value = Value::Object(config_map.clone());
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
     let external_runtime = antigravity::selected(&config_value)
@@ -2625,7 +2892,7 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
         return RestartSuccessorOutcome::NotDispatched;
     }
 
-    let initial_cmd = restart_initial_command_id(attempt_id);
+    let initial_cmd = successor_initial_command_id(cmd_prefix, attempt_id);
     if let Some(existing) =
         str_field(&retired_turn, "currentAttemptId").filter(|s| !s.is_empty() && *s != attempt_id)
     {
@@ -2666,12 +2933,18 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
         return RestartSuccessorOutcome::NotDispatched;
     };
 
+    let mut successor_cfg = sanitize_successor_config(config_map);
+    if let (Some(overrides), Some(obj)) = (config_overrides, successor_cfg.as_object_mut()) {
+        for (k, v) in overrides {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
     let target = RestartSuccessorTarget {
         conversation_id,
         turn_id,
         attempt_id,
         config_map,
-        successor_cfg: sanitize_successor_config(config_map),
+        successor_cfg,
     };
     let mut successor_cmd = initial_cmd;
     let mut allow_reissue = true;
@@ -2697,6 +2970,7 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
                 };
                 match reconcile_successor_create_conflict(
                     ctx,
+                    cmd_prefix,
                     &target,
                     &req,
                     &mut has_completed_checkpoint,

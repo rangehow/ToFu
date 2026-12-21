@@ -589,7 +589,9 @@ pub(super) async fn resolve_compat_candidates(
 /// so quota/balance/plan-exhausted 429/402/403 responses cool down the entire
 /// credential/subscription account instead of only a single deployment.
 pub(super) fn classify_http_failure_kind(status_code: u16, detail: &str) -> &'static str {
-    if is_quota_exhausted_http_error(status_code, detail) {
+    if tofu_model_routing::resilience::is_quota_exhausted_any_status(Some(status_code), detail)
+        || is_quota_exhausted_http_error(status_code, detail)
+    {
         "insufficient_quota"
     } else if status_code == 429 {
         "ratelimit"
@@ -642,6 +644,54 @@ pub(super) fn record_candidate_failure(
         cooldown_seconds,
         now_s,
     );
+    // Feed the unified SupplyHealthAuthority + cross-process tofu-engine so
+    // `/v1/*` compat traffic and main Chat Turns share one live health truth.
+    if cand.owner_id > 0 {
+        let route_id = tofu_model_routing::resilience::RouteIdentity {
+            provider_id: cand.provider_id.clone(),
+            connection_id: cand.connection_id.clone(),
+            deployment_id: cand.deployment_id.clone(),
+            credential_id: cand.credential_id.clone(),
+            account_id: cand.subscription_account_id.clone(),
+            logical_model_id: cand.target.wire_model.clone(),
+            wire_model_id: cand.target.wire_model.clone(),
+            routing_revision: 0,
+            external_runtime: None,
+            is_codex_chatgpt_account: cand.provider_id == "oauth_codex",
+        };
+        let owned_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let verdict = tofu_model_routing::resilience::classify_supply_signal(
+            &tofu_model_routing::resilience::RawFailureSignal {
+                source: tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                http_status: status_code.and_then(|s| u16::try_from(s).ok()),
+                headers: &owned_headers,
+                error_code: (!kind.is_empty()).then_some(kind),
+                body_or_detail: raw_body,
+                route: &route_id,
+                now_ms: now_u64,
+                oauth_refresh_exhausted: false,
+            },
+        );
+        if verdict.class.marks_supply_unhealthy() {
+            routes.push_supply_health_observation(
+                cand.owner_id,
+                &cand.tenant_id,
+                tofu_model_routing::resilience::SupplyObservation::Failure {
+                    scope: verdict.scope,
+                    class: verdict.class,
+                    horizon: verdict.horizon,
+                    source: tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                    upstream_code: verdict.upstream_code,
+                    detail: (!verdict.detail.is_empty()).then_some(verdict.detail),
+                    persist_durable: verdict.persist_durable,
+                    observed_at_ms: now_u64,
+                },
+            );
+        }
+    }
     if kind == "insufficient_quota"
         && cand.owner_id > 0
         && !cand.provider_id.trim().is_empty()
@@ -688,6 +738,33 @@ pub(super) fn record_candidate_success(routes: &NativeRoutes, cand: &CompatCandi
         &cand.credential_id,
         &cand.subscription_account_id,
     );
+    if cand.owner_id > 0 {
+        let now_u64 = u64::try_from(now_millis()).unwrap_or(0);
+        let route_id = tofu_model_routing::resilience::RouteIdentity {
+            provider_id: cand.provider_id.clone(),
+            connection_id: cand.connection_id.clone(),
+            deployment_id: cand.deployment_id.clone(),
+            credential_id: cand.credential_id.clone(),
+            account_id: cand.subscription_account_id.clone(),
+            logical_model_id: cand.target.wire_model.clone(),
+            wire_model_id: cand.target.wire_model.clone(),
+            routing_revision: 0,
+            external_runtime: None,
+            is_codex_chatgpt_account: cand.provider_id == "oauth_codex",
+        };
+        for scope in
+            tofu_model_routing::resilience::SupplyHealthAuthority::scopes_for_route(&route_id)
+        {
+            routes.push_supply_health_observation(
+                cand.owner_id,
+                &cand.tenant_id,
+                tofu_model_routing::resilience::SupplyObservation::Success {
+                    scope,
+                    observed_at_ms: now_u64,
+                },
+            );
+        }
+    }
 }
 
 /// Persist real request/token usage into `<config_dir>/usage.json` (read by

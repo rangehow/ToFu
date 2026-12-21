@@ -100,7 +100,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 28] = [
+pub const METHODS: [&str; 30] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -129,9 +129,11 @@ pub const METHODS: [&str; 28] = [
     "browser_status",
     "browser_cookie_presence",
     "manual_detect",
+    "supply_health_ingest",
+    "supply_health_snapshot",
 ];
 
-pub const OWNER_METHODS: [&str; 17] = [
+pub const OWNER_METHODS: [&str; 19] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -149,6 +151,8 @@ pub const OWNER_METHODS: [&str; 17] = [
     "browser_poll",
     "browser_status",
     "browser_cookie_presence",
+    "supply_health_ingest",
+    "supply_health_snapshot",
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).

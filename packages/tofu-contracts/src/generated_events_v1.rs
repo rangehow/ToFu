@@ -30,6 +30,7 @@ pub const CLOCK_STAMPED_TYPES: &[&str] = &[
     "model_fallback",
     "model_request_complete",
     "model_request_start",
+    "supply_wait",
     "tool_complete",
     "tool_progress",
     "tool_result",
@@ -168,6 +169,15 @@ pub static EVENTS: &[EventMetadata] = &[
         terminal: false,
         requires_response: false,
         read_policy: ReadPolicy::Durable,
+        since: 1,
+        contracted: true,
+    },
+    EventMetadata {
+        event_type: "supply_wait",
+        category: "lifecycle",
+        terminal: false,
+        requires_response: false,
+        read_policy: ReadPolicy::Informational,
         since: 1,
         contracted: true,
     },
@@ -2562,6 +2572,131 @@ pub struct ModelFallbackEvent {
     /// human-readable reason (kind: detail, capped at 300 chars)
     #[serde(rename = "fallbackReason")]
     pub fallback_reason: String,
+    /// optional upstream provider id the turn fell back FROM
+    #[serde(
+        rename = "fromProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub from_provider: Option<String>,
+    /// optional upstream provider id the turn fell back TO
+    #[serde(
+        rename = "toProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_provider: Option<String>,
+    /// optional canonical supply_resilience_v1 FailureClass string
+    #[serde(
+        rename = "failureClass",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failure_class: Option<String>,
+    /// optional upstream reset epoch ms when known
+    #[serde(rename = "resetAtMs", default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    /// epoch ms when the backend handed this frame to the event chokepoint
+    #[serde(rename = "emittedAt", default, skip_serializing_if = "Option::is_none")]
+    pub emitted_at: Option<f64>,
+    /// Server monotonic execution timestamp anchored at acceptance; captured before observers.
+    #[serde(
+        rename = "executionAtMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_at_ms: Option<i64>,
+    /// Epoch anchor for the producing task execution clock.
+    #[serde(
+        rename = "executionOriginAtMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_origin_at_ms: Option<i64>,
+    /// Identity of the producing task monotonic clock; never a client clock.
+    #[serde(
+        rename = "executionClockId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_clock_id: Option<String>,
+    /// Owning executor task id, stamped by delivery.
+    #[serde(rename = "taskId", default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Owning conversation identity, stamped by task delivery and preserved by push mirrors.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+    /// Producing execution attempt identity; preserves scope through tool dispatch and replay.
+    #[serde(rename = "attemptId", default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// Optional request correlation id, stamped by delivery.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Task-local event sequence, assigned by the runtime.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional scheduler presentation policy; not execution authority.
+    #[serde(
+        rename = "flowProjection",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub flow_projection: Option<String>,
+    /// Optional role of the invocation producing this visible Turn.
+    #[serde(rename = "turnRole", default, skip_serializing_if = "Option::is_none")]
+    pub turn_role: Option<String>,
+    /// Optional declared presentation side of the invocation.
+    #[serde(rename = "emits", default, skip_serializing_if = "Option::is_none")]
+    pub emits: Option<String>,
+    /// Optional virtual-user presentation identity.
+    #[serde(rename = "vuMsgId", default, skip_serializing_if = "Option::is_none")]
+    pub vu_msg_id: Option<String>,
+    /// Optional owning Goal run identity.
+    #[serde(
+        rename = "autopilotRunId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub autopilot_run_id: Option<String>,
+}
+
+/// All eligible supply routes are temporarily cooling down and the harness has entered a cancellable, preemptible wait until the earliest known recovery instant before automatically resuming the round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupplyWaitEvent {
+    /// epoch ms when the earliest eligible supply route is expected to reopen
+    #[serde(rename = "wakeAtMs")]
+    pub wake_at_ms: i64,
+    /// wait duration in ms from emission until wakeAtMs
+    #[serde(rename = "waitMs")]
+    pub wait_ms: i64,
+    /// human-readable summary of why the harness is waiting
+    #[serde(rename = "reason")]
+    pub reason: String,
+    /// optional logical model that will resume when the wait ends
+    #[serde(
+        rename = "resumingModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resuming_model: Option<String>,
+    /// optional provider id that will resume when the wait ends
+    #[serde(
+        rename = "resumingProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resuming_provider: Option<String>,
+    /// list of TriedRouteReceipt summaries attempted before waiting
+    #[serde(
+        rename = "triedRoutes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tried_routes: Option<Vec<serde_json::Value>>,
     /// epoch ms when the backend handed this frame to the event chokepoint
     #[serde(rename = "emittedAt", default, skip_serializing_if = "Option::is_none")]
     pub emitted_at: Option<f64>,
@@ -8723,6 +8858,8 @@ pub enum ContractedEvent {
     ModelRequestComplete(ModelRequestCompleteEvent),
     #[serde(rename = "model_fallback")]
     ModelFallback(ModelFallbackEvent),
+    #[serde(rename = "supply_wait")]
+    SupplyWait(SupplyWaitEvent),
     #[serde(rename = "delta")]
     Delta(DeltaEvent),
     #[serde(rename = "delta_reset")]

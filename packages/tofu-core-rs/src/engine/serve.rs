@@ -959,6 +959,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
+    handler.bind_circuit_breaker(Arc::clone(&circuit_breaker));
     let storage_capabilities = Arc::new(StorageCapabilityAuthority::from_client(Arc::clone(
         &authority.client,
     )));

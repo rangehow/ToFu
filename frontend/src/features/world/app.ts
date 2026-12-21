@@ -14,6 +14,9 @@ import type {
   CoordinatorProgressReviveResponse,
 } from '../../api/project-coordination.generated';
 import type { CoordinatorProgressPruneResponse } from '../../api/endpoint-registry/project';
+import type { AttentionItem } from '../../api/endpoint-registry/attention';
+import type { AttentionStore } from '../../core/attention-store';
+import type { AttentionFocusTarget } from '../../surfaces/attention-center';
 import type { TurnRef } from './brief';
 import type { DeskTab, OfficeDrawer, SessionsFilter } from './drawers';
 import { reportEvents } from './events';
@@ -100,6 +103,7 @@ export interface WorldShell {
   openSubscriptions?(): void;
   openEdition?(): void;
   readEditionTier?(): Promise<'self_hosted' | 'community' | 'pro' | 'lab' | 'enterprise' | null>;
+  attentionStore?: AttentionStore;
   push: PushPort | null;
 }
 export interface WorldOptions {
@@ -156,9 +160,14 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   let activeConvProjectPath = '';
   let deskTab: DeskTab = 'sessions';
   let deskFilter: SessionsFilter = 'all';
+  let pendingInboxFocus: AttentionFocusTarget | null = null;
   let lastPayrollIndex: PayrollIndex | null = null;
   const chipCycle = new Map<HudChipKind, number>();
   const canDockChat = typeof shell.openDockedConversation === 'function';
+  const attentionUnsub = shell.attentionStore
+    ? shell.attentionStore.subscribe(() => schedule())
+    : null;
+  shell.attentionStore?.connect();
 
   let marqueeIds: string[] = [];
   let marqueeActive = false;
@@ -259,6 +268,28 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       openConversation: (conversationId, title, projectPath) => {
         openDockedChat(conversationId, null, { title, projectPath });
       },
+      openAttentionConversation: (item: AttentionItem) => {
+        const cid = item.source.conversationId;
+        if (!cid) return;
+        if (item.source.guidanceId && item.source.turnId) {
+          openDockedQuestion(cid, {
+            turnId: item.source.turnId,
+            ...(item.source.ordinal !== undefined ? { ordinal: item.source.ordinal } : {}),
+            guidanceId: item.source.guidanceId,
+          });
+        } else {
+          const turn = item.source.turnId
+            ? {
+                turnId: item.source.turnId,
+                ...(item.source.ordinal !== undefined ? { ordinal: item.source.ordinal } : {}),
+              }
+            : null;
+          openDockedChat(cid, turn, {
+            title: item.source.scopeLabel || item.headline,
+            projectPath: item.source.projectPath || '',
+          });
+        }
+      },
       openPersonBrief: personId => open({ kind: 'person', id: personId }),
       openDocument: documentId => open({ kind: 'document', id: documentId }),
       newChat: () => startNewChatInOffice(),
@@ -276,10 +307,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         live.readConversations?.();
         live.readActivity?.();
         live.readPayroll?.();
+        void shell.attentionStore?.refresh(true);
         schedule();
       },
       onDeskTabChange: tab => {
         deskTab = tab;
+        if (tab === 'inbox') void shell.attentionStore?.refresh(true);
         if (tab === 'sessions') live.readConversations?.();
         if (tab === 'harness') live.readActivity?.();
         schedule();
@@ -288,6 +321,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         deskFilter = filter;
         schedule();
       },
+      attentionStore: shell.attentionStore,
     });
     drawer = instance;
     if (drawerPlaceholder.parentNode) drawerPlaceholder.replaceWith(instance.element);
@@ -493,6 +527,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
             return result;
           }
         : undefined,
+      openAttentionItem: target => openAttentionInbox(target),
       setViewMode: canDockChat
         ? mode => {
             const id = panel.person();
@@ -698,7 +733,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }
     if (key === 'f' || key === 'F') {
       if (!office) return false;
-      if (office.attention.decisions.length) handleChipClick('decisions');
+      const actionReq = shell.attentionStore?.getState().counts.actionRequired ?? 0;
+      if (actionReq > 0 || office.attention.decisions.length) handleChipClick('decisions');
       else if ([...office.people.values()].some(p => p.emphasis === 'exception')) handleChipClick('exceptions');
       else handleChipClick('working');
       return true;
@@ -1076,12 +1112,30 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     });
     panel.setWide(dockWide);
     dock('desk');
+    if (tab === 'inbox') void shell.attentionStore?.refresh(true);
     if (tab === 'sessions') live.readConversations?.();
     if (tab === 'harness') live.readActivity?.();
     live.readPayroll?.();
     drawerLoadError = false;
     renderActiveDrawer(now(), true);
     schedule();
+  }
+
+  function openAttentionInbox(target?: AttentionFocusTarget) {
+    if (target) pendingInboxFocus = target;
+    openDeskDrawer('inbox');
+    if (target && drawer) {
+      pendingInboxFocus = null;
+      drawer.focusAttention(target);
+    }
+  }
+
+  function toggleAttentionInbox() {
+    if (dockMode === 'desk' && deskTab === 'inbox') {
+      closePanel();
+    } else {
+      openAttentionInbox();
+    }
   }
 
   function renderActiveDrawer(time: number, focus = false) {
@@ -1113,22 +1167,34 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         conversationsStatus: live.state.conversationsStatus ?? 'idle',
         payroll: lastPayrollIndex,
         activity: live.state.activity ?? null,
+        attentionCount: shell.attentionStore?.getState().counts.actionRequired ?? 0,
         now: time,
       });
+      if (deskTab === 'inbox' && pendingInboxFocus) {
+        const targetFocus = pendingInboxFocus;
+        pendingInboxFocus = null;
+        target.focusAttention(targetFocus);
+      }
     }
     if (focus) target.focus();
   }
 
   function openFacility(facility: OfficeFacility) {
     if (facility === 'payroll') openPayrollDrawer();
-    else if (facility === 'owner-desk') openDeskDrawer('sessions', 'all');
-    else if (facility === 'coffee-bar') openDeskDrawer('sessions', 'idle');
+    else if (facility === 'owner-desk') {
+      const actionReq = shell.attentionStore?.getState().counts.actionRequired ?? 0;
+      openDeskDrawer(actionReq > 0 ? 'inbox' : 'sessions', 'all');
+    } else if (facility === 'coffee-bar') openDeskDrawer('sessions', 'idle');
     else if (facility === 'printer') openDeskDrawer('files');
     else if (facility === 'lounge') openDeskDrawer('harness');
   }
 
   function handleChipClick(kind: HudChipKind) {
     if (!office) return;
+    if (kind === 'decisions' && shell.attentionStore) {
+      openAttentionInbox();
+      return;
+    }
     if (kind === 'deliverables' || kind === 'reports') {
       openDeskDrawer('files');
       return;
@@ -1318,6 +1384,22 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     const leadDocuments = new Set(office.documents.map(document => document.id));
     office.documents = [...office.documents, ...arrived.filter(document => !leadDocuments.has(document.id))]
       .filter(document => !opened.has(document.id) && !deniedTeams.has(document.team));
+    // Mirror unified Attention Store items onto seated office agents so owner_action
+    // and live Turn gates also surface clearly on the 2D floor.
+    const attState = shell.attentionStore?.getState();
+    if (attState && attState.status === 'ready') {
+      for (const item of attState.snapshot.items) {
+        const cid = item.source.conversationId;
+        if (!cid) continue;
+        const person = office.people.get(cid);
+        if (!person) continue;
+        if (item.tier === 'blocking_gate' || item.tier === 'decision' || item.tier === 'owner_action') {
+          person.emphasis = 'decision';
+        } else if (item.tier === 'exception' && !person.emphasis) {
+          person.emphasis = 'exception';
+        }
+      }
+    }
     // Until every first read answers (a cold office facts baseline takes seconds), the office says so
     // rather than passing an empty or provisional floor off as the truth, and people fade in where they sit.
     const loading = !live.state.error && (live.state.loading
@@ -1333,9 +1415,14 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       if (person.state === 'working') working += 1;
       if (person.emphasis === 'exception') exceptions += 1;
     }
+    const attCounts = attState?.status === 'ready' ? attState.counts : null;
     hud.update({
       push, now: time, working, routine: office.teams.reduce((sum, team) => sum + team.routine, 0),
-      reports: onDesk.reports, decisions: office.attention.decisions.length, exceptions, deliverables: onDesk.deliverables, loading,
+      reports: onDesk.reports,
+      decisions: Math.max(office.attention.decisions.length, attCounts?.actionRequired ?? 0),
+      exceptions: Math.max(exceptions, attCounts?.exception ?? 0),
+      deliverables: Math.max(onDesk.deliverables, attCounts?.deliverable ?? 0),
+      loading,
       companyWageCny: office.companyWageCny,
       companyCacheSavingsCny: office.companyCacheSavingsCny,
       payrollReady: live.state.payrollStatus === 'ready',
@@ -1445,6 +1532,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
       window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('keydown', onKey);
+      attentionUnsub?.();
       try { resizeObserver?.disconnect(); } finally {
         try { emptySurface.dispose(); } finally {
           try { live.stop(); } finally {
@@ -1455,6 +1543,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
                 shell.dock('closed');
                 panel.hide();
                 hideDrawer();
+                drawer?.dispose?.();
                 hud.element.remove(); stage.remove(); panelHead().remove(); panelBody().remove();
                 (drawer ? drawer.element : drawerPlaceholder).remove();
               }
@@ -1465,6 +1554,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     },
     route(_path: string) { schedule(); },
     openDockedChat(conversationId: string, turn: TurnRef | null = null) { openDockedChat(conversationId, turn); },
+    openAttentionInbox(target?: AttentionFocusTarget) { openAttentionInbox(target); },
+    toggleAttentionInbox() { toggleAttentionInbox(); },
     office: () => office,
     /** The scene's read-only state (who rests where, who walks, the floor plan) for specifications and audits. */
     inspect: () => scene.inspect(),

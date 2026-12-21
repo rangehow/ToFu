@@ -96,13 +96,13 @@ pub(crate) use coordination_read::coordinator_conversation_id;
 use coordination_read::{
     coordination_identity, handle_coordination, handle_coordination_budget,
     handle_coordination_messages, handle_coordination_reports, load_coordinator_open_questions,
-    locate_mailbox_message, mailbox_key, parse_open_question_record, read_coordination_binding,
-    read_coordinator_reports, read_mailbox_head, read_mailbox_segment, read_mailbox_tail,
-    report_head_key, CoordinationBinding, MailboxHead,
+    locate_mailbox_message, mailbox_key, read_coordination_binding, read_coordinator_reports,
+    read_mailbox_head, read_mailbox_segment, read_mailbox_tail, report_head_key,
+    CoordinationBinding, MailboxHead,
 };
 pub(super) use coordination_read::{
     coordinator_report_metadata_batch, coordinator_report_summary, coordinator_turn_scope,
-    project_compaction_protection,
+    parse_open_question_record, project_compaction_protection,
 };
 use coordination_summary::handle_coordination_summary;
 use dispatch_dag::{

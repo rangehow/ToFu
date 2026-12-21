@@ -102,11 +102,16 @@ export function factQuestions(view: FactsView | null, leadId: string, known: Rea
   const text = new Map((known || []).map(question => [question.guidanceId, question]));
   const open: OpenQuestion[] = [];
   for (const fact of view.facts.values()) {
-    if (fact.fact !== 'decision' || fact.conversationId !== leadId || !fact.guidanceId || !fact.turnId) continue;
+    if (fact.fact !== 'decision' || fact.conversationId !== leadId || !fact.guidanceId) continue;
     const card = text.get(fact.guidanceId);
     open.push({
-      conversationId: leadId, turnId: fact.turnId, ordinal: fact.ordinal ?? card?.ordinal ?? 0, guidanceId: fact.guidanceId,
-      blocking: fact.blocking ?? card?.blocking ?? true, question: card?.question || '', defaultText: card?.defaultText || '',
+      conversationId: leadId,
+      turnId: fact.turnId || card?.turnId || '',
+      ordinal: fact.ordinal ?? card?.ordinal ?? 0,
+      guidanceId: fact.guidanceId,
+      blocking: fact.blocking ?? card?.blocking ?? true,
+      question: card?.question || '',
+      defaultText: card?.defaultText || '',
       createdAt: card?.createdAt || 0,
     });
   }

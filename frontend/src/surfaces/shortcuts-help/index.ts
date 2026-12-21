@@ -31,6 +31,7 @@ export function buildShortcutSections(lang: string, isMac = isMacPlatform()): Sh
         { label: isZh ? '全文搜索历史对话' : 'Full-Text Transcript Search', keys: keys(['Mod', 'Shift', 'F']) },
         { label: isZh ? '打开变更文件审查抽屉' : 'Open Files Changed Review Drawer', keys: keys(['Mod', 'Shift', 'D']) },
         { label: isZh ? '切换侧边栏显示' : 'Toggle Sidebar', keys: keys(['Mod', 'B']) },
+        { label: isZh ? '打开待我处理中心' : 'Open Attention Center', keys: keys(['Mod', 'I']) },
         { label: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock', keys: keys(['Mod', '\\']) },
         { label: isZh ? '打开设置' : 'Open Settings', keys: keys(['Mod', ',']) },
         { label: isZh ? '查看键盘快捷键矩阵' : 'Show Keyboard Shortcut Matrix', keys: keys(['Mod', '/']) },

@@ -66,6 +66,61 @@ function genericNextAction(action: string): boolean {
   return words.length > 0 && words.every(word => NON_ACTION_WORDS.has(word));
 }
 
+/** Mirrors `blocker_requires_owner_reply` in packages/tofu-turn-lifecycle/src/progress.rs. */
+export function blockerRequiresOwnerAction(blocker?: Blocker): boolean {
+  if (!blocker || blocker.kind !== 'needs_external_resource') return false;
+  if ('unavailable' in blocker && blocker.unavailable === true) return false;
+  const ownerAction = ('ownerAction' in blocker ? blocker.ownerAction : '') || '';
+  const hay = `${ownerAction} ${blocker.resource}`.toLowerCase();
+  if (!hay.trim()) return false;
+  const needles = [
+    'owner', 'reply', 'confirm', 'decide', 'decision', 'approve', 'choose',
+    'provide', 'credential', 'token', 'api key', 'secret', 'login', 'sign in',
+    'rotate', 'grant', 'authorize', 'authorization', 'deposit', 'payment',
+    'billing', 'top up', 'top-up', 'recharge', 'clear', 'commit', 'stash',
+    '拍板', '确认', '回复', '审批', '授权', '登录', '提供', '充值', '选择',
+    '决定', '移走', '提交', '放弃', '处理',
+  ];
+  return needles.some(needle => hay.includes(needle));
+}
+
+/** Human-first breakdown of a typed blocker so UI surfaces put what the owner
+ * must do first and tuck raw technical check commands inside a collapsible disclosure. */
+export function coordinatorBlockerParts(
+  blocker?: Blocker,
+  say: (text: string) => string = value => value,
+): { primary?: string; context?: string; check?: string } {
+  if (!blocker) return {};
+  if (blocker.kind === 'needs_external_resource') {
+    if ('unavailable' in blocker && blocker.unavailable === true) {
+      return {
+        primary: [say(blocker.resource), say(blocker.limit)].filter(Boolean).join(' — '),
+      };
+    }
+    const ownerAction = 'ownerAction' in blocker && blocker.ownerAction ? say(blocker.ownerAction).trim() : '';
+    const resource = say(blocker.resource).trim();
+    const check = 'check' in blocker && blocker.check ? say(blocker.check).trim() : '';
+    if (ownerAction) {
+      return {
+        primary: ownerAction,
+        ...(resource ? { context: resource } : {}),
+        ...(check ? { check } : {}),
+      };
+    }
+    return {
+      primary: resource || check || undefined,
+      ...(resource && check ? { check } : {}),
+    };
+  }
+  if (blocker.kind === 'needs_owner_decision') {
+    return { primary: say(blocker.question) };
+  }
+  if (blocker.kind === 'next_action') {
+    return { primary: say(blocker.action) };
+  }
+  return {};
+}
+
 /** Authoritative wait-kind classification for an open task row.
  * Prefers server-projected `progressEvidence.waitKind` when present, falling
  * back to structured blocker + live `openQuestionIds` inspection so offline or
@@ -83,7 +138,8 @@ export function classifyPendingTask(
   const blocker = task.blocker;
   if (blocker) {
     if (blocker.kind === 'needs_external_resource') {
-      return coordinatorTaskLimit(blocker) ? 'terminal_limit' : 'external_resource';
+      if (coordinatorTaskLimit(blocker)) return 'terminal_limit';
+      return blockerRequiresOwnerAction(blocker) ? 'owner_action' : 'external_resource';
     }
     if (blocker.kind === 'needs_owner_decision') {
       if (evidence?.phase === 'dangling_decision') return 'dangling_decision';
@@ -113,7 +169,8 @@ export function classifyPendingTask(
   return 'unclassified';
 }
 
-/** Whether a classified wait kind can be autonomously revived or re-checked via `progress/revive`. */
+/** Whether a classified wait kind can be autonomously revived or re-checked via `progress/revive`.
+ * Note: `owner_action` is NEVER autonomously revived (only explicitly re-checked after owner confirmation). */
 export function isRevivableWaitKind(kind?: CoordinatorProgressWaitKind): boolean {
   return kind === 'ready_to_dispatch'
     || kind === 'dangling_decision'
@@ -123,8 +180,14 @@ export function isRevivableWaitKind(kind?: CoordinatorProgressWaitKind): boolean
 
 export function reviveModeForWaitKind(
   kind?: CoordinatorProgressWaitKind,
-): 'all' | 'ready_to_dispatch' | 'dangling_decision' | 'orphaned_dispatch' | 'external_resource' {
-  if (kind === 'ready_to_dispatch' || kind === 'dangling_decision' || kind === 'orphaned_dispatch' || kind === 'external_resource') {
+): 'all' | 'ready_to_dispatch' | 'dangling_decision' | 'orphaned_dispatch' | 'external_resource' | 'owner_action' {
+  if (
+    kind === 'ready_to_dispatch'
+    || kind === 'dangling_decision'
+    || kind === 'orphaned_dispatch'
+    || kind === 'external_resource'
+    || kind === 'owner_action'
+  ) {
     return kind;
   }
   return 'all';
@@ -141,9 +204,11 @@ export function pendingTaskWaitDetail(
     if ('unavailable' in blocker && blocker.unavailable === true) {
       return [say(blocker.resource), say(blocker.limit)].filter(Boolean).join(' — ');
     }
-    const check = 'check' in blocker ? say(blocker.check) : '';
-    const ownerAction = 'ownerAction' in blocker && blocker.ownerAction ? say(blocker.ownerAction) : '';
-    return [say(blocker.resource), check].filter(Boolean).join(' — ') + (ownerAction ? ` · ${ownerAction}` : '');
+    const parts = coordinatorBlockerParts(blocker, say);
+    if (parts.primary && parts.context) {
+      return `${parts.primary} · ${parts.context}`;
+    }
+    return parts.primary || parts.check || '';
   }
   if (blocker?.kind === 'needs_owner_decision') {
     return say(blocker.question);

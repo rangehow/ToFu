@@ -174,7 +174,7 @@ function openItemsOf(
 }
 
 function pinKeyOf(waitKind: CoordinatorProgressWaitKind | undefined): 'needs_owner_decision' | 'needs_external_resource' | undefined {
-  if (waitKind === 'owner_decision' || waitKind === 'dangling_decision') return 'needs_owner_decision';
+  if (waitKind === 'owner_decision' || waitKind === 'owner_action' || waitKind === 'dangling_decision') return 'needs_owner_decision';
   if (waitKind === 'external_resource' || waitKind === 'terminal_limit') return 'needs_external_resource';
   return undefined;
 }

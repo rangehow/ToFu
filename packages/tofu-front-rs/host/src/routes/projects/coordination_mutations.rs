@@ -542,6 +542,7 @@ pub(super) async fn handle_coordination_reports_read(
         }),
     );
 
+    routes.notify_attention_changed(owner, "coordinator_report");
     match read_coordinator_reports(routes, owner, &project).await {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(err) => project_error_response(method, path, request_id, err),

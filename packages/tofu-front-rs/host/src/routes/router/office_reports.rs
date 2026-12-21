@@ -66,6 +66,19 @@ impl OfficeReports {
         sse.broker().add_scope_listener(Arc::new(move |scopes| {
             if let Some(routes) = routes.upgrade() {
                 routes.office_reports.schedule(&routes, scopes);
+                // Also nudge any client subscribed to owner-wide attention updates.
+                if let Some(hub) = routes.push_hub() {
+                    if let Some(scopes) = scopes {
+                        let mut seen = std::collections::BTreeSet::new();
+                        for (owner, _) in scopes {
+                            if seen.insert(*owner)
+                                && hub.has_subscriber("notify", "__attention__", &owner.to_string())
+                            {
+                                routes.notify_attention_changed(*owner, "scope_commit");
+                            }
+                        }
+                    }
+                }
             }
         }));
     }

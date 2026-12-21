@@ -29,6 +29,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | Surface | Directory | `index.ts` | `view.ts` | `surface.css` | `surface.test.ts` |
 | --- | --- | --- | --- | --- | --- |
 | `apply-code-dialog` | `frontend/src/surfaces/apply-code-dialog/` | yes | no | no | no |
+| `attention-center` | `frontend/src/surfaces/attention-center/` | yes | yes | yes | yes |
 | `browser-extension-dialog` | `frontend/src/surfaces/browser-extension-dialog/` | yes | no | no | no |
 | `command-palette` | `frontend/src/surfaces/command-palette/` | yes | yes | yes | yes |
 | `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
@@ -45,11 +46,12 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 
 ## Typed Endpoint Registry (`frontend/src/api/endpoint-registry/`)
 
-69 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
+70 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
 
 - `activity` — `frontend/src/api/endpoint-registry/activity.ts`
 - `artifacts` — `frontend/src/api/endpoint-registry/artifacts.ts`
 - `attach` — `frontend/src/api/endpoint-registry/attach.ts`
+- `attention` — `frontend/src/api/endpoint-registry/attention.ts`
 - `audio` — `frontend/src/api/endpoint-registry/audio.ts`
 - `auth-sources` — `frontend/src/api/endpoint-registry/auth-sources.ts`
 - `bootstrap` — `frontend/src/api/endpoint-registry/bootstrap.ts`

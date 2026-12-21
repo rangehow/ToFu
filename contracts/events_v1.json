@@ -10962,6 +10962,29 @@
       ]
     },
     {
+      "type": "attention.changed",
+      "channel": "notify",
+      "task": "__attention__",
+      "purpose": "Wake hint: an owner attention item (blocking live gate, owner decision, board owner action, lifecycle approval, outbox draft, DAG redline, unread delivery/blocked report, or durable owner-attention record) opened, changed, or settled. Clients reconcile exclusively through GET /api/v4/attention (ETag/304), so a lost or duplicated hint never loses state.",
+      "since": 1,
+      "fields": {
+        "userId": "Owner user id; the browser frame-ownership check is mandatory.",
+        "reason": "Optional short producer category hint (e.g. ask_human, owner_question, board, lifecycle_approval, outbox, report)."
+      },
+      "schema": [
+        {
+          "name": "userId",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
       "type": "codex.reset_offer.updated",
       "channel": "oauth",
       "task": "codex-reset",

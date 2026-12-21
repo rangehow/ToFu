@@ -61,12 +61,14 @@ export interface PanelPorts {
   reviveBoard?(request: CoordinatorProgressReviveRequest): Promise<CoordinatorProgressReviveResponse | void>;
   /** 1-click archive of terminal external-boundary (`unavailable: true`) rows into Task history. */
   archiveLimits?(projectPath: string): Promise<CoordinatorProgressPruneResponse | void>;
+  /** Open the unified Attention Center Inbox focused on a specific board task or decision. */
+  openAttentionItem?(target: { taskKey?: string; guidanceId?: string; conversationId?: string }): void;
   /** Switch the docked person view between calm Brief and live in-office Session chat. */
   setViewMode?(mode: 'brief' | 'chat'): void;
   /** Open the Company Payroll Ledger drawer. */
   openPayroll?(): void;
-  /** Open the Owner Command Desk drawer (All Sessions / Harness / Files). */
-  openDesk?(tab?: 'sessions' | 'harness' | 'files'): void;
+  /** Open the Owner Command Desk drawer (Inbox / All Sessions / Harness / Files). */
+  openDesk?(tab?: 'inbox' | 'sessions' | 'harness' | 'files'): void;
   /** Open Project Brain overlay for the active project conversation. */
   openProjectBrain?(): void;
   /** Toggle the debug inspector overlay while in docked chat mode. */
@@ -446,6 +448,7 @@ export function createPanel(ports: PanelPorts) {
   const WAIT_KIND_KEYS = {
     ready_to_dispatch: 'coordinatorProgress.waitKind.ready_to_dispatch',
     owner_decision: 'coordinatorProgress.waitKind.owner_decision',
+    owner_action: 'coordinatorProgress.waitKind.owner_action',
     dangling_decision: 'coordinatorProgress.waitKind.dangling_decision',
     external_resource: 'coordinatorProgress.waitKind.external_resource',
     terminal_limit: 'coordinatorProgress.waitKind.terminal_limit',
@@ -458,6 +461,7 @@ export function createPanel(ports: PanelPorts) {
   }
 
   function worldReviveRowLabel(waitKind: CoordinatorProgressWaitKind): string {
+    if (waitKind === 'owner_action') return t('coordinatorProgress.reviveRow.owner_action');
     if (waitKind === 'dangling_decision') return t('coordinatorProgress.reviveRow.dangling');
     if (waitKind === 'external_resource') return t('coordinatorProgress.reviveRow.external');
     return t('coordinatorProgress.reviveRow.ready');
@@ -528,28 +532,89 @@ export function createPanel(ports: PanelPorts) {
       badge.dataset.waitKind = task.waitKind;
       badge.textContent = t(badgeKey);
     }
-    const detailText = task.waitDetail || task.progress;
+    const detailText = task.whatToDo
+      ? [task.whatToDo, task.context].filter(Boolean).join(' · ')
+      : (task.waitDetail || task.progress);
     if (detailText) {
       const note = el('span', 'w-task-detail', text);
       note.textContent = detailText;
       note.title = detailText;
     }
+    if (task.checkCondition) {
+      const details = el('details', 'w-task-check-details', text);
+      details.append(createDisclosureSummary(document, t('attention.label.checkCondition')));
+      el('code', '', details).textContent = task.checkCondition;
+    }
     if (task.waitKind === 'dangling_decision') {
       const notice = el('span', 'w-task-dangling-note', text);
       notice.textContent = t('coordinatorProgress.danglingNotice');
     }
-    if (task.waitKind === 'owner_decision' && task.linkedDecision) {
-      const decision = task.linkedDecision;
-      const btn = createButton({
-        label: t('coordinatorProgress.answerQuestion'),
-        size: 'sm',
-        variant: 'ghost',
-        onClick: () => ports.answerInChat(decision),
-      });
-      btn.classList.add('w-task-action');
-      btn.dataset.action = 'world-answer-question';
-      btn.dataset.guidanceId = decision.guidanceId;
-      text.append(btn);
+    if (task.waitKind === 'owner_decision') {
+      if (task.linkedDecision) {
+        const decision = task.linkedDecision;
+        const btn = createButton({
+          label: t('coordinatorProgress.answerQuestion'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => ports.answerInChat(decision),
+        });
+        btn.classList.add('w-task-action');
+        btn.dataset.action = 'world-answer-question';
+        btn.dataset.guidanceId = decision.guidanceId;
+        text.append(btn);
+      } else if (ports.openAttentionItem) {
+        const openAttn = ports.openAttentionItem;
+        const btn = createButton({
+          label: t('coordinatorProgress.answerQuestion'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => openAttn({
+            ...(task.key ? { taskKey: task.key } : {}),
+            ...(task.questionId ? { guidanceId: task.questionId } : {}),
+            ...(personId ? { conversationId: personId } : {}),
+          }),
+        });
+        btn.classList.add('w-task-action');
+        btn.dataset.action = 'world-open-attention';
+        text.append(btn);
+      }
+    } else if (task.waitKind === 'owner_action') {
+      const actionBar = el('div', 'w-task-actions', text);
+      if (ports.openAttentionItem) {
+        const openAttn = ports.openAttentionItem;
+        const handleBtn = createButton({
+          label: t('coordinatorProgress.handleAction'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => openAttn({
+            ...(task.key ? { taskKey: task.key } : {}),
+            ...(personId ? { conversationId: personId } : {}),
+          }),
+        });
+        handleBtn.classList.add('w-task-action');
+        handleBtn.dataset.action = 'world-open-attention';
+        actionBar.append(handleBtn);
+      }
+      if (ports.reviveBoard && projectPath) {
+        const recheckBtn = createButton({
+          label: worldReviveRowLabel('owner_action'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => {
+            void runWorldRevive({
+              path: projectPath,
+              ...(task.key ? { task_keys: [task.key] } : {}),
+              mode: 'owner_action',
+            }, recheckBtn);
+          },
+        });
+        recheckBtn.classList.add('w-task-action');
+        recheckBtn.dataset.action = 'world-revive-task';
+        recheckBtn.dataset.waitKind = 'owner_action';
+        recheckBtn.disabled = boardActionPending;
+        actionBar.append(recheckBtn);
+      }
+      if (!actionBar.childElementCount) actionBar.remove();
     } else if (task.waitKind && isRevivableWaitKind(task.waitKind) && ports.reviveBoard && projectPath) {
       const kind = task.waitKind;
       const btn = createButton({

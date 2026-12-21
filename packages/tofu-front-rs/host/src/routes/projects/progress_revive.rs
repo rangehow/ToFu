@@ -61,6 +61,7 @@ enum ReviveMode {
     DanglingDecision,
     OrphanedDispatch,
     ExternalResource,
+    OwnerAction,
 }
 
 impl ReviveMode {
@@ -71,8 +72,9 @@ impl ReviveMode {
             Some("dangling_decision") => Ok(Self::DanglingDecision),
             Some("orphaned_dispatch") => Ok(Self::OrphanedDispatch),
             Some("external_resource") => Ok(Self::ExternalResource),
+            Some("owner_action") => Ok(Self::OwnerAction),
             Some(other) => Err(format!(
-                "Invalid mode '{other}'; expected one of all, ready_to_dispatch, dangling_decision, orphaned_dispatch, external_resource"
+                "Invalid mode '{other}'; expected one of all, ready_to_dispatch, dangling_decision, orphaned_dispatch, external_resource, owner_action"
             )),
         }
     }
@@ -84,6 +86,7 @@ impl ReviveMode {
             Self::DanglingDecision => "dangling_decision",
             Self::OrphanedDispatch => "orphaned_dispatch",
             Self::ExternalResource => "external_resource",
+            Self::OwnerAction => "owner_action",
         }
     }
 
@@ -94,6 +97,7 @@ impl ReviveMode {
             Self::DanglingDecision => kind == PendingWaitKind::DanglingDecision,
             Self::OrphanedDispatch => kind == PendingWaitKind::OrphanedDispatch,
             Self::ExternalResource => kind == PendingWaitKind::ExternalResource,
+            Self::OwnerAction => kind == PendingWaitKind::OwnerAction,
         }
     }
 }
@@ -202,6 +206,10 @@ fn build_revive_directive(
         .iter()
         .filter(|t| t.kind == PendingWaitKind::ExternalResource)
         .collect();
+    let owner_action: Vec<&TargetedTask> = targets
+        .iter()
+        .filter(|t| t.kind == PendingWaitKind::OwnerAction)
+        .collect();
 
     if !ready.is_empty() {
         lines.push(
@@ -238,6 +246,15 @@ fn build_revive_directive(
         for t in &external {
             lines.push(format!(
                 "- [external_resource] {} ({}) — {}",
+                t.title, t.key, t.detail
+            ));
+        }
+    }
+    if !owner_action.is_empty() {
+        lines.push("Owner-confirmed prerequisite tasks (the owner reported completing or clearing the external prerequisite; re-run the proving check now and resume or update the board immediately):".to_owned());
+        for t in &owner_action {
+            lines.push(format!(
+                "- [owner_action] {} ({}) — {}",
                 t.title, t.key, t.detail
             ));
         }
@@ -315,6 +332,7 @@ pub(super) async fn handle_coordination_progress_revive(
         "danglingDecision": 0,
         "orphanedDispatch": 0,
         "externalResource": 0,
+        "ownerAction": 0,
     });
 
     // If the Coordinator is already actively executing a turn, do not duplicate-wake.
@@ -438,7 +456,7 @@ pub(super) async fn handle_coordination_progress_revive(
                             .unwrap_or("(missing)");
                         format!("dead/missing assignmentId={aid}")
                     }
-                    PendingWaitKind::ExternalResource => {
+                    PendingWaitKind::ExternalResource | PendingWaitKind::OwnerAction => {
                         let res = blocker
                             .and_then(|b| b.get("resource"))
                             .and_then(Value::as_str)
@@ -524,6 +542,7 @@ pub(super) async fn handle_coordination_progress_revive(
     let mut dangling_count = 0usize;
     let mut orphaned_count = 0usize;
     let mut external_count = 0usize;
+    let mut owner_action_count = 0usize;
     let mut targeted_titles = Vec::with_capacity(targets.len());
     let mut targeted_keys = Vec::with_capacity(targets.len());
     for t in &targets {
@@ -532,6 +551,7 @@ pub(super) async fn handle_coordination_progress_revive(
             PendingWaitKind::DanglingDecision => dangling_count += 1,
             PendingWaitKind::OrphanedDispatch => orphaned_count += 1,
             PendingWaitKind::ExternalResource => external_count += 1,
+            PendingWaitKind::OwnerAction => owner_action_count += 1,
             _ => {}
         }
         targeted_titles.push(t.title.clone());
@@ -611,6 +631,7 @@ pub(super) async fn handle_coordination_progress_revive(
         "danglingDecision": dangling_count,
         "orphanedDispatch": orphaned_count,
         "externalResource": external_count,
+        "ownerAction": owner_action_count,
     });
     let audit_record = json!({
         "owner": owner,
@@ -654,6 +675,7 @@ pub(super) async fn handle_coordination_progress_revive(
         }),
     );
 
+    routes.notify_attention_changed(owner, "coordinator_progress");
     v4_json_response(
         method,
         StatusCode::OK,
@@ -1032,6 +1054,7 @@ mod tests {
                 "danglingDecision": 1,
                 "orphanedDispatch": 1,
                 "externalResource": 1,
+                "ownerAction": 0,
             })
         );
         {

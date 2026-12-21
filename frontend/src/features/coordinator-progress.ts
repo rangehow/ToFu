@@ -44,6 +44,7 @@ import { folderIcon } from './project/folder-icons';
 import {
   STALLED_IN_PROGRESS_PHASES,
   classifyPendingTask,
+  coordinatorBlockerParts,
   coordinatorProgressHeadline,
   coordinatorTaskLimit,
   coordinatorTaskStatus,
@@ -226,6 +227,8 @@ export interface CoordinatorProgressActions {
   revive?(request: Omit<CoordinatorProgressReviveRequest, 'path'>): Promise<CoordinatorProgressReviveResponse | void>;
   /** Jump directly to a linked live ask_human question card in the Coordinator chat. */
   openQuestion?(question: Pick<CoordinatorProgressOpenQuestion, 'conversationId' | 'turnId' | 'ordinal' | 'guidanceId'>): void;
+  /** Opens the unified Attention Center focused on a specific board task or decision. */
+  openAttentionItem?(target: { taskKey?: string; guidanceId?: string; conversationId?: string }): void;
   /** Opens the all-coordinators overview from the card header's 全部负责人 entry. */
   openOverview?(): void;
 }
@@ -257,6 +260,7 @@ const STATUS_LABEL = {
 const WAIT_KIND_LABEL = {
   ready_to_dispatch: 'coordinatorProgress.waitKind.ready_to_dispatch',
   owner_decision: 'coordinatorProgress.waitKind.owner_decision',
+  owner_action: 'coordinatorProgress.waitKind.owner_action',
   dangling_decision: 'coordinatorProgress.waitKind.dangling_decision',
   external_resource: 'coordinatorProgress.waitKind.external_resource',
   terminal_limit: 'coordinatorProgress.waitKind.terminal_limit',
@@ -463,15 +467,41 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
     }
   }
   text.append(heading);
-  const explanation = status ? coordinatorTaskExplanation(status, reason, progress, blocker) : progress;
-  if (explanation) {
-    const note = document.createElement('span');
-    note.className = 'coordinator-progress-task-note';
-    note.textContent = explanation;
-    if (status === 'in_progress') note.title = explanation;
-    else if (status === 'completed') row.title = explanation;
-    else qualifiers.push(explanation);
-    text.append(note);
+  const humanExternalWait = status === 'waiting'
+    && blocker?.kind === 'needs_external_resource'
+    && !('unavailable' in blocker && blocker.unavailable === true)
+    && 'ownerAction' in blocker
+    && Boolean(blocker.ownerAction.trim());
+  if (humanExternalWait && blocker?.kind === 'needs_external_resource') {
+    const parts = coordinatorBlockerParts(blocker);
+    const summaryLine = [parts.primary, parts.context, reason].filter(Boolean).join(' · ');
+    if (summaryLine) {
+      const note = document.createElement('span');
+      note.className = 'coordinator-progress-task-note';
+      note.textContent = t('coordinatorProgress.waitReason', { reason: summaryLine });
+      qualifiers.push(note.textContent);
+      text.append(note);
+    }
+    if (parts.check) {
+      const details = document.createElement('details');
+      details.className = 'coordinator-progress-check-details';
+      details.append(createDisclosureSummary(document, t('attention.label.checkCondition')));
+      const code = document.createElement('code');
+      code.textContent = parts.check;
+      details.append(code);
+      text.append(details);
+    }
+  } else {
+    const explanation = status ? coordinatorTaskExplanation(status, reason, progress, blocker) : progress;
+    if (explanation) {
+      const note = document.createElement('span');
+      note.className = 'coordinator-progress-task-note';
+      note.textContent = explanation;
+      if (status === 'in_progress') note.title = explanation;
+      else if (status === 'completed') row.title = explanation;
+      else qualifiers.push(explanation);
+      text.append(note);
+    }
   }
   if (danglingNotice) {
     const notice = document.createElement('span');
@@ -709,6 +739,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
   }
 
   function reviveActionLabel(waitKind: CoordinatorProgressWaitKind): string {
+    if (waitKind === 'owner_action') return t('coordinatorProgress.reviveRow.owner_action');
     if (waitKind === 'dangling_decision') return t('coordinatorProgress.reviveRow.dangling');
     if (waitKind === 'external_resource') return t('coordinatorProgress.reviveRow.external');
     return t('coordinatorProgress.reviveRow.ready');
@@ -723,6 +754,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       canArchiveLimits?: boolean;
       onReviveTask?: (taskKey: string | undefined, waitKind: CoordinatorProgressWaitKind, trigger: HTMLButtonElement) => void;
       onOpenQuestion?: (question: CoordinatorProgressOpenQuestion) => void;
+      onOpenAttention?: (target: { taskKey?: string; guidanceId?: string; conversationId?: string }) => void;
       onArchiveLimits?: (trigger: HTMLButtonElement) => void;
     }) {
     const current = new Set(keys);
@@ -768,10 +800,25 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         : undefined;
 
       let rowAction: HTMLElement | undefined;
-      if (waitKind === 'owner_decision' && options?.onOpenQuestion) {
+      if (waitKind === 'owner_decision') {
         const qid = (task.blocker?.kind === 'needs_owner_decision' ? task.blocker.questionId : evidence?.questionId)?.trim();
         const matched = qid ? openQuestionById.get(qid) : undefined;
-        if (matched) {
+        if (options?.onOpenAttention) {
+          const btn = createButton({
+            label: t('coordinatorProgress.answerQuestion'),
+            size: 'sm',
+            variant: 'ghost',
+            onClick: () => options.onOpenAttention!({
+              ...(key ? { taskKey: key } : {}),
+              ...(qid ? { guidanceId: qid } : {}),
+            }),
+          });
+          btn.classList.add('coordinator-progress-row-action');
+          btn.dataset.action = 'answer-question';
+          if (qid) btn.dataset.guidanceId = qid;
+          if (key) btn.dataset.taskKey = key;
+          rowAction = btn;
+        } else if (matched && options?.onOpenQuestion) {
           const btn = createButton({
             label: t('coordinatorProgress.answerQuestion'),
             size: 'sm',
@@ -782,6 +829,41 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
           btn.dataset.action = 'answer-question';
           btn.dataset.guidanceId = matched.guidanceId;
           rowAction = btn;
+        }
+      } else if (waitKind === 'owner_action') {
+        const buttons: HTMLButtonElement[] = [];
+        if (options?.onOpenAttention) {
+          const openBtn = createButton({
+            label: t('coordinatorProgress.handleAction'),
+            size: 'sm',
+            variant: 'ghost',
+            onClick: () => options.onOpenAttention!({ ...(key ? { taskKey: key } : {}) }),
+          });
+          openBtn.dataset.action = 'open-attention';
+          if (key) openBtn.dataset.taskKey = key;
+          buttons.push(openBtn);
+        }
+        if (options?.canRevive && options.onReviveTask) {
+          const recheckBtn = createButton({
+            label: reviveActionLabel('owner_action'),
+            size: 'sm',
+            variant: 'ghost',
+            onClick: () => options.onReviveTask!(key, 'owner_action', recheckBtn),
+          });
+          recheckBtn.dataset.action = 'revive-task';
+          recheckBtn.dataset.waitKind = 'owner_action';
+          if (key) recheckBtn.dataset.taskKey = key;
+          recheckBtn.disabled = reviving;
+          buttons.push(recheckBtn);
+        }
+        if (buttons.length === 1) {
+          buttons[0].classList.add('coordinator-progress-row-action');
+          rowAction = buttons[0];
+        } else if (buttons.length > 1) {
+          const group = document.createElement('span');
+          group.className = 'coordinator-progress-row-actions';
+          group.append(...buttons);
+          rowAction = group;
         }
       } else if (waitKind && isRevivableWaitKind(waitKind) && options?.canRevive && options.onReviveTask) {
         const btn = createButton({
@@ -1197,6 +1279,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
           );
         },
         onOpenQuestion: actionPorts.openQuestion,
+        onOpenAttention: actionPorts.openAttentionItem,
         onArchiveLimits: btn => {
           void executePrune(btn, { onlyLimits: true });
         },

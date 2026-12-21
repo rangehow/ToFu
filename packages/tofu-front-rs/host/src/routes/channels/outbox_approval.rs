@@ -181,6 +181,7 @@ pub(super) async fn approve(
             std::sync::Arc::from(frame),
         );
     }
+    routes.notify_attention_changed(owner, "outbox_draft");
     if item.get("state").and_then(Value::as_str) != Some("sent") {
         routes.channel_outbox_wake().notify_one();
         if let Some(execution) = routes.task_execution().cloned() {

@@ -2,6 +2,7 @@
 
 use super::{v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
+const ATTENTION: Owner = owner!("routes/attention");
 const ADAPTER: Owner = owner!("routes/adapter");
 const CHANNELS_WITH_WECHAT_WECHAT_BRIDGE: Owner = owner!(
     "routes/channels",
@@ -51,6 +52,14 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_adapter_v4_adapter_stop_route_2_post")
         .describe(&["capabilities"], "Stop the subscription adapter on one agent (admin)")
         .handler(ADAPTER, "adapter_stop_route"),
+    v4("GET", "/api/v4/attention", Require(&["conversations"]))
+        .operation("api_v1_attention_v4_attention_read_get")
+        .describe(&["router"], "Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, and deliverables")
+        .handler(ATTENTION, "attention_read"),
+    v4("POST", "/api/v4/attention/act", Require(&["conversations"]))
+        .operation("api_v1_attention_v4_attention_act_post")
+        .describe(&["router"], "Execute one audited inline owner action on an attention item by delegating to its canonical write authority")
+        .handler(ATTENTION, "attention_act"),
     v4("GET", "/api/v4/channels/audit", Require(&["conversations"]))
         .operation("api_v1_channels_v4_list_channel_audit_v1_22_get")
         .describe(&["channels"], "List what Tofu recorded for other people on the owner's behalf, newest first")

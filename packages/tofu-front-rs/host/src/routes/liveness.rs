@@ -265,4 +265,42 @@ impl NativeRoutes {
             );
         }
     }
+
+    /// Best-effort push wake when any owner-attention source changes
+    /// (`contracts/events_v1.json`: `attention.changed` on channel `"notify"`,
+    /// task `"__attention__"`). Clients reconcile via `GET /api/v4/attention`.
+    pub(crate) fn notify_attention_changed(&self, owner_user_id: i64, reason: &str) {
+        if owner_user_id <= 0 {
+            return;
+        }
+        let Some(hub) = &self.push_hub else {
+            return;
+        };
+        let reason_trimmed = reason.trim();
+        let frame = if reason_trimmed.is_empty() {
+            json!({
+                "type": "attention.changed",
+                "userId": owner_user_id,
+                "channel": "notify",
+                "taskId": "__attention__",
+            })
+        } else {
+            json!({
+                "type": "attention.changed",
+                "userId": owner_user_id,
+                "reason": reason_trimmed,
+                "channel": "notify",
+                "taskId": "__attention__",
+            })
+        };
+        if let Ok(text) = serde_json::to_string(&frame) {
+            hub.deliver(
+                "notify",
+                "__attention__",
+                &owner_user_id.to_string(),
+                None,
+                Arc::from(text),
+            );
+        }
+    }
 }

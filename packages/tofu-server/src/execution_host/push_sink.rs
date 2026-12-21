@@ -387,6 +387,19 @@ impl EventSink for PushHubEventSink {
                 }
                 return;
             }
+            "human_guidance_request" | "approval_required" | "stdin_request" | "stdin_resolved" => {
+                self.hub
+                    .deliver_lazy("notify", "__attention__", &scope.owner_str, None, || {
+                        let frame = json!({
+                            "type": "attention.changed",
+                            "userId": owner,
+                            "reason": event_type,
+                            "channel": "notify",
+                            "taskId": "__attention__",
+                        });
+                        Arc::from(frame.to_string())
+                    });
+            }
             "tool_complete" => {
                 // Detect native `spawn_agents` tool completions and emit the
                 // contracted `swarm_started` wake hint on the `"swarm"` channel.
@@ -404,11 +417,41 @@ impl EventSink for PushHubEventSink {
                         | "review_project_work"
                         | "dispatch_project_assignment"
                 );
+                let is_attention_tool = matches!(
+                    tool_name,
+                    "update_task_progress"
+                        | "request_user_decision"
+                        | "report_to_user"
+                        | "ask_human"
+                        | "channel_outbox"
+                        | "channel_outbox_approve"
+                        | "restart_server"
+                        | "pd_dag_park_redline"
+                        | "pd_dag_resolve_redline"
+                );
                 let is_error = event
                     .get("isError")
                     .or_else(|| event.get("is_error"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if is_attention_tool && !is_error {
+                    self.hub.deliver_lazy(
+                        "notify",
+                        "__attention__",
+                        &scope.owner_str,
+                        None,
+                        || {
+                            let frame = json!({
+                                "type": "attention.changed",
+                                "userId": owner,
+                                "reason": tool_name,
+                                "channel": "notify",
+                                "taskId": "__attention__",
+                            });
+                            Arc::from(frame.to_string())
+                        },
+                    );
+                }
                 if is_board_or_worker_tool && !is_error {
                     if let Some(conv) = conv_id {
                         self.hub
@@ -444,6 +487,19 @@ impl EventSink for PushHubEventSink {
             _ => {}
         }
 
+        if is_terminal {
+            self.hub
+                .deliver_lazy("notify", "__attention__", &scope.owner_str, None, || {
+                    let frame = json!({
+                        "type": "attention.changed",
+                        "userId": owner,
+                        "reason": event_type,
+                        "channel": "notify",
+                        "taskId": "__attention__",
+                    });
+                    Arc::from(frame.to_string())
+                });
+        }
         let Some(task_id) = task_id else {
             return;
         };

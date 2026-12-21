@@ -9,6 +9,7 @@ import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
 import type { createConversationsEndpoints } from './conversations';
 import { createActivityEndpoints } from './activity';
+import type { createAttentionEndpoints } from './attention';
 import type { createClientErrorEndpoints } from './client-error';
 import type { createArtifactsEndpoints } from './artifacts';
 import type { createMotionEndpoints } from './motion';
@@ -85,6 +86,7 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
   };
 
   registry.tasks = createLazyAsyncDomain(registry, ports, 'tasks', () => import('./tasks').then(m => m.createTasksEndpoints));
+  registry.attention = createLazyAsyncDomain(registry, ports, 'attention', () => import('./attention').then(m => m.createAttentionEndpoints));
   // Preserve synchronous exportMarkdownUrl without ports._resolve (matches conversations.ts).
   registry.conversations = createLazyAsyncDomain(
     registry,
@@ -200,6 +202,7 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     translate: ReturnType<typeof createTranslateEndpoints>;
     chat: ReturnType<typeof createChatEndpoints>;
     activity: ReturnType<typeof createActivityEndpoints>;
+    attention: ReturnType<typeof createAttentionEndpoints>;
     health: ReturnType<typeof createHealthEndpoints>;
     pricing: ReturnType<typeof import('./pricing').createPricingEndpoints>;
     clientError: ReturnType<typeof createClientErrorEndpoints>;

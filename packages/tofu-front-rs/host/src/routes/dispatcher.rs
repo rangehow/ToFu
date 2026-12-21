@@ -88,6 +88,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
                     || translate_agents_ext::claims_mutation(method, path)
             }
             "artifacts" => artifacts::claims_mutation(method, path),
+            "attention" => attention::claims_mutation(method, path),
             "attempts" => conversations_ext::claims_mutation(method, path),
             "audio" => {
                 audio::claims_mutation(method, path)
@@ -309,6 +310,9 @@ fn dispatch_v4<'a>(
         })),
         "artifacts" => Some(Box::pin(artifacts::handle(
             routes, m, p, q, h, b, auth, rid,
+        ))),
+        "attention" => Some(Box::pin(attention::handle(
+            routes, m, p, h, b, peer, auth, rid,
         ))),
         "attempts" => Some(Box::pin(conversations_ext::handle(
             routes, m, p, q, h, b, auth, rid, started_ms,

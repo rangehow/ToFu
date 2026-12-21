@@ -322,6 +322,7 @@ pub enum PendingWaitKind {
     OrphanedDispatch,
     Dependency,
     OwnerDecision,
+    OwnerAction,
     DanglingDecision,
     ExternalResource,
     TerminalLimit,
@@ -336,6 +337,7 @@ impl PendingWaitKind {
             Self::OrphanedDispatch => "orphaned_dispatch",
             Self::Dependency => "dependency",
             Self::OwnerDecision => "owner_decision",
+            Self::OwnerAction => "owner_action",
             Self::DanglingDecision => "dangling_decision",
             Self::ExternalResource => "external_resource",
             Self::TerminalLimit => "terminal_limit",
@@ -372,9 +374,11 @@ pub fn classify_pending_wait_kind(
             {
                 PendingWaitKind::TerminalLimit
             } else if blocker_requires_owner_reply(blocker) {
-                // The check is the owner's own reply/choice in this conversation:
-                // only the owner can end it, never a scheduled autonomous recheck.
-                PendingWaitKind::OwnerDecision
+                // External prerequisite requiring the owner's own step or
+                // confirmation: never autonomously revivable by Watchdog, yet
+                // distinct from a `needs_owner_decision` backed by a live
+                // question card so the UI renders owner-action controls.
+                PendingWaitKind::OwnerAction
             } else {
                 PendingWaitKind::ExternalResource
             }
@@ -450,6 +454,7 @@ pub fn classify_pending_wait_kind(
 pub struct WaitDiagnostics {
     pub ready_to_dispatch: usize,
     pub owner_decision: usize,
+    pub owner_action: usize,
     pub dangling_decision: usize,
     pub external_resource: usize,
     pub terminal_limit: usize,
@@ -471,6 +476,7 @@ impl WaitDiagnostics {
         json!({
             "readyToDispatch": self.ready_to_dispatch,
             "ownerDecision": self.owner_decision,
+            "ownerAction": self.owner_action,
             "danglingDecision": self.dangling_decision,
             "externalResource": self.external_resource,
             "terminalLimit": self.terminal_limit,
@@ -531,6 +537,7 @@ pub fn summarize_wait_diagnostics(
             PendingWaitKind::OrphanedDispatch => diag.orphaned_dispatch += 1,
             PendingWaitKind::Dependency => diag.dependency += 1,
             PendingWaitKind::OwnerDecision => diag.owner_decision += 1,
+            PendingWaitKind::OwnerAction => diag.owner_action += 1,
             PendingWaitKind::DanglingDecision => diag.dangling_decision += 1,
             PendingWaitKind::ExternalResource => diag.external_resource += 1,
             PendingWaitKind::TerminalLimit => diag.terminal_limit += 1,
@@ -636,6 +643,7 @@ pub fn build_board_evidence_rows(
                 ),
                 PendingWaitKind::TerminalLimit => ("limit", false, None),
                 PendingWaitKind::OwnerDecision
+                | PendingWaitKind::OwnerAction
                 | PendingWaitKind::ExternalResource
                 | PendingWaitKind::Dependency => ("waiting", false, None),
                 PendingWaitKind::Unclassified => ("idle", false, None),
@@ -2895,7 +2903,7 @@ mod tests {
 
         let owner_reply_kind =
             classify_pending_wait_kind(&owner_reply_row, Some(&empty_q), None, None, None);
-        assert_eq!(owner_reply_kind, PendingWaitKind::OwnerDecision);
+        assert_eq!(owner_reply_kind, PendingWaitKind::OwnerAction);
         assert!(!owner_reply_kind.is_revivable());
         assert!(!task_is_actionable_external_wait(
             &owner_reply_row,
@@ -2925,7 +2933,8 @@ mod tests {
             None,
         );
         assert_eq!(diag.external_resource, 1);
-        assert_eq!(diag.owner_decision, 1);
+        assert_eq!(diag.owner_decision, 0);
+        assert_eq!(diag.owner_action, 1);
         assert_eq!(diag.actionable_revive_count(), 1);
     }
 
@@ -3090,9 +3099,9 @@ mod tests {
         let live = HashSet::new();
         let questions: HashSet<String> = HashSet::from(["hg_live".to_owned()]);
         let rows = build_board_evidence_rows(&board, &keys, &live, &questions);
-        assert_eq!(rows[0]["waitKind"], json!("owner_decision"));
-        assert_eq!(rows[1]["waitKind"], json!("owner_decision"));
-        assert_eq!(rows[2]["waitKind"], json!("owner_decision"));
+        assert_eq!(rows[0]["waitKind"], json!("owner_action"));
+        assert_eq!(rows[1]["waitKind"], json!("owner_action"));
+        assert_eq!(rows[2]["waitKind"], json!("owner_action"));
         assert_eq!(rows[3]["waitKind"], json!("owner_decision"));
         assert_eq!(rows[4]["waitKind"], json!("external_resource"));
         assert_eq!(rows[5]["waitKind"], json!("external_resource"));

@@ -124,7 +124,7 @@ fn parse_open_question_record(owner: u64, row: &Value) -> Option<(String, String
         .get("turnId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .unwrap_or("");
     let ordinal = val.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
     let blocking = val.get("blocking").and_then(Value::as_bool).unwrap_or(true);
     let question = val
@@ -138,7 +138,16 @@ fn parse_open_question_record(owner: u64, row: &Value) -> Option<(String, String
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let created_at = val.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+    let created_at = val
+        .get("createdAtMs")
+        .and_then(Value::as_i64)
+        .or_else(|| val.get("createdAt").and_then(Value::as_i64))
+        .or_else(|| {
+            val.get("createdAt")
+                .and_then(|v| tofu_turn_lifecycle::commitments::due_ms(v).ok())
+        })
+        .unwrap_or(0)
+        .max(0);
     Some((
         cid.to_owned(),
         gid.to_owned(),

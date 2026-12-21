@@ -900,6 +900,13 @@ pub static PUSH_FRAMES: &[PushFrameMetadata] = &[
         contracted: true,
     },
     PushFrameMetadata {
+        frame_type: "attention.changed",
+        channel: "notify",
+        task: "__attention__",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
         frame_type: "codex.reset_offer.updated",
         channel: "oauth",
         task: "codex-reset",
@@ -8907,6 +8914,17 @@ pub struct DevicesChangedPushFrame {
     pub rev: Option<i64>,
 }
 
+/// Wake hint: an owner attention item (blocking live gate, owner decision, board owner action, lifecycle approval, outbox draft, DAG redline, unread delivery/blocked report, or durable owner-attention record) opened, changed, or settled. Clients reconcile exclusively through GET /api/v4/attention (ETag/304), so a lost or duplicated hint never loses state. (push channel `notify`, task `__attention__`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionChangedPushFrame {
+    /// Owner user id; the browser frame-ownership check is mandatory.
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    /// Optional short producer category hint (e.g. ask_human, owner_question, board, lifecycle_approval, outbox, report).
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Passive completion receipt: the bounded earned-reset daemon settled. reset_offer is byte-compatible with the projection on GET /api/v1/oauth/status (length-bounded, no token or raw account id). Never durable authority: consumers keep a bounded HTTP reconciliation path and must never redeem a credit from the frame. (push channel `oauth`, task `codex-reset`)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodexResetOfferUpdatedPushFrame {
@@ -9875,6 +9893,8 @@ pub enum ContractedPushFrame {
     ModelRoutingChanged(ModelRoutingChangedPushFrame),
     #[serde(rename = "devices.changed")]
     DevicesChanged(DevicesChangedPushFrame),
+    #[serde(rename = "attention.changed")]
+    AttentionChanged(AttentionChangedPushFrame),
     #[serde(rename = "codex.reset_offer.updated")]
     CodexResetOfferUpdated(CodexResetOfferUpdatedPushFrame),
     #[serde(rename = "office.fact")]

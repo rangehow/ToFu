@@ -3,6 +3,7 @@
  * Owner Command Desk, and full in-office docked Session parity (without leaving #/world). */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackgroundActivitySnapshot } from '../../background-activity-presentation';
+import { createAttentionStore } from '../../core/attention-store';
 import { mountWorld, type WorldShell } from './app';
 import type { CatalogConversation, WorldLive } from './live';
 import type { OfficePayroll } from './payroll';
@@ -458,5 +459,77 @@ describe('living office payroll, command desk & docked session parity', () => {
     expect(officeMocks.zoomOut).toHaveBeenCalledTimes(1);
     expect(officeMocks.resetView).toHaveBeenCalledTimes(1);
     expect(officeMocks.setMotionPaused).toHaveBeenCalledWith(true);
+  });
+
+  it('surfaces unified Attention Center counts in HUD and opens Command Desk Inbox on decisions chip or Owner Desk when items need attention', async () => {
+    const attentionStore = createAttentionStore({
+      read: async () => ({
+        generatedAt: NOW,
+        items: [
+          {
+            id: 'att:board_action:lead:task-oa',
+            tier: 'owner_action',
+            kind: 'board_owner_action',
+            blocking: false,
+            headline: '清理主工作区冲突',
+            whatToDo: '提交或移走冲突文件',
+            context: 'canonical checkout 重叠路径',
+            checkCondition: 'git status --porcelain == 0',
+            createdAt: NOW - 60_000,
+            source: {
+              scope: 'project',
+              scopeLabel: 'ToFu',
+              conversationId: LEAD,
+              projectPath: PROJECT,
+              taskKey: 'task-oa',
+              taskTitle: '清理主工作区冲突',
+            },
+            actions: ['recheck', 'reply', 'open_conversation'],
+          },
+        ],
+        counts: {
+          blockingGate: 0,
+          decision: 0,
+          ownerAction: 1,
+          exception: 0,
+          deliverable: 0,
+          actionRequired: 1,
+          updates: 0,
+          total: 1,
+        },
+      }),
+      act: async () => ({ ok: true }),
+      resolvePush: () => null,
+      wakeCoordinator: null,
+    });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const localWorld = mountWorld(host, { ...shell, attentionStore }, {
+      now: () => NOW,
+      live: onChange => fixtureLive(makeSnapshot(), onChange),
+    });
+    await vi.waitFor(() => expect(attentionStore.getState().status).toBe('ready'));
+    paint();
+
+    // HUD decisions chip reflects unified actionRequired count even with zero ask_human cards
+    const decisionsChip = host.querySelector<HTMLButtonElement>('[data-chip="decisions"]')!;
+    expect(decisionsChip.hidden).toBe(false);
+
+    // Clicking HUD decisions chip opens Owner Command Desk directly on the Inbox tab
+    decisionsChip.click();
+    paint();
+    expect(dockSpy).toHaveBeenLastCalledWith('desk');
+    await vi.dynamicImportSettled();
+    paint();
+    const inboxTab = host.querySelector<HTMLButtonElement>('[data-desk-tab="inbox"]')!;
+    expect(inboxTab.dataset.active).toBe('true');
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-surface="attention-center"]')).not.toBeNull();
+      expect(host.querySelector('[data-attention-id="att:board_action:lead:task-oa"]')).not.toBeNull();
+    });
+
+    localWorld.dispose();
+    attentionStore.dispose();
+    host.remove();
   });
 });

@@ -717,6 +717,7 @@ pub(super) async fn handle_coordination_summary(
                                     ("limit", false, None)
                                 }
                                 tofu_turn_lifecycle::progress::PendingWaitKind::OwnerDecision
+                                | tofu_turn_lifecycle::progress::PendingWaitKind::OwnerAction
                                 | tofu_turn_lifecycle::progress::PendingWaitKind::ExternalResource
                                 | tofu_turn_lifecycle::progress::PendingWaitKind::Dependency => {
                                     ("waiting", false, None)

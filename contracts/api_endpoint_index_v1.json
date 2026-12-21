@@ -1899,6 +1899,48 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/attention",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, and deliverables",
+      "tags": [
+        "router"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/attention.rs",
+      "handler": "attention_read",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/attention.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/attention/act",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Execute one audited inline owner action on an attention item by delegating to its canonical write authority",
+      "tags": [
+        "router"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/attention.rs",
+      "handler": "attention_act",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/attention.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/audio/capabilities",
       "transport": "http",
       "responseContract": "tofu.api/v4",

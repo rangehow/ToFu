@@ -13,12 +13,6 @@ use tofu_model_routing::resilience::{
 };
 use tofu_resource_fabric::supply::SupplyFailureClass;
 
-/// Map an external runtime driver name to its canonical subscription label
-/// using the unified `tofu_agent_runtime::registry` catalog.
-pub(super) fn subscription_for_runtime(driver: &str) -> Option<&'static str> {
-    tofu_agent_runtime::registry::find_spec_by_driver(driver).map(|spec| spec.subscription)
-}
-
 /// Construct the canonical [`RouteIdentity`] for an external CLI/ACP target.
 pub(super) fn external_route_identity(
     driver: &str,
@@ -186,9 +180,6 @@ mod tests {
 
     #[test]
     fn external_runtime_bridge_tracks_health_and_self_heals() {
-        assert_eq!(subscription_for_runtime("codex_app_server"), Some("codex"));
-        assert_eq!(subscription_for_runtime("claude_code"), Some("claude"));
-        assert_eq!(subscription_for_runtime("opencode_acp"), Some("opencode"));
         let authority = SupplyHealthAuthority::new();
         let now = 1_700_000_000_000u64;
         assert!(is_external_runtime_admissible(

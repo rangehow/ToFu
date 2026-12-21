@@ -294,6 +294,119 @@ pub(super) async fn collect_model_supply(
                 });
             }
 
+            // 6c. Other installed External Coding CLIs (Antigravity, Codex, Claude Code,
+            //     Command Code, Qwen Code, Kiro, Copilot, Gemini CLI) discovered via
+            //     the unified `tofu_agent_runtime::registry`.
+            {
+                let data_dir = routes.data_dir();
+                let (installed_clis_res, ag_cached_models) = tokio::join!(
+                    crate::spawn_blocking(tofu_agent_runtime::registry::discover_installed_clis),
+                    oauth::read_cached_antigravity_models(&data_dir),
+                );
+                let installed_clis = installed_clis_res.unwrap_or_default();
+                let ag_model_ids: Vec<String> = ag_cached_models
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                for cli in installed_clis {
+                    if cli.driver == "opencode_acp" {
+                        continue;
+                    }
+                    if cli.driver == "acp" {
+                        if personal_cli && !ag_model_ids.is_empty() {
+                            highlights.free_models += ag_model_ids.len();
+                            for mid in &ag_model_ids {
+                                supply_units.push(SupplyUnit {
+                                    id: format!("antigravity:{mid}"),
+                                    label: format!("Antigravity CLI · {mid}"),
+                                    provider: "Antigravity (CLI)".into(),
+                                    tier: SupplyTier::Free,
+                                    runtime: Some("acp".into()),
+                                    model_id: Some(mid.clone()),
+                                    family: Some("google".into()),
+                                    local_only: false,
+                                    enabled: true,
+                                    resets_at_ms: None,
+                                    expires_at_ms: None,
+                                    used_percent: None,
+                                    unit_cost_usd_per_mtok: Some(0.0),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let tier = if cli.has_free_or_cli_quota {
+                        SupplyTier::Free
+                    } else {
+                        SupplyTier::Subscription
+                    };
+                    supply_units.push(SupplyUnit {
+                        id: format!("cli:{}", cli.driver),
+                        label: cli.display_name.clone(),
+                        provider: cli.display_name.clone(),
+                        tier,
+                        runtime: Some(cli.driver.clone()),
+                        model_id: None,
+                        family: Some(cli.subscription.clone()),
+                        local_only: false,
+                        enabled: true,
+                        resets_at_ms: None,
+                        expires_at_ms: None,
+                        used_percent: None,
+                        unit_cost_usd_per_mtok: cli.has_free_or_cli_quota.then_some(0.0),
+                    });
+                    items.push(HubResourceItem {
+                        id: format!("cli:{}", cli.driver),
+                        category: HubCategory::Subscriptions,
+                        subtype: "external_cli".into(),
+                        name: cli.display_name.clone(),
+                        provider: Some(cli.protocol.as_str().to_owned()),
+                        status: HubHealthStatus::Online,
+                        summary: format!(
+                            "Installed (`{}`) · Usable via runtime=\"{}\" in Workers & Swarms with auto-failover",
+                            cli.executable_name, cli.driver
+                        ),
+                        location: Some("Local CLI".into()),
+                        endpoint: None,
+                        mount_path: None,
+                        access_mode: None,
+                        linked_subscription: Some(cli.subscription.clone()),
+                        metrics: vec![
+                            HubMetric::text("Protocol", cli.protocol.as_str().to_owned()),
+                            HubMetric::text("Driver", cli.driver.clone()).with_tone("success"),
+                        ],
+                        tags: vec![
+                            "cli".into(),
+                            cli.subscription.clone(),
+                            cli.protocol.as_str().to_owned(),
+                            "auto-failover".into(),
+                        ],
+                        notes: None,
+                        source: HubSourceKind::OAuth,
+                        managed: false,
+                        enabled: true,
+                        has_secret: false,
+                        version: None,
+                        last_probe: None,
+                        action: Some(HubActionHint {
+                            kind: "open_settings_tab".into(),
+                            target: Some("subscriptions".into()),
+                        }),
+                        supply_tier: Some(tier),
+                        free_quota: cli.has_free_or_cli_quota.then_some(true),
+                        meta: Some(json!({
+                            "driver": cli.driver,
+                            "subscription": cli.subscription,
+                            "protocol": cli.protocol.as_str(),
+                            "executable": cli.executable_name,
+                        })),
+                    });
+                }
+            }
+
             append_provider_supply_from_doc(&routing_val["document"], acc);
         }
         Err(_) => {

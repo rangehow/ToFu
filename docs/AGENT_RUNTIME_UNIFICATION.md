@@ -558,6 +558,48 @@ background prewarm/monitor while the current generation keeps serving.
   bus is present, reaping `setsid` descendants and classifying `Result=oom-kill`,
   with transparent fallback to POSIX `process_group(0)`.
 
+**Unified External CLI Registry, Generic ACP & Multi-Level Failover (2026-12-21).**
+- **Problem.** External CLI dispatch previously duplicated incompatible
+  hardcoded `(driver, subscription)` tables across `acp.rs`, `antigravity.rs`,
+  `coordination_runtime.rs`, `swarm_native.rs`, `settings_resolution.rs`, and
+  `tofu-tasks/src/external_runtime.rs`: `acp.rs` accepted only `acp` and
+  `opencode_acp`, Antigravity (`acp`) was missing from `delegate_project_work`,
+  `spawn_agents`, `resource_brief`, and `plan_supply`, ACP sessions never
+  resumed across turns in `ExternalSessionCoordinator`, Swarm external CLIs
+  lacked `SupplyHealthAuthority` tracking and native failover, and
+  `map_external_runtime_error_for` misattributed `codex`/`claude` failures to
+  Antigravity. Command Code's `$1/mo` Go plan allowance is CLI-only (cannot pay
+  the Provider API), yet its native ACP server (`cmd acp`) had no adapter wiring.
+- **Decision.**
+  - Added single-authority `packages/tofu-agent-runtime/src/registry.rs`
+    (`ExternalRuntimeSpec`, `ExternalProtocol`, `AcpModelSelectMethod`,
+    `resolve_pair`, `discover_installed_clis`) covering `acp` (Antigravity `agy`),
+    `opencode_acp` (`opencode`), `codex_app_server` (`codex`), `claude_code`
+    (`claude`), `command_code_acp` (`cmd acp`), `qwen_acp` (`qwen --acp`),
+    `kiro_acp` (`kiro-cli acp`), `copilot_acp` (`copilot --acp --stdio`),
+    `gemini_acp` (`gemini --acp`), and extensible `acp_custom`.
+  - Generalized `AcpRuntime` (`src/acp.rs`) over `registry::find_spec_by_driver`,
+    added `AcpModelSelectMethod::Auto` (protocol-driven detection of
+    `configOptions` vs `availableModels`), optional `acp_args` override, and
+    `resume_session_until` so `ExternalSessionCoordinator` resumes native ACP
+    sessions across turns before falling back to `open_session_until` with full
+    handoff.
+  - Wired all registered CLIs into `delegate_project_work`, `spawn_agents`
+    (with health recording and automatic native failover on clean worktrees),
+    `ExternalSessionCoordinator` (universal `externalFallbackModels` rotation
+    and `SupplyHealthLedger` tracking), `normalize_external_runtime`,
+    `resource_brief`, KV-stable `resource_context`, and Resource Hub snapshots,
+    and added secondary `FreeFirst` charter auto-routing from OpenCode Free into
+    verified Antigravity CLI pools before native fallback. Added `local_cli`
+    access methods for `claude` (`claude_code`) and `command_code`
+    (`command_code_acp`) in `tofu-oauth/src/subscriptions.rs` and
+    `oauth_subscription_specs.json`, and fixed vendor-specific error mapping in
+    `tofu-tasks/src/external_runtime.rs`.
+- **Alternatives rejected.** Writing separate adapter crates per ACP vendor
+  CLI (violates Standing Principle 4 — ACP v1 is one protocol) or scraping
+  interactive-TUI-only ad-supported CLIs such as `freebuff` via PTY hacks
+  (fragile, violates vendor terms, and lacks structured protocol guarantees).
+
 ## Verification
 
 ```sh

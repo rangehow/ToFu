@@ -233,8 +233,12 @@ inconsistency is reported as `palette_not_house_style`.
 unverified figure metric forces the submission `verdict` to `red` (never green)
 and contributes to `blocking_gaps` / `next_actions`. The overview extracts
 vector figure facts (node prose, self-contained labels, minipage widths,
-alignment, gutters, font size, palette) deterministically from TeX; raster or
-unmeasured figures stay unverified.
+alignment, gutters, font size, palette) deterministically from TeX; external
+PDF figures accept a validated hash-bound
+`<main_dir>/reports/figure_measurements.json` sidecar or a SHA-256-bound
+`.tofu/figure_audits.json` receipt (the sidecar wins when both are valid; the
+receipt is a fallback because it has no per-row checksum); raster or unmeasured
+figures stay unverified.
 
 `packages/tofu-core-rs/src/engine/serve/research_document.rs` builds the
 `FigureAuditInput` for every generated figure from its typed spec plus explicit
@@ -252,6 +256,109 @@ presentation facts (unverified + blocking) and empty figure sets (unverified).
 generated figure (`passed`), a bad figure (`failed` with every finding code,
 including palette mismatch and `layout_errors` blocking), and missing
 presentation facts (`unverified` + blocking).
+
+### Measured PDF figure sidecar contract (pinned 2026-12-21)
+
+**Problem:** External matplotlib/PDF figures still lacked a contract for an
+already-measured, hash-bound quality JSON sidecar, and four ambiguities blocked
+interoperable producers (path base, `source_pdf` base, metric semantics, and
+checksum canonicalization).
+
+**Decision:** `packages/tofu-paper/src/figure_measurements.rs` validates
+`<main_dir>/reports/figure_measurements.json` (schema
+`tofu.paper.figure_measurements/v1`) and
+`project_overview::audit_overview_figures_with_receipts` projects verified
+`.tofu/figure_audits.json` receipts (`figure_audit_receipt.rs`, schema
+`tofu.paper.figure-audits/v1`) and validated sidecar rows into the same figure
+audit gate as TikZ figures. `figure_audit_receipt.rs` is a **new reader** added
+by this change: this repository has no production writer/caller for
+`.tofu/figure_audits.json` (`upsert_receipt_entry` is a test/fixture helper);
+live receipt files are produced externally (owner/paper workflow). The receipt
+reader validates the strict schema (`deny_unknown_fields`, all fields required,
+value ranges, strict relative paths), requires the receipt `figure_label` to
+exactly match an actual TeX float `\label` (label-mismatched or partial
+multi-graphic receipts fail closed; a complete multi-graphic float merges every
+graphic's receipt only when all receipts bind the same float label and agree
+on `role`/`palette`, aggregating measured defects with boolean OR for
+`edge_clipped`/`t2i_assisted` and summed overlap counts so a defect on any
+non-first graphic still blocks), hashes only the requested live PDF bytes
+(rejecting symlinks, traversal, and suffix lookalikes), and maps measured
+defects (`text_overlaps`, `graphic_overlaps`, `edge_clipped`, `t2i_assisted`)
+into `FigureAuditInput` findings (`text_overlap`, `graphic_overlap`,
+`edge_clipped`, `t2i_assisted`). The machine-readable pins live in
+`contracts/paper_figure_measurements_v1.json`, guarded by
+`packages/tofu-paper/tests/paper_figure_measurements_contract.rs`:
+
+1. **Fixed path (single path only):** `<main_dir>/reports/figure_measurements.json`,
+   where `<main_dir>` is the directory containing the manuscript entry `.tex`.
+   For Paper A (`paper/main.tex`) the only accepted path is
+   `paper/reports/figure_measurements.json`. There is no repo-root fallback:
+   `<canon_root>/reports/figure_measurements.json` is ignored, and a missing,
+   symlinked, unreadable, schema-invalid, checksum-invalid, hash-stale, or
+   unbound sidecar keeps figures unverified (fail-closed).
+2. **Path bases:** both top-level `manuscript` (`paper/main.tex`) and row
+   `source_pdf` (`paper/figs/out/q_curve.pdf`) are repo-root-relative POSIX
+   paths. `source_pdf` must equal the resolved primary (first)
+   `\includegraphics` asset of the bound float; both `figure` and `figure*`
+   floats are accepted, and a multi-graphic float binds its primary graphic.
+3. **Metric semantics:** `prose_chars` >= 0; `panel_width_fraction` in `(0, 1]`;
+   `panel_gutter_cm` >= 0, where `0.0` is the single-panel / not-applicable
+   sentinel and composites report the minimum **internal** (within-image)
+   inter-panel gap in cm (not the inter-image gap); `panel_vertical_alignment`
+   is `center|top|bottom` with `center` used for aligned multi-panel figures
+   and for single-panel figures; `font_size_pt` is a number > 0 equal to the
+   **minimum** effective printed font size in points; `palette` is lowercase
+   snake_case with Okabe-Ito spelled `okabe_ito`
+   (`editorial|okabe_ito|nature|acl`). Single-panel `panel_gutter_cm: 0.0` is
+   accepted as not-applicable by `audit_figure_depth_with_style`, while small
+   positive gutters still raise `cramped_panel`.
+4. **Checksum canonicalization:** `checksum_sha256` is 64 lowercase hex of
+   SHA-256 over the UTF-8 bytes of the row JSON object with `checksum_sha256`
+   removed, serialized as compact JSON with object keys sorted
+   lexicographically, no whitespace, shortest round-trip floats
+   (`serde_json` `float_roundtrip`), and standard minimal string escaping
+   (ASCII never `\u`-escaped). Reference vector (row without checksum):
+   `{"figure_label":"fig:q-curve","measured_at":"2026-12-20T00:00:00Z","measurement_method":"pymupdf-drawings-and-text-spans","measurement_tool":"pymupdf","measurement_tool_version":"1.24.10","metrics":{"caption_dependent":false,"font_size_pt":7.5,"palette":"editorial","panel_gutter_cm":0.353,"panel_vertical_alignment":"center","panel_width_fraction":0.904,"prose_chars":88},"source_pdf":"paper/figs/out/q_curve.pdf","source_pdf_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`
+   -> `c3d2bc4e936650efb1cfbbe4b097dd4eb8744a96017fd016eb32aa427ec4d140`.
+   The knowledge-restored draft row `fig:decomp`
+   (`reports/figure_measurements_draft_20261221.json`, claimed
+   `a46f3bade19e3ba5fb83c217526786c7ba98b42cac0946b0e95cfe3271132a8c`) reproduces
+   the same canonical JSON and checksum (`contracts/paper_figure_measurements_v1.json`
+   `draft_cross_check`, asserted by the contract guard test).
+
+Rows require `figure_label`, `source_pdf`, `source_pdf_sha256`,
+`measurement_tool`, `measurement_tool_version`, `measurement_method`,
+`measured_at` (RFC3339 UTC, zero offset), `metrics`, and `checksum_sha256`;
+unknown or self-reported keys (`verdict`, `status`, `passed`, `verified`) are
+rejected. Validation is Rust-only (no Python runtime dependency) and consumes
+only persisted deterministic JSON; it hard-binds each accepted row to the live
+PDF SHA-256 and rejects duplicate labels, vector floats, main_dir-relative
+`source_pdf`, wrong `manuscript`, checksum mismatch, and stale bytes. When both
+a validated sidecar row and a `.tofu/figure_audits.json` receipt exist for the
+same float, the **sidecar wins**: the receipt only binds `asset_sha256` and
+carries self-reported measurement values with no row-level checksum, whereas
+the sidecar also carries a canonical row checksum and manuscript binding.
+Receipts remain a hash-bound fallback for figures not covered by a valid
+sidecar; neither format's self-reported numbers can prove measurement
+provenance by themselves.
+
+**Verification:** `tofu-paper` unit tests in `figure_measurements.rs` cover the
+checksum reference vector, strict schema/self-report rejection, metric bounds,
+UTC validation and missing/symlink/repo-root-only fail-closed behavior;
+`project_overview::tests::pdf_figure_measurement_sidecar_verifies_and_fails_closed`
+covers valid sidecar verification (no `figure_quality_unverified`, green), and
+`figure`/`figure*` and primary-graphic binding, and missing, repo-root-only,
+main_dir-relative `source_pdf`, wrong hash, bad checksum, wrong `manuscript`,
+self-reported verdict, and stale-PDF rejection;
+`tofu-research` style tests cover the `0.0` single-panel gutter sentinel versus
+`cramped_panel` for a small positive gutter and the measured defect findings.
+Receipt negative tests cover unknown/missing fields, invalid schema values,
+symlinks/traversal/suffix lookalikes, label mismatch (including an adversarial
+`fig:TOTALLY_OTHER` receipt with `text_overlaps=9/graphic_overlaps=9/edge_clipped=true/t2i_assisted=true`),
+defect blocking, partial multi-graphic floats, multi-graphic defect
+aggregation (including defects on the non-first graphic), role/palette
+mismatch fail-closed, main_dir-before-root order, and sidecar-over-receipt
+precedence.
 
 ## Verification
 

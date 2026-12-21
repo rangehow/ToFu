@@ -1,0 +1,150 @@
+{
+  "schema": "tofu.paper.figure_measurements_contract/v1",
+  "sidecar_schema": "tofu.paper.figure_measurements/v1",
+  "authority_doc": "docs/PAPER_QUALITY.md",
+  "guard": "packages/tofu-paper/tests/paper_figure_measurements_contract.rs",
+  "path": {
+    "fixed": "<main_dir>/reports/figure_measurements.json",
+    "main_dir_definition": "directory containing the manuscript entry .tex",
+    "paper_a_example": "paper/reports/figure_measurements.json",
+    "repo_root_fallback": false,
+    "fail_closed": "Only <main_dir>/reports/figure_measurements.json is read. Repo-root reports/figure_measurements.json is ignored. Missing, symlinked, unreadable, schema-invalid, checksum-invalid, hash-stale, or unbound sidecars trust no rows and keep figures unverified."
+  },
+  "paths": {
+    "manuscript": {
+      "base": "repo_root",
+      "example": "paper/main.tex",
+      "format": "clean repo-root-relative POSIX path ending in .tex; no ./, .., backslash, or leading slash"
+    },
+    "source_pdf": {
+      "base": "repo_root",
+      "example": "paper/figs/out/q_curve.pdf",
+      "format": "clean repo-root-relative POSIX path ending in .pdf; must equal the resolved primary (first) \\includegraphics asset of the bound figure float"
+    }
+  },
+  "binding": {
+    "figure_label": "one explicit \\label{...} inside the bound figure/figure* float (both figure and figure* accepted); must match exactly one float; rows must have unique labels",
+    "multi_graphic": "a float with multiple \\includegraphics binds the primary (first) resolved graphic; additional graphics are outside that row's source_pdf_sha256 binding",
+    "source_pdf_sha256": "lowercase SHA-256 hex of the live resolved on-disk PDF bytes; any byte change invalidates the row (stale evidence fails closed)",
+    "manuscript": "must equal the repo-root-relative entry .tex path of the manuscript being analyzed",
+    "anti_forgery": "JSON cannot prove measurement provenance; this gate only hard-binds accepted rows to the live PDF bytes and rejects missing/invalid/stale/self-contradictory sidecars"
+  },
+  "required_row_fields": [
+    "figure_label",
+    "source_pdf",
+    "source_pdf_sha256",
+    "measurement_tool",
+    "measurement_tool_version",
+    "measurement_method",
+    "measured_at",
+    "metrics",
+    "checksum_sha256"
+  ],
+  "forbid_unknown_fields": true,
+  "forbidden_self_reported_fields": [
+    "verdict",
+    "status",
+    "passed",
+    "verified"
+  ],
+  "measurement_fields": {
+    "measurement_tool": "non-empty trimmed string",
+    "measurement_tool_version": "non-empty trimmed string",
+    "measurement_method": "non-empty trimmed string",
+    "measured_at": "RFC3339 timestamp with zero UTC offset (Z or +00:00)"
+  },
+  "metrics": {
+    "prose_chars": {
+      "type": "integer",
+      "constraint": ">= 0",
+      "semantics": "in-figure prose characters measured in the PDF text spans"
+    },
+    "caption_dependent": {
+      "type": "boolean",
+      "semantics": "whether the figure depends on its caption for meaning"
+    },
+    "panel_width_fraction": {
+      "type": "number",
+      "constraint": "(0, 1]",
+      "semantics": "narrowest side-by-side panel width divided by placed figure width"
+    },
+    "panel_gutter_cm": {
+      "type": "number",
+      "constraint": ">= 0.0",
+      "semantics": "minimum horizontal gap between adjacent panels in cm; 0.0 is the single-panel / not-applicable sentinel; composites report the minimum internal (within-image) gap, not the inter-image gap"
+    },
+    "panel_vertical_alignment": {
+      "type": "enum",
+      "values": [
+        "center",
+        "top",
+        "bottom"
+      ],
+      "semantics": "use center for aligned multi-panel figures and for single-panel figures; top is a house-style violation"
+    },
+    "font_size_pt": {
+      "type": "number",
+      "constraint": "> 0.0",
+      "semantics": "minimum effective printed font size in points"
+    },
+    "palette": {
+      "type": "enum",
+      "values": [
+        "editorial",
+        "okabe_ito",
+        "nature",
+        "acl"
+      ],
+      "semantics": "lowercase snake_case palette preset; Okabe-Ito is spelled okabe_ito"
+    }
+  },
+  "checksum_sha256": {
+    "algorithm": "SHA-256",
+    "encoding": "64 lowercase hex characters",
+    "canonicalization": "Take the row JSON object with checksum_sha256 removed; serialize compact JSON with object keys sorted lexicographically, no whitespace, shortest round-trip floats (serde_json float_roundtrip), and standard minimal string escaping (ASCII is never \\u-escaped); SHA-256 over the UTF-8 bytes.",
+    "reference_row_without_checksum": {
+      "figure_label": "fig:q-curve",
+      "source_pdf": "paper/figs/out/q_curve.pdf",
+      "source_pdf_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "measurement_tool": "pymupdf",
+      "measurement_tool_version": "1.24.10",
+      "measurement_method": "pymupdf-drawings-and-text-spans",
+      "measured_at": "2026-12-20T00:00:00Z",
+      "metrics": {
+        "prose_chars": 88,
+        "caption_dependent": false,
+        "panel_width_fraction": 0.904,
+        "panel_gutter_cm": 0.353,
+        "panel_vertical_alignment": "center",
+        "font_size_pt": 7.5,
+        "palette": "editorial"
+      }
+    },
+    "reference_canonical_json": "{\"figure_label\":\"fig:q-curve\",\"measured_at\":\"2026-12-20T00:00:00Z\",\"measurement_method\":\"pymupdf-drawings-and-text-spans\",\"measurement_tool\":\"pymupdf\",\"measurement_tool_version\":\"1.24.10\",\"metrics\":{\"caption_dependent\":false,\"font_size_pt\":7.5,\"palette\":\"editorial\",\"panel_gutter_cm\":0.353,\"panel_vertical_alignment\":\"center\",\"panel_width_fraction\":0.904,\"prose_chars\":88},\"source_pdf\":\"paper/figs/out/q_curve.pdf\",\"source_pdf_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+    "reference_sha256": "c3d2bc4e936650efb1cfbbe4b097dd4eb8744a96017fd016eb32aa427ec4d140",
+    "draft_cross_check": {
+      "source": "knowledge-restored reports/figure_measurements_draft_20261221.json (fig:decomp)",
+      "row_without_checksum": {
+        "figure_label": "fig:decomp",
+        "source_pdf": "paper/figs/out/decomposition.pdf",
+        "source_pdf_sha256": "e624f23087278f53c02023bf1ae4be6ec68111bdce90ce3b3b9b1cb1871a9467",
+        "measurement_tool": "PyMuPDF (fitz)",
+        "measurement_tool_version": "1.24.10 (MuPDF 1.24.9)",
+        "measurement_method": "page.get_drawings()/get_text(); axes-patch span / placed width; see reports/paperA_figure_remeasure_20261220.md",
+        "measured_at": "2026-12-21T10:53:04Z",
+        "metrics": {
+          "prose_chars": 71,
+          "caption_dependent": false,
+          "panel_width_fraction": 0.882,
+          "panel_gutter_cm": 0.0,
+          "panel_vertical_alignment": "center",
+          "font_size_pt": 7.5,
+          "palette": "okabe_ito"
+        }
+      },
+      "canonical_json": "{\"figure_label\":\"fig:decomp\",\"measured_at\":\"2026-12-21T10:53:04Z\",\"measurement_method\":\"page.get_drawings()/get_text(); axes-patch span / placed width; see reports/paperA_figure_remeasure_20261220.md\",\"measurement_tool\":\"PyMuPDF (fitz)\",\"measurement_tool_version\":\"1.24.10 (MuPDF 1.24.9)\",\"metrics\":{\"caption_dependent\":false,\"font_size_pt\":7.5,\"palette\":\"okabe_ito\",\"panel_gutter_cm\":0.0,\"panel_vertical_alignment\":\"center\",\"panel_width_fraction\":0.882,\"prose_chars\":71},\"source_pdf\":\"paper/figs/out/decomposition.pdf\",\"source_pdf_sha256\":\"e624f23087278f53c02023bf1ae4be6ec68111bdce90ce3b3b9b1cb1871a9467\"}",
+      "claimed_checksum_sha256": "a46f3bade19e3ba5fb83c217526786c7ba98b42cac0946b0e95cfe3271132a8c",
+      "matches": true
+    }
+  }
+}

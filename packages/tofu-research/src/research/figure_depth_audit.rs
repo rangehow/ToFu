@@ -78,6 +78,18 @@ pub struct FigureAuditInput {
     /// Palette preset used by the figure.
     #[serde(default)]
     pub palette: Option<PalettePreset>,
+    /// Measured text-overlap count from PDF/AST inspection (0 = clean).
+    #[serde(default)]
+    pub text_overlaps: Option<usize>,
+    /// Measured graphic-overlap count from PDF/AST inspection (0 = clean).
+    #[serde(default)]
+    pub graphic_overlaps: Option<usize>,
+    /// Measured edge-clipping verdict from pixel QA.
+    #[serde(default)]
+    pub edge_clipped: Option<bool>,
+    /// Whether the figure used a generated/T2I raster plate that needs review.
+    #[serde(default)]
+    pub t2i_assisted: Option<bool>,
 }
 
 /// One deterministic rule violation.
@@ -109,6 +121,10 @@ const CODE_TOP_ALIGNED_PANEL: &str = "top_aligned_panel";
 const CODE_CRAMPED_PANEL: &str = "cramped_panel";
 const CODE_FONT_TOO_SMALL: &str = "font_below_house_style";
 const CODE_PALETTE_NOT_ALLOWED: &str = "palette_not_house_style";
+const CODE_TEXT_OVERLAP: &str = "text_overlap";
+const CODE_GRAPHIC_OVERLAP: &str = "graphic_overlap";
+const CODE_EDGE_CLIPPED: &str = "edge_clipped";
+const CODE_T2I_ASSISTED: &str = "t2i_assisted";
 
 fn finding(code: &str, severity: Severity, detail: String) -> Finding {
     Finding {
@@ -216,7 +232,8 @@ pub fn audit_figure_depth(input: &FigureAuditInput) -> FigureAudit {
 /// - `caption_dependent == Some(true)` is `caption_dependent_meaning`.
 /// - `panel_width_fraction < min_panel_width_fraction` is `narrow_panel`.
 /// - `panel_vertical_alignment == Some(Top)` is `top_aligned_panel`.
-/// - `panel_gutter_cm < min_panel_gutter_cm` is `cramped_panel`.
+/// - `panel_gutter_cm` in `(0, min_panel_gutter_cm)` is `cramped_panel`;
+///   `0.0` is the single-panel / not-applicable sentinel (no inter-panel gap).
 /// - `font_size_pt < min_font_pt` is `font_below_house_style`.
 /// - a `palette` outside `allowed_palettes` is `palette_not_house_style`.
 pub fn audit_figure_depth_with_style(
@@ -290,7 +307,7 @@ pub fn audit_figure_depth_with_style(
     }
     if style.forbid_cramped_panels {
         if let Some(gutter) = input.panel_gutter_cm {
-            if gutter < style.min_panel_gutter_cm {
+            if gutter > 0.0 && gutter < style.min_panel_gutter_cm {
                 audit.findings.push(finding(
                     CODE_CRAMPED_PANEL,
                     Severity::Error,
@@ -313,6 +330,38 @@ pub fn audit_figure_depth_with_style(
                 ),
             ));
         }
+    }
+    if let Some(text_overlaps) = input.text_overlaps {
+        if text_overlaps > 0 {
+            audit.findings.push(finding(
+                CODE_TEXT_OVERLAP,
+                Severity::Error,
+                format!("figure has {text_overlaps} measured text overlap(s)"),
+            ));
+        }
+    }
+    if let Some(graphic_overlaps) = input.graphic_overlaps {
+        if graphic_overlaps > 0 {
+            audit.findings.push(finding(
+                CODE_GRAPHIC_OVERLAP,
+                Severity::Error,
+                format!("figure has {graphic_overlaps} measured graphic overlap(s)"),
+            ));
+        }
+    }
+    if input.edge_clipped == Some(true) {
+        audit.findings.push(finding(
+            CODE_EDGE_CLIPPED,
+            Severity::Error,
+            "figure content is clipped at the page edge".to_string(),
+        ));
+    }
+    if input.t2i_assisted == Some(true) {
+        audit.findings.push(finding(
+            CODE_T2I_ASSISTED,
+            Severity::Error,
+            "T2I-assisted figure plate requires explicit visual verification".to_string(),
+        ));
     }
     if let Some(palette) = input.palette {
         if !style.allowed_palettes.contains(&palette) {
@@ -528,6 +577,10 @@ mod tests {
             panel_vertical_alignment: None,
             font_size_pt: None,
             palette: None,
+            text_overlaps: None,
+            graphic_overlaps: None,
+            edge_clipped: None,
+            t2i_assisted: None,
         }
     }
 
@@ -672,6 +725,10 @@ mod style_tests {
             panel_vertical_alignment: Some(PanelAlignment::Center),
             font_size_pt: Some(8.0),
             palette: Some(PalettePreset::Editorial),
+            text_overlaps: None,
+            graphic_overlaps: None,
+            edge_clipped: None,
+            t2i_assisted: None,
         }
     }
 
@@ -726,6 +783,22 @@ mod style_tests {
     }
 
     #[test]
+    fn zero_gutter_is_single_panel_sentinel_and_small_positive_is_cramped() {
+        let mut single = styled(FigureRole::ResultChart);
+        single.panel_gutter_cm = Some(0.0);
+        let audit = audit_figure_style(&single);
+        assert!(
+            !audit.findings.iter().any(|f| f.code == CODE_CRAMPED_PANEL),
+            "{:?}",
+            audit.findings
+        );
+        let mut cramped = styled(FigureRole::ResultChart);
+        cramped.panel_gutter_cm = Some(0.02);
+        let audit = audit_figure_style(&cramped);
+        assert!(audit.findings.iter().any(|f| f.code == CODE_CRAMPED_PANEL));
+    }
+
+    #[test]
     fn style_constraints_are_caller_supplied_and_tunable() {
         let mut style = house_style_constraints(FigureRole::ResultChart);
         style.min_panel_width_fraction = 0.05;
@@ -757,6 +830,10 @@ mod gate_tests {
             panel_vertical_alignment: Some(PanelAlignment::Center),
             font_size_pt: Some(8.0),
             palette: Some(PalettePreset::Editorial),
+            text_overlaps: None,
+            graphic_overlaps: None,
+            edge_clipped: None,
+            t2i_assisted: None,
         }
     }
 

@@ -85,7 +85,10 @@ fn svg_fixture_renders_valid_pdf_with_expected_page_size_and_text() {
     if available.is_empty() {
         let err = render_figure(&req).expect_err("no converter must not succeed");
         assert!(
-            matches!(err.code.as_str(), "converter_unavailable" | "unsupported_backend"),
+            matches!(
+                err.code.as_str(),
+                "converter_unavailable" | "unsupported_backend"
+            ),
             "unexpected error: {err:?}"
         );
         assert!(!out.exists(), "failed render must not publish output");
@@ -151,7 +154,10 @@ fn html_fixture_renders_pdf_when_chromium_exists_else_structured_unsupported() {
     assert!(receipt.ok);
     assert_eq!(receipt.source_kind, "html");
     assert_eq!(receipt.page_count, 1);
-    assert_eq!(receipt.backend, FigureBackend::ChromiumHeadlessShell.as_str());
+    assert_eq!(
+        receipt.backend,
+        FigureBackend::ChromiumHeadlessShell.as_str()
+    );
     assert!((receipt.page_size_mm[0] - 120.0).abs() < 0.2, "{receipt:?}");
     assert!((receipt.page_size_mm[1] - 60.0).abs() < 0.2, "{receipt:?}");
     assert_valid_pdf(&out);
@@ -231,7 +237,10 @@ fn missing_renderer_returns_actionable_structured_error_never_success() {
     req.renderer_path = Some(dir.join("does-not-exist-renderer").display().to_string());
     let err = render_figure(&req).expect_err("missing renderer must fail");
     assert_eq!(err.code, "converter_unavailable", "{err:?}");
-    assert!(err.message.contains("executable"), "not actionable: {err:?}");
+    assert!(
+        err.message.contains("executable"),
+        "not actionable: {err:?}"
+    );
     assert!(!out.exists(), "failed render must not create output");
 
     // Unknown palette and missing HTML height are explicit request errors.
@@ -264,7 +273,11 @@ fn renderer_failure_is_explicit_and_never_clobbers_existing_output() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("renderer-failure");
     let fake = dir.join("mutool");
-    fs::write(&fake, "#!/bin/sh\necho 'simulated renderer boom' >&2\nexit 7\n").unwrap();
+    fs::write(
+        &fake,
+        "#!/bin/sh\necho 'simulated renderer boom' >&2\nexit 7\n",
+    )
+    .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let out = dir.join("figure.pdf");
     fs::write(&out, b"OLD-ARTIFACT").unwrap();
@@ -333,6 +346,10 @@ fn receipt_house_style_audit_slots_into_figure_depth_audit() {
         panel_vertical_alignment: None,
         font_size_pt: None,
         palette: None,
+        text_overlaps: None,
+        graphic_overlaps: None,
+        edge_clipped: None,
+        t2i_assisted: None,
     };
     let depth = audit_figure_depth(&depth_input);
     assert!(

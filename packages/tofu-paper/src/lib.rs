@@ -6,6 +6,8 @@ pub mod build_ops;
 pub mod build_runner;
 pub mod document_engine;
 pub mod error;
+pub mod figure_audit_receipt;
+pub mod figure_measurements;
 pub mod novelty_engine;
 pub mod overleaf_build;
 pub mod overleaf_ops;

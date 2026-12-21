@@ -582,8 +582,10 @@ classification).
   assignment record (and a persistence failure only logs). The successor can
   therefore settle while the assignment still names the predecessor
   (`status=running`, `attempt_id=att-old`, no `settled_attempt_id`), or a late
-  predecessor settlement can race a `running` successor if the handoff left
-  stale `settled_attempt_id` / `parent_notified_*` markers. Treating every
+  predecessor settlement can race a `running` successor, whether the handoff
+  left stale `settled_attempt_id` / `parent_notified_*` markers or already
+  cleared them (leaving only `restart_resumed_from` naming the replaced
+  attempt). Treating every
   `attempt_id != caller` as stale dropped the successor's completion and left
   the assignment `running`; treating a same-successor record as fully resolved
   skipped `task_id` / `restart_resumed_from` convergence.
@@ -592,8 +594,10 @@ classification).
   accepts its first explicit attempt settlement, a rework/re-dispatch row
   accepts its fresh attempt, and a storage-issued successor that settled before
   the handoff record update is not dropped; only a predecessor that already
-  settled or notified the row may not replay over the live attempt that
-  replaced it. On a terminal row the fence is stricter: it accepts only the
+  settled or notified the row, or that the handoff recorded in
+  `restart_resumed_from` while a different attempt is current, may not replay
+  over the live attempt that replaced it. On a terminal row the fence is
+  stricter: it accepts only the
   current attempt or the row's already-settled attempt (idempotent parent-wake
   retry); an unrecorded successor can never overwrite a coordinator-cancelled
   or other terminal row whose `settled_attempt_id` was cleared. The handoff
@@ -607,7 +611,10 @@ classification).
   `running`); applying the terminal-only strict fence to non-terminal rows
   (breaks review-loop rework and pending first settlements); accepting any
   same-successor `running` row without repairing fields (leaves `task_id`
-  pointing at the predecessor and `restart_resumed_from` absent).
+  pointing at the predecessor and `restart_resumed_from` absent); relying only
+  on `settled_attempt_id` / `parent_notified_*` markers (a completed handoff
+  clears them, letting a late predecessor settlement overwrite the running
+  successor).
 
 ### Office facts & real-time sync consistency (2026-12-15)
 

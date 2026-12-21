@@ -5513,16 +5513,31 @@ pub fn settle_delegated_worker_attempt(
                 .filter(|s| !s.is_empty())
                 == Some(caller_attempt);
             let current_is_terminal = is_terminal_assignment_status(current_status);
+            // A handoff records the attempt it replaced in
+            // `restart_resumed_from` and clears the predecessor's
+            // `settled_attempt_id` / `parent_notified_*` markers, so the marker
+            // fence alone cannot recognize a late predecessor settlement. The
+            // recorded predecessor is never the live successor (the handoff
+            // refuses `successor == previous`), so a caller named by
+            // `restart_resumed_from` while another attempt is current is stale.
+            let caller_is_handoff_predecessor = !caller_is_current
+                && doc
+                    .get("restart_resumed_from")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    == Some(caller_attempt);
             // A non-terminal row keeps the base settlement behavior: rework and
             // re-dispatch reset `status = "running"` with a fresh attempt, and a
             // pending row with an empty `attempt_id` accepts its first explicit
             // attempt settlement. Only a predecessor that already settled or
-            // notified this row may not replay over the live attempt that
-            // replaced it. Once the assignment is terminal (including
-            // coordinator-cancelled rows whose `settled_attempt_id` was
-            // cleared), replay/retry is limited to `current == caller` or
-            // `settled == caller`, so an unrecorded successor can never
-            // overwrite the terminal outcome or wake the parent.
+            // notified this row, or that the handoff recorded as replaced, may
+            // not replay over the live attempt that replaced it. Once the
+            // assignment is terminal (including coordinator-cancelled rows whose
+            // `settled_attempt_id` was cleared), replay/retry is limited to
+            // `current == caller` or `settled == caller`, so an unrecorded
+            // successor can never overwrite the terminal outcome or wake the
+            // parent.
             let caller_is_stale_settled_predecessor =
                 !caller_is_current && (caller_already_settled_row || caller_already_notified_row);
             let caller_owns_terminal_row = caller_is_current || caller_already_settled_row;
@@ -5530,7 +5545,7 @@ pub fn settle_delegated_worker_attempt(
                 if !caller_owns_terminal_row || stale_against_settled {
                     return;
                 }
-            } else if caller_is_stale_settled_predecessor {
+            } else if caller_is_stale_settled_predecessor || caller_is_handoff_predecessor {
                 return;
             }
         }
@@ -16785,6 +16800,164 @@ mod supply_and_liveness_tests {
         assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
         assert_eq!(doc["settled_attempt_id"], json!("att-old"), "{doc}");
         assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn post_handoff_stale_predecessor_settlement_without_markers_is_rejected() {
+        let db = IsolatedDb::start("post-handoff-stale-pred");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("post-handoff-stale-pred-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-post-handoff-pred",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        // A completed handoff clears `settled_attempt_id` and
+        // `parent_notified_*`; only `restart_resumed_from` still names the
+        // replaced attempt.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-post-handoff-pred"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-post-handoff-pred",
+                "parent_conversation_id": "coord-post-handoff-pred",
+                "worker_conversation_id": "worker-post-handoff-pred",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Post-handoff stale predecessor",
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-succ",
+                "restart_resumed_from": "att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-post-handoff-pred",
+            "parentConversationId": "coord-post-handoff-pred",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Post-handoff stale predecessor",
+        });
+        let (_, _, ver_before) = find_assignment(&client, OWNER_ID, "asgn-post-handoff-pred")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-post-handoff-pred",
+            Some("att-old"),
+            &scope,
+            "cancelled",
+            "",
+            Some("planned_restart"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "post-handoff stale predecessor settlement must not write or wake: {recorded:?}"
+        );
+        let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, "asgn-post-handoff-pred")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("running"), "{doc}");
+        assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
+        assert_eq!(
+            doc["task_id"],
+            json!("conversation-attempt:att-succ"),
+            "{doc}"
+        );
+        assert_eq!(doc["restart_resumed_from"], json!("att-old"), "{doc}");
+        assert!(doc.get("settled_attempt_id").is_none(), "{doc}");
+        assert!(doc.get("parent_notified_attempt_id").is_none(), "{doc}");
+        assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn post_handoff_current_successor_settlement_is_accepted() {
+        let db = IsolatedDb::start("post-handoff-successor-settle");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("post-handoff-successor-settle-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-post-handoff-succ",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(
+            &client,
+            "worker-post-handoff-succ",
+            &proj_str,
+            "task_worker_l2",
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-post-handoff-succ"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-post-handoff-succ",
+                "parent_conversation_id": "coord-post-handoff-succ",
+                "worker_conversation_id": "worker-post-handoff-succ",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Post-handoff successor",
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-succ",
+                "restart_resumed_from": "att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-post-handoff-succ",
+            "parentConversationId": "coord-post-handoff-succ",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Post-handoff successor",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-post-handoff-succ",
+            Some("att-succ"),
+            &scope,
+            "completed",
+            "successor finished after handoff",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-post-handoff-succ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-succ"), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!("att-succ"),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-post-handoff-succ");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("successor finished after handoff"),
+            "parent coordinator must be woken: {coord_text}"
+        );
     }
 
     #[test]

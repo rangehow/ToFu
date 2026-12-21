@@ -1114,6 +1114,28 @@ function verifyArtifacts(options) {
       binaries.push(record);
       continue;
     }
+    const bytes = fileCache.inspect(artifact.file).bytes || Buffer.alloc(0);
+    if (closure.binary === FINGERPRINT_BINARY) {
+      record.sourceFingerprint = sourceFingerprint(project, artifact.file);
+      if (record.sourceFingerprint.status === "mismatch" || record.sourceFingerprint.status === "unavailable") {
+        failures.push({
+          reason: record.sourceFingerprint.status === "mismatch"
+            ? REASON.FINGERPRINT_MISMATCH
+            : REASON.FINGERPRINT_UNAVAILABLE,
+          role: artifact.role,
+          path: artifact.path,
+          sha256: artifact.sha256,
+          detail: record.sourceFingerprint.detail,
+        });
+      }
+    }
+    const fingerprintByteBound = Boolean(
+      record.sourceFingerprint
+      && record.sourceFingerprint.status === "match"
+      && typeof record.sourceFingerprint.embedded === "string"
+      && /^[0-9a-f]{64}$/.test(record.sourceFingerprint.embedded)
+      && bytes.includes(Buffer.from(record.sourceFingerprint.embedded, "utf8"))
+    );
     const derived = derive(deriveDirs);
     record.derivedFrom = deriveDirs;
     record.literalsScannedRevisions = derived.scannedRevisions;
@@ -1129,13 +1151,29 @@ function verifyArtifacts(options) {
           + `[${deriveDirs.join(", ")}] for ${closure.binary}: this build cannot prove its bytes belong to ${revision.slice(0, 12)}`,
       });
     } else {
-      const bytes = fileCache.inspect(artifact.file).bytes || Buffer.alloc(0);
-      let absent = 0;
+      let presentCount = 0;
+      const missingCandidates = [];
       for (const candidate of derived.literals) {
         const present = bytes.includes(Buffer.from(candidate.literal, "utf8"));
         record.literals.push({ ...candidate, present });
-        if (!present) {
-          absent += 1;
+        if (present) {
+          presentCount += 1;
+        } else {
+          missingCandidates.push(candidate);
+        }
+      }
+      if (missingCandidates.length === 0) {
+        record.literalStatus = "present";
+      } else if (fingerprintByteBound && presentCount > 0) {
+        // `tofu-manager` is a dual lib+bin crate whose library exports CLI-only
+        // functions (`native_engine::prepare_managed_engine`) that `--gc-sections`
+        // strips from the `tofu-manager` binary. When the binary embeds the exact
+        // 64-hex SHA-256 source-fingerprint over every file in `packages/tofu-manager`
+        // AND at least one active runtime literal is present, dead-stripped lib
+        // symbols are not stale bytes.
+        record.literalStatus = "fingerprint-verified";
+      } else {
+        for (const candidate of missingCandidates) {
           failures.push({
             reason: REASON.LITERAL_ABSENT,
             role: artifact.role,
@@ -1150,21 +1188,7 @@ function verifyArtifacts(options) {
               + `these bytes are not the compilation of ${revision.slice(0, 12)}`,
           });
         }
-      }
-      record.literalStatus = absent === 0 ? "present" : "absent";
-    }
-    if (closure.binary === FINGERPRINT_BINARY) {
-      record.sourceFingerprint = sourceFingerprint(project, artifact.file);
-      if (record.sourceFingerprint.status === "mismatch" || record.sourceFingerprint.status === "unavailable") {
-        failures.push({
-          reason: record.sourceFingerprint.status === "mismatch"
-            ? REASON.FINGERPRINT_MISMATCH
-            : REASON.FINGERPRINT_UNAVAILABLE,
-          role: artifact.role,
-          path: artifact.path,
-          sha256: artifact.sha256,
-          detail: record.sourceFingerprint.detail,
-        });
+        record.literalStatus = "absent";
       }
     }
     binaries.push(record);

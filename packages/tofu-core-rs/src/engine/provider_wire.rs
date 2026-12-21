@@ -1271,6 +1271,25 @@ fn reasoning_from_finished_message(
         .and_then(Value::as_str)
         .filter(|data| !data.is_empty())
         .map(str::to_owned);
+    // Gemini thought signatures ride on individual tool calls
+    // (`extra_content.google.thought_signature`); the engine reasoning
+    // channel already replays a signature onto the first tool call it
+    // belongs to, so fold every call's signature into this block instead
+    // of refusing the round for carrying provider-private metadata.
+    let gemini_signature = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|call| {
+            call.get("extra_content")?
+                .get("google")?
+                .get("thought_signature")?
+                .as_str()
+                .filter(|signature| !signature.is_empty())
+                .map(str::to_owned)
+        });
+    let signature = signature.or(gemini_signature);
     if text.is_none() && signature.is_none() && redacted_data.is_none() {
         return Vec::new();
     }
@@ -1280,6 +1299,37 @@ fn reasoning_from_finished_message(
         redacted_data,
         provider_hint: None,
     }]
+}
+
+/// Bounded, key-only description of a finished message the engine cannot
+/// replay losslessly. Names the offending finish reason, message keys and
+/// per-call keys so the settlement log identifies the drifted field instead
+/// of repeating one opaque string for three distinct gates.
+fn replay_refusal_detail(done: &stream::Finished) -> String {
+    let finish_reason = done.finish_reason();
+    let mut detail = format!("unsupported engine replay metadata: finish_reason={finish_reason}");
+    let message_keys: Vec<&str> = done.message.keys().map(String::as_str).collect();
+    detail.push_str(&format!(" message_keys=[{}]", message_keys.join(",")));
+    if let Some(calls) = done.message.get("tool_calls").and_then(Value::as_array) {
+        let mut call_keys: Vec<&str> = Vec::new();
+        for call in calls {
+            if let Some(map) = call.as_object() {
+                let bad: Vec<&str> = map
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| !matches!(*key, "id" | "type" | "function"))
+                    .collect();
+                if !bad.is_empty() {
+                    call_keys.extend(bad);
+                    break;
+                }
+            }
+        }
+        if !call_keys.is_empty() {
+            detail.push_str(&format!(" tool_call_keys=[{}]", call_keys.join(",")));
+        }
+    }
+    detail
 }
 
 fn classify_http_error_outcome(status: u16, detail: String) -> ProviderOutcome {
@@ -1379,7 +1429,10 @@ fn map_parsed_outcome(
             // engine `Message` does not replay it; incremental `stream_decode`
             // projects thinking live through `StreamItem::Thinking` so reasoning
             // models (Anthropic thinking, OpenAI Responses reasoning, Chat reasoning)
-            // complete cleanly.
+            // complete cleanly. Per-call wire fields the parser already converges
+            // (`extra_content` thought signatures, `caller`) are replayable by
+            // construction: every protocol encoder projects `id`/`name`/
+            // `arguments` and drops or re-reads them, so they never refuse.
             let key_allowed = |key: &str| {
                 matches!(key, "role" | "content" | "tool_calls")
                     || (allow_thinking_projection
@@ -1392,14 +1445,17 @@ fn map_parsed_outcome(
                 || done.message.keys().any(|key| !key_allowed(key.as_str()))
                 || calls.into_iter().flatten().any(|call| {
                     call.as_object().is_some_and(|map| {
-                        map.keys()
-                            .any(|key| !["id", "type", "function"].contains(&key.as_str()))
+                        map.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "id" | "type" | "function" | "extra_content" | "caller"
+                            )
+                        })
                     })
                 })
             {
                 ProviderOutcome::Internal {
-                    detail: "unsupported engine replay metadata; inspect ProviderReport.parsed"
-                        .into(),
+                    detail: replay_refusal_detail(done),
                 }
             } else {
                 ProviderOutcome::Completed {

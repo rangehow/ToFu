@@ -154,6 +154,12 @@ For automated agent live verification and zero-friction local shipping, use
        commits, such as test-only parity helpers in
        `packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs` while HTTP routes
        stay owned by `packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs`).
+       For the dual lib+bin `tofu-manager` crate, when the binary's compiled-in
+       SHA-256 `source-fingerprint` both matches the checkout and appears
+       verbatim in the binary's bytes alongside at least one active runtime
+       literal, linker-stripped CLI-only library literals (`native_engine::prepare_managed_engine`)
+       record `literalStatus: "fingerprint-verified"` while any fingerprint
+       mismatch or missing runtime literal still fails closed.
      - Uses persistent deploy scratch (`data/scratch/ship/`), runs post-restart smoke
        + probes (supporting query parameters containing `=` in `METHOD:PATH?k=v:STATUS[=JSON_PATH:VALUE]` via `packages/tofu-xtask/src/ship/probe.rs`) + verify commands with automatic rollback on failure, prunes stale unreferenced hashed bundles under `static/vite/assets/` while keeping both `manifest.json` and `previous-manifest.json` for the zero-downtime rolling window (`packages/tofu-xtask/src/ship/publish.rs`, fail-closed on corrupt/missing manifests), and emits a
        machine-readable verdict. `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) reports read-only `gitWorktrees` and `frontendAssets` hygiene diagnostics without blocking health checks.

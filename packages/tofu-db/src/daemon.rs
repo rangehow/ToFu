@@ -863,14 +863,16 @@ impl Drop for ShutdownSignalGuard {
         let Ok(mut state) = SHUTDOWN_SIGNAL_INSTALLATION.lock() else {
             return;
         };
-        let Some(installation) = state.as_mut() else {
+        let should_restore = {
+            let Some(installation) = state.as_mut() else {
+                return;
+            };
+            installation.active = installation.active.saturating_sub(1);
+            installation.active == 0
+        };
+        let Some(installation) = (if should_restore { state.take() } else { None }) else {
             return;
         };
-        installation.active = installation.active.saturating_sub(1);
-        if installation.active > 0 {
-            return;
-        }
-        let installation = state.take().expect("checked active installation");
         drop(state);
         unsafe {
             libc::signal(libc::SIGTERM, installation.previous_term);

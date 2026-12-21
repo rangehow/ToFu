@@ -3116,9 +3116,9 @@ impl ProviderNetworks {
     }
 }
 
-/// The standalone runner and memory tools receive the data root instead of
-/// the server's policy directory. Keep the owner in the cache key.
-pub(super) fn model_transport_for_data_root(
+/// The standalone runner, memory tools, and paper panel tools receive the data
+/// root instead of the server's policy directory. Keep the owner in the cache key.
+pub(crate) fn model_transport_for_data_root(
     owner: u64,
     root: &std::path::Path,
 ) -> Result<Arc<HttpStreamingTransport>, TransportFailure> {

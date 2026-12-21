@@ -161,35 +161,105 @@ fn stage_referenced_figure_assets(
     }
 }
 
+fn is_pure_numeric_tick_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let has_word = trimmed.split_whitespace().any(|tok| {
+        let mut run = 0usize;
+        for c in tok.chars() {
+            if c.is_ascii_alphabetic() {
+                run += 1;
+                if run >= 2 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    });
+    !has_word
+}
+
 fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>) {
+    static RE_BLOCK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_LINE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static RE_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE_WORD.get_or_init(|| {
+    let re_block = RE_BLOCK.get_or_init(|| {
+        regex::Regex::new(r#"(?s)<block\b[^>]*>(.*?)</block>"#).expect("static block regex")
+    });
+    let re_line = RE_LINE.get_or_init(|| {
+        regex::Regex::new(r#"(?s)<line\b[^>]*>(.*?)</line>"#).expect("static line regex")
+    });
+    let re_word = RE_WORD.get_or_init(|| {
         regex::Regex::new(
             r#"<word\s+xMin="([0-9.]+)"\s+yMin="([0-9.]+)"\s+xMax="([0-9.]+)"\s+yMax="([0-9.]+)">([^<]*)</word>"#,
         )
         .expect("static word regex")
     });
-    let mut words: Vec<String> = Vec::new();
+
     let mut heights: Vec<f64> = Vec::new();
-    for cap in re.captures_iter(bbox_xml) {
-        let y0: f64 = cap[2].parse().unwrap_or(0.0);
-        let y1: f64 = cap[4].parse().unwrap_or(0.0);
-        let txt = cap[5]
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .trim()
-            .to_string();
-        if txt.is_empty() {
-            continue;
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut max_block_prose_chars: usize = 0;
+
+    let mut process_block = |block_xml: &str| {
+        let mut line_slices: Vec<&str> = re_line
+            .captures_iter(block_xml)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if line_slices.is_empty() {
+            line_slices.push(block_xml);
         }
-        let h = (y1 - y0).abs();
-        if (2.0..=60.0).contains(&h) {
-            heights.push(h);
+        let mut block_non_tick_lines: Vec<String> = Vec::new();
+        for line_xml in line_slices {
+            let mut line_words: Vec<String> = Vec::new();
+            for cap in re_word.captures_iter(line_xml) {
+                let y0: f64 = cap[2].parse().unwrap_or(0.0);
+                let y1: f64 = cap[4].parse().unwrap_or(0.0);
+                let txt = cap[5]
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .trim()
+                    .to_string();
+                if txt.is_empty() {
+                    continue;
+                }
+                let h = (y1 - y0).abs();
+                if (2.0..=60.0).contains(&h) {
+                    heights.push(h);
+                }
+                line_words.push(txt);
+            }
+            let line_text = line_words.join(" ");
+            if line_text.is_empty() || is_pure_numeric_tick_line(&line_text) {
+                continue;
+            }
+            if labels.len() < 32 && seen_labels.insert(line_text.clone()) {
+                labels.push(line_text.clone());
+            }
+            block_non_tick_lines.push(line_text);
         }
-        words.push(txt);
+        if !block_non_tick_lines.is_empty() {
+            let block_text = block_non_tick_lines.join(" ");
+            max_block_prose_chars = max_block_prose_chars.max(block_text.chars().count());
+        }
+    };
+
+    let mut found_blocks = false;
+    for cap in re_block.captures_iter(bbox_xml) {
+        if let Some(inner) = cap.get(1) {
+            found_blocks = true;
+            process_block(inner.as_str());
+        }
     }
-    let prose_chars: usize = words.iter().map(|w| w.chars().count()).sum();
+    if !found_blocks {
+        process_block(bbox_xml);
+    }
+
     let p10_pt = if heights.is_empty() {
         None
     } else {
@@ -197,14 +267,7 @@ fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>
         let idx = (heights.len() / 10).min(heights.len().saturating_sub(1));
         Some((heights[idx] * 100.0).round() / 100.0)
     };
-    let mut labels = Vec::new();
-    for chunk in words.chunks(4).take(16) {
-        let phrase = chunk.join(" ");
-        if !phrase.is_empty() {
-            labels.push(phrase);
-        }
-    }
-    (labels, prose_chars, p10_pt)
+    (labels, max_block_prose_chars, p10_pt)
 }
 
 fn figure_receipt_root_for(workspace: &Path, asset_path: &Path) -> PathBuf {
@@ -1330,7 +1393,7 @@ fn run_paper_figure_with_context(
             &pixel_audit,
             args.get("panel_width_fraction")
                 .and_then(Value::as_f64)
-                .unwrap_or(0.95),
+                .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.95 }),
             args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.32),
             PanelAlignment::Center,
             has_t2i,
@@ -1483,7 +1546,7 @@ fn run_paper_figure_with_context(
             &pixel_audit,
             args.get("panel_width_fraction")
                 .and_then(Value::as_f64)
-                .unwrap_or(0.92),
+                .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.92 }),
             args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.35),
             PanelAlignment::Center,
             args.get("t2i_assisted").and_then(Value::as_bool).unwrap_or(false),
@@ -3948,5 +4011,45 @@ mod tests {
             assert_eq!(iv["action"], "inspect");
             assert!(iv["figure_audit_receipt"].is_object());
         }
+    }
+
+    #[test]
+    fn extract_bbox_text_metrics_measures_per_block_prose_and_skips_numeric_ticks() {
+        let chart_xml = r#"<doc><page width="476.0" height="198.0">
+          <flow>
+            <block xMin="10" yMin="2" xMax="180" yMax="11">
+              <line xMin="10" yMin="2" xMax="180" yMax="11">
+                <word xMin="10" yMin="2" xMax="25" yMax="11">(a)</word>
+                <word xMin="28" yMin="2" xMax="95" yMax="11">Primary</word>
+                <word xMin="98" yMin="2" xMax="150" yMax="11">Accuracy</word>
+              </line>
+            </block>
+            <block xMin="5" yMin="20" xMax="25" yMax="140">
+              <line xMin="5" yMin="20" xMax="25" yMax="29"><word xMin="5" yMin="20" xMax="25" yMax="29">0.0</word></line>
+              <line xMin="5" yMin="50" xMax="25" yMax="59"><word xMin="5" yMin="50" xMax="25" yMax="59">0.25</word></line>
+              <line xMin="5" yMin="80" xMax="25" yMax="89"><word xMin="5" yMin="80" xMax="25" yMax="89">0.50</word></line>
+              <line xMin="5" yMin="110" xMax="25" yMax="119"><word xMin="5" yMin="110" xMax="25" yMax="119">100%</word></line>
+            </block>
+            <block xMin="300" yMin="20" xMax="420" yMax="60">
+              <line xMin="300" yMin="20" xMax="400" yMax="29"><word xMin="300" yMin="20" xMax="360" yMax="29">Ours</word><word xMin="365" yMin="20" xMax="400" yMax="29">(CF)</word></line>
+              <line xMin="300" yMin="35" xMax="400" yMax="44"><word xMin="300" yMin="35" xMax="370" yMax="44">Baseline</word></line>
+            </block>
+          </flow>
+        </page></doc>"#;
+        let (labels, prose_chars, p10_pt) = extract_bbox_text_metrics(chart_xml);
+        assert_eq!(labels, vec!["(a) Primary Accuracy", "Ours (CF)", "Baseline"]);
+        assert!(prose_chars <= 25, "expected max single-block prose <= 25, got {prose_chars}");
+        assert_eq!(p10_pt, Some(9.0));
+
+        let prose_wall_xml = r#"<doc><page width="400.0" height="200.0">
+          <flow>
+            <block xMin="10" yMin="10" xMax="390" yMax="100">
+              <line xMin="10" yMin="10" xMax="390" yMax="20"><word xMin="10" yMin="10" xMax="390" yMax="20">This paragraph explains the entire methodology in verbose prose inside a figure box rather than using crisp schematic callouts.</word></line>
+              <line xMin="10" yMin="25" xMax="390" yMax="35"><word xMin="10" yMin="25" xMax="390" yMax="35">And it keeps going for another full sentence to trigger the large prose block gate.</word></line>
+            </block>
+          </flow>
+        </page></doc>"#;
+        let (_, wall_chars, _) = extract_bbox_text_metrics(prose_wall_xml);
+        assert!(wall_chars > 160, "expected real prose wall > 160 chars, got {wall_chars}");
     }
 }

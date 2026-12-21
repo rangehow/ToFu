@@ -785,10 +785,148 @@ pub(crate) fn reclaim_watch(
     )))
 }
 
+#[cfg(unix)]
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_shutdown_signal(_: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+#[cfg(unix)]
+type SignalHandler = libc::sighandler_t;
+
+#[cfg(unix)]
+fn install_signal_pair(
+    install: &mut dyn FnMut(libc::c_int, SignalHandler) -> SignalHandler,
+) -> io::Result<(SignalHandler, SignalHandler)> {
+    let handler = on_shutdown_signal as *const () as SignalHandler;
+    let previous_term = install(libc::SIGTERM, handler);
+    if previous_term == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    let previous_int = install(libc::SIGINT, handler);
+    if previous_int == libc::SIG_ERR {
+        let error = io::Error::last_os_error();
+        let _ = install(libc::SIGTERM, previous_term);
+        return Err(error);
+    }
+    Ok((previous_term, previous_int))
+}
+
+#[cfg(unix)]
+struct ShutdownSignalInstallation {
+    active: usize,
+    previous_term: SignalHandler,
+    previous_int: SignalHandler,
+}
+
+#[cfg(unix)]
+static SHUTDOWN_SIGNAL_INSTALLATION: Mutex<Option<ShutdownSignalInstallation>> = Mutex::new(None);
+
+#[cfg(unix)]
+struct ShutdownSignalGuard;
+
+#[cfg(unix)]
+impl ShutdownSignalGuard {
+    fn install() -> io::Result<Self> {
+        let mut state = SHUTDOWN_SIGNAL_INSTALLATION
+            .lock()
+            .map_err(|_| io::Error::other("shutdown signal installation lock is poisoned"))?;
+        if let Some(installation) = state.as_mut() {
+            installation.active += 1;
+            return Ok(Self);
+        }
+        let (previous_term, previous_int) =
+            install_signal_pair(&mut |signum, handler| unsafe { libc::signal(signum, handler) })?;
+        *state = Some(ShutdownSignalInstallation {
+            active: 1,
+            previous_term,
+            previous_int,
+        });
+        Ok(Self)
+    }
+
+    fn requested(&self) -> bool {
+        shutdown_requested()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShutdownSignalGuard {
+    fn drop(&mut self) {
+        let Ok(mut state) = SHUTDOWN_SIGNAL_INSTALLATION.lock() else {
+            return;
+        };
+        let Some(installation) = state.as_mut() else {
+            return;
+        };
+        installation.active = installation.active.saturating_sub(1);
+        if installation.active > 0 {
+            return;
+        }
+        let installation = state.take().expect("checked active installation");
+        drop(state);
+        unsafe {
+            libc::signal(libc::SIGTERM, installation.previous_term);
+            libc::signal(libc::SIGINT, installation.previous_int);
+        }
+    }
+}
+
+/// Non-Unix targets have no POSIX `SIGTERM`/`SIGINT` stop signal: the manager
+/// stops the daemon by closing its control pipe (EOF) and, when the exit wait
+/// expires, terminates the process. The guard stays a no-op so the startup
+/// `requested` checks keep the same shape without installing a signal handler.
+#[cfg(not(unix))]
+struct ShutdownSignalGuard;
+
+#[cfg(not(unix))]
+impl ShutdownSignalGuard {
+    fn install() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn requested(&self) -> bool {
+        false
+    }
+}
+
+fn abort_if_shutdown_requested(requested: &dyn Fn() -> bool, step: &str) -> io::Result<()> {
+    if requested() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("shutdown signal requested during startup ({step})"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
+    config: DaemonConfig,
+    parent_lease_reader: R,
+    readiness_writer: &mut W,
+) -> io::Result<LoopbackListenerMetrics> {
+    let signals = ShutdownSignalGuard::install()?;
+    #[cfg(all(test, unix))]
+    let _serial = TEST_SIGNAL_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    serve_supervised_with(config, parent_lease_reader, readiness_writer, || {
+        signals.requested()
+    })
+}
+
+fn serve_supervised_with<R: Read + Send + 'static, W: Write>(
     mut config: DaemonConfig,
     parent_lease_reader: R,
     readiness_writer: &mut W,
+    requested_shutdown: impl Fn() -> bool,
 ) -> io::Result<LoopbackListenerMetrics> {
     if config.fastpath.is_some() && std::env::var_os("TOFU_DB_DISABLE_ONLINE_BACKGROUND").is_some()
     {
@@ -865,11 +1003,13 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         config.maintenance =
             MaintenanceSchedulerConfig::from_resource_budget(config.resource_budget);
     }
+    abort_if_shutdown_requested(&requested_shutdown, "before authority open")?;
     let at_rest_key = config.at_rest_key.clone();
     let mut authority =
         crate::engine_log::lifecycle_step("startup_timing", "authority_open", || {
             AuthorityDatabase::open_with_key(&config.data_dir, at_rest_key)
         })?;
+    abort_if_shutdown_requested(&requested_shutdown, "after authority open")?;
     // Probe-sized hot-data residency before any read traffic: the legacy
     // fixed defaults (32/16 MiB) thrash on large hosts, and every miss on a
     // network volume is a round trip (2026-09-22 incident).
@@ -975,6 +1115,7 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
                 })
                 .transpose()
         })?;
+    abort_if_shutdown_requested(&requested_shutdown, "after search projection open")?;
     let authenticator = Arc::new(StorageV2Authenticator::new(
         &config.auth_token,
         config.scope,
@@ -1002,6 +1143,7 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         };
     #[cfg(not(unix))]
     let unix_socket_path: Option<PathBuf> = None;
+    abort_if_shutdown_requested(&requested_shutdown, "before readiness")?;
     let address = listener.local_addr()?;
     let parent_lease = ParentLeaseMonitor::spawn(parent_lease_reader)?;
     write_readiness(
@@ -1196,11 +1338,17 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         rotation_barrier,
         Some(published_queries),
         || {
+            if requested_shutdown() {
+                return Ok(false);
+            }
             if let Some(observer) = maintenance_observer.as_ref() {
                 observer.require_healthy()?;
             }
             if let Some(observer) = packer_observer.as_ref() {
                 observer.require_healthy()?;
+            }
+            if requested_shutdown() {
+                return Ok(false);
             }
             parent_lease.poll_alive()
         },
@@ -1728,11 +1876,196 @@ pub(crate) fn pack_pace_bytes_per_second_from_env() -> Option<u64> {
     }
 }
 
+#[cfg(all(test, unix))]
+static TEST_SIGNAL_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(all(test, unix))]
+static TEST_SENTINEL_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(test, unix))]
+extern "C" fn test_sentinel_signal(_: libc::c_int) {
+    TEST_SENTINEL_SIGNAL.store(true, Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::generated_storage_v2::MAX_CONNECTION_REUSE_TARGET;
     use crate::resource_probe::LaunchResourceSnapshot;
+
+    #[test]
+    fn startup_stop_request_aborts_after_authority_open_before_projection_or_readiness() {
+        let directory = tempfile::tempdir().unwrap();
+        let authority = directory.path().join("authority");
+        AuthorityDatabase::initialize(&authority).unwrap();
+        let mut secret = [b'k'; 32];
+        let config = DaemonConfig::new(&authority, 11, Some(7), &mut secret).unwrap();
+
+        // The first admission check (before open) passes; the stop request
+        // arrives while the authority open is in flight and must abort after
+        // open, before any projection open or readiness publication.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let requested = || checks.fetch_add(1, Ordering::SeqCst) > 0;
+        let mut readiness = Vec::new();
+        let error = serve_supervised_with(
+            config,
+            io::Cursor::new(Vec::new()),
+            &mut readiness,
+            requested,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            error.to_string().contains("after authority open"),
+            "{error}"
+        );
+        assert!(readiness.is_empty());
+
+        // A request already pending before startup refuses before opening.
+        let mut secret = [b'k'; 32];
+        let config = DaemonConfig::new(&authority, 11, Some(7), &mut secret).unwrap();
+        let mut readiness = Vec::new();
+        let error =
+            serve_supervised_with(config, io::Cursor::new(Vec::new()), &mut readiness, || true)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            error.to_string().contains("before authority open"),
+            "{error}"
+        );
+        assert!(readiness.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_handlers_record_signals_install_idempotently_and_restore_old_handlers() {
+        let _exclusive = TEST_SIGNAL_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        TEST_SENTINEL_SIGNAL.store(false, Ordering::SeqCst);
+        let sentinel = test_sentinel_signal as *const () as SignalHandler;
+        let prior_term = unsafe { libc::signal(libc::SIGTERM, sentinel) };
+        assert_ne!(prior_term, libc::SIG_ERR);
+
+        let first = ShutdownSignalGuard::install().unwrap();
+        assert!(!first.requested());
+        // A repeated/concurrent installer shares the handler and never clears
+        // an already-arrived request.
+        let nested = ShutdownSignalGuard::install().unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0, "raise failed");
+        assert!(first.requested(), "SIGTERM was not recorded");
+        assert!(nested.requested());
+        let repeated = ShutdownSignalGuard::install().unwrap();
+        assert!(
+            shutdown_requested(),
+            "repeated installation cleared the pending stop request"
+        );
+        drop(repeated);
+        assert!(first.requested());
+        drop(nested);
+        assert!(first.requested(), "still-installed guard lost the request");
+        drop(first);
+
+        // Restoring the saved handler means a later SIGTERM reaches the old one.
+        assert!(!TEST_SENTINEL_SIGNAL.load(Ordering::SeqCst));
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(
+            TEST_SENTINEL_SIGNAL.load(Ordering::SeqCst),
+            "old SIGTERM handler was not restored"
+        );
+        unsafe {
+            libc::signal(libc::SIGTERM, prior_term);
+        }
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_installation_failure_is_reported_and_partial_install_is_rolled_back() {
+        let mut calls = Vec::new();
+        let mut install = |signum: libc::c_int, handler: SignalHandler| {
+            calls.push((signum, handler));
+            if signum == libc::SIGTERM {
+                7
+            } else {
+                libc::SIG_ERR
+            }
+        };
+        assert!(install_signal_pair(&mut install).is_err());
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, libc::SIGTERM);
+        assert_eq!(calls[1].0, libc::SIGINT);
+        assert_eq!(
+            calls[2],
+            (libc::SIGTERM, 7),
+            "prior SIGTERM handler restored"
+        );
+
+        let mut term_failure_calls = 0;
+        let mut install = |_: libc::c_int, _: SignalHandler| {
+            term_failure_calls += 1;
+            libc::SIG_ERR
+        };
+        assert!(install_signal_pair(&mut install).is_err());
+        assert_eq!(term_failure_calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_instances_share_one_signal_registration_without_clearing_each_other() {
+        let _exclusive = TEST_SIGNAL_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        let main = ShutdownSignalGuard::install().unwrap();
+        let (installed_tx, installed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let guard = ShutdownSignalGuard::install().unwrap();
+            installed_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            guard.requested()
+        });
+        installed_rx.recv().unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(main.requested(), "main instance did not see SIGTERM");
+        release_tx.send(()).unwrap();
+        assert!(
+            worker.join().unwrap(),
+            "concurrent instance did not see SIGTERM"
+        );
+        // Dropping one instance must not restore the old handler while the
+        // other still owns it, and must not clear the recorded request.
+        let late = ShutdownSignalGuard::install().unwrap();
+        assert!(late.requested());
+        drop(late);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(
+            main.requested(),
+            "handler was restored despite active guard"
+        );
+        drop(main);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_lease_eof_triggers_shutdown_without_sigkill() {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let monitor = ParentLeaseMonitor::spawn(reader).unwrap();
+        assert!(monitor.poll_alive().unwrap());
+        drop(writer); // EOF = manager closed the control pipe
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while monitor.poll_alive().unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "control-pipe EOF did not stop the parent lease monitor"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        monitor.join_if_finished().unwrap();
+    }
 
     #[test]
     fn a_graceful_stop_retires_the_wal_window_into_indexed_history_without_materializing_staged_blocks(

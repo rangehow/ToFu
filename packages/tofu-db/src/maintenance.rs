@@ -3971,6 +3971,68 @@ mod tests {
     }
 
     #[test]
+    fn stop_and_join_waits_for_workers_and_surfaces_their_panic_without_detaching() {
+        let start_scheduler = || {
+            let directory = tempfile::tempdir().unwrap();
+            let database = Arc::new(Mutex::new(
+                AuthorityDatabase::initialize(directory.path()).unwrap(),
+            ));
+            let scheduler = MaintenanceScheduler::start(
+                database,
+                vec![MaintenanceScope::new(7, 11).unwrap()],
+                MaintenanceSchedulerConfig::for_test(Duration::from_millis(10), 1),
+            )
+            .unwrap();
+            scheduler.signal_stop();
+            let real: Vec<_> = std::mem::take(&mut *scheduler.workers.lock().unwrap());
+            for worker in real {
+                worker.join().unwrap();
+            }
+            (directory, scheduler)
+        };
+
+        let (_directory, scheduler) = start_scheduler();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+        let slow = thread::spawn(move || {
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+        });
+        scheduler.workers.lock().unwrap().push(slow);
+        let joining = thread::spawn(move || scheduler.stop_and_join());
+        // Hold the worker past the old detach budget (`done_rx.recv_timeout`):
+        // a `stop_and_join` that gave up on the budget would return while the
+        // worker is still blocked on `release_tx`, while joining the worker
+        // keeps the caller inside `stop_and_join` until it finishes.
+        thread::sleep(
+            crate::authority_gc_online::DRIVER_STOP_JOIN_BUDGET + Duration::from_millis(500),
+        );
+        assert!(
+            !joining.is_finished(),
+            "stop_and_join detached a live worker after DRIVER_STOP_JOIN_BUDGET and returned before it exited"
+        );
+        assert!(
+            matches!(
+                finished_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the slow worker must still be running before stop_and_join may return"
+        );
+        release_tx.send(()).unwrap();
+        joining.join().unwrap().unwrap();
+        assert!(
+            finished_rx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "stop_and_join returned without evidence that the worker completed"
+        );
+
+        let (_directory, scheduler) = start_scheduler();
+        let panicked = thread::spawn(|| panic!("intentional maintenance worker panic"));
+        scheduler.workers.lock().unwrap().push(panicked);
+        let error = scheduler.stop_and_join().unwrap_err();
+        assert!(error.to_string().contains("worker panicked"), "{error}");
+    }
+
+    #[test]
     fn idle_overlay_drain_emits_zero_wakeups_and_wakes_immediately_on_trigger() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

@@ -36,6 +36,7 @@ USAGE:
   tofu-project-cli validate-delivery-manifest [--into <CHECKOUT>] [--manifest <PATH>]
   tofu-project-cli prune-worktrees [--into <CHECKOUT>] [--dry-run | --apply] [--json]
   tofu-project-cli cancel-worktree <WORKTREE_PATH> [--into <CHECKOUT>] [--json]
+  tofu-project-cli wip-snapshot [--into <CHECKOUT>] [--ref <refs/wip/...>] [--message <TEXT>]
   tofu-project-cli version
 ";
 
@@ -508,6 +509,20 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         return match run_landing(args) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args[0] == "wip-snapshot" {
+        return match crate::wip_snapshot::parse_args(&args[1..])
+            .and_then(|options| crate::wip_snapshot::snapshot(&options))
+        {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::FAILURE

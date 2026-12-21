@@ -129,6 +129,33 @@ The preview is advisory because other writers can change the checkout after it
 runs. A publisher revalidates the same inputs while holding the Git index lock
 before changing the checkout.
 
+### Preserving uncommitted work: `wip-snapshot`
+
+`tofu-project-cli wip-snapshot [--into <checkout>] [--ref refs/wip/<name>]
+[--message <text>]` captures the checkout's tracked edits, deletions, staged
+additions and untracked (non-ignored) files as a commit whose parent is
+`HEAD`, and points only the named ref at it (default `refs/wip/<HEAD-12>`).
+Use it before any operation that could lose uncommitted work; it replaces
+`git stash`, which mutates the working tree.
+
+The snapshot is built in a private scratch `GIT_INDEX_FILE` seeded from `HEAD`
+(`read-tree`, `add -A`, `write-tree`, `commit-tree`), and every Git call runs
+with `GIT_OPTIONAL_LOCKS=0`. The working files, the checkout's index, `HEAD`,
+branches and the stash are never written. `--ref` must be under `refs/` and
+outside the `refs/heads`, `refs/tags`, `refs/remotes` and `refs/stash`
+namespaces (both the bare namespace ref and every subpath under it); an
+existing ref is moved with compare-and-swap and its old value is returned as
+`previous_ref_value`.
+
+Stdout is one JSON object: `status`, `checkout`, `ref`, `base_head`,
+`head_tree`, `commit`, `tree`, `previous_ref_value`, `clean` (tree equals
+`HEAD`'s tree), `paths` (`{status, path, untracked}` relative to `HEAD`, from
+`diff-tree`) and `status_fingerprint` (SHA-256 of `git status --porcelain=v1 -z
+--untracked-files=all`; it detects path-set changes only, so compare `tree` for
+content identity). Recover with `git restore --source=<ref> --worktree -- <path>`
+or `git read-tree`/`git checkout <ref> -- <path>` in a scratch worktree.
+Spec: `packages/tofu-project/tests/wip_snapshot.rs`.
+
 ### Rust publication and recovery
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.

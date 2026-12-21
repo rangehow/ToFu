@@ -1607,6 +1607,70 @@ fn authority_acquisition_wakes_via_condvar_on_background_release() {
 }
 
 #[test]
+fn uncontended_foreground_acquisition_and_replica_build_record_no_wait_pressure() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
+    let admission = crate::authority_admission::AuthorityAdmission::default();
+    for _ in 0..1000 {
+        let acquired =
+            acquire_authority_until(&database, 60_000, &mut || true, &admission).unwrap();
+        assert!(matches!(acquired, AuthorityAcquisition::Acquired(_)));
+    }
+    assert_eq!(
+        admission.foreground_wait_nanos(),
+        0,
+        "1000 uncontended authority acquisitions must record no foreground wait"
+    );
+    let ReplicaBuildOutcome::Built(replica) = build_replica_until(
+        &database,
+        60_000,
+        &mut || true,
+        &admission,
+        ReplicaPurpose::Query,
+        None,
+    )
+    .unwrap() else {
+        panic!("uncontended replica build must succeed")
+    };
+    drop(replica);
+    assert_eq!(
+        admission.foreground_wait_nanos(),
+        0,
+        "replica construction without contention must record no foreground wait"
+    );
+}
+
+#[test]
+fn blocked_foreground_authority_acquisition_records_contended_wait() {
+    let directory = tempfile::tempdir().unwrap();
+    let authority = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let admission = authority.authority_admission();
+    let database = Arc::new(Mutex::new(authority));
+    let held = database.lock().unwrap();
+    let wait_db = Arc::clone(&database);
+    let wait_admission = Arc::clone(&admission);
+    let waiter = thread::spawn(move || {
+        let acquired =
+            acquire_authority_until(&wait_db, 5_000, &mut || true, &wait_admission).unwrap();
+        assert!(matches!(acquired, AuthorityAcquisition::Acquired(_)));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !admission.has_waiters() {
+        assert!(
+            Instant::now() < deadline,
+            "foreground acquisition never blocked on the authority mutex"
+        );
+        thread::yield_now();
+    }
+    drop(held);
+    waiter.join().unwrap();
+    assert!(
+        admission.foreground_wait_nanos() > 0,
+        "blocking on a held authority mutex must record contended foreground wait"
+    );
+}
+
+#[test]
 fn connection_rejects_wrong_token_without_ack_or_storage_io() {
     let vfs = Arc::new(DeterministicVfs::new(None));
     vfs.create_dir(std::path::Path::new("/data")).unwrap();

@@ -54,6 +54,7 @@ pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
 mod paper_domain;
+pub mod paper_panel;
 pub mod paper_studio;
 pub(crate) mod project_files;
 pub mod ptc_runtime;
@@ -257,6 +258,8 @@ pub struct ProductionToolPort {
     router_project: Option<Arc<RouterProjectTool>>,
     channel_outbox_wake: Option<coordination_runtime::ChannelOutboxWake>,
     media_provider: Option<Arc<MediaGenTool>>,
+    oauth_manager: Option<Arc<super::oauth::OAuthTokenManager>>,
+    current_model: Option<String>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
     tenant_id: Option<String>,
@@ -376,6 +379,8 @@ impl ProductionToolPort {
             router_project: None,
             channel_outbox_wake: None,
             media_provider: None,
+            oauth_manager: None,
+            current_model: None,
             dag_read_only: false,
             data_root: None,
             tenant_id: None,
@@ -482,6 +487,22 @@ impl ProductionToolPort {
     /// `generate_audio_stem`) backed by ToFu's shared network & provider routing authority.
     pub fn with_media_provider(mut self, provider: Arc<MediaGenTool>) -> Self {
         self.media_provider = Some(provider);
+        self
+    }
+
+    pub fn with_oauth_manager(
+        mut self,
+        oauth: Arc<super::oauth::OAuthTokenManager>,
+    ) -> Self {
+        self.oauth_manager = Some(oauth);
+        self
+    }
+
+    pub fn with_current_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        if !m.trim().is_empty() {
+            self.current_model = Some(m);
+        }
         self
     }
 
@@ -1354,6 +1375,18 @@ impl ProductionToolPort {
                 }
             }
             "ask_human" | "ask_user_question" | "request_approval" => {
+                if args.get("blocking").and_then(Value::as_bool) == Some(false) {
+                    return match self.record_nonblocking_question(call, args) {
+                        Ok(value) => ToolRun::Finished {
+                            output: value.to_string(),
+                            is_error: false,
+                        },
+                        Err(reason) => ToolRun::Finished {
+                            output: format!("Error showing question: {reason}"),
+                            is_error: true,
+                        },
+                    };
+                }
                 let guidance_id = args
                     .get("guidance_id")
                     .or_else(|| args.get("guidanceId"))
@@ -2631,9 +2664,16 @@ impl ProductionToolPort {
                 | "paper_audit"
                 | "venue_submission_policy" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match paper_studio::run_paper_studio_tool(
-                        &deliverable_ws,
-                        self.owner_user_id,
+                    let fallback_roots = self.approval_fallback_roots();
+                    let studio_ctx = paper_studio::PaperStudioContext {
+                        workspace: &deliverable_ws,
+                        owner_user_id: self.owner_user_id,
+                        session_role: self.session_role,
+                        fallback_approval_roots: &fallback_roots,
+                        media_provider: self.media_provider.as_deref(),
+                    };
+                    match paper_studio::run_paper_studio_tool_with_context(
+                        &studio_ctx,
                         &call.name,
                         args,
                     ) {
@@ -2646,6 +2686,36 @@ impl ProductionToolPort {
                                 is_error: false,
                             }
                         }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "paper_panel_review" | "paper_novelty_audit" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    let tenant = self.tenant_id.as_deref().unwrap_or("");
+                    let panel_ctx = paper_panel::PaperPanelContext {
+                        workspace: &deliverable_ws,
+                        owner_user_id: self.owner_user_id,
+                        tenant_id: tenant,
+                        storage_client: self.storage_client.as_ref(),
+                        data_root: self.data_root.as_deref(),
+                        oauth_manager: self.oauth_manager.as_ref(),
+                        current_model: self.current_model.as_deref(),
+                        web_config: &self.web_config,
+                        cancel,
+                    };
+                    let res = if call.name == "paper_panel_review" {
+                        paper_panel::run_paper_panel_review(&panel_ctx, args)
+                    } else {
+                        paper_panel::run_paper_novelty_audit(&panel_ctx, args)
+                    };
+                    match res {
+                        Ok(output) => ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        },
                         Err(output) => ToolRun::Finished {
                             output,
                             is_error: true,
@@ -4334,20 +4404,30 @@ impl ProductionToolPort {
             };
         }
         if is_human_gate_tool(child_name) {
-            let reason = if let Some(role_refusal) = human_gate_refusal(self.session_role) {
-                format!("{role_refusal} (tool {child_name:?} refused)")
-            } else {
-                format!(
-                    "Refused: blocking human gate tool '{child_name}' cannot run nested inside execute (no top-level human_guidance_request card is published). Call top-level `{child_name}` directly instead, or use non-blocking `request_user_decision(blocking=false)`."
-                )
-            };
-            return ptc_runtime::PtcChildOutcome {
-                call_id: child_call_id,
-                name: child_name.to_owned(),
-                output: reason,
-                is_error: true,
-                read_only: false,
-            };
+            let blocking = child_args
+                .get("blocking")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if let Some(role_refusal) = human_gate_refusal(self.session_role) {
+                return ptc_runtime::PtcChildOutcome {
+                    call_id: child_call_id,
+                    name: child_name.to_owned(),
+                    output: format!("{role_refusal} (tool {child_name:?} refused)"),
+                    is_error: true,
+                    read_only: false,
+                };
+            }
+            if blocking {
+                return ptc_runtime::PtcChildOutcome {
+                    call_id: child_call_id,
+                    name: child_name.to_owned(),
+                    output: format!(
+                        "Refused: blocking human gate tool '{child_name}' cannot run nested inside execute (no top-level human_guidance_request card is published). Call `{child_name}` directly as a top-level tool instead, or pass `blocking=false` / use non-blocking `request_user_decision(blocking=false)`."
+                    ),
+                    is_error: true,
+                    read_only: false,
+                };
+            }
         }
 
         let args_str = serde_json::to_string(child_args).unwrap_or_else(|_| "{}".to_owned());
@@ -4610,15 +4690,23 @@ impl ProductionToolPort {
             return refused;
         }
         if is_human_gate_tool(&child_call.name) {
-            let reason = if let Some(role_refusal) = human_gate_refusal(self.session_role) {
-                format!("{role_refusal} (tool {:?} refused)", child_call.name)
-            } else {
-                format!(
-                    "blocking human gate tool {:?} cannot run nested inside execute; call top-level `{}` directly or use non-blocking `request_user_decision(blocking=false)`",
-                    child_call.name, child_call.name
-                )
-            };
-            return ToolRun::RefusedBeforeEntry { reason };
+            if let Some(role_refusal) = human_gate_refusal(self.session_role) {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: format!("{role_refusal} (tool {:?} refused)", child_call.name),
+                };
+            }
+            let blocking = serde_json::from_str::<Value>(&child_call.arguments)
+                .ok()
+                .and_then(|args| args.get("blocking").and_then(Value::as_bool))
+                .unwrap_or(true);
+            if blocking {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: format!(
+                        "blocking human gate tool `{}` cannot run inside execute: invoke `{}` directly as a top-level tool so the owner sees the question and the turn can wait safely (or pass blocking=false).",
+                        child_call.name, child_call.name
+                    ),
+                };
+            }
         }
         let child_publish = publish.map(|outer| {
             let outer = Arc::clone(outer);

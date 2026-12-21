@@ -1,19 +1,13 @@
-//! Reader/validator for externally produced figure measurement receipts
+//! Content-addressed figure measurement & quality audit receipts
 //! (`.tofu/figure_audits.json`, schema `tofu.paper.figure-audits/v1`).
 //!
-//! This module was added by the figure-quality mechanism change; it is a new
-//! reader, not a pre-existing producer. This repository contains no production
-//! writer for `.tofu/figure_audits.json` (`upsert_receipt_entry` is a test /
-//! fixture helper used only by tests): live receipt files are produced
-//! externally (e.g. by the owner/paper workflow).
-//!
-//! Anti-forgery boundary: a receipt has NO per-row checksum and only a
-//! SHA-256 binding between the measured PDF bytes (`asset_sha256`) and the
-//! self-reported measurement values. The JSON schema is validated strictly
-//! (`deny_unknown_fields`, required fields, value ranges, strict relative
-//! paths), and a receipt is accepted only when its `figure_label` exactly
-//! matches an actual TeX figure float label and the live requested PDF bytes
-//! hash to `asset_sha256`. When both a receipt and a valid
+//! `paper_figure` (`paper_studio.rs`) and external paper workflows persist
+//! SHA-256-bound measurement receipts here. For manuscript submission readiness,
+//! `project_overview::audit_overview_figures_with_receipts` strictly validates
+//! schema (`deny_unknown_fields`, required fields, value ranges, strict relative
+//! paths), requires an exact TeX float `figure_label` match, and verifies the
+//! live requested PDF bytes against `asset_sha256` (rejecting symlinks,
+//! traversal, and suffix lookalikes). When both a receipt and a valid
 //! `reports/figure_measurements.json` sidecar exist, the sidecar (which adds a
 //! canonical row checksum and manuscript binding) takes precedence.
 
@@ -135,9 +129,10 @@ fn validate_receipt_entry(entry: &FigureAuditReceiptEntry) -> Result<(), String>
     if !is_lower_hex_64(&entry.asset_sha256) {
         return Err("asset_sha256 must be 64 lowercase hex".to_string());
     }
-    match entry.figure_label.as_deref() {
-        Some(label) if !label.trim().is_empty() && label.trim() == label => {}
-        _ => return Err("figure_label must be a non-empty exact TeX label".to_string()),
+    if let Some(label) = entry.figure_label.as_deref() {
+        if label.trim().is_empty() || label.trim() != label {
+            return Err("figure_label must be a non-empty exact TeX label".to_string());
+        }
     }
     if !entry.panel_width_fraction.is_finite()
         || entry.panel_width_fraction <= 0.0
@@ -211,7 +206,6 @@ pub fn load_receipt_store(root: &Path) -> FigureAuditReceiptStore {
     store
 }
 
-/// Test/fixture helper only: this repository has no production receipt writer.
 /// Atomically upsert one measured figure audit receipt into `<root>/.tofu/figure_audits.json`.
 pub fn upsert_receipt_entry(root: &Path, entry: FigureAuditReceiptEntry) -> Result<(), String> {
     validate_receipt_entry(&entry)?;
@@ -315,6 +309,26 @@ pub fn verified_receipt_for_asset(
     if !expected_figure_labels.contains(&label) {
         return None;
     }
+    validate_receipt_entry(entry).ok()?;
+    let actual_sha = hash_regular_file_under_root(root, &key)?;
+    if actual_sha.eq_ignore_ascii_case(&entry.asset_sha256) {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
+/// Look up a receipt by exact normalized relative path and verify the SHA-256
+/// of the live asset under `root` without requiring a TeX float label match.
+/// Intended for standalone figure auditing (`paper_audit`); manuscript readiness
+/// gates MUST use [`verified_receipt_for_disk_file`] or [`verified_receipt_for_asset`].
+pub fn verified_receipt_for_asset_unbound(
+    store: &FigureAuditReceiptStore,
+    root: &Path,
+    asset_rel_path: &str,
+) -> Option<FigureAuditReceiptEntry> {
+    let key = strict_rel_path(asset_rel_path)?;
+    let entry = store.entries.get(&key)?;
     validate_receipt_entry(entry).ok()?;
     let actual_sha = hash_regular_file_under_root(root, &key)?;
     if actual_sha.eq_ignore_ascii_case(&entry.asset_sha256) {

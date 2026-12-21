@@ -292,6 +292,106 @@ pub fn openalex_record(item: &Value) -> Value {
 }
 
 /// True when `venue` matches a CCF-A main conference (official 7th edition AI/ML/NLP/CV/DM/Systems/DB/SE/Security).
+/// Current calendar year in UTC (derived from system clock, avoiding stale hardcoded years).
+pub fn current_utc_year() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_767_225_600);
+    1970 + (secs / 31_556_952)
+}
+
+fn frontier_arxiv_prefix(current_year: i64) -> String {
+    let yy = (current_year - 1).clamp(2000, 2099) % 100;
+    format!("{yy:02}01")
+}
+
+/// Build taxonomy-aware multi-angle literature survey queries covering core problem,
+/// mechanism synonyms, competing baselines, negative/counterevidence studies, and recent surveys.
+pub fn build_comprehensive_survey_queries(
+    title: &str,
+    method_terms: &[String],
+    problem_terms: &[String],
+) -> Vec<(String, String)> {
+    // Academic paper titles often place a literary hook before `:` and the technical
+    // descriptors after `:`. Prefer the technical subtitle when non-trivial.
+    let technical_span = title
+        .split_once(':')
+        .map(|(_, rhs)| rhs.trim())
+        .filter(|rhs| rhs.split_whitespace().count() >= 3)
+        .unwrap_or(title);
+    let sanitize_keywords = |raw: &str, max_terms: usize| -> String {
+        const STOP: &[&str] = &[
+            "the", "and", "for", "with", "from", "into", "under", "over", "via", "using",
+            "without", "when", "what", "why", "how", "does", "can", "not", "all", "are",
+            "its", "our", "their", "this", "that", "through", "toward", "towards", "beyond",
+            "between", "across", "nothing", "paying",
+        ];
+        raw.chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c.is_whitespace() || c == '-' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .filter(|w| {
+                let lc = w.to_ascii_lowercase();
+                w.len() >= 2 && !STOP.contains(&lc.as_str())
+            })
+            .take(max_terms)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let core = sanitize_keywords(technical_span, 6);
+    let fallback_core = sanitize_keywords(title, 6);
+    let core = if core.is_empty() { fallback_core } else { core };
+    let mut out = Vec::new();
+    if !core.is_empty() {
+        out.push(("direct".to_string(), core.clone()));
+    }
+    let method_str: String = method_terms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let problem_str: String = problem_terms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !method_str.is_empty() {
+        out.push(("mechanism".to_string(), method_str.clone()));
+        out.push((
+            "competing_baseline".to_string(),
+            format!("{method_str} baseline comparison"),
+        ));
+    }
+    if !problem_str.is_empty() {
+        out.push((
+            "problem_survey".to_string(),
+            format!("{problem_str} survey benchmark"),
+        ));
+        out.push((
+            "counterevidence".to_string(),
+            format!("{problem_str} failure limitation analysis"),
+        ));
+    } else if !core.is_empty() {
+        out.push(("problem_survey".to_string(), format!("{core} survey")));
+        out.push((
+            "counterevidence".to_string(),
+            format!("{core} limitation failure"),
+        ));
+    }
+    out
+}
+
 pub fn is_ccfa_venue(venue: &str) -> bool {
     let lc = venue.to_lowercase();
     if lc.is_empty() || lc.contains("workshop") || lc.contains("findings") {
@@ -746,8 +846,10 @@ impl DiscoveryCorpusState {
         let impact = (1.0 + cites).ln() / 10.0; // ~0.69 at 1k cites, ~0.92 at 10k cites
         let year = row.get("year").and_then(Value::as_i64).unwrap_or(0);
         let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
-        let recent_arxiv =
-            aid.len() >= 4 && aid[..4].chars().all(|c| c.is_ascii_digit()) && &aid[..4] >= "2501";
+        let recent_prefix = frontier_arxiv_prefix(current_year);
+        let recent_arxiv = aid.len() >= 4
+            && aid[..4].chars().all(|c| c.is_ascii_digit())
+            && aid[..4] >= *recent_prefix;
         let recency = if year >= current_year - 1 || recent_arxiv {
             0.20
         } else if year >= current_year - 2 {
@@ -787,9 +889,24 @@ impl DiscoveryCorpusState {
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(idx, (_, row))| {
+            .filter_map(|(idx, (pid, row))| {
                 let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
-                if aid.is_empty() || chosen.contains(aid) {
+                let doi = row.get("doi").and_then(Value::as_str).unwrap_or("");
+                let venue_str = row.get("venue").and_then(Value::as_str).unwrap_or("");
+                let has_abstract = row
+                    .get("abstract")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let key = if !aid.is_empty() {
+                    aid
+                } else if !doi.is_empty() && (is_ccfa_venue(venue_str) || has_abstract) {
+                    doi
+                } else if !pid.is_empty() && is_ccfa_venue(venue_str) && has_abstract {
+                    pid.as_str()
+                } else {
+                    return None;
+                };
+                if chosen.contains(key) {
                     return None;
                 }
                 Some((
@@ -806,13 +923,26 @@ impl DiscoveryCorpusState {
                         row: &Map<String, Value>,
                         role: &str| {
             let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
-            if !aid.is_empty() && chosen.insert(aid.to_string()) {
+            let doi = row.get("doi").and_then(Value::as_str).unwrap_or("");
+            let pid = row.get("paper_id").and_then(Value::as_str).unwrap_or("");
+            let dedup_key = if !aid.is_empty() {
+                aid
+            } else if !doi.is_empty() {
+                doi
+            } else {
+                pid
+            };
+            if !dedup_key.is_empty() && chosen.insert(dedup_key.to_string()) {
                 selected.push(json!({
                     "arxiv_id": aid,
+                    "doi": doi,
+                    "paper_id": pid,
                     "title": row.get("title").and_then(Value::as_str).unwrap_or(""),
                     "year": row.get("year").cloned().unwrap_or(Value::Null),
                     "venue": row.get("venue").and_then(Value::as_str).unwrap_or(""),
                     "citation_count": row.get("citation_count").cloned().unwrap_or(Value::Null),
+                    "open_access_pdf": row.get("open_access_pdf").cloned().unwrap_or(Value::Null),
+                    "abstract": row.get("abstract").cloned().unwrap_or(Value::Null),
                     "selection_role": role,
                 }));
             }
@@ -856,6 +986,7 @@ impl DiscoveryCorpusState {
         }
 
         // Pass 2: Frontier recent SOTA (current_year - 1 ..= current_year)
+        let recent_prefix = frontier_arxiv_prefix(current_year);
         let mut frontier: Vec<_> = candidates
             .iter()
             .filter(|(_, row, rel, _)| {
@@ -863,7 +994,7 @@ impl DiscoveryCorpusState {
                 let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
                 let recent_aid = aid.len() >= 4
                     && aid[..4].chars().all(|c| c.is_ascii_digit())
-                    && &aid[..4] >= "2501";
+                    && aid[..4] >= *recent_prefix;
                 *rel > 0.0 && (yr >= current_year - 1 || recent_aid)
             })
             .collect();
@@ -971,7 +1102,7 @@ impl DiscoveryCorpusState {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let mastery = self.mastery_score(&paper, 2026);
+            let mastery = self.mastery_score(&paper, current_utc_year());
             paper.insert("relevance_score".into(), json!(rel));
             paper.insert(
                 "mastery_score".into(),

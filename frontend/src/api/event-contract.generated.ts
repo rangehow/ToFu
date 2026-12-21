@@ -629,6 +629,59 @@ export interface ModelFallbackEvent {
   fallbackKind: string;
   /** human-readable reason (kind: detail, capped at 300 chars) */
   fallbackReason: string;
+  /** optional upstream provider id the turn fell back FROM */
+  fromProvider?: string;
+  /** optional upstream provider id the turn fell back TO */
+  toProvider?: string;
+  /** optional canonical supply_resilience_v1 FailureClass string */
+  failureClass?: string;
+  /** optional upstream reset epoch ms when known */
+  resetAtMs?: number;
+  /** epoch ms when the backend handed this frame to the event chokepoint */
+  emittedAt?: number;
+  /** Server monotonic execution timestamp anchored at acceptance; captured before observers. */
+  executionAtMs?: number;
+  /** Epoch anchor for the producing task execution clock. */
+  executionOriginAtMs?: number;
+  /** Identity of the producing task monotonic clock; never a client clock. */
+  executionClockId?: string;
+  /** Owning executor task id, stamped by delivery. */
+  taskId?: string;
+  /** Owning conversation identity, stamped by task delivery and preserved by push mirrors. */
+  conversationId?: string;
+  /** Producing execution attempt identity; preserves scope through tool dispatch and replay. */
+  attemptId?: string;
+  /** Optional request correlation id, stamped by delivery. */
+  requestId?: string;
+  /** Task-local event sequence, assigned by the runtime. */
+  seq?: number;
+  /** Optional scheduler presentation policy; not execution authority. */
+  flowProjection?: string;
+  /** Optional role of the invocation producing this visible Turn. */
+  turnRole?: string;
+  /** Optional declared presentation side of the invocation. */
+  emits?: string;
+  /** Optional virtual-user presentation identity. */
+  vuMsgId?: string;
+  /** Optional owning Goal run identity. */
+  autopilotRunId?: string;
+}
+
+/** All eligible supply routes are temporarily cooling down and the harness has entered a cancellable, preemptible wait until the earliest known recovery instant before automatically resuming the round. */
+export interface SupplyWaitEvent {
+  type: 'supply_wait';
+  /** epoch ms when the earliest eligible supply route is expected to reopen */
+  wakeAtMs: number;
+  /** wait duration in ms from emission until wakeAtMs */
+  waitMs: number;
+  /** human-readable summary of why the harness is waiting */
+  reason: string;
+  /** optional logical model that will resume when the wait ends */
+  resumingModel?: string;
+  /** optional provider id that will resume when the wait ends */
+  resumingProvider?: string;
+  /** list of TriedRouteReceipt summaries attempted before waiting */
+  triedRoutes?: unknown[];
   /** epoch ms when the backend handed this frame to the event chokepoint */
   emittedAt?: number;
   /** Server monotonic execution timestamp anchored at acceptance; captured before observers. */
@@ -3518,6 +3571,7 @@ export type ContractedWireEvent =
   ModelRequestStartEvent |
   ModelRequestCompleteEvent |
   ModelFallbackEvent |
+  SupplyWaitEvent |
   DeltaEvent |
   DeltaResetEvent |
   ToolEffectEvent |

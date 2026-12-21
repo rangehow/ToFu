@@ -1612,6 +1612,70 @@ fn resolve_target_pending_questions(
     (questions, decision_rows)
 }
 
+/// Derive the session role of a conversation from persisted settings, matching
+/// the same rules used when hydrating nonhuman turns.
+fn role_from_settings(
+    settings: &Map<String, Value>,
+    owner: u64,
+    data_root: Option<&Path>,
+) -> Option<&'static str> {
+    if let Some(role) = settings
+        .get("sessionRole")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+    {
+        let lower = role.to_ascii_lowercase();
+        return match lower.as_str() {
+            "global_router_l0" | "l0" | "global_router" => Some("global_router_l0"),
+            "watchdog" => Some("watchdog"),
+            "project_coordinator_l1" => Some("project_coordinator_l1"),
+            "attended_project_coordinator" | "attended_coordinator" => {
+                Some("attended_project_coordinator")
+            }
+            _ => None,
+        };
+    }
+    if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
+        return Some("global_router_l0");
+    }
+    if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
+        return Some("watchdog");
+    }
+    if settings
+        .get("_coordinatorProvision")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some("project_coordinator_l1");
+    }
+    let project = settings.get("projectPath").and_then(Value::as_str)?;
+    let norm = normalize_project_path(project);
+    if let Some(root) = data_root {
+        if norm == super::coordination_runtime::router_home_path(root, owner) {
+            return Some("global_router_l0");
+        }
+        if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
+            return Some("watchdog");
+        }
+    } else {
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.ends_with(&format!("/router/{owner}")) {
+            return Some("global_router_l0");
+        }
+        if trimmed.ends_with(&format!("/router/{owner}/.tofu-watchdog")) {
+            return Some("watchdog");
+        }
+    }
+    None
+}
+
+fn conversation_settings(doc: &Value) -> Option<&Map<String, Value>> {
+    doc.get("settings")
+        .or_else(|| doc.pointer("/metadata/settings"))
+        .and_then(Value::as_object)
+}
+
 fn build_target_turn_config(
     client: &StorageV2Client,
     owner: u64,
@@ -1621,10 +1685,7 @@ fn build_target_turn_config(
     data_root: Option<&Path>,
     doc: &Value,
 ) -> Map<String, Value> {
-    let settings = doc
-        .get("settings")
-        .or_else(|| doc["metadata"].get("settings"))
-        .and_then(Value::as_object);
+    let settings = conversation_settings(doc);
     let model = explicit_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1640,26 +1701,8 @@ fn build_target_turn_config(
             &mut cfg, settings, None,
         );
         if !cfg.contains_key("sessionRole") {
-            if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
-                cfg.insert("sessionRole".into(), json!("global_router_l0"));
-            } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
-                cfg.insert("sessionRole".into(), json!("watchdog"));
-            } else if settings
-                .get("_coordinatorProvision")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
-            } else if let (Some(root), Some(proj)) = (
-                data_root,
-                settings.get("projectPath").and_then(Value::as_str),
-            ) {
-                let norm = normalize_project_path(proj);
-                if norm == super::coordination_runtime::router_home_path(root, owner) {
-                    cfg.insert("sessionRole".into(), json!("global_router_l0"));
-                } else if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
-                    cfg.insert("sessionRole".into(), json!("watchdog"));
-                }
+            if let Some(role) = role_from_settings(settings, owner, data_root) {
+                cfg.insert("sessionRole".into(), json!(role));
             }
         }
     }
@@ -2767,7 +2810,51 @@ impl WatchQueueCompactionReceipt {
 fn extract_queue_item_watch_event(item: &Value) -> Option<&Value> {
     item.pointer("/payload/_user_msg/_watchEvent")
         .or_else(|| item.pointer("/payload/_watchEvent"))
+        .or_else(|| item.pointer("/_user_msg/_watchEvent"))
+        .or_else(|| item.get("_watchEvent"))
         .filter(|v| v.is_object())
+}
+
+fn has_pending_watch_wake(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    watch_id: &str,
+    target_conv_id: &str,
+    event: WatchEvent,
+) -> bool {
+    let Ok(raw) = client.query(
+        "queue.list",
+        json!({"user_id": owner, "conv_id": subscriber_conv_id, "mode": "full"}).as_object(),
+        None,
+        None,
+    ) else {
+        return false;
+    };
+    let items: Vec<Value> = match raw {
+        Value::Array(arr) => arr,
+        Value::Object(obj) => obj
+            .get("items")
+            .or_else(|| obj.get("rows"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    items.iter().any(|item| {
+        extract_queue_item_watch_event(item).is_some_and(|ev| {
+            ev.get("watch_id")
+                .or_else(|| ev.get("watchId"))
+                .and_then(Value::as_str)
+                == Some(watch_id)
+                && ev
+                    .get("conv_id")
+                    .or_else(|| ev.get("convId"))
+                    .and_then(Value::as_str)
+                    == Some(target_conv_id)
+                && ev.get("event").and_then(Value::as_str) == Some(event.as_str())
+        })
+    })
 }
 
 /// Compact legacy queued watch wake rows for `conv_id`:
@@ -2947,6 +3034,61 @@ pub fn coalesce_pending_watch_wakes(
         }
     }
     receipt
+}
+
+/// True when a dequeued queued row is a routine `completed` wake for a lead/Watchdog
+/// subscriber and must be finalized without starting a model turn.
+pub fn queued_watch_wake_suppressed(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    item: &Value,
+    data_root: Option<&Path>,
+) -> bool {
+    let Some(recorded) = extract_queue_item_watch_event(item) else {
+        return false;
+    };
+    let event_raw = recorded
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if WatchEvent::parse(event_raw) != Some(WatchEvent::Completed) {
+        return false;
+    }
+    let watch_role = recorded
+        .get("watch_id")
+        .or_else(|| recorded.get("watchId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|watch_id| {
+            client
+                .query(
+                    "record.get",
+                    json!({
+                        "namespace": WATCH_NAMESPACE,
+                        "key": watch_record_key(owner, watch_id),
+                        "user_id": owner,
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .ok()
+        })
+        .and_then(|row| {
+            row.pointer("/value/subscriberRole")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let (is_lead, _) = resolve_subscriber_is_lead_or_watchdog(
+        client,
+        owner,
+        subscriber_conv_id,
+        watch_role.as_deref(),
+        data_root,
+    );
+    is_lead
 }
 
 /// Event-driven transition wakeup dispatcher called directly from Turn lifecycle
@@ -3186,7 +3328,18 @@ pub fn dispatch_conversation_watch_transition(
             continue;
         }
 
-        // Ordinary interactive subscribers keep direct Turn/queue wake delivery.
+        // Ordinary interactive subscribers keep direct Turn/queue wake delivery,
+        // coalescing pending duplicate wakes per (watch, target, event).
+        if has_pending_watch_wake(
+            client,
+            owner,
+            &subscriber_conv_id,
+            &watch_id,
+            target_conv_id,
+            event,
+        ) {
+            continue;
+        }
         let subscriber_doc = prefetched_sub_doc.unwrap_or_else(|| {
             read_conversation_doc(client, owner, &subscriber_conv_id, false).unwrap_or(Value::Null)
         });

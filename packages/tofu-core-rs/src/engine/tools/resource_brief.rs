@@ -306,8 +306,34 @@ pub fn read_opencode_free_models(data_root: &Path, owner_user_id: u64) -> Vec<St
     out
 }
 
-pub(crate) fn filter_healthy_opencode_candidates(
-    cached_free: Vec<String>,
+/// Read all cached Antigravity CLI model IDs for `owner_user_id`.
+pub fn read_antigravity_models(data_root: &Path, owner_user_id: u64) -> Vec<String> {
+    let path = data_root
+        .join("runtime-catalog-cache")
+        .join(format!("antigravity_u{owner_user_id}.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    if let Some(models) = doc.get("models").and_then(Value::as_array) {
+        for row in models {
+            if let Some(id) = row["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn filter_healthy_cli_candidates(
+    subscription: &str,
+    cached_models: Vec<String>,
     ledger: &SupplyHealthLedger,
     explicit_model: Option<&str>,
     now_ms: i64,
@@ -318,7 +344,7 @@ pub(crate) fn filter_healthy_opencode_candidates(
         seen.insert(exp.to_owned());
         ordered_candidates.push(exp.to_owned());
     }
-    for id in cached_free {
+    for id in cached_models {
         if seen.insert(id.clone()) {
             ordered_candidates.push(id);
         }
@@ -326,7 +352,7 @@ pub(crate) fn filter_healthy_opencode_candidates(
     let mut healthy = Vec::new();
     let mut skipped = Vec::new();
     for id in ordered_candidates {
-        let supply_id = format!("opencode:{id}");
+        let supply_id = format!("{subscription}:{id}");
         if ledger.is_admissible(&supply_id, now_ms) {
             healthy.push(id);
         } else {
@@ -334,6 +360,15 @@ pub(crate) fn filter_healthy_opencode_candidates(
         }
     }
     (healthy, skipped)
+}
+
+pub(crate) fn filter_healthy_opencode_candidates(
+    cached_free: Vec<String>,
+    ledger: &SupplyHealthLedger,
+    explicit_model: Option<&str>,
+    now_ms: i64,
+) -> (Vec<String>, Vec<String>) {
+    filter_healthy_cli_candidates("opencode", cached_free, ledger, explicit_model, now_ms)
 }
 
 /// Return `(healthy_ordered_models, skipped_cooled_models)` for OpenCode free workers.
@@ -349,6 +384,20 @@ pub fn select_healthy_opencode_models(
     let ledger = load_supply_health(client, owner_user_id);
     let cached_free = read_opencode_free_models(data_root, owner_user_id);
     filter_healthy_opencode_candidates(cached_free, &ledger, explicit_model, now_ms)
+}
+
+/// Return `(healthy_ordered_models, skipped_cooled_models)` for Antigravity CLI
+/// workers/swarms from `runtime-catalog-cache/antigravity_u{owner}.json`.
+pub fn select_healthy_antigravity_models(
+    data_root: &Path,
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    explicit_model: Option<&str>,
+    now_ms: i64,
+) -> (Vec<String>, Vec<String>) {
+    let ledger = load_supply_health(client, owner_user_id);
+    let cached = read_antigravity_models(data_root, owner_user_id);
+    filter_healthy_cli_candidates("antigravity", cached, &ledger, explicit_model, now_ms)
 }
 
 /// Collect normalized intelligence supply units across OpenCode free CLI,
@@ -380,7 +429,8 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
     let mut units = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
-    // 1. OpenCode free CLI pool
+    // 1. OpenCode free CLI pool & Antigravity CLI pool & installed external CLIs
+    let installed_clis = tofu_agent_runtime::registry::discover_installed_clis();
     if let Some(root) = data_root {
         let cli_present = tofu_oauth::opencode::find_cli().is_some();
         for model_id in read_opencode_free_models(root, owner_user_id) {
@@ -421,6 +471,61 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
             fetched_authority.as_ref()
         }
     };
+    if let Some(root) = data_root {
+        let ag_cli_present = tofu_oauth::antigravity::find_cli().is_some();
+        let ag_verified = authority_opt
+            .and_then(tofu_oauth::antigravity::verified_account)
+            .is_some();
+        if ag_cli_present && ag_verified {
+            for model_id in read_antigravity_models(root, owner_user_id) {
+                let sid = format!("antigravity:{model_id}");
+                if seen_ids.insert(sid.clone()) {
+                    units.push(SupplyUnit {
+                        id: sid,
+                        label: format!("Antigravity CLI · {model_id}"),
+                        provider: "Antigravity (CLI)".into(),
+                        tier: SupplyTier::Free,
+                        runtime: Some("acp".into()),
+                        model_id: Some(model_id),
+                        family: Some("google".into()),
+                        local_only: false,
+                        enabled: true,
+                        resets_at_ms: None,
+                        expires_at_ms: None,
+                        used_percent: None,
+                        unit_cost_usd_per_mtok: Some(0.0),
+                    });
+                }
+            }
+        }
+    }
+    for cli in &installed_clis {
+        if matches!(cli.driver.as_str(), "opencode_acp" | "acp") {
+            continue;
+        }
+        let sid = format!("cli:{}", cli.driver);
+        if seen_ids.insert(sid.clone()) {
+            units.push(SupplyUnit {
+                id: sid,
+                label: cli.display_name.clone(),
+                provider: cli.display_name.clone(),
+                tier: if cli.has_free_or_cli_quota {
+                    SupplyTier::Free
+                } else {
+                    SupplyTier::Subscription
+                },
+                runtime: Some(cli.driver.clone()),
+                model_id: None,
+                family: Some(cli.subscription.clone()),
+                local_only: false,
+                enabled: true,
+                resets_at_ms: None,
+                expires_at_ms: None,
+                used_percent: None,
+                unit_cost_usd_per_mtok: cli.has_free_or_cli_quota.then_some(0.0),
+            });
+        }
+    }
     let mut known_credentials: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(authority) = authority_opt {
         let plan_ids = known_plan_subscription_ids();
@@ -591,6 +696,56 @@ pub fn execute(
         }
         None => (Vec::new(), Vec::new()),
     };
+    let (antigravity_healthy, antigravity_cooled) = match data_root {
+        Some(root) => {
+            select_healthy_antigravity_models(root, ctx.client, ctx.owner_user_id, None, now_ms)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let ag_verified = ctx
+        .client
+        .query(
+            "model_routing.get",
+            json!({"owner_user_id": ctx.owner_user_id, "tenant_id": ""}).as_object(),
+            None,
+            None,
+        )
+        .ok()
+        .and_then(|row| tofu_oauth::antigravity::verified_account(&row).map(str::to_owned))
+        .is_some();
+    let installed_clis = tofu_agent_runtime::registry::discover_installed_clis();
+    let external_cli_rows: Vec<Value> = installed_clis
+        .iter()
+        .map(|cli| {
+            let (healthy_models, cooled_models, ready) = match cli.driver.as_str() {
+                "opencode_acp" => (
+                    opencode_healthy.clone(),
+                    opencode_cooled.clone(),
+                    !opencode_healthy.is_empty(),
+                ),
+                "acp" => (
+                    antigravity_healthy.clone(),
+                    antigravity_cooled.clone(),
+                    ag_verified && !antigravity_healthy.is_empty(),
+                ),
+                _ => (Vec::new(), Vec::new(), true),
+            };
+            json!({
+                "driver": cli.driver,
+                "subscription": cli.subscription,
+                "name": cli.display_name,
+                "protocol": cli.protocol.as_str(),
+                "executable": cli.executable_name,
+                "installed": true,
+                "ready": ready,
+                "has_free_or_cli_quota": cli.has_free_or_cli_quota,
+                "requires_verified_account": cli.requires_verified_account,
+                "healthy_models": healthy_models,
+                "cooled_models": cooled_models,
+                "usage_hint": format!("Pass runtime=\"{}\" on delegate_project_work or spawn_agents", cli.driver),
+            })
+        })
+        .collect();
 
     let mut opportunities: Vec<ResourceOpportunity> = Vec::new();
     if !opencode_healthy.is_empty() {
@@ -598,7 +753,7 @@ pub fn execute(
             id: "free:opencode_ready".into(),
             kind: "free_ready".into(),
             title: format!("{} OpenCode free model(s) ready", opencode_healthy.len()),
-            detail: "Pass work_class='bulk_free' on delegate_project_work to run zero-cost workers with automatic failover.".into(),
+            detail: "Pass work_class='bulk_free' or runtime='opencode_acp' on delegate_project_work / spawn_agents to run zero-cost workers with automatic failover.".into(),
             tone: "accent".into(),
             action_kind: None,
             action_target: None,
@@ -609,6 +764,34 @@ pub fn execute(
             kind: "unconfigured_free".into(),
             title: "OpenCode Free CLI not installed".into(),
             detail: "Owner can install OpenCode in Settings -> Subscription Login -> OpenCode for free coding worker quotas.".into(),
+            tone: "info".into(),
+            action_kind: Some("open_settings_tab".into()),
+            action_target: Some("subscriptions".into()),
+        });
+    }
+    if ag_verified && !antigravity_healthy.is_empty() {
+        opportunities.push(ResourceOpportunity {
+            id: "free:antigravity_ready".into(),
+            kind: "free_ready".into(),
+            title: format!(
+                "{} Antigravity CLI model(s) ready (personal quota)",
+                antigravity_healthy.len()
+            ),
+            detail: "Pass runtime='acp' on delegate_project_work or spawn_agents (or let FreeFirst auto-route when OpenCode free models cool).".into(),
+            tone: "accent".into(),
+            action_kind: None,
+            action_target: None,
+        });
+    }
+    if !installed_clis
+        .iter()
+        .any(|c| c.driver == "command_code_acp")
+    {
+        opportunities.push(ResourceOpportunity {
+            id: "free:command_code_cli".into(),
+            kind: "unconfigured_free".into(),
+            title: "Command Code CLI (`cmd acp`) available for $1/mo Go & GOAT plans".into(),
+            detail: "Install Command Code CLI (`cmd`) to use its CLI-only $1 Go allowance over ACP (`runtime='command_code_acp'`), or configure Command Code API in Settings -> Subscription Login.".into(),
             tone: "info".into(),
             action_kind: Some("open_settings_tab".into()),
             action_target: Some("subscriptions".into()),
@@ -653,14 +836,21 @@ pub fn execute(
     if include("supply") {
         let mut supply_obj = json!({
             "waterfall": waterfall,
+            "external_clis": external_cli_rows,
             "opencode_free": {
                 "cli_installed": opencode_cli_installed,
                 "healthy_models": opencode_healthy,
                 "cooled_models": opencode_cooled,
             },
+            "antigravity_cli": {
+                "cli_installed": tofu_oauth::antigravity::find_cli().is_some(),
+                "account_verified": ag_verified,
+                "healthy_models": antigravity_healthy,
+                "cooled_models": antigravity_cooled,
+            },
             "known_free_api_providers": FREE_TIER_PROVIDER_IDS,
             "active_cooldowns": active_incidents,
-            "auto_failover_policy": "Free pool rotates through healthy candidates; if all free candidates fail or are cooled, delegated workers automatically fall back to owner subscription -> companion API credit -> BYO native route without dropping worktree state.",
+            "auto_failover_policy": "Free/CLI pool rotates through healthy candidates (OpenCode Free -> Antigravity CLI -> sibling models); if all external candidates fail or cool, delegated workers and Swarm sub-agents automatically fail over to owner subscription -> companion API credit -> BYO native route without dropping worktree state.",
         });
         if let Some(wc) = requested_class {
             let plan = plan_supply_with_credentials(
@@ -865,6 +1055,60 @@ mod tests {
         );
         assert_eq!(healed[0], "opencode/minimax-m2.5-free");
         assert!(skipped_after.is_empty());
+    }
+
+    #[test]
+    fn read_antigravity_models_and_filter_healthy_rotates_cooled_tiers() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu_ag_brief_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let cache_dir = dir.join("runtime-catalog-cache");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir");
+        std::fs::write(
+            cache_dir.join("antigravity_u1.json"),
+            serde_json::to_vec(&json!({
+                "runtime": "acp",
+                "subscription": "antigravity",
+                "models": [
+                    {"id": "gemini-4-neon-high", "name": "Neon High"},
+                    {"id": "gemini-4-carbon-high", "name": "Carbon High"},
+                    {"id": "gemini-4-neon-high", "name": "Neon High Duplicate"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .expect("write");
+
+        let models = read_antigravity_models(&dir, 1);
+        assert_eq!(
+            models,
+            vec![
+                "gemini-4-neon-high".to_owned(),
+                "gemini-4-carbon-high".to_owned(),
+            ]
+        );
+
+        let now = 1_750_000_000_000i64;
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_failure(
+            "antigravity:gemini-4-neon-high",
+            SupplyFailureClass::RateLimited,
+            "429",
+            Some(60_000),
+            now,
+        );
+        let (healthy, skipped) = filter_healthy_cli_candidates(
+            "antigravity",
+            models,
+            &ledger,
+            Some("gemini-4-neon-high"),
+            now + 10_000,
+        );
+        assert_eq!(healthy, vec!["gemini-4-carbon-high".to_owned()]);
+        assert_eq!(skipped, vec!["gemini-4-neon-high".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

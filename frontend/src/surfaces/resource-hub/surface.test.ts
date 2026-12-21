@@ -820,6 +820,11 @@ describe('resource-hub surface', () => {
       // Auto-expanded because resilience has an active cooled supply
       expect(host.querySelector('[data-hub-waterfall="true"]')).not.toBeNull();
       expect(host.querySelectorAll('[data-supply-tier]')).toHaveLength(3);
+      expect(host.querySelector('[data-hub-resilience-list="true"]')).not.toBeNull();
+      const incident = host.querySelector('[data-resilience-supply-id="opencode:opencode/minimax-m2.5-free"]');
+      expect(incident?.textContent).toContain('cooled');
+      expect(incident?.textContent).toContain('rate_limit');
+      expect(incident?.textContent).toContain('HTTP 429');
       expect(host.querySelectorAll('[data-opportunity-id]')).toHaveLength(2);
 
       // Change strategy pill to balanced

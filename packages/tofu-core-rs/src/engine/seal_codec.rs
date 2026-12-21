@@ -103,19 +103,13 @@ pub enum SealValidationError {
 }
 
 pub fn utf8_safe_slice(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    tofu_bytes_util::truncate_utf8_prefix_str(s, max_bytes)
 }
 
 fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
-    let trimmed = s.trim();
-    utf8_safe_slice(trimmed, max_bytes).trim_end().to_owned()
+    tofu_bytes_util::truncate_utf8_prefix_str(s.trim(), max_bytes)
+        .trim_end()
+        .to_owned()
 }
 
 /// Removes the model's private reasoning wrappers before JSON extraction.

@@ -10,12 +10,42 @@ use serde_json::{json, Map, Value};
 pub const MANUAL_DETECT_ACTION: &str = "schedule_manage.run.provider_probe_daily";
 pub const ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.antigravity";
 pub const OPENCODE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.opencode";
+pub const CODEX_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.codex";
+pub const CLAUDE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.claude";
+pub const COMMAND_CODE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.command_code";
+pub const QWEN_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.qwen";
+pub const KIRO_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.kiro";
+pub const COPILOT_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.copilot";
+pub const GEMINI_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.gemini";
+
+/// Map a canonical external-runtime subscription ID to its capability grant action.
+pub fn external_runtime_action_for(subscription: &str) -> Option<&'static str> {
+    match subscription {
+        "antigravity" => Some(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION),
+        "opencode" => Some(OPENCODE_EXTERNAL_RUNTIME_ACTION),
+        "codex" => Some(CODEX_EXTERNAL_RUNTIME_ACTION),
+        "claude" => Some(CLAUDE_EXTERNAL_RUNTIME_ACTION),
+        "command_code" => Some(COMMAND_CODE_EXTERNAL_RUNTIME_ACTION),
+        "qwen" => Some(QWEN_EXTERNAL_RUNTIME_ACTION),
+        "kiro" => Some(KIRO_EXTERNAL_RUNTIME_ACTION),
+        "copilot" => Some(COPILOT_EXTERNAL_RUNTIME_ACTION),
+        "gemini" => Some(GEMINI_EXTERNAL_RUNTIME_ACTION),
+        _ => None,
+    }
+}
 
 /// The `(runtime, subscription)` selection an external-runtime action requires.
 pub fn external_runtime_selection_for_action(action: &str) -> Option<(&'static str, &'static str)> {
     match action {
         ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION => Some(("acp", "antigravity")),
         OPENCODE_EXTERNAL_RUNTIME_ACTION => Some(("opencode_acp", "opencode")),
+        CODEX_EXTERNAL_RUNTIME_ACTION => Some(("codex_app_server", "codex")),
+        CLAUDE_EXTERNAL_RUNTIME_ACTION => Some(("claude_code", "claude")),
+        COMMAND_CODE_EXTERNAL_RUNTIME_ACTION => Some(("command_code_acp", "command_code")),
+        QWEN_EXTERNAL_RUNTIME_ACTION => Some(("qwen_acp", "qwen")),
+        KIRO_EXTERNAL_RUNTIME_ACTION => Some(("kiro_acp", "kiro")),
+        COPILOT_EXTERNAL_RUNTIME_ACTION => Some(("copilot_acp", "copilot")),
+        GEMINI_EXTERNAL_RUNTIME_ACTION => Some(("gemini_acp", "gemini")),
         _ => None,
     }
 }
@@ -830,6 +860,73 @@ mod tests {
             OPENCODE_EXTERNAL_RUNTIME_ACTION,
             &other
         ));
+    }
+
+    #[test]
+    fn all_registered_external_cli_actions_bind_and_verify_roundtrip() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let (contract, _) = IdentityContract::load_from_repo_root(root.to_str().unwrap()).unwrap();
+        let pairs = [
+            ("acp", "antigravity"),
+            ("opencode_acp", "opencode"),
+            ("codex_app_server", "codex"),
+            ("claude_code", "claude"),
+            ("command_code_acp", "command_code"),
+            ("qwen_acp", "qwen"),
+            ("kiro_acp", "kiro"),
+            ("copilot_acp", "copilot"),
+            ("gemini_acp", "gemini"),
+        ];
+        for (driver, sub) in pairs {
+            let action = external_runtime_action_for(sub).expect("action");
+            assert_eq!(
+                external_runtime_selection_for_action(action),
+                Some((driver, sub))
+            );
+            assert_eq!(
+                contract.capability_grants.get(action).map(String::as_str),
+                Some("admin"),
+                "contract must grant {action}"
+            );
+            let cfg = json!({
+                "model": "test-model",
+                "externalRuntime": {"runtime": driver, "subscription": sub}
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            assert!(capability_applicable(action, &cfg));
+            let captured = capture_execution_identity(
+                &contract,
+                &cfg,
+                1,
+                "user",
+                "user:1",
+                None,
+                &["admin".to_owned()],
+                CapabilityIssuance::Only(action),
+            )
+            .unwrap();
+            let (bound, changed) = bind_accepted_capabilities(
+                &Value::Object(captured),
+                &contract.config_key,
+                &contract.binding_field,
+                &contract.binding_fields,
+                &[json!("c1"), json!("t1"), json!("a1")],
+            );
+            assert!(changed);
+            let mut with_ids = bound.as_object().unwrap().clone();
+            with_ids.insert("_turnId".into(), json!("t1"));
+            with_ids.insert("_attemptId".into(), json!("a1"));
+            let principal = validate_restore_execution_identity(&contract, &with_ids, 1).unwrap();
+            assert!(has_external_runtime_admission(
+                &contract, &with_ids, 1, &principal, "c1", action,
+            ));
+        }
+        assert_eq!(external_runtime_action_for("unknown"), None);
     }
 
     #[test]

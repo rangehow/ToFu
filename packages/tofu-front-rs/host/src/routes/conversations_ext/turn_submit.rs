@@ -13,8 +13,8 @@ use tofu_conversation_sync::command_policy::{
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
 use tofu_conversation_sync::execution_identity::{
-    capture_execution_identity, validate_restore_execution_identity, CapabilityIssuance,
-    IdentityContract, ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION, OPENCODE_EXTERNAL_RUNTIME_ACTION,
+    capture_execution_identity, external_runtime_action_for, validate_restore_execution_identity,
+    CapabilityIssuance, IdentityContract,
 };
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
@@ -921,7 +921,8 @@ pub(super) async fn resolve_local_cli_external_pair(
     if eff_model.is_empty() && eff_model_ref.is_none() {
         return Ok(resolved_external_pair);
     }
-    let allow_cli_auto = !plan_mode && !coordinator_required && !has_media;
+    let _ = coordinator_required;
+    let allow_cli_auto = !plan_mode && !has_media;
     let explicit_cli_provider =
         tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
     let resolve_cli_route = explicit_external.is_some() || allow_cli_auto || explicit_cli_provider;
@@ -1031,9 +1032,6 @@ pub(super) async fn resolve_local_cli_external_pair(
         if plan_mode {
             reasons.push("plan mode");
         }
-        if coordinator_required {
-            reasons.push("coordinator turns");
-        }
         if has_media {
             reasons.push("attachments/media");
         }
@@ -1104,9 +1102,12 @@ pub(super) async fn authorize_external_runtime_selection(
             request_id,
         )
     };
-    let is_antigravity = selection == &json!({"runtime":"acp","subscription":"antigravity"});
-    let is_opencode = selection == &json!({"runtime":"opencode_acp","subscription":"opencode"});
-    if !is_antigravity && !is_opencode {
+    let driver = selection
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let sub_opt = selection.get("subscription").and_then(Value::as_str);
+    let Some(spec) = tofu_agent_runtime::registry::resolve_pair(driver, sub_opt) else {
         return Err(if invalid_as_unsupported {
             unsupported("This Turn requires its declared execution owner")
         } else {
@@ -1117,12 +1118,20 @@ pub(super) async fn authorize_external_runtime_selection(
                 request_id,
             )
         });
-    }
-    let vendor = if is_opencode {
-        "OpenCode"
-    } else {
-        "Antigravity"
     };
+    let Some(action) = external_runtime_action_for(spec.subscription) else {
+        return Err(if invalid_as_unsupported {
+            unsupported("This Turn requires its declared execution owner")
+        } else {
+            v4_bad_request(
+                method,
+                "Invalid externalRuntime selection",
+                path,
+                request_id,
+            )
+        });
+    };
+    let vendor = spec.display_name;
     if !cfg!(unix)
         || owner != crate::auth::PERSONAL_USER_ID
         || principal_tenant.is_some()
@@ -1140,15 +1149,11 @@ pub(super) async fn authorize_external_runtime_selection(
             request_id,
         ));
     }
-    // Name the exact blocker instead of one opaque refusal. Ordinary
-    // project chats (project roots only) are admitted — their workspace
-    // becomes the runtime cwd; true coordinator/worker roles are not
-    // project_ordinary and stay refused until lead-purpose admission.
-    let blocker: Option<String> = if coordinator_required {
-        Some(format!(
-            "{vendor} cannot run as a project coordinator yet; use a standard chat for {vendor} models, or a native model for this lead conversation"
-        ))
-    } else if non_main_lane {
+    // Mode C admits bound Coordinator / Lead conversations alongside
+    // ordinary chats: the engine attaches an ephemeral per-attempt
+    // authenticated loopback MCP bridge exposing the Turn's authorized
+    // ToFu coordination, supply, and swarm tools.
+    let blocker: Option<String> = if non_main_lane {
         Some(format!("{vendor} requires the main lane"))
     } else if empty_text {
         Some(format!("{vendor} requires a text message"))
@@ -1156,11 +1161,13 @@ pub(super) async fn authorize_external_runtime_selection(
         Some(format!(
             "{vendor} turns do not support attachments yet; resend as plain text or switch to a native model"
         ))
-    } else if sources.iter().any(|settings| {
-        settings
-            .get("chatMode")
-            .is_some_and(|mode| meaningful(mode) && mode != "chat")
-    }) {
+    } else if !coordinator_required
+        && sources.iter().any(|settings| {
+            settings
+                .get("chatMode")
+                .is_some_and(|mode| meaningful(mode) && mode != "chat")
+        })
+    {
         Some(format!(
             "{vendor} requires chat mode; switch this conversation's mode to chat first"
         ))
@@ -1177,13 +1184,22 @@ pub(super) async fn authorize_external_runtime_selection(
     if let Some(reason) = blocker {
         return Err(unsupported(&reason));
     }
-    if is_opencode {
-        // The CLI owns its credential (or anonymous free tier); Tofu only
-        // requires the binary and a resident that can execute the turn.
-        if tofu_oauth::opencode::find_cli().is_none() {
+    let canonical_selection = json!({
+        "runtime": spec.driver,
+        "subscription": spec.subscription,
+    });
+    if !spec.requires_verified_account {
+        // Non-Antigravity local CLIs own their own credentials (or free
+        // tiers); Tofu only requires the binary and a ready engine.
+        let installed = if spec.subscription == "opencode" {
+            tofu_oauth::opencode::find_cli().is_some()
+        } else {
+            tofu_agent_runtime::registry::find_cli_executable(spec).is_some()
+        };
+        if !installed {
             return Err(v4_forbidden(
                 method,
-                "An installed OpenCode CLI is required",
+                &format!("An installed {vendor} is required"),
                 path,
                 request_id,
             ));
@@ -1192,8 +1208,8 @@ pub(super) async fn authorize_external_runtime_selection(
             return Err(unavailable());
         }
         Ok(ExternalTurnSelection {
-            action: OPENCODE_EXTERNAL_RUNTIME_ACTION,
-            selection: selection.clone(),
+            action,
+            selection: canonical_selection,
             account: None,
             resolved_wire_model,
         })
@@ -1225,8 +1241,8 @@ pub(super) async fn authorize_external_runtime_selection(
             return Err(unavailable());
         }
         Ok(ExternalTurnSelection {
-            action: ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
-            selection: selection.clone(),
+            action,
+            selection: canonical_selection,
             account: Some(account.to_owned()),
             resolved_wire_model,
         })

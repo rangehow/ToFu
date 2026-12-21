@@ -237,15 +237,19 @@ fn run(
 
     // Selection: explicit seeds first, then balanced field-mastery corpus combining
     // seminal high-citation CCF-A landmarks, cutting-edge recent frontier SOTA,
-    // and top relevance matches (arXiv-ingestible papers).
-    let current_year = 2026_i64;
+    // and top relevance matches (including non-arXiv CCF-A metadata rows).
+    let current_year = tofu_research::research::discovery_lit::current_utc_year();
     let selected = state.select_balanced_corpus(&request.seed_arxiv_ids, target, current_year);
 
-    // Ingest: fetch + parse every selected paper into the library.
+    // Ingest: fetch + parse every arXiv-backed selected paper into the library;
+    // retain non-arXiv CCF-A metadata records in the finalized discovery artifact for survey coverage.
     let mut ingested: Vec<String> = Vec::new();
     for paper in &selected {
         current_claim()?;
         let aid = paper["arxiv_id"].as_str().unwrap_or("").to_string();
+        if aid.is_empty() {
+            continue;
+        }
         let title = paper["title"].as_str().unwrap_or("").to_string();
         if ingest_paper(ctx, owner, &aid, &title)? {
             ingested.push(aid);

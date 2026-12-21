@@ -72,16 +72,9 @@ pub(in crate::engine) fn bounded_receipt_command_id(
     candidate: String,
     scope_parts: &[&str],
 ) -> String {
-    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
+    if tofu_bytes_util::command_id::is_valid_command_id(&candidate, MAX_RECEIPT_COMMAND_ID_BYTES) {
         return candidate;
     }
-    const SHA256_HEX_BYTES: usize = 64;
-    const U64_MAX_DECIMAL_BYTES: usize = "18446744073709551615".len();
-    const MAX_SAFE_KIND_BYTES: usize =
-        MAX_RECEIPT_COMMAND_ID_BYTES - 1 - U64_MAX_DECIMAL_BYTES - 1 - SHA256_HEX_BYTES;
-
     let mut scope = Vec::with_capacity(scope_parts.len() + 2);
     scope.push(Value::String(kind.to_owned()));
     scope.push(Value::from(owner_user_id));
@@ -92,44 +85,33 @@ pub(in crate::engine) fn bounded_receipt_command_id(
     );
     let encoded = serde_json::to_vec(&Value::Array(scope))
         .unwrap_or_else(|_| format!("{kind}\0{owner_user_id}\0{candidate}").into_bytes());
-    let digest = tofu_bytes_util::sha256_hex(&encoded);
-
-    let safe_kind = if !kind.is_empty()
-        && kind.len() <= MAX_SAFE_KIND_BYTES
-        && !kind.bytes().any(|b| b.is_ascii_control())
-    {
-        kind
-    } else {
-        "cmd"
-    };
-    format!("{safe_kind}:{owner_user_id}:{digest}")
+    tofu_bytes_util::command_id::bounded_scoped_command_id(
+        kind,
+        owner_user_id,
+        candidate,
+        &encoded,
+        MAX_RECEIPT_COMMAND_ID_BYTES,
+    )
 }
 /// Matches `serve::bootstrap_turn::RESTART_DISPATCH_SUFFIX` so `restart-resume:` IDs
 /// stay byte-identical across `process_recovery` and `bootstrap_turn`.
 const RESTART_DISPATCH_SUFFIX: &str = ":dispatch";
 
 fn retire_source_command_id(source_attempt_id: &str) -> String {
-    let candidate = format!("retire-{source_attempt_id}");
-    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
-        candidate
-    } else {
-        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("retire:h:{digest}")
-    }
+    tofu_bytes_util::command_id::bounded_command_id(
+        format!("retire-{source_attempt_id}"),
+        "retire:h:",
+        MAX_RECEIPT_COMMAND_ID_BYTES,
+    )
 }
 
 fn restart_resume_command_id(source_attempt_id: &str) -> String {
-    let candidate = format!("{RESTART_RESUME_COMMAND_PREFIX}{source_attempt_id}");
-    if candidate.len() + RESTART_DISPATCH_SUFFIX.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
-        candidate
-    } else {
-        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("{RESTART_RESUME_COMMAND_PREFIX}h:{digest}")
-    }
+    tofu_bytes_util::command_id::bounded_command_id_with_suffix_budget(
+        format!("{RESTART_RESUME_COMMAND_PREFIX}{source_attempt_id}"),
+        &format!("{RESTART_RESUME_COMMAND_PREFIX}h:"),
+        RESTART_DISPATCH_SUFFIX.len(),
+        MAX_RECEIPT_COMMAND_ID_BYTES,
+    )
 }
 const EVENT_TYPES: [&str; 11] = [
     "round_start",

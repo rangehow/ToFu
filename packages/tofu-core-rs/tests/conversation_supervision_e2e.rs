@@ -27,8 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_contracts::conversation_supervision::{
-    WatchEvent, AUDIT_NAMESPACE, ERR_SELF_CONTROL_FORBIDDEN, ERR_SUPERVISION_CYCLE_FORBIDDEN,
-    SUPERVISION_TOOL_NAMES,
+    extract_decision_pending_question, watch_record_key, WatchEvent, AUDIT_NAMESPACE,
+    ERR_SELF_CONTROL_FORBIDDEN, ERR_SUPERVISION_CYCLE_FORBIDDEN, SUPERVISION_TOOL_NAMES,
+    WATCH_NAMESPACE,
 };
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::ports::{EventSink, ProviderPort, ProviderRequest, StreamItem, ToolPort};
@@ -42,7 +43,10 @@ use tofu_core_rs::engine::settlement::TerminalKind;
 use tofu_core_rs::engine::storage_v2::{
     claim_next_worker_job, CheckpointArchive, StorageIdentity, StorageV2DurableStore, WorkerClaim,
 };
-use tofu_core_rs::engine::tools::conversation_supervision::dispatch_conversation_watch_transition;
+use tofu_core_rs::engine::tools::conversation_supervision::{
+    coalesce_pending_watch_wakes, dispatch_conversation_watch_transition,
+    queued_watch_wake_suppressed,
+};
 use tofu_core_rs::engine::tools::surface::{advertise_role_tools, ToolSurfaceOptions};
 use tofu_core_rs::engine::tools::{ProductionToolPort, SessionRole};
 use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role, ToolCall, ToolRun};
@@ -232,6 +236,47 @@ fn call_tool_json(
         ToolRun::LostAfterEntry { detail } => (false, json!({"lost": detail})),
         ToolRun::Raised { detail, .. } => (false, json!({"raised": detail})),
     }
+}
+
+fn conv_turns(client: &StorageV2Client, owner: u64, conv_id: &str) -> Vec<Value> {
+    client
+        .query(
+            "turn.list",
+            json!({"conversation_id": conv_id, "user_id": owner, "include_projection": true})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn has_watch_wake(turns: &[Value], event: &str) -> bool {
+    let needle = format!("[Conversation Watch Event: {event}]");
+    turns.iter().any(|t| {
+        t.pointer("/projection/content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains(&needle))
+    })
+}
+
+fn watch_value(client: &StorageV2Client, owner: u64, watch_id: &str) -> Value {
+    client
+        .query(
+            "record.get",
+            json!({
+                "namespace": WATCH_NAMESPACE,
+                "key": watch_record_key(owner, watch_id),
+                "user_id": owner,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap()["value"]
+        .clone()
 }
 
 fn create_conv(client: &StorageV2Client, owner: u64, conv_id: &str, title: &str) {
@@ -1161,4 +1206,667 @@ fn watchdog_completed_watch_transition_is_suppressed_but_failed_still_wakes() {
         queue_rows[0]["queueId"],
         tofu_contracts::lead_inbox::lead_inbox_wake_queue_id("conv-wd")
     );
+}
+
+#[test]
+fn lead_roles_suppress_completed_watch_transition_but_failed_still_wakes() {
+    let db = IsolatedTofuDb::start("lead-completed", 1);
+    let client = db.client_for(1);
+    let ws = db.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let registry = ActiveTurnRegistry::new();
+    let gates = PendingHumanGateRegistry::new();
+
+    let subscribers = [
+        ("conv-router", SessionRole::GlobalRouterL0),
+        ("conv-coordinator", SessionRole::ProjectCoordinatorL1),
+        ("conv-attended", SessionRole::AttendedCoordinator),
+        ("conv-ordinary", SessionRole::Unspecified),
+    ];
+    create_conv(&client, 1, "conv-target", "Background Worker");
+    for (conv_id, role) in subscribers {
+        create_conv(&client, 1, conv_id, conv_id);
+        let port = ProductionToolPort::new(
+            ws.clone(),
+            1,
+            format!("task-{conv_id}"),
+            Some(Arc::clone(&registry)),
+            None,
+        )
+        .with_storage(Arc::clone(&client), conv_id)
+        .with_data_root(db.root.clone())
+        .with_human_gates(Arc::clone(&gates))
+        .with_session_role(role);
+        let (ok, res) = call_tool_json(
+            &port,
+            &format!("watch-{conv_id}"),
+            "conversation_watch",
+            json!({
+                "action": "subscribe",
+                "conv_ids": ["conv-target"],
+                "events": ["waiting_for_user", "failed", "completed"],
+                "once": false
+            }),
+        );
+        assert!(ok, "{conv_id} subscribe failed: {res}");
+    }
+
+    // Routine `completed` wakes only the ordinary conversation, never a lead role.
+    let woken_completed = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Completed,
+        Some("lead-turn-1"),
+        Some("lead-attempt-1"),
+        json!({"summary": "background worker finished"}),
+        Some(&db.root),
+    );
+    assert_eq!(
+        woken_completed, 1,
+        "only the ordinary subscriber wakes on completed"
+    );
+    for (conv_id, _) in subscribers {
+        let turns = conv_turns(&client, 1, conv_id);
+        if conv_id == "conv-ordinary" {
+            assert!(
+                has_watch_wake(&turns, "completed"),
+                "ordinary conversation must keep completed wakes: {turns:?}"
+            );
+        } else {
+            assert!(
+                !has_watch_wake(&turns, "completed"),
+                "lead role {conv_id} must not wake on completed: {turns:?}"
+            );
+        }
+    }
+
+    // `failed` stays actionable and wakes every subscriber.
+    let woken_failed = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Failed,
+        Some("lead-turn-2"),
+        Some("lead-attempt-2"),
+        json!({"error": "provider failed"}),
+        Some(&db.root),
+    );
+    assert_eq!(
+        woken_failed, 4,
+        "failed wakes all four subscribers: {woken_failed}"
+    );
+    for (conv_id, _) in subscribers {
+        if conv_id == "conv-ordinary" {
+            // Its first wake already holds the lane, so the failed wake is queued durably.
+            let queued = client
+                .query(
+                    "queue.list",
+                    json!({"user_id": 1, "conv_id": conv_id}).as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                queued.to_string().contains("\"event\":\"failed\""),
+                "ordinary subscriber missing queued failed wake: {queued}"
+            );
+        } else {
+            let unread = tofu_core_rs::engine::tools::lead_inbox::list_unread_lead_inbox(
+                &client, 1, conv_id,
+            )
+            .unwrap();
+            assert!(
+                unread.iter().any(|item| item.payload["event"] == "failed"),
+                "lead subscriber {conv_id} missing failed watch item in lead.inbox.v1: {unread:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_watch_wakes_merge_per_watch_target_event_and_keep_watermark() {
+    let db = IsolatedTofuDb::start("pending-watch-merge", 1);
+    let client = db.client_for(1);
+    let ws = db.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let registry = ActiveTurnRegistry::new();
+    let gates = PendingHumanGateRegistry::new();
+
+    create_conv(&client, 1, "conv-router", "Router");
+    create_conv(&client, 1, "conv-target", "Background Worker");
+
+    // Occupy the subscriber's lane so watch wakes fall through to the durable queue.
+    let seeded = client.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": "conv-router",
+            "user_id": 1,
+            "command_id": "seed-busy",
+            "input_actor": "virtual_user",
+            "input_projection": {
+                "role": "user",
+                "content": "already busy",
+                "text": "already busy",
+                "origin": {"initiator": "peer"}
+            },
+            "config": {"model": "test-model"},
+            "require_lane_idle": true
+        })
+        .as_object(),
+        Some("seed-busy"),
+        None,
+    );
+    assert!(seeded.is_ok(), "seeding busy lane failed: {seeded:?}");
+
+    let port_router = ProductionToolPort::new(
+        ws.clone(),
+        1,
+        "task-router",
+        Some(Arc::clone(&registry)),
+        None,
+    )
+    .with_storage(Arc::clone(&client), "conv-router")
+    .with_data_root(db.root.clone())
+    .with_human_gates(Arc::clone(&gates))
+    .with_session_role(SessionRole::GlobalRouterL0);
+    let (ok_w, watch_res) = call_tool_json(
+        &port_router,
+        "watch-failed",
+        "conversation_watch",
+        json!({
+            "action": "subscribe",
+            "conv_ids": ["conv-target"],
+            "events": ["failed"],
+            "once": false
+        }),
+    );
+    assert!(ok_w, "router subscribe failed: {watch_res}");
+    let watch_id = watch_res["watch_id"].as_str().unwrap().to_owned();
+
+    let woken_first = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Failed,
+        Some("merge-turn-1"),
+        Some("merge-attempt-1"),
+        json!({"error": "first failure"}),
+        Some(&db.root),
+    );
+    assert_eq!(woken_first, 1, "first failed wake must queue once");
+    let sig_after_first = watch_value(&client, 1, &watch_id)["lastDeliveredStateSigs"]
+        ["conv-target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let woken_second = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Failed,
+        Some("merge-turn-2"),
+        Some("merge-attempt-2"),
+        json!({"error": "second failure"}),
+        Some(&db.root),
+    );
+    assert_eq!(
+        woken_second, 1,
+        "second transition upserts into the single Lead Inbox item and coalesced wake"
+    );
+    let watch_after = watch_value(&client, 1, &watch_id);
+    let sig_after_second = watch_after["lastDeliveredStateSigs"]["conv-target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        sig_after_first, sig_after_second,
+        "watermark must advance even when the wake merges"
+    );
+    assert_eq!(watch_after["triggerCount"], 2, "both transitions counted");
+
+    let unread = tofu_core_rs::engine::tools::lead_inbox::list_unread_lead_inbox(
+        &client,
+        1,
+        "conv-router",
+    )
+    .unwrap();
+    assert_eq!(
+        unread.len(),
+        1,
+        "lead watch wakes coalesce to one durable lead.inbox.v1 item: {unread:?}"
+    );
+    assert_eq!(unread[0].coalesced_count, 2);
+    assert_eq!(unread[0].payload["watch_id"], watch_id.as_str());
+    assert_eq!(unread[0].payload["conv_id"], "conv-target");
+    assert_eq!(unread[0].payload["event"], "failed");
+
+    let queued = client
+        .query(
+            "queue.list",
+            json!({"user_id": 1, "conv_id": "conv-router"}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let items = queued.as_array().expect("queue items array");
+    assert_eq!(
+        items.len(),
+        1,
+        "pending lead inbox wake must coalesce to one queued item: {queued}"
+    );
+}
+
+fn enqueue_watch_wake(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    queue_id: &str,
+    watch_id: &str,
+    target: &str,
+    event: &str,
+    turn_id: &str,
+) {
+    let text = format!(
+        "[Conversation Watch Event: {event}]\nConversation `{target}` (Target) transitioned to `{event}`.\nDetails: {{\"watch_id\":\"{watch_id}\",\"event\":\"{event}\",\"conv_id\":\"{target}\",\"turn_id\":\"{turn_id}\"}}\nNext step: inspect."
+    );
+    client
+        .command(
+            "queue.enqueue",
+            json!({
+                "conv_id": conv_id,
+                "user_id": owner,
+                "queue_id": queue_id,
+                "kind": "peer_msg",
+                "priority": 60,
+                "message": {
+                    "text": text,
+                    "input_actor": "virtual_user",
+                    "timestamp": now_ms(),
+                    "_user_msg": {
+                        "role": "user",
+                        "content": text,
+                        "_msgId": queue_id,
+                        "_watchEvent": {
+                            "watch_id": watch_id,
+                            "event": event,
+                            "conv_id": target,
+                            "turn_id": turn_id,
+                        }
+                    }
+                },
+                "config": {},
+                "created_at_ms": now_ms(),
+            })
+            .as_object(),
+            Some(&format!("enq-{conv_id}-{queue_id}")),
+            None,
+        )
+        .unwrap();
+}
+
+fn queue_watch_snapshots(client: &StorageV2Client, owner: u64, conv_id: &str) -> Vec<Value> {
+    client
+        .query(
+            "queue.list",
+            json!({"user_id": owner, "conv_id": conv_id}).as_object(),
+            None,
+            None,
+        )
+        .unwrap()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| {
+            item.pointer("/payload/_user_msg/_watchEvent")
+                .or_else(|| item.pointer("/payload/_watchEvent"))
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+        .collect()
+}
+
+#[test]
+fn pending_lead_watch_backlog_is_suppressed_and_duplicates_collapse_to_newest() {
+    let db = IsolatedTofuDb::start("watch-backlog-compact", 1);
+    let client = db.client_for(1);
+    let ws = db.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    create_conv(&client, 1, "conv-target", "Project coordinator");
+    client
+        .command(
+            "conversation.create",
+            json!({
+                "conv_id": "conv-router",
+                "user_id": 1,
+                "title": "Global Router",
+                "created_at": now_ms(),
+                "updated_at": now_ms(),
+                "settings": {"model": "test-model", "_globalRouter": true},
+            })
+            .as_object(),
+            Some("create-conv-router"),
+            None,
+        )
+        .unwrap();
+    create_conv(&client, 1, "conv-ordinary", "Ordinary");
+
+    for (queue_id, event, turn_id) in [
+        ("r-c1", "completed", "router-c1"),
+        ("r-c2", "completed", "router-c2"),
+        ("r-c3", "completed", "router-c3"),
+        ("r-f1", "failed", "router-f1"),
+        ("r-f2", "failed", "router-f2"),
+    ] {
+        enqueue_watch_wake(
+            &client,
+            1,
+            "conv-router",
+            queue_id,
+            "cw-router",
+            "conv-target",
+            event,
+            turn_id,
+        );
+    }
+    for (queue_id, event, turn_id) in [
+        ("o-f1", "failed", "ordinary-f1"),
+        ("o-f2", "failed", "ordinary-f2"),
+        ("o-c1", "completed", "ordinary-c1"),
+    ] {
+        enqueue_watch_wake(
+            &client,
+            1,
+            "conv-ordinary",
+            queue_id,
+            "cw-ordinary",
+            "conv-target",
+            event,
+            turn_id,
+        );
+    }
+
+    // A legacy watch record without `subscriberRole` still resolves the lead role
+    // from the subscriber's persisted settings and drops its queued completed wake.
+    client
+        .command(
+            "record.put",
+            json!({
+                "namespace": WATCH_NAMESPACE,
+                "key": watch_record_key(1, "cw-legacy"),
+                "user_id": 1,
+                "value": {
+                    "watchId": "cw-legacy",
+                    "owner": 1,
+                    "subscriberConvId": "conv-router",
+                    "targets": ["conv-target"],
+                    "events": ["completed"],
+                    "once": false,
+                    "active": true,
+                    "lastDeliveredStateSigs": {},
+                    "triggerCount": 0,
+                },
+            })
+            .as_object(),
+            Some("put-legacy-watch"),
+            None,
+        )
+        .unwrap();
+    enqueue_watch_wake(
+        &client,
+        1,
+        "conv-router",
+        "r-legacy-c",
+        "cw-legacy",
+        "conv-target",
+        "completed",
+        "router-legacy",
+    );
+
+    let removed_router = coalesce_pending_watch_wakes(&client, 1, "conv-router", Some(&db.root));
+    assert_eq!(
+        removed_router.total_removed(),
+        5,
+        "three completed + legacy completed + older duplicate failed wake removed"
+    );
+    let router_queue = queue_watch_snapshots(&client, 1, "conv-router");
+    assert_eq!(
+        router_queue.len(),
+        1,
+        "router keeps one failed wake: {router_queue:?}"
+    );
+    assert_eq!(router_queue[0]["event"], "failed");
+    assert_eq!(
+        router_queue[0]["turn_id"], "router-f2",
+        "newest transition survives duplicate collapse"
+    );
+
+    let removed_ordinary =
+        coalesce_pending_watch_wakes(&client, 1, "conv-ordinary", Some(&db.root));
+    assert_eq!(
+        removed_ordinary.total_removed(),
+        1,
+        "older failed wake of ordinary subscriber collapsed"
+    );
+    let ordinary_queue = queue_watch_snapshots(&client, 1, "conv-ordinary");
+    assert_eq!(
+        ordinary_queue.len(),
+        2,
+        "ordinary keeps completed + newest failed"
+    );
+    let ordinary_failed = ordinary_queue
+        .iter()
+        .find(|event| event["event"] == "failed")
+        .expect("ordinary failed wake survives");
+    assert_eq!(ordinary_failed["turn_id"], "ordinary-f2");
+    assert!(
+        ordinary_queue
+            .iter()
+            .any(|event| event["event"] == "completed"),
+        "ordinary keeps completed wakes"
+    );
+
+    let legacy_watch = client
+        .query(
+            "record.get",
+            json!({
+                "namespace": WATCH_NAMESPACE,
+                "key": watch_record_key(1, "cw-legacy"),
+                "user_id": 1,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(legacy_watch["value"]["triggerCount"], 0);
+
+    let woken_legacy = dispatch_conversation_watch_transition(
+        &client,
+        1,
+        "conv-target",
+        WatchEvent::Completed,
+        Some("legacy-dispatch-turn"),
+        None,
+        json!({"summary": "legacy completed"}),
+        Some(&db.root),
+    );
+    assert_eq!(
+        woken_legacy, 0,
+        "legacy watch without subscriberRole resolves the lead role from settings"
+    );
+    let legacy_after = client
+        .query(
+            "record.get",
+            json!({
+                "namespace": WATCH_NAMESPACE,
+                "key": watch_record_key(1, "cw-legacy"),
+                "user_id": 1,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        legacy_after["value"]["triggerCount"], 0,
+        "lead completed suppression short-circuits pre-CAS without mutating triggerCount"
+    );
+
+    // A manually enqueued legacy completed row for the router is detected as suppressed
+    // even when the watch record omitted `subscriberRole`.
+    enqueue_watch_wake(
+        &client,
+        1,
+        "conv-router",
+        "r-legacy-guard",
+        "cw-legacy",
+        "conv-target",
+        "completed",
+        "router-legacy-guard",
+    );
+    let guard_item = client
+        .query(
+            "queue.list",
+            json!({"user_id": 1, "conv_id": "conv-router"}).as_object(),
+            None,
+            None,
+        )
+        .unwrap()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|item| item["queueId"] == "r-legacy-guard")
+        .expect("guard row queued");
+    assert!(queued_watch_wake_suppressed(
+        &client,
+        1,
+        "conv-router",
+        &guard_item,
+        Some(&db.root),
+    ));
+}
+
+#[test]
+fn nonblocking_ask_human_returns_immediately_and_persists_an_owner_question() {
+    let db = IsolatedTofuDb::start("ask-human-nonblocking", 1);
+    let client = db.client_for(1);
+    let ws = db.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let registry = ActiveTurnRegistry::new();
+    let gates = PendingHumanGateRegistry::new();
+    create_conv(&client, 1, "conv-ask", "Ask Human");
+
+    let port =
+        ProductionToolPort::new(ws.clone(), 1, "task-ask", Some(Arc::clone(&registry)), None)
+            .with_storage(Arc::clone(&client), "conv-ask")
+            .with_data_root(db.root.clone())
+            .with_human_gates(Arc::clone(&gates));
+    let cancel = CancelToken::new();
+    let call = ToolCall {
+        id: "call-ask-nb".into(),
+        name: "ask_human".into(),
+        arguments: json!({
+            "question": "Which deployment window should I use?",
+            "response_type": "choice",
+            "options": [{"label": "Now"}, {"label": "Later"}],
+            "blocking": false,
+        })
+        .to_string(),
+    };
+    let prepared = ToolPort::prepare_human_guidance(&port, &call, "gid-nb-1", &cancel)
+        .unwrap()
+        .expect("non-blocking ask_human prepares immediate durable card");
+    let run = (prepared.wait)();
+    let ToolRun::Finished { output, is_error } = run else {
+        panic!("nonblocking ask_human must finish immediately, got {run:?}");
+    };
+    assert!(!is_error, "{output}");
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["blocking"], false);
+    assert_eq!(parsed["status"], "recorded_non_blocking");
+    let guidance_id = parsed["guidance_id"].as_str().unwrap();
+    assert!(!guidance_id.is_empty(), "{parsed}");
+
+    let stored = client
+        .query(
+            "record.get",
+            json!({
+                "namespace": "router.proactive.questions.v1",
+                "key": format!("1:conv-ask:{guidance_id}"),
+                "user_id": 1,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let record = &stored["value"];
+    assert_eq!(record["status"], "open");
+    assert_eq!(record["blocking"], false);
+    assert_eq!(record["toolName"], "ask_human");
+    let pending = extract_decision_pending_question(record).expect("pending question extracted");
+    assert!(!pending.blocking);
+    assert_eq!(pending.tool_name, "ask_human");
+    assert_eq!(pending.question, "Which deployment window should I use?");
+
+    // Nested blocking ask_human inside execute is refused instead of silently wedging
+    // the turn on an invisible in-memory gate.
+    let nested_blocking = port.run(
+        &ToolCall {
+            id: "call-exec-blocking".into(),
+            name: "execute".into(),
+            arguments: json!({
+                "calls": [{
+                    "name": "ask_human",
+                    "arguments": {
+                        "question": "This must not wedge the lane",
+                        "response_type": "free_text"
+                    }
+                }]
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    let ToolRun::Finished { output, is_error } = nested_blocking else {
+        panic!("nested blocking ask_human must return, got {nested_blocking:?}");
+    };
+    assert!(
+        !is_error,
+        "outer execute reports the refused child result: {output}"
+    );
+    assert!(
+        output.contains("top-level tool") && output.contains("ask_human"),
+        "nested blocking ask_human must explain the direct-tool path: {output}"
+    );
+
+    // Nested blocking=false is allowed and persists a non-blocking question.
+    let nested_nonblocking = port.run(
+        &ToolCall {
+            id: "call-exec-nb".into(),
+            name: "execute".into(),
+            arguments: json!({
+                "calls": [{
+                    "name": "ask_human",
+                    "arguments": {
+                        "question": "Nested non-blocking question?",
+                        "response_type": "free_text",
+                        "blocking": false
+                    }
+                }]
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    let ToolRun::Finished { output, is_error } = nested_nonblocking else {
+        panic!("nested nonblocking ask_human must return, got {nested_nonblocking:?}");
+    };
+    assert!(!is_error, "{output}");
+    assert!(output.contains("Nested non-blocking question?"), "{output}");
 }

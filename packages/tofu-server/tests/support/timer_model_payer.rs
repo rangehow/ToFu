@@ -1271,6 +1271,7 @@ fn read_provider_response(
         wire_extras: None,
         oauth_manager: None,
         owner_user_id: 0,
+        lazy_fallback_routes: None,
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
         &ProviderRequest::new(

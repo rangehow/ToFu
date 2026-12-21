@@ -726,6 +726,7 @@ pub trait CompactionSummarizer: Send + Sync {
 pub struct ProviderCompactionSummarizer {
     provider: Arc<dyn ProviderPort>,
     model: String,
+    fallback_models: Vec<String>,
     usage_hook: Option<CompactionUsageHook>,
     cancel: CancelToken,
 }
@@ -735,9 +736,15 @@ impl ProviderCompactionSummarizer {
         Self {
             provider,
             model: model.into(),
+            fallback_models: Vec::new(),
             usage_hook: None,
             cancel: CancelToken::new(),
         }
+    }
+
+    pub fn with_fallback_models(mut self, models: Vec<String>) -> Self {
+        self.fallback_models = models;
+        self
     }
 
     pub fn with_usage_hook(mut self, hook: CompactionUsageHook) -> Self {
@@ -760,47 +767,61 @@ impl ProviderCompactionSummarizer {
         if self.cancel.is_cancelled() {
             return None;
         }
-        let request = ProviderRequest::new(
-            self.model.clone(),
-            vec![
-                Message::text(Role::System, system_prompt),
-                Message::text(Role::User, prompt),
-            ],
-            1,
-            false,
-        );
-        let mut streamed = String::new();
-        let outcome = self.provider.stream(
-            &request,
-            &mut |item| {
-                if let StreamItem::Text(text) = item {
-                    streamed.push_str(&text);
+        let mut tried = std::collections::HashSet::new();
+        for candidate_model in std::iter::once(&self.model).chain(self.fallback_models.iter()) {
+            if self.cancel.is_cancelled() {
+                return None;
+            }
+            let trimmed = candidate_model.trim();
+            if trimmed.is_empty() || !tried.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let request = ProviderRequest::new(
+                trimmed.to_owned(),
+                vec![
+                    Message::text(Role::System, system_prompt),
+                    Message::text(Role::User, prompt),
+                ],
+                1,
+                false,
+            );
+            let mut streamed = String::new();
+            let outcome = self.provider.stream(
+                &request,
+                &mut |item| {
+                    if let StreamItem::Text(text) = item {
+                        streamed.push_str(&text);
+                    }
+                },
+                &self.cancel,
+            );
+            let ProviderOutcome::Completed { text, usage, .. } = outcome else {
+                continue;
+            };
+            if let Some(hook) = &self.usage_hook {
+                if usage.as_object().is_some_and(|map| !map.is_empty()) {
+                    hook(trimmed, &usage);
                 }
-            },
-            &self.cancel,
-        );
-        let ProviderOutcome::Completed { text, usage, .. } = outcome else {
-            return None;
-        };
-        if let Some(hook) = &self.usage_hook {
-            if usage.as_object().is_some_and(|map| !map.is_empty()) {
-                hook(&self.model, &usage);
+            }
+            let reply = if text.trim().is_empty() {
+                streamed
+            } else {
+                text
+            };
+            let validated = if era {
+                validate_era_rollup(&reply, covered)
+                    .ok()
+                    .map(|seal| seal.to_json_value())
+            } else {
+                validate_episode_seal(&reply, covered)
+                    .ok()
+                    .map(|seal| seal.to_json_value())
+            };
+            if validated.is_some() {
+                return validated;
             }
         }
-        let reply = if text.trim().is_empty() {
-            streamed
-        } else {
-            text
-        };
-        if era {
-            validate_era_rollup(&reply, covered)
-                .ok()
-                .map(|seal| seal.to_json_value())
-        } else {
-            validate_episode_seal(&reply, covered)
-                .ok()
-                .map(|seal| seal.to_json_value())
-        }
+        None
     }
 }
 

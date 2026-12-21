@@ -589,7 +589,9 @@ pub(super) async fn resolve_compat_candidates(
 /// so quota/balance/plan-exhausted 429/402/403 responses cool down the entire
 /// credential/subscription account instead of only a single deployment.
 pub(super) fn classify_http_failure_kind(status_code: u16, detail: &str) -> &'static str {
-    if is_quota_exhausted_http_error(status_code, detail) {
+    if tofu_model_routing::resilience::is_quota_exhausted_any_status(Some(status_code), detail)
+        || is_quota_exhausted_http_error(status_code, detail)
+    {
         "insufficient_quota"
     } else if status_code == 429 {
         "ratelimit"
@@ -642,6 +644,54 @@ pub(super) fn record_candidate_failure(
         cooldown_seconds,
         now_s,
     );
+    // Feed the unified SupplyHealthAuthority + cross-process tofu-engine so
+    // `/v1/*` compat traffic and main Chat Turns share one live health truth.
+    if cand.owner_id > 0 {
+        let route_id = tofu_model_routing::resilience::RouteIdentity {
+            provider_id: cand.provider_id.clone(),
+            connection_id: cand.connection_id.clone(),
+            deployment_id: cand.deployment_id.clone(),
+            credential_id: cand.credential_id.clone(),
+            account_id: cand.subscription_account_id.clone(),
+            logical_model_id: cand.target.wire_model.clone(),
+            wire_model_id: cand.target.wire_model.clone(),
+            routing_revision: 0,
+            external_runtime: None,
+            is_codex_chatgpt_account: cand.provider_id == "oauth_codex",
+        };
+        let owned_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let verdict = tofu_model_routing::resilience::classify_supply_signal(
+            &tofu_model_routing::resilience::RawFailureSignal {
+                source: tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                http_status: status_code.and_then(|s| u16::try_from(s).ok()),
+                headers: &owned_headers,
+                error_code: (!kind.is_empty()).then_some(kind),
+                body_or_detail: raw_body,
+                route: &route_id,
+                now_ms: now_u64,
+                oauth_refresh_exhausted: false,
+            },
+        );
+        if verdict.class.marks_supply_unhealthy() {
+            routes.push_supply_health_observation(
+                cand.owner_id,
+                &cand.tenant_id,
+                tofu_model_routing::resilience::SupplyObservation::Failure {
+                    scope: verdict.scope,
+                    class: verdict.class,
+                    horizon: verdict.horizon,
+                    source: tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                    upstream_code: verdict.upstream_code,
+                    detail: (!verdict.detail.is_empty()).then_some(verdict.detail),
+                    persist_durable: verdict.persist_durable,
+                    observed_at_ms: now_u64,
+                },
+            );
+        }
+    }
     if kind == "insufficient_quota"
         && cand.owner_id > 0
         && !cand.provider_id.trim().is_empty()
@@ -688,6 +738,33 @@ pub(super) fn record_candidate_success(routes: &NativeRoutes, cand: &CompatCandi
         &cand.credential_id,
         &cand.subscription_account_id,
     );
+    if cand.owner_id > 0 {
+        let now_u64 = u64::try_from(now_millis()).unwrap_or(0);
+        let route_id = tofu_model_routing::resilience::RouteIdentity {
+            provider_id: cand.provider_id.clone(),
+            connection_id: cand.connection_id.clone(),
+            deployment_id: cand.deployment_id.clone(),
+            credential_id: cand.credential_id.clone(),
+            account_id: cand.subscription_account_id.clone(),
+            logical_model_id: cand.target.wire_model.clone(),
+            wire_model_id: cand.target.wire_model.clone(),
+            routing_revision: 0,
+            external_runtime: None,
+            is_codex_chatgpt_account: cand.provider_id == "oauth_codex",
+        };
+        for scope in
+            tofu_model_routing::resilience::SupplyHealthAuthority::scopes_for_route(&route_id)
+        {
+            routes.push_supply_health_observation(
+                cand.owner_id,
+                &cand.tenant_id,
+                tofu_model_routing::resilience::SupplyObservation::Success {
+                    scope,
+                    observed_at_ms: now_u64,
+                },
+            );
+        }
+    }
 }
 
 /// Persist real request/token usage into `<config_dir>/usage.json` (read by
@@ -696,17 +773,63 @@ pub(super) fn record_api_key_usage(
     config_dir: PathBuf,
     rate_limiter: Arc<ApiKeyRateLimiter>,
     key_id: String,
+    provider_id: String,
     model_id: String,
-    total_tokens: u64,
+    sample: crate::routes::usage::ApiKeyUsageSample,
 ) {
     if key_id.is_empty() {
         return;
     }
+    let total_tokens = sample.total_tokens;
     if total_tokens > 0 {
         rate_limiter.record_tokens(&key_id, total_tokens);
     }
+
+    // Structured accounting log (no prompt/content). Enables hit-rate localization by provider/model.
+    let hit_ratio = match (sample.cache_read_tokens, sample.uncached_input_tokens) {
+        (Some(cr), Some(unc)) => {
+            let denom = cr.saturating_add(unc);
+            if denom > 0 {
+                Some((cr as f64) / (denom as f64))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    eprintln!(
+        "[compat_llm][usage] provider={} model={} input_tokens={} output_tokens={} cache_read_tokens={} cache_write_tokens={} uncached_input_tokens={} total_tokens={} hit_ratio={}",
+        if provider_id.is_empty() { "-" } else { provider_id.as_str() },
+        if model_id.is_empty() { "-" } else { model_id.as_str() },
+        sample
+            .input_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        sample
+            .output_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        sample
+            .cache_read_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        sample
+            .cache_write_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        sample
+            .uncached_input_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        total_tokens,
+        hit_ratio
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_else(|| "unknown".to_owned()),
+    );
+
     let day = Utc::now().format("%Y-%m-%d").to_string();
     let usage_path = config_dir.join("usage.json");
+    let breakdown = sample.to_breakdown();
     crate::spawn_blocking(move || {
         if let Err(err) = update_json_file_atomic(
             &usage_path,
@@ -744,16 +867,62 @@ pub(super) fn record_api_key_usage(
                         "tokens".into(),
                         Value::from(toks.saturating_add(total_tokens)),
                     );
+                    // Aggregate optional breakdown fields (missing = unknown, never synthesize 0).
+                    fn add_opt(obj: &mut Map<String, Value>, key: &str, delta: Option<i64>) {
+                        if let Some(d) = delta {
+                            let prev = obj.get(key).and_then(Value::as_i64).unwrap_or(0);
+                            obj.insert(key.to_owned(), Value::from(prev.saturating_add(d)));
+                        }
+                    }
+                    add_opt(obj, "input_tokens", breakdown.input_tokens);
+                    add_opt(obj, "output_tokens", breakdown.output_tokens);
+                    add_opt(obj, "cache_read_tokens", breakdown.cache_read_tokens);
+                    add_opt(obj, "cache_write_tokens", breakdown.cache_write_tokens);
+                    add_opt(
+                        obj,
+                        "uncached_input_tokens",
+                        breakdown.uncached_input_tokens,
+                    );
+
                     if !model_id.is_empty() {
                         let by_model = obj
                             .entry("by_model".to_owned())
                             .or_insert_with(|| Value::Object(Map::new()));
                         if let Some(bm) = by_model.as_object_mut() {
-                            let prev = bm.get(&model_id).and_then(Value::as_u64).unwrap_or(0);
-                            bm.insert(
-                                model_id.clone(),
+                            let prev = bm
+                                .get(&model_id)
+                                .and_then(|v| match v {
+                                    Value::Number(_) => v.as_u64(),
+                                    Value::Object(m) => m.get("tokens").and_then(Value::as_u64),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            let mut model_obj = match bm.get(&model_id) {
+                                Some(Value::Object(m)) => m.clone(),
+                                _ => Map::new(),
+                            };
+                            model_obj.insert(
+                                "tokens".to_owned(),
                                 Value::from(prev.saturating_add(total_tokens.max(1))),
                             );
+                            add_opt(&mut model_obj, "input_tokens", breakdown.input_tokens);
+                            add_opt(&mut model_obj, "output_tokens", breakdown.output_tokens);
+                            add_opt(
+                                &mut model_obj,
+                                "cache_read_tokens",
+                                breakdown.cache_read_tokens,
+                            );
+                            add_opt(
+                                &mut model_obj,
+                                "cache_write_tokens",
+                                breakdown.cache_write_tokens,
+                            );
+                            add_opt(
+                                &mut model_obj,
+                                "uncached_input_tokens",
+                                breakdown.uncached_input_tokens,
+                            );
+                            bm.insert(model_id.clone(), Value::Object(model_obj));
                         }
                     }
                 }
@@ -799,6 +968,95 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             true
         ));
+    }
+
+    #[tokio::test]
+    async fn record_api_key_usage_writes_cache_breakdown_and_preserves_legacy_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().to_path_buf();
+        let usage_path = config_dir.join("usage.json");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        // Legacy row (no breakdown fields) must remain readable/mergeable.
+        std::fs::write(
+            &usage_path,
+            serde_json::to_string(&json!({
+                "days": {
+                    "2099-01-01": {
+                        "key-1": { "requests": 1, "tokens": 10, "by_model": { "m1": 10 } }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let limiter = Arc::new(ApiKeyRateLimiter::default());
+        let sample = crate::routes::usage::ApiKeyUsageSample {
+            total_tokens: 300,
+            input_tokens: Some(200),
+            output_tokens: Some(100),
+            cache_read_tokens: Some(120),
+            cache_write_tokens: Some(30),
+            uncached_input_tokens: Some(80),
+        };
+        record_api_key_usage(
+            config_dir.clone(),
+            Arc::clone(&limiter),
+            "key-1".to_owned(),
+            "openai".to_owned(),
+            "gpt-5.4".to_owned(),
+            sample,
+        );
+        // wait for the spawn_blocking writer to persist today's row
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let mut written = Value::Null;
+        for _ in 0..500 {
+            if let Ok(text) = std::fs::read_to_string(&usage_path) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                    if parsed["days"]
+                        .get(&today)
+                        .and_then(|d| d.get("key-1"))
+                        .is_some()
+                    {
+                        written = parsed;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let days = written["days"].as_object().unwrap();
+        assert!(
+            days.get(&today).is_some(),
+            "usage writer did not persist {today} within test wait"
+        );
+        // Legacy day preserved.
+        let legacy = &days["2099-01-01"]["key-1"];
+        assert_eq!(legacy["requests"], 1);
+        assert_eq!(legacy["tokens"], 10);
+        assert!(
+            legacy.get("cache_read_tokens").is_none(),
+            "legacy row must not get fake zero"
+        );
+
+        // New day written with breakdown.
+        let row = &days[&today]["key-1"];
+        assert_eq!(row["requests"], 1);
+        assert_eq!(row["tokens"], 300);
+        assert_eq!(row["input_tokens"], 200);
+        assert_eq!(row["output_tokens"], 100);
+        assert_eq!(row["cache_read_tokens"], 120);
+        assert_eq!(row["cache_write_tokens"], 30);
+        assert_eq!(row["uncached_input_tokens"], 80);
+        let model = &row["by_model"]["gpt-5.4"];
+        assert_eq!(model["tokens"], 300);
+        assert_eq!(model["cache_read_tokens"], 120);
+        assert_eq!(model["uncached_input_tokens"], 80);
+        // hit ratio computable
+        let cr = row["cache_read_tokens"].as_i64().unwrap() as f64;
+        let unc = row["uncached_input_tokens"].as_i64().unwrap() as f64;
+        let hit_ratio = cr / (cr + unc);
+        assert!((hit_ratio - 0.6).abs() < 1e-9);
     }
 
     #[test]

@@ -205,6 +205,8 @@ export function liveAttemptPresentation(
       ? {} : { statusCode: numberValue('statusCode') }),
     ...(stringValue('model') ? { model: stringValue('model') } : {}),
     ...(stringValue('providerId') ? { providerId: stringValue('providerId') } : {}),
+    ...(numberValue('wakeAtMs') == null ? {} : { wakeAtMs: numberValue('wakeAtMs') }),
+    ...(numberValue('waitMs') == null ? {} : { waitMs: numberValue('waitMs') }),
     ...(phase.dispatchMode === 'strict_model' || phase.dispatchMode === 'pool_rescue'
       ? { dispatchMode: phase.dispatchMode } : {}),
     ...(modelRoute ? { modelRoute } : {}),

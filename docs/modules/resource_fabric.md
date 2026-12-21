@@ -2194,10 +2194,30 @@ retirement, silent timeouts) without halting delegated work.
 - **Frontend Resource Hub v3 & Lead controls**: enriched
   `GET /api/v4/resources/hub` with `supply_waterfall`, `charter`, `resilience`,
   `opportunities`, and free/bonus presets; rendered the Supply Waterfall Strip,
-  Charter & Worker Grants policy bar, and Failover/Opportunity Radar in
+  Charter & Worker Grants policy bar, live unified `SupplyHealthAuthority`
+  incident list (`data-hub-resilience-list`), and Failover/Opportunity Radar in
   `frontend/src/surfaces/resource-hub/`, plus a compact Lead strategy selector
   (`frontend/src/features/router-resource-charter.ts`) in the Global Router
   header and Project Coordinator board footer.
+- **Cross-process live health merge & instant operator reset (2026-12-21)**:
+  `packages/tofu-front-rs/host/src/routes/resources_hub/snapshot.rs` merges live
+  `tofu-engine` + API `SupplyHealthAuthority` records (`supply_health_snapshot`)
+  into `resilience` and `supply_waterfall`, and
+  `POST /api/v4/resources/supply/reset-health` synchronously clears durable DB
+  state, API health tables, and `tofu-engine`'s in-memory `SupplyHealthAuthority`
+  (`supply_health_ingest` `OperatorReset`) so waiting Turns wake immediately.
+- **Multi-CLI supply unification & role-wide resource access (2026-12-21)**:
+  `resource_brief.rs`, `resource_context.rs`, `surface.rs`, `tool_role_policy.rs`,
+  and `resources_hub/snapshot_supply.rs` surface all installed external coding
+  CLIs (Antigravity, OpenCode, Codex, Claude Code, Command Code, Qwen Code,
+  Kiro, Copilot, Gemini CLI) via `tofu_agent_runtime::registry`, add DAG-worker
+  access to `resource_brief`/`resource_query`/`resource_storage`/`resource_execute`
+  (charter-gated), expand `FREE_TIER_PROVIDER_IDS` (`mistral`, `glm`,
+  `cloudflare`, `ovhcloud` alongside `openrouter`, `gemini`, `groq`, `cerebras`,
+  `sambanova`, `nvidia`, `siliconflow`, `modelscope`, `huggingface`) and Zhipu
+  `glm-4-flash`/`glm-4.5-flash` zero-cost detection, and auto-chain `FreeFirst`
+  workers across OpenCode Free -> verified Antigravity CLI -> native supply
+  tiers with lossless failover.
 
 **Alternatives considered.** Injecting live cooldown timestamps or quota
 percentages directly into the Layer-1 system prompt (rejected: invalidates

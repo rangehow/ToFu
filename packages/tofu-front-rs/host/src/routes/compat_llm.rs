@@ -1065,18 +1065,20 @@ fn build_passthrough_responses_request(
 fn usage_callback(
     routes: &NativeRoutes,
     ctx: &AuthContext,
+    provider_id: String,
     model_id: String,
-) -> Arc<dyn Fn(u64) + Send + Sync> {
+) -> Arc<dyn Fn(super::usage::ApiKeyUsageSample) + Send + Sync> {
     let config_dir = routes.config_dir();
     let limiter = Arc::clone(&routes.rate_limiter);
     let key_id = ctx.key_id.clone();
-    Arc::new(move |tokens| {
+    Arc::new(move |sample| {
         routing::record_api_key_usage(
             config_dir.clone(),
             Arc::clone(&limiter),
             key_id.clone(),
+            provider_id.clone(),
             model_id.clone(),
-            tokens,
+            sample,
         );
     })
 }
@@ -1227,7 +1229,12 @@ pub(crate) async fn handle(
                     Ok((chosen_idx, opened)) => {
                         let cand = &candidates[chosen_idx];
                         let (tx, rx) = mpsc::channel::<Bytes>(64);
-                        let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
+                        let cb = usage_callback(
+                            routes,
+                            ctx,
+                            cand.provider_id.clone(),
+                            cand.target.model_id.clone(),
+                        );
                         crate::spawn_task(sse::relay_opened(
                             sse::Dialect::OpenAi,
                             sse::Dialect::from_provider(&cand.target.protocol),
@@ -1262,6 +1269,7 @@ pub(crate) async fn handle(
                     return Some(openai_error(method, status, "upstream_error", &detail))
                 }
             };
+            let raw_usage = raw.get("usage").cloned().unwrap_or(Value::Null);
             let (response_json, total_tokens) = if is_anthropic_protocol(&cand.target.protocol) {
                 anthropic_response_to_openai(&raw, &cand.target.model_id)
             } else if is_responses_protocol(&cand.target.protocol) {
@@ -1282,12 +1290,17 @@ pub(crate) async fn handle(
                 });
                 (raw, total)
             };
+            let mut sample = super::usage::ApiKeyUsageSample::from_raw_usage(&raw_usage);
+            if sample.total_tokens == 0 {
+                sample.total_tokens = total_tokens;
+            }
             routing::record_api_key_usage(
                 routes.config_dir(),
                 Arc::clone(&routes.rate_limiter),
                 ctx.key_id.clone(),
+                cand.provider_id.clone(),
                 cand.target.model_id.clone(),
-                total_tokens,
+                sample,
             );
             Some(raw_json_response(method, StatusCode::OK, &response_json))
         }
@@ -1454,7 +1467,12 @@ pub(crate) async fn handle(
                     Ok((chosen_idx, opened)) => {
                         let cand = &candidates[chosen_idx];
                         let (tx, rx) = mpsc::channel::<Bytes>(64);
-                        let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
+                        let cb = usage_callback(
+                            routes,
+                            ctx,
+                            cand.provider_id.clone(),
+                            cand.target.model_id.clone(),
+                        );
                         let on_complete: Option<Arc<dyn Fn(Value) + Send + Sync>> = if should_store
                         {
                             let store_arc = routes.store_arc();
@@ -1522,6 +1540,7 @@ pub(crate) async fn handle(
                     return Some(openai_error(method, status, "upstream_error", &detail))
                 }
             };
+            let raw_usage = raw.get("usage").cloned().unwrap_or(Value::Null);
             let (mut response_json, total_tokens) = if is_responses_protocol(&cand.target.protocol)
             {
                 let total = raw["usage"]["total_tokens"].as_u64().unwrap_or_else(|| {
@@ -1552,12 +1571,17 @@ pub(crate) async fn handle(
                 persist_stored_response(routes, owner_id, &stored_id, &response_json, &messages)
                     .await;
             }
+            let mut sample = super::usage::ApiKeyUsageSample::from_raw_usage(&raw_usage);
+            if sample.total_tokens == 0 {
+                sample.total_tokens = total_tokens;
+            }
             routing::record_api_key_usage(
                 routes.config_dir(),
                 Arc::clone(&routes.rate_limiter),
                 ctx.key_id.clone(),
+                cand.provider_id.clone(),
                 cand.target.model_id.clone(),
-                total_tokens,
+                sample,
             );
             Some(raw_json_response(method, StatusCode::OK, &response_json))
         }
@@ -1639,12 +1663,19 @@ pub(crate) async fn handle(
                 .as_u64()
                 .or_else(|| raw["usage"]["prompt_tokens"].as_u64())
                 .unwrap_or(0);
+            let mut sample = super::usage::ApiKeyUsageSample::from_raw_usage(
+                raw.get("usage").unwrap_or(&Value::Null),
+            );
+            if sample.total_tokens == 0 {
+                sample.total_tokens = tokens;
+            }
             routing::record_api_key_usage(
                 routes.config_dir(),
                 Arc::clone(&routes.rate_limiter),
                 ctx.key_id.clone(),
+                cand.provider_id.clone(),
                 cand.target.model_id.clone(),
-                tokens,
+                sample,
             );
             Some(raw_json_response(method, StatusCode::OK, &raw))
         }
@@ -1751,7 +1782,12 @@ pub(crate) async fn handle(
                     Ok((chosen_idx, opened)) => {
                         let cand = &candidates[chosen_idx];
                         let (tx, rx) = mpsc::channel::<Bytes>(64);
-                        let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
+                        let cb = usage_callback(
+                            routes,
+                            ctx,
+                            cand.provider_id.clone(),
+                            cand.target.model_id.clone(),
+                        );
                         crate::spawn_task(sse::relay_opened(
                             sse::Dialect::Anthropic,
                             sse::Dialect::from_provider(&cand.target.protocol),
@@ -1783,6 +1819,7 @@ pub(crate) async fn handle(
                     return Some(anthropic_error(method, status, "api_error", &detail))
                 }
             };
+            let raw_usage = raw.get("usage").cloned().unwrap_or(Value::Null);
             let (response_json, total_tokens) = if is_anthropic_protocol(&cand.target.protocol)
                 && raw.get("content").is_some()
             {
@@ -1802,12 +1839,17 @@ pub(crate) async fn handle(
             } else {
                 openai_response_to_anthropic(&raw, &msg_id, &cand.target.model_id)
             };
+            let mut sample = super::usage::ApiKeyUsageSample::from_raw_usage(&raw_usage);
+            if sample.total_tokens == 0 {
+                sample.total_tokens = total_tokens;
+            }
             routing::record_api_key_usage(
                 routes.config_dir(),
                 Arc::clone(&routes.rate_limiter),
                 ctx.key_id.clone(),
+                cand.provider_id.clone(),
                 cand.target.model_id.clone(),
-                total_tokens,
+                sample,
             );
             Some(raw_json_response(method, StatusCode::OK, &response_json))
         }

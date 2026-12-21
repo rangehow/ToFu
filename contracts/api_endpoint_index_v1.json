@@ -10737,6 +10737,52 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/oauth/external-clis",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List all registered local coding CLIs, install status, and cached model catalogs",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/oauth.rs",
+      "handler": "oauth_external_clis_status",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/oauth.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_device.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/oauth/external-clis/probe",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Probe a registered local coding CLI and sync its model catalog into model routing",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/oauth.rs",
+      "handler": "oauth_external_clis_probe",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/oauth.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_device.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/oauth/opencode",
       "transport": "http",
       "responseContract": "tofu.api/v4",

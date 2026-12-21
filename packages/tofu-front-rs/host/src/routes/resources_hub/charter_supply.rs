@@ -358,6 +358,22 @@ pub(super) async fn handle_reset_supply_health(
     {
         return v4_storage_problem(method, &err, path, request_id, false);
     }
+    routes
+        .route_health
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear_owner(owner);
+    routes
+        .ingest_supply_health_sync(
+            owner,
+            &tenant_id_str(principal),
+            tofu_model_routing::resilience::SupplyObservation::OperatorReset {
+                scope: None,
+                legacy_supply_id: supply_id.clone(),
+                observed_at_ms: u64::try_from(now_ms).unwrap_or(0),
+            },
+        )
+        .await;
     routes.notify_devices_changed(owner);
     v4_json_response(
         method,

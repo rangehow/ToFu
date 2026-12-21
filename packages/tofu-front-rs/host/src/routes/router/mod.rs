@@ -38,7 +38,7 @@ mod office_facts;
 mod office_facts_support;
 pub(in crate::routes) mod office_payroll;
 mod office_reports;
-mod proactive_questions;
+pub(in crate::routes) mod proactive_questions;
 mod provision;
 #[cfg(test)]
 mod tests;

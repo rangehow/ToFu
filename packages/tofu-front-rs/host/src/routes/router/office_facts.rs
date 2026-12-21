@@ -18,7 +18,7 @@ fn is_running_job_status(job: &Value) -> bool {
     };
     matches!(
         status.to_ascii_lowercase().as_str(),
-        "running" | "in_progress" | "active" | "claimed"
+        "running" | "in_progress" | "active" | "claimed" | "waiting_human" | "awaiting_human"
     )
 }
 
@@ -387,6 +387,39 @@ pub(super) async fn read_office_facts(
                                     &Value::Object(res_in),
                                 ),
                             );
+                        } else if matches!(status, "failed" | "orphaned" | "stalled")
+                            && !matches!(
+                                asgn.get("review_status")
+                                    .or_else(|| asgn.get("reviewStatus"))
+                                    .and_then(Value::as_str),
+                                Some(
+                                    "accepted" | "landed" | "dismissed" | "archived" | "superseded"
+                                )
+                            )
+                            && !json_truthy(asgn.get("archivedByOwnerAt"))
+                        {
+                            let rev = asgn
+                                .pointer("/execution/resultRevision")
+                                .and_then(is_strict_int)
+                                .or_else(|| grant.get("revision").and_then(is_strict_int))
+                                .unwrap_or(1);
+                            let mut res_in = Map::new();
+                            res_in.insert("assignmentId".to_owned(), json!(aid));
+                            res_in.insert("conversationId".to_owned(), json!(recipient));
+                            res_in.insert("projectPath".to_owned(), json!(binding.project_path));
+                            res_in
+                                .insert("coordinatorId".to_owned(), json!(binding.conversation_id));
+                            res_in.insert("revision".to_owned(), json!(rev));
+                            res_in.insert("reportKind".to_owned(), json!("blocked"));
+                            res_in.insert("unread".to_owned(), Value::Bool(true));
+                            if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+                                res_in.insert("turnId".to_owned(), json!(tid));
+                            }
+                            reports.insert_fact(
+                                tofu_channels_router::router::office_facts::result_fact(
+                                    &Value::Object(res_in),
+                                ),
+                            );
                         }
                     }
                 }
@@ -395,12 +428,21 @@ pub(super) async fn read_office_facts(
         }
     }
 
-    // Also include published/completed worker assignments from `project.worker.assignment.v1`.
+    // Also include published/completed and unreviewed-failed worker assignments from `project.worker.assignment.v1`.
     if let Ok(worker_rows) = worker_rows_res {
         for row in worker_rows {
             let Some(val) = row.get("value").and_then(Value::as_object) else {
                 continue;
             };
+            if val
+                .get("owner")
+                .or_else(|| val.get("user_id"))
+                .or_else(|| val.get("userId"))
+                .and_then(is_strict_int)
+                .is_some_and(|o| o != owner_id)
+            {
+                continue;
+            }
             let aid = val
                 .get("assignment_id")
                 .and_then(Value::as_str)
@@ -474,6 +516,38 @@ pub(super) async fn read_office_facts(
                 }
                 documents.insert_fact(tofu_channels_router::router::office_facts::document_fact(
                     &Value::Object(doc_in),
+                ));
+            } else if matches!(status, "failed" | "orphaned" | "stalled")
+                && !matches!(
+                    val.get("review_status")
+                        .or_else(|| val.get("reviewStatus"))
+                        .and_then(Value::as_str),
+                    Some("accepted" | "landed" | "dismissed" | "archived" | "superseded")
+                )
+                && !json_truthy(val.get("archivedByOwnerAt"))
+            {
+                let mut res_in = Map::new();
+                res_in.insert("assignmentId".to_owned(), json!(aid));
+                res_in.insert("conversationId".to_owned(), json!(worker_conv));
+                res_in.insert(
+                    "projectPath".to_owned(),
+                    json!(normalize_project_path(proj_path)),
+                );
+                if !parent_conv.is_empty() {
+                    res_in.insert("coordinatorId".to_owned(), json!(parent_conv));
+                }
+                res_in.insert("revision".to_owned(), json!(1));
+                res_in.insert("reportKind".to_owned(), json!("blocked"));
+                res_in.insert("unread".to_owned(), Value::Bool(true));
+                if let Some(tid) = val
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    res_in.insert("turnId".to_owned(), json!(tid));
+                }
+                reports.insert_fact(tofu_channels_router::router::office_facts::result_fact(
+                    &Value::Object(res_in),
                 ));
             }
         }
@@ -802,4 +876,131 @@ pub(super) async fn read_office_facts(
         coordinator_convs,
         tracked_convs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{sha256_hex, ApiStoragePort};
+    use std::sync::Arc;
+
+    struct OfficeFactsFailedAndWaitingStore;
+
+    impl ApiStoragePort for OfficeFactsFailedAndWaitingStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            let proj = "/workspace/demo-office";
+            let bkey = format!("1:{}", sha256_hex(proj.as_bytes()));
+            match operation {
+                "record.list" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if ns == COORDINATION_BINDING_NAMESPACE {
+                        return Ok(json!([{
+                            "key": bkey,
+                            "version": 1,
+                            "value": {
+                                "user_id": 1,
+                                "projectPath": proj,
+                                "conversationId": "lead-wait"
+                            }
+                        }]));
+                    }
+                    if ns == WORKER_ASSIGNMENT_NAMESPACE {
+                        return Ok(json!([
+                            {
+                                "key": "1:asgn-fail-open",
+                                "version": 1,
+                                "value": {
+                                    "owner": 1,
+                                    "assignment_id": "asgn-fail-open",
+                                    "worker_conversation_id": "worker-fail-open",
+                                    "parent_conversation_id": "lead-wait",
+                                    "project_path": proj,
+                                    "status": "failed"
+                                }
+                            },
+                            {
+                                "key": "1:asgn-fail-dismissed",
+                                "version": 2,
+                                "value": {
+                                    "owner": 1,
+                                    "assignment_id": "asgn-fail-dismissed",
+                                    "worker_conversation_id": "worker-fail-dismissed",
+                                    "parent_conversation_id": "lead-wait",
+                                    "project_path": proj,
+                                    "status": "failed",
+                                    "review_status": "dismissed"
+                                }
+                            }
+                        ]));
+                    }
+                    Ok(json!([]))
+                }
+                "conversation.get" => {
+                    let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                    if cid == "lead-wait" {
+                        return Ok(json!({
+                            "metadata": {
+                                "id": "lead-wait",
+                                "settings": { "projectPath": proj }
+                            }
+                        }));
+                    }
+                    Ok(Value::Null)
+                }
+                "worker_job.active.list" => Ok(json!([
+                    {
+                        "user_id": 1,
+                        "conversation_id": "lead-wait",
+                        "task_id": "conversation-attempt:att-wait-1",
+                        "status": "waiting_human"
+                    }
+                ])),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn office_facts_keeps_waiting_human_leads_and_surfaces_unreviewed_failed_workers() {
+        let routes = NativeRoutes::with_store(Arc::new(OfficeFactsFailedAndWaitingStore));
+        let proj = read_office_facts(&routes, 1).await.expect("office facts");
+
+        // waiting_human lead must remain visible in busy facts.
+        let busy_lead = proj
+            .busy
+            .facts
+            .get("busy:lead-wait")
+            .expect("waiting_human lead must not be hidden");
+        assert_eq!(busy_lead["conversationId"], json!("lead-wait"));
+
+        // Unreviewed failed worker emits a blocked assignment_result report fact; dismissed one does not.
+        let fail_fact = proj
+            .reports
+            .facts
+            .get("result:asgn-fail-open:1")
+            .expect("unreviewed failed worker fact must be present");
+        assert_eq!(fail_fact["conversationId"], json!("worker-fail-open"));
+        assert_eq!(fail_fact["reportKind"], json!("blocked"));
+        assert_eq!(fail_fact["unread"], json!(true));
+        assert!(!proj
+            .reports
+            .facts
+            .contains_key("result:asgn-fail-dismissed:1"));
+    }
 }

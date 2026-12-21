@@ -33,6 +33,27 @@ fn first_non_empty_line(text: &str) -> String {
         .to_owned()
 }
 
+fn assignment_is_archived_or_reviewed(obj: &Map<String, Value>) -> bool {
+    if obj
+        .get("archivedByOwnerAt")
+        .and_then(is_strict_int)
+        .is_some_and(|v| v > 0)
+        || obj.get("archivedByOwnerAt").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    let review_status = obj
+        .get("review_status")
+        .or_else(|| obj.get("reviewStatus"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        review_status.as_str(),
+        "accepted" | "landed" | "dismissed" | "archived" | "superseded"
+    )
+}
+
 fn assignment_desk_status(asgn: &Value, is_busy: bool) -> Option<&'static str> {
     if asgn.pointer("/grant/revoked").and_then(Value::as_bool) == Some(true) {
         return None;
@@ -46,6 +67,12 @@ fn assignment_desk_status(asgn: &Value, is_busy: bool) -> Option<&'static str> {
         .and_then(|r| r.get("decision"))
         .and_then(Value::as_str)
         .is_some()
+    {
+        return None;
+    }
+    if asgn
+        .as_object()
+        .is_some_and(assignment_is_archived_or_reviewed)
     {
         return None;
     }
@@ -64,6 +91,7 @@ fn assignment_desk_status(asgn: &Value, is_busy: bool) -> Option<&'static str> {
         "queued" | "pending" | "starting" => Some("queued"),
         "waiting" | "deferred" | "held" => Some("waiting"),
         "blocked" => Some("blocked"),
+        "failed" | "error" | "orphaned" | "stalled" => Some("failed"),
         _ => None,
     }
 }
@@ -71,6 +99,9 @@ fn assignment_desk_status(asgn: &Value, is_busy: bool) -> Option<&'static str> {
 fn worker_record_desk_status(val: &Map<String, Value>, is_busy: bool) -> Option<&'static str> {
     if is_busy {
         return Some("running");
+    }
+    if assignment_is_archived_or_reviewed(val) {
+        return None;
     }
     match val
         .get("status")
@@ -83,6 +114,7 @@ fn worker_record_desk_status(val: &Map<String, Value>, is_busy: bool) -> Option<
         "queued" | "pending" | "starting" => Some("queued"),
         "waiting" | "waiting_dependencies" | "held" | "paused" => Some("waiting"),
         "blocked" => Some("blocked"),
+        "failed" | "error" | "orphaned" | "stalled" => Some("failed"),
         _ => None,
     }
 }
@@ -133,6 +165,8 @@ fn build_unavailable_summary(
         "availability": binding.availability,
         "busy": false,
         "activeWorkers": 0,
+        "failedWorkers": 0,
+        "queueDepth": 0,
         "deskStatuses": [],
         "trophies": [],
         "latestReport": Value::Null,
@@ -241,7 +275,31 @@ pub(super) async fn handle_coordination_summary(
     );
 
     // 2. Fetch progress heads, report metadata, dispatch assignments, open questions,
-    //    active worker jobs, and worker assignment records concurrently in pipelined batches.
+    //    active worker jobs, worker assignment records, and queue depths concurrently in pipelined batches.
+    let queue_depth_payloads: Vec<Map<String, Value>> = available_bindings
+        .iter()
+        .map(|b| {
+            let mut p = Map::new();
+            p.insert(
+                "conv_id".to_owned(),
+                Value::String(b.conversation_id.clone()),
+            );
+            p.insert("user_id".to_owned(), Value::from(owner));
+            p
+        })
+        .collect();
+    let queue_depths_fut = async {
+        if queue_depth_payloads.is_empty() {
+            return Vec::new();
+        }
+        match routes.query_many("queue.depth", queue_depth_payloads).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|v| v.get("depth").and_then(is_strict_int).unwrap_or(0).max(0) as usize)
+                .collect(),
+            Err(_) => vec![0usize; available_bindings.len()],
+        }
+    };
     let (
         progress_heads,
         report_views,
@@ -249,6 +307,7 @@ pub(super) async fn handle_coordination_summary(
         questions_res,
         busy_jobs_res,
         worker_rows_res,
+        queue_depths,
     ) = tokio::join!(
         read_progress_heads_batch(routes, owner, &available_bindings),
         coordinator_report_metadata_batch(routes, owner, &available_bindings),
@@ -256,6 +315,7 @@ pub(super) async fn handle_coordination_summary(
         router::list_namespace_records(routes, owner, router::QUESTIONS_NAMESPACE, &q_prefix),
         routes.query("worker_job.active.list", busy_q),
         router::list_namespace_records(routes, owner, router::WORKER_ASSIGNMENT_NAMESPACE, ""),
+        queue_depths_fut,
     );
 
     // 3. Build owner-scoped running conversation set.
@@ -340,6 +400,7 @@ pub(super) async fn handle_coordination_summary(
     let mut per_binding_desks: Vec<Vec<PendingDesk>> = Vec::with_capacity(available_bindings.len());
     let mut per_binding_trophies: Vec<Vec<PendingTrophy>> =
         Vec::with_capacity(available_bindings.len());
+    let mut per_binding_failed_counts: Vec<usize> = Vec::with_capacity(available_bindings.len());
     let mut title_conv_ids: BTreeSet<String> = BTreeSet::new();
 
     for (binding, dispatch_res) in available_bindings.iter().zip(dispatch_batches) {
@@ -347,6 +408,7 @@ pub(super) async fn handle_coordination_summary(
         let mut trophies: Vec<PendingTrophy> = Vec::new();
         let mut seen_recipients: HashSet<String> = HashSet::new();
         let mut seated_convs: HashSet<String> = HashSet::new();
+        let mut failed_assignment_keys: HashSet<String> = HashSet::new();
         seated_convs.insert(binding.conversation_id.clone());
 
         if let Ok(assignments) = dispatch_res {
@@ -408,12 +470,17 @@ pub(super) async fn handle_coordination_summary(
                     }
                 }
 
+                let is_busy = busy_convs.contains(recipient);
+                let computed_status = assignment_desk_status(&asgn, is_busy);
+                if computed_status == Some("failed") {
+                    failed_assignment_keys.insert(aid.to_owned());
+                }
+
                 // Newest assignment per recipient decides desk seating (rows arrive newest first).
                 if !seen_recipients.insert(recipient.to_owned()) {
                     continue;
                 }
-                let is_busy = busy_convs.contains(recipient);
-                let Some(desk_status) = assignment_desk_status(&asgn, is_busy) else {
+                let Some(desk_status) = computed_status else {
                     continue;
                 };
                 if seated_convs.insert(recipient.to_owned()) {
@@ -444,7 +511,7 @@ pub(super) async fn handle_coordination_summary(
         // Oldest seated assignment first (matches `model.ts` `projectTeam` seat order).
         desks.reverse();
 
-        // Supplement with active workers from `project.worker.assignment.v1`.
+        // Supplement with active & unreviewed-failed workers from `project.worker.assignment.v1`.
         let extra_rows = worker_rows_by_proj
             .get(&binding.project_path)
             .into_iter()
@@ -461,7 +528,7 @@ pub(super) async fn handle_coordination_summary(
                 .or_else(|| val.get("workerConversationId"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if worker_conv.is_empty() || seated_convs.contains(worker_conv) {
+            if worker_conv.is_empty() {
                 continue;
             }
             let is_busy = busy_convs.contains(worker_conv);
@@ -474,6 +541,13 @@ pub(super) async fn handle_coordination_summary(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if desk_status == "failed" {
+                failed_assignment_keys
+                    .insert(aid.clone().unwrap_or_else(|| worker_conv.to_owned()));
+            }
+            if seated_convs.contains(worker_conv) {
+                continue;
+            }
             let brief_preview = val
                 .get("title")
                 .or_else(|| val.get("brief"))
@@ -502,6 +576,7 @@ pub(super) async fn handle_coordination_summary(
 
         per_binding_desks.push(desks);
         per_binding_trophies.push(trophies);
+        per_binding_failed_counts.push(failed_assignment_keys.len());
     }
 
     // 7. Single pipelined `conversation.get` batch for coordinator, seated
@@ -538,12 +613,15 @@ pub(super) async fn handle_coordination_summary(
     let mut watchdog_summary: Value = Value::Null;
     let mut project_summaries: Vec<Value> = Vec::new();
 
-    for ((((binding, head_res), report_res), desks), trophies) in available_bindings
-        .into_iter()
-        .zip(progress_heads)
-        .zip(report_views)
-        .zip(per_binding_desks)
-        .zip(per_binding_trophies)
+    for ((((((binding, head_res), report_res), desks), trophies), failed_workers), queue_depth) in
+        available_bindings
+            .into_iter()
+            .zip(progress_heads)
+            .zip(report_views)
+            .zip(per_binding_desks)
+            .zip(per_binding_trophies)
+            .zip(per_binding_failed_counts)
+            .zip(queue_depths.into_iter().chain(std::iter::repeat(0)))
     {
         let kind = if binding.project_path == home {
             "router"
@@ -834,7 +912,10 @@ pub(super) async fn handle_coordination_summary(
             _ => (Value::Null, Value::Null),
         };
         let lead_busy = busy_convs.contains(&binding.conversation_id);
-        let active_workers = desk_json.len();
+        let active_workers = desk_json
+            .iter()
+            .filter(|d| d.get("status").and_then(Value::as_str) != Some("failed"))
+            .count();
         let open_questions_count = open_questions.len();
 
         let summary = json!({
@@ -846,6 +927,8 @@ pub(super) async fn handle_coordination_summary(
             "availability": binding.availability,
             "busy": lead_busy,
             "activeWorkers": active_workers,
+            "failedWorkers": failed_workers,
+            "queueDepth": queue_depth,
             "deskStatuses": desk_json,
             "trophies": trophy_json,
             "latestReport": latest_report,
@@ -921,6 +1004,8 @@ mod tests {
         dispatch_assignments: HashMap<String, Vec<Value>>,
         questions: Vec<Value>,
         active_jobs: Vec<Value>,
+        worker_assignments: Vec<Value>,
+        queue_depths: HashMap<String, i64>,
     }
 
     impl SummaryTestStore {
@@ -934,6 +1019,8 @@ mod tests {
                 dispatch_assignments: HashMap::new(),
                 questions: Vec::new(),
                 active_jobs: Vec::new(),
+                worker_assignments: Vec::new(),
+                queue_depths: HashMap::new(),
             }
         }
     }
@@ -959,6 +1046,8 @@ mod tests {
                         &self.bindings
                     } else if ns == router::QUESTIONS_NAMESPACE {
                         &self.questions
+                    } else if ns == router::WORKER_ASSIGNMENT_NAMESPACE {
+                        &self.worker_assignments
                     } else {
                         return Ok(Value::Array(Vec::new()));
                     };
@@ -1023,6 +1112,11 @@ mod tests {
                 }
                 "project.dispatch.get" => Ok(Value::Null),
                 "worker_job.active.list" => Ok(Value::Array(self.active_jobs.clone())),
+                "queue.depth" => {
+                    let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                    let depth = self.queue_depths.get(cid).copied().unwrap_or(0);
+                    Ok(json!({ "depth": depth }))
+                }
                 _ => Ok(Value::Null),
             }
         }
@@ -1546,5 +1640,109 @@ mod tests {
         assert_eq!(pe[4]["phase"], "limit");
         assert_eq!(pe[5]["waitKind"], "orphaned_dispatch");
         assert_eq!(pe[5]["phase"], "orphaned");
+    }
+
+    #[tokio::test]
+    async fn summary_surfaces_unreviewed_failed_workers_and_queue_depth() {
+        let mut store = SummaryTestStore::empty();
+        let proj = "/workspace/proj-failures";
+        let conv = "coord-failures";
+        let bkey = format!("1:{}", sha256_hex(proj.as_bytes()));
+        store.bindings.push(json!({
+            "key": bkey,
+            "version": 1,
+            "value": { "user_id": 1, "projectPath": proj, "conversationId": conv }
+        }));
+        store.convs.insert(
+            conv.to_owned(),
+            json!({ "metadata": { "id": conv, "title": "Failures Lead", "settings": { "projectPath": proj } } }),
+        );
+        store.queue_depths.insert(conv.to_owned(), 17);
+        store.active_jobs.push(json!({
+            "user_id": 1,
+            "conversation_id": "worker-live",
+            "task_id": "conversation-attempt:att-live",
+            "status": "running"
+        }));
+        store.dispatch_assignments.insert(
+            proj.to_owned(),
+            vec![
+                json!({
+                    "id": "asgn-live",
+                    "grant": { "owner": 1, "revision": 1, "revoked": false },
+                    "request": {
+                        "coordinatorId": conv,
+                        "recipientId": "worker-live",
+                        "brief": "Live work",
+                        "profile": { "mode": "project" }
+                    },
+                    "execution": { "status": "running" }
+                }),
+                json!({
+                    "id": "asgn-failed-dispatch",
+                    "grant": { "owner": 1, "revision": 1, "revoked": false },
+                    "request": {
+                        "coordinatorId": conv,
+                        "recipientId": "worker-fail-1",
+                        "brief": "Failed dispatch worker",
+                        "profile": { "mode": "project" }
+                    },
+                    "execution": { "status": "failed" }
+                }),
+            ],
+        );
+        store.worker_assignments.push(json!({
+            "key": "1:asgn-failed-rec",
+            "version": 1,
+            "value": {
+                "owner": 1,
+                "assignment_id": "asgn-failed-rec",
+                "worker_conversation_id": "worker-fail-2",
+                "parent_conversation_id": conv,
+                "project_path": proj,
+                "title": "Failed worker assignment",
+                "status": "failed"
+            }
+        }));
+        store.worker_assignments.push(json!({
+            "key": "1:asgn-dismissed",
+            "version": 2,
+            "value": {
+                "owner": 1,
+                "assignment_id": "asgn-dismissed",
+                "worker_conversation_id": "worker-dismissed",
+                "parent_conversation_id": conv,
+                "project_path": proj,
+                "title": "Dismissed failure",
+                "status": "failed",
+                "review_status": "dismissed"
+            }
+        }));
+
+        let routes = NativeRoutes::with_store(Arc::new(store));
+        let owner1 = auth_for(1, &["conversations"]);
+        let resp = handle_coordination_summary(
+            &routes,
+            &Method::GET,
+            "/api/v4/project/coordination/summary",
+            &HeaderMap::new(),
+            Some(&owner1),
+            "req-fail",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_body_json(resp).await;
+        let p = &body["data"]["projects"][0];
+        assert_eq!(p["queueDepth"], json!(17));
+        assert_eq!(p["activeWorkers"], json!(1));
+        assert_eq!(p["failedWorkers"], json!(2));
+        let desks = p["deskStatuses"].as_array().unwrap();
+        assert_eq!(desks.len(), 3);
+        let failed_ids: Vec<&str> = desks
+            .iter()
+            .filter(|d| d["status"] == "failed")
+            .filter_map(|d| d["conversationId"].as_str())
+            .collect();
+        assert_eq!(failed_ids, vec!["worker-fail-1", "worker-fail-2"]);
     }
 }

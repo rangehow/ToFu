@@ -102,6 +102,9 @@ use lifecycle_mutations::{
     conversation_has_active_worker_job, handle_clone_conversation, handle_delete_conversation,
     handle_patch_settings, handle_rename_conversation, handle_restore_conversation,
 };
+pub(in crate::routes) use queue_and_branches::{
+    classify_queue_source_kind, clear_pending_queue_items,
+};
 use queue_and_branches::{
     handle_autopilot_report, handle_cancel_scheduled_compaction, handle_chat_queue_clear,
     handle_chat_queue_get, handle_chat_queue_remove, handle_chat_tool_state,
@@ -250,6 +253,10 @@ const QUEUE_PREVIEW_KEYS: &[&str] = &[
     "attemptId",
     "steerFallback",
     "backgroundCommand",
+    "leaseState",
+    "sourceKind",
+    "originConvId",
+    "coalescedCount",
 ];
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -331,6 +338,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                     && percent_decode_segment(raw_id).is_some()
                     && percent_decode_segment(raw_turn).is_some()
                     && percent_decode_segment(raw_lane).is_some()
+            }
+            [raw_id, "queue"] => {
+                method == Method::DELETE && percent_decode_segment(raw_id).is_some()
             }
             [raw_id, "queue", raw_queue] => {
                 method == Method::DELETE
@@ -493,7 +503,7 @@ pub(crate) async fn handle(
                     ),
                     Method::DELETE => {
                         handle_chat_queue_clear(
-                            routes, &conv_id, method, path, principal, request_id,
+                            routes, &conv_id, method, path, query, principal, request_id,
                         )
                         .await
                     }
@@ -850,6 +860,14 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+        [raw_conv_id, "queue"] => {
+            if method != Method::DELETE {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            handle_chat_queue_clear(routes, &conv_id, method, path, query, principal, request_id)
+                .await
         }
         [raw_conv_id, "queue", raw_queue_id] => {
             if method != Method::DELETE {

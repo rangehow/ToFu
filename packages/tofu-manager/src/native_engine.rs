@@ -1692,9 +1692,8 @@ pub fn prepare_managed_engine(
         return Ok(json!({"decision": "current", "deployedBinarySha256": digest}));
     };
     let contract = storage_contract_sha256(source_root)?;
-    let _gate = acquire_gate_lock(project, cancel)?;
-    let installed = installed_engine_identity(&binary, environment);
     let previous_config = envpolicy::read_dotenv(&project.join(".env"))?;
+    let _gate = acquire_gate_lock(project, cancel)?;
     let require_unchanged_inputs = || -> Result<(), String> {
         if source_fingerprint(source_root)?.as_deref() != Some(&source)
             || storage_contract_sha256(source_root)? != contract
@@ -1718,6 +1717,12 @@ pub fn prepare_managed_engine(
         }
         Ok(())
     };
+    // Waiting for the gate lock can overlap another preparation that changes
+    // the source, the storage contract, or the configuration. Re-verify every
+    // input captured before the lock before any reuse or deployment decision
+    // (current, kept, certified, uncertified) is taken from that snapshot.
+    require_unchanged_inputs()?;
+    let installed = installed_engine_identity(&binary, environment);
     if let Ok((actual, digest)) = &installed {
         let receipt = deployment_receipt(&binary);
         let receipt_source = receipt.str_of("source_sha256");
@@ -2790,5 +2795,88 @@ esac
             started.elapsed()
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A preparation that waited for the gate lock must not act on the inputs
+    /// it measured before the wait: changing any of them while the holder owns
+    /// the lock makes the post-lock re-verification fail closed instead of
+    /// returning the stale `current`/`kept` decision or starting a stale build.
+    fn assert_waiting_preparation_rejects_inputs_changed_during_wait(
+        name: &str,
+        expected_error: &str,
+        change: fn(&Path),
+    ) {
+        let root = temp(name);
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        let held = hold_gate_lock(&root);
+        let worker_root = root.clone();
+        let handle = std::thread::spawn(move || {
+            let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+            prepare_managed_engine(&worker_root, &worker_root, &env, None, None, || {
+                Err("changed inputs must not reach the authorized build".into())
+            })
+        });
+        crate::timing::sleep(0.2);
+        assert!(
+            !handle.is_finished(),
+            "a contending preparation must keep waiting while not cancelled"
+        );
+        change(&root);
+        unsafe {
+            libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(held);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(
+            error.contains(expected_error),
+            "expected post-lock re-verification to reject the stale decision, got: {error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waiter_revalidates_source_after_gate_lock_acquisition() {
+        assert_waiting_preparation_rejects_inputs_changed_during_wait(
+            "gate-lock-source-changed",
+            "Storage source or contracts changed during engine preparation.",
+            |root| {
+                fs::write(
+                    root.join("packages/tofu-db/src/lib.rs"),
+                    "pub fn changed_while_waiting() {}\n",
+                )
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn waiter_revalidates_storage_contract_after_gate_lock_acquisition() {
+        assert_waiting_preparation_rejects_inputs_changed_during_wait(
+            "gate-lock-contract-changed",
+            "Storage source or contracts changed during engine preparation.",
+            |root| {
+                fs::write(
+                    root.join("contracts/tofudb_ir_v1.json"),
+                    "{\"changed\":true}\n",
+                )
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn waiter_revalidates_configuration_after_gate_lock_acquisition() {
+        assert_waiting_preparation_rejects_inputs_changed_during_wait(
+            "gate-lock-config-changed",
+            "Storage configuration changed during engine preparation.",
+            |root| {
+                fs::write(root.join(".env"), "TOFUDB_ENGINE_CERTIFICATION=off\n").unwrap();
+            },
+        );
     }
 }

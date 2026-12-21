@@ -685,15 +685,19 @@ async fn handle_get_server_config(
     if let Some(opencode) = super::oauth::opencode_runtime_catalog(routes, principal).await {
         external_runtimes.push(opencode);
     }
+    external_runtimes
+        .extend(super::oauth::extra_external_cli_runtime_catalogs(routes, principal).await);
     // Runtime generation identity + resident capability handshake, so the
     // browser can tell "CLI missing" apart from "engine predates this build"
     // instead of rendering both as an unexplained unavailable state.
     let runtime_info = if is_admin {
+        let opencode_ready = super::oauth::opencode_turn_ready(routes).await;
         json!({
             "generation": std::env::var("TOFU_RUNTIME_GENERATION").ok().filter(|v| !v.is_empty()),
             "sourceRevision": std::env::var("TOFU_RUNTIME_SOURCE_REVISION").ok().filter(|v| !v.is_empty()),
             "antigravityReady": super::oauth::antigravity_turn_ready(routes).await,
-            "opencodeReady": super::oauth::opencode_turn_ready(routes).await,
+            "opencodeReady": opencode_ready,
+            "externalCliModeCReady": opencode_ready,
         })
     } else {
         json!({
@@ -701,6 +705,7 @@ async fn handle_get_server_config(
             "sourceRevision": Value::Null,
             "antigravityReady": false,
             "opencodeReady": false,
+            "externalCliModeCReady": false,
         })
     };
 

@@ -222,6 +222,7 @@ mod automation;
 mod assignment_delivery;
 
 mod antigravity;
+mod external_mcp_bridge;
 
 mod integration;
 

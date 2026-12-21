@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tofu_agent_runtime::{
     acp::{AcpRuntime, ACP_CONNECT_LIVENESS_DEADLINE},
+    claude::ClaudeRuntime,
+    codex::CodexRuntime,
     process::CancelHandle,
+    registry::{self, ExternalProtocol, ExternalRuntimeSpec},
     RuntimeBinding, RuntimeError, TurnStatus,
 };
 use tofu_oauth::antigravity::find_cli;
@@ -31,6 +34,8 @@ use tofu_oauth::antigravity::find_cli;
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
 const OPENCODE_PATH: &str = "/api/v4/oauth/opencode";
+const EXTERNAL_CLIS_PATH: &str = "/api/v4/oauth/external-clis";
+const EXTERNAL_CLIS_PROBE_PATH: &str = "/api/v4/oauth/external-clis/probe";
 // Settings handshake and logout request deadlines in docs/modules/auth_providers_billing.md.
 const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = ACP_CONNECT_LIVENESS_DEADLINE;
 const ANTIGRAVITY_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -98,6 +103,100 @@ pub(super) async fn opencode_turn_ready(routes: &NativeRoutes) -> bool {
     crate::spawn_blocking(move || execution.opencode_turn_ready())
         .await
         .unwrap_or(false)
+}
+
+pub(super) fn external_cli_cache_path(data_dir: &Path, subscription: &str) -> PathBuf {
+    data_dir
+        .join("runtime-catalog-cache")
+        .join(format!("{subscription}_u{PERSONAL_USER_ID}.json"))
+}
+
+pub(super) async fn read_cached_external_cli_models(
+    data_dir: &Path,
+    subscription: &str,
+) -> (Vec<Value>, Option<u64>) {
+    if subscription == "antigravity" {
+        let models = read_cached_antigravity_models(data_dir).await;
+        let path = antigravity_cache_path(data_dir);
+        let updated_at = crate::spawn_blocking(move || {
+            read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| v.get("updated_at").and_then(Value::as_u64));
+        return (models, updated_at);
+    }
+    let path = external_cli_cache_path(data_dir, subscription);
+    let sub_owned = subscription.to_owned();
+    let cached = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    .filter(|value| value.get("subscription").and_then(Value::as_str) == Some(sub_owned.as_str()));
+    let updated_at = cached
+        .as_ref()
+        .and_then(|entry| entry.get("updated_at").and_then(Value::as_u64));
+    let models = cached
+        .as_ref()
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    (models, updated_at)
+}
+
+/// Project all additional installed & cached external coding CLIs (`command_code`,
+/// `codex`, `claude`, `qwen`, `kiro`, `copilot`, `gemini`) into
+/// `GET /api/v4/server-config` without ever spawning a CLI subprocess on the
+/// read path.
+pub(super) async fn extra_external_cli_runtime_catalogs(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+) -> Vec<Value> {
+    if principal
+        .filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let available = opencode_turn_ready(routes).await;
+    let data_dir = routes.data_dir().to_path_buf();
+    let installed_specs: Vec<&'static ExternalRuntimeSpec> = crate::spawn_blocking(|| {
+        registry::all_specs()
+            .iter()
+            .filter(|spec| {
+                !spec.executable.is_empty()
+                    && spec.subscription != "antigravity"
+                    && spec.subscription != "opencode"
+                    && registry::find_cli_executable(spec).is_some()
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    let mut out = Vec::new();
+    for spec in installed_specs {
+        let (models, _) = read_cached_external_cli_models(&data_dir, spec.subscription).await;
+        if models.is_empty() {
+            continue;
+        }
+        out.push(json!({
+            "runtime": spec.driver,
+            "subscription": spec.subscription,
+            "label": spec.display_name,
+            "brand": spec.brand,
+            "connected": true,
+            "availability": if available { "available" } else { "no_route" },
+            "refreshing": false,
+            "models": models,
+        }));
+    }
+    out
 }
 
 pub(super) fn opencode_cache_path(data_dir: &Path) -> PathBuf {
@@ -369,6 +468,7 @@ fn antigravity_sign_in_state(runtime: &AcpRuntime) -> Value {
 pub(super) struct ExtCliProbeCache {
     antigravity: tokio::sync::Mutex<Option<Value>>,
     opencode: tokio::sync::Mutex<Option<Value>>,
+    generic: tokio::sync::Mutex<std::collections::HashMap<String, Value>>,
 }
 
 impl ExtCliProbeCache {
@@ -392,6 +492,47 @@ impl ExtCliProbeCache {
         status
     }
 
+    pub(super) async fn peek_external_cli(&self, subscription: &str) -> Option<Value> {
+        match subscription {
+            "antigravity" => self.antigravity.lock().await.clone(),
+            "opencode" => self.opencode.lock().await.clone(),
+            other => self.generic.lock().await.get(other).cloned(),
+        }
+    }
+
+    pub(super) async fn external_cli_status(
+        &self,
+        routes: &NativeRoutes,
+        spec: &'static ExternalRuntimeSpec,
+        force_refresh: bool,
+    ) -> Value {
+        match spec.subscription {
+            "antigravity" => {
+                if force_refresh {
+                    self.invalidate_antigravity().await;
+                }
+                self.antigravity_status(routes).await
+            }
+            "opencode" => {
+                if force_refresh {
+                    self.invalidate_opencode().await;
+                }
+                self.opencode_status(routes).await
+            }
+            sub => {
+                let mut guard = self.generic.lock().await;
+                if !force_refresh {
+                    if let Some(existing) = guard.get(sub) {
+                        return existing.clone();
+                    }
+                }
+                let status = run_external_cli_probe(routes, spec).await;
+                guard.insert(sub.to_owned(), status.clone());
+                status
+            }
+        }
+    }
+
     pub(super) async fn store_antigravity(&self, status: Value) {
         *self.antigravity.lock().await = Some(status);
     }
@@ -403,6 +544,314 @@ impl ExtCliProbeCache {
     pub(super) async fn invalidate_opencode(&self) {
         *self.opencode.lock().await = None;
     }
+}
+
+fn run_generic_cli_probe_at(
+    spec: &'static ExternalRuntimeSpec,
+    executable: &Path,
+    data_dir: &Path,
+) -> Value {
+    let Some(exe_str) = executable.to_str() else {
+        return json!({"state": "unavailable", "issue": "invalid_executable_path"});
+    };
+    let Ok(workspace) = create_cli_probe_workspace(&format!("tofu-{}-probe-", spec.subscription))
+    else {
+        return json!({"state": "unavailable", "issue": "probe_workspace_failed"});
+    };
+    let Some(cwd) = workspace.path().to_str() else {
+        return json!({"state": "unavailable", "issue": "invalid_probe_workspace"});
+    };
+    let binding = RuntimeBinding {
+        runtime_instance_id: format!("{}-settings-status", spec.subscription),
+        driver: spec.driver.to_owned(),
+        environment_id: "local".into(),
+        executable: exe_str.to_owned(),
+        cwd: cwd.to_owned(),
+        model_provider: spec.subscription.to_owned(),
+        options: std::collections::BTreeMap::new(),
+    };
+    let probe = match spec.protocol {
+        ExternalProtocol::Acp => match AcpRuntime::new(binding) {
+            Ok(mut runtime) => runtime.probe_until(Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE),
+            Err(err) => {
+                return json!({
+                    "state": "unavailable",
+                    "issue": err.kind(),
+                });
+            }
+        },
+        ExternalProtocol::CodexAppServer => match CodexRuntime::new(binding) {
+            Ok(runtime) => runtime.probe(),
+            Err(err) => {
+                return json!({
+                    "state": "unavailable",
+                    "issue": err.kind(),
+                });
+            }
+        },
+        ExternalProtocol::ClaudeStreamJson => match ClaudeRuntime::new(binding) {
+            Ok(runtime) => runtime.probe(),
+            Err(err) => {
+                return json!({
+                    "state": "unavailable",
+                    "issue": err.kind(),
+                });
+            }
+        },
+    };
+
+    let mut models: Vec<Value> = probe
+        .models
+        .iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .map(|m| {
+            let lower = m.id.to_ascii_lowercase();
+            let free =
+                spec.has_free_or_cli_quota && (lower.ends_with("-free") || lower.contains(":free"));
+            json!({
+                "id": m.id,
+                "name": if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() },
+                "free": free,
+            })
+        })
+        .collect();
+    // CLIs without a live RPC model-list endpoint (e.g. Claude Code `--version`
+    // probe) still expose their verified default model when ready so the model
+    // picker and routing authority can select the CLI immediately.
+    if probe.state == "ready" && models.is_empty() && !spec.default_worker_model.is_empty() {
+        models.push(json!({
+            "id": spec.default_worker_model,
+            "name": spec.default_worker_model,
+            "free": false,
+        }));
+    }
+
+    let updated_at = now_seconds() as u64;
+    if probe.state == "ready" && !models.is_empty() {
+        let path = external_cli_cache_path(data_dir, spec.subscription);
+        let cache = json!({
+            "runtime": spec.driver,
+            "subscription": spec.subscription,
+            "updated_at": updated_at,
+            "models": models,
+        });
+        let _ = tofu_core_utils::json_store::replace_json_atomically(&path, &cache);
+    }
+
+    let mut out = json!({
+        "state": probe.state,
+        "driver": spec.driver,
+        "subscription": spec.subscription,
+        "provider_id": tofu_model_routing::cli_catalog::local_cli_provider_id(spec.subscription),
+        "label": spec.display_name,
+        "brand": spec.brand,
+        "protocol": spec.protocol.as_str(),
+        "executable": spec.executable,
+        "executable_path": exe_str,
+        "installed": true,
+        "has_free_or_cli_quota": spec.has_free_or_cli_quota,
+        "supports_mode_c": true,
+        "install_command": spec.install_command,
+        "docs_url": spec.docs_url,
+        "models": models,
+        "model_count": models.len(),
+        "cached_at": updated_at,
+    });
+    if !probe.issue.is_empty() {
+        out["issue"] = json!(probe.issue);
+    }
+    out
+}
+
+pub(super) async fn run_external_cli_probe(
+    routes: &NativeRoutes,
+    spec: &'static ExternalRuntimeSpec,
+) -> Value {
+    let engine_ready = opencode_turn_ready(routes).await;
+    let exe_opt = crate::spawn_blocking(move || registry::find_cli_executable(spec))
+        .await
+        .ok()
+        .flatten();
+    let Some(executable) = exe_opt else {
+        return json!({
+            "state": "missing_cli",
+            "driver": spec.driver,
+            "subscription": spec.subscription,
+            "provider_id": tofu_model_routing::cli_catalog::local_cli_provider_id(spec.subscription),
+            "label": spec.display_name,
+            "brand": spec.brand,
+            "protocol": spec.protocol.as_str(),
+            "executable": spec.executable,
+            "installed": false,
+            "has_free_or_cli_quota": spec.has_free_or_cli_quota,
+            "supports_mode_c": true,
+            "install_command": spec.install_command,
+            "docs_url": spec.docs_url,
+            "models": [],
+            "model_count": 0,
+            "engineReady": engine_ready,
+        });
+    };
+    let data_dir = routes.data_dir().to_path_buf();
+    let mut status =
+        crate::spawn_blocking(move || run_generic_cli_probe_at(spec, &executable, &data_dir))
+            .await
+            .unwrap_or_else(|_| json!({"state": "unavailable"}));
+    status["engineReady"] = json!(engine_ready);
+    status
+}
+
+async fn build_external_clis_inventory(
+    routes: &NativeRoutes,
+    owner: i64,
+    probe_target: Option<&'static ExternalRuntimeSpec>,
+    force_refresh: bool,
+) -> Value {
+    let data_dir = routes.data_dir().to_path_buf();
+    let engine_ready = opencode_turn_ready(routes).await;
+    let antigravity_ready = antigravity_turn_ready(routes).await;
+
+    let mut probed_override: Option<(String, Value)> = None;
+    if let Some(spec) = probe_target {
+        let result = routes
+            .ext_cli_probes
+            .external_cli_status(routes, spec, force_refresh)
+            .await;
+        if result.get("state").and_then(Value::as_str) == Some("ready") {
+            if let Some(models) = result.get("models").and_then(Value::as_array) {
+                if !models.is_empty() {
+                    sync_local_cli_catalog_into_authority(
+                        routes,
+                        owner,
+                        spec.driver,
+                        spec.subscription,
+                        spec.display_name,
+                        spec.brand,
+                        models,
+                    )
+                    .await;
+                }
+            }
+        }
+        probed_override = Some((spec.subscription.to_owned(), result));
+    }
+
+    // Fast `stat`-only discovery across all built-in external CLIs (zero spawns).
+    let found_paths: std::collections::HashMap<&'static str, PathBuf> =
+        crate::spawn_blocking(|| {
+            let mut map = std::collections::HashMap::new();
+            for spec in registry::all_specs() {
+                if spec.executable.is_empty() {
+                    continue;
+                }
+                if let Some(path) = registry::find_cli_executable(spec) {
+                    map.insert(spec.subscription, path);
+                }
+            }
+            map
+        })
+        .await
+        .unwrap_or_default();
+
+    let mut clis = Vec::new();
+    for spec in registry::all_specs() {
+        if spec.executable.is_empty() {
+            continue;
+        }
+        let exe_path = found_paths.get(spec.subscription);
+        let installed = exe_path.is_some();
+        let (cached_models, cached_at) =
+            read_cached_external_cli_models(&data_dir, spec.subscription).await;
+        let in_mem = if let Some((ref target_sub, ref val)) = probed_override {
+            if target_sub == spec.subscription {
+                Some(val.clone())
+            } else {
+                routes
+                    .ext_cli_probes
+                    .peek_external_cli(spec.subscription)
+                    .await
+            }
+        } else {
+            routes
+                .ext_cli_probes
+                .peek_external_cli(spec.subscription)
+                .await
+        };
+
+        let models = in_mem
+            .as_ref()
+            .and_then(|v| v.get("models"))
+            .and_then(Value::as_array)
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .unwrap_or(cached_models);
+        let state = if !installed {
+            "missing_cli".to_owned()
+        } else if let Some(mem_state) = in_mem
+            .as_ref()
+            .and_then(|v| v.get("state"))
+            .and_then(Value::as_str)
+        {
+            mem_state.to_owned()
+        } else if !models.is_empty() {
+            "ready".to_owned()
+        } else {
+            "installed_unprobed".to_owned()
+        };
+        let issue = in_mem
+            .as_ref()
+            .and_then(|v| v.get("issue"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cli_engine_ready = if spec.subscription == "antigravity" {
+            antigravity_ready
+        } else {
+            engine_ready
+        };
+        let mut entry = json!({
+            "driver": spec.driver,
+            "subscription": spec.subscription,
+            "provider_id": tofu_model_routing::cli_catalog::local_cli_provider_id(spec.subscription),
+            "label": spec.display_name,
+            "brand": spec.brand,
+            "protocol": spec.protocol.as_str(),
+            "executable": spec.executable,
+            "executable_path": exe_path.and_then(|p| p.to_str()).unwrap_or(""),
+            "installed": installed,
+            "state": state,
+            "has_free_or_cli_quota": spec.has_free_or_cli_quota,
+            "requires_verified_account": spec.requires_verified_account,
+            "supports_mode_c": true,
+            "install_command": spec.install_command,
+            "docs_url": spec.docs_url,
+            "models": models,
+            "model_count": models.len(),
+            "cached_at": cached_at,
+            "engineReady": cli_engine_ready,
+        });
+        if !issue.is_empty() {
+            entry["issue"] = json!(issue);
+        }
+        clis.push(entry);
+    }
+
+    json!({
+        "supported": true,
+        "mode_c_ready": engine_ready,
+        "engine_ready": engine_ready,
+        "clis": clis,
+    })
+}
+
+fn resolve_external_cli_target(raw: &str) -> Option<&'static ExternalRuntimeSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("local_cli:").unwrap_or(trimmed);
+    registry::find_spec_by_driver(stripped)
+        .or_else(|| registry::find_spec_by_subscription(stripped))
+        .filter(|spec| !spec.executable.is_empty())
 }
 
 pub(super) async fn run_antigravity_cli(
@@ -1101,8 +1550,19 @@ fn query_wants_refresh(query: Option<&str>) -> bool {
     })
 }
 
+fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let q = query?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key && !v.is_empty() {
+            return Some(v);
+        }
+    }
+    None
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == EGRESS_AGENT_PATH
+    *method == Method::POST && matches!(path, EGRESS_AGENT_PATH | EXTERNAL_CLIS_PROBE_PATH)
 }
 
 fn read_legacy_agent_id(routes: &NativeRoutes, owner_user_id: i64) -> String {
@@ -1224,6 +1684,139 @@ pub(crate) async fn handle(
         }
         return Some(v4_conditional_read_response(
             method, headers, &status, request_id,
+        ));
+    }
+
+    if path == EXTERNAL_CLIS_PATH && matches!(method, &Method::GET | &Method::HEAD) {
+        let Some(ctx) = principal else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        if !ctx.has_scope("admin") {
+            return Some(v4_forbidden(
+                method,
+                "Missing required scope: admin",
+                path,
+                request_id,
+            ));
+        }
+        if !supports_antigravity(routes, ctx) {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "supported": false,
+                    "mode_c_ready": false,
+                    "engine_ready": false,
+                    "clis": [],
+                }),
+                request_id,
+            ));
+        }
+        let probe_spec = match query_value(query, "probe") {
+            Some(raw) => match resolve_external_cli_target(raw) {
+                Some(spec) => Some(spec),
+                None => {
+                    return Some(v4_bad_request(
+                        method,
+                        &format!("Unknown external CLI target: {raw}"),
+                        path,
+                        request_id,
+                    ));
+                }
+            },
+            None => None,
+        };
+        let owner = ctx.owner_user_id.unwrap_or(PERSONAL_USER_ID);
+        let doc =
+            build_external_clis_inventory(routes, owner, probe_spec, query_wants_refresh(query))
+                .await;
+        return Some(v4_conditional_read_response(
+            method, headers, &doc, request_id,
+        ));
+    }
+
+    if path == EXTERNAL_CLIS_PROBE_PATH && *method == Method::POST {
+        let Some(ctx) = principal else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        if !ctx.has_scope("admin") {
+            return Some(v4_forbidden(
+                method,
+                "Missing required scope: admin",
+                path,
+                request_id,
+            ));
+        }
+        if !supports_antigravity(routes, ctx) {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"state": "unsupported", "synced": false}),
+                request_id,
+            ));
+        }
+        let parsed = match parse_json_body(body, headers, false, true, None) {
+            Ok(map) => map,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+        let raw_target = parsed
+            .get("target")
+            .or_else(|| parsed.get("driver"))
+            .or_else(|| parsed.get("subscription"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(spec) = resolve_external_cli_target(raw_target) else {
+            return Some(v4_bad_request(
+                method,
+                "target (or driver/subscription) must name a registered local coding CLI",
+                path,
+                request_id,
+            ));
+        };
+        let refresh = parsed
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let owner = ctx.owner_user_id.unwrap_or(PERSONAL_USER_ID);
+        let mut status = routes
+            .ext_cli_probes
+            .external_cli_status(routes, spec, refresh)
+            .await;
+        let mut synced = false;
+        if status.get("state").and_then(Value::as_str) == Some("ready") {
+            if let Some(models) = status.get("models").and_then(Value::as_array) {
+                if !models.is_empty() {
+                    sync_local_cli_catalog_into_authority(
+                        routes,
+                        owner,
+                        spec.driver,
+                        spec.subscription,
+                        spec.display_name,
+                        spec.brand,
+                        models,
+                    )
+                    .await;
+                    synced = true;
+                }
+            }
+        }
+        status["driver"] = json!(spec.driver);
+        status["subscription"] = json!(spec.subscription);
+        status["provider_id"] = json!(tofu_model_routing::cli_catalog::local_cli_provider_id(
+            spec.subscription
+        ));
+        status["label"] = json!(spec.display_name);
+        status["brand"] = json!(spec.brand);
+        status["protocol"] = json!(spec.protocol.as_str());
+        status["install_command"] = json!(spec.install_command);
+        status["docs_url"] = json!(spec.docs_url);
+        status["supports_mode_c"] = json!(true);
+        status["synced"] = json!(synced);
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &status,
+            request_id,
         ));
     }
 
@@ -1824,5 +2417,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn external_clis_endpoint_enforces_admin_lists_all_specs_and_reads_disk_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let cache_dir = data_dir.join("runtime-catalog-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            external_cli_cache_path(data_dir, "command_code"),
+            serde_json::to_vec(&json!({
+                "runtime": "command_code_acp",
+                "subscription": "command_code",
+                "updated_at": 1_766_280_000u64,
+                "models": [
+                    {"id": "glm-5", "name": "GLM-5", "free": false}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = Arc::new(RecordingRoutingStore {
+            calls: Mutex::new(Vec::new()),
+            row: Value::Null,
+        });
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(data_dir)
+            .with_auth_mode_provider(Arc::new(|| AuthModeState {
+                mode: AuthMode::Private,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }));
+
+        // Unauthenticated -> 401
+        let unauth = handle(
+            &routes,
+            &Method::GET,
+            EXTERNAL_CLIS_PATH,
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            "r1",
+        )
+        .await
+        .expect("route matched");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-admin -> 403
+        let non_admin = AuthContext {
+            key_id: "k".into(),
+            name: "user".into(),
+            scopes: BTreeSet::from(["conversations".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let forbidden = handle(
+            &routes,
+            &Method::GET,
+            EXTERNAL_CLIS_PATH,
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&non_admin),
+            "r2",
+        )
+        .await
+        .expect("route matched");
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Personal admin -> 200 with full declarative CLI catalog & cached models (zero spawns)
+        let admin = admin_principal(1, None);
+        let ok = handle(
+            &routes,
+            &Method::GET,
+            EXTERNAL_CLIS_PATH,
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&admin),
+            "r3",
+        )
+        .await
+        .expect("route matched");
+        assert_eq!(ok.status(), StatusCode::OK);
+        use http_body_util::BodyExt;
+        let bytes = ok.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let data = &body["data"];
+        assert_eq!(data["supported"], true);
+        let clis = data["clis"].as_array().expect("clis array");
+        assert!(
+            clis.len() >= 9,
+            "expected all 9 built-in CLIs, got {}",
+            clis.len()
+        );
+        let cmd_entry = clis
+            .iter()
+            .find(|c| c["subscription"] == "command_code")
+            .expect("command_code present");
+        assert_eq!(cmd_entry["driver"], "command_code_acp");
+        assert_eq!(cmd_entry["models"][0]["id"], "glm-5");
+        assert_eq!(cmd_entry["supports_mode_c"], true);
+        assert_eq!(cmd_entry["has_free_or_cli_quota"], true);
+
+        // POST probe rejects unknown target with 400
+        assert!(claims_mutation(&Method::POST, EXTERNAL_CLIS_PROBE_PATH));
+        let bad_probe = handle(
+            &routes,
+            &Method::POST,
+            EXTERNAL_CLIS_PROBE_PATH,
+            None,
+            &HeaderMap::new(),
+            br#"{"target":"nonexistent_cli"}"#,
+            Some(&admin),
+            "r4",
+        )
+        .await
+        .expect("route matched");
+        assert_eq!(bad_probe.status(), StatusCode::BAD_REQUEST);
     }
 }

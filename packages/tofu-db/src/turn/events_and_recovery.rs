@@ -532,6 +532,76 @@ pub(super) fn event_record_mode(
     event_record_with_projection(database, transaction, request, allow_frame_witness, None)
 }
 
+fn patch_mutates_steer_injects(patch: &Map<String, Value>) -> bool {
+    patch
+        .get("operations")
+        .and_then(Value::as_array)
+        .is_some_and(|operations| {
+            operations.iter().any(|operation| {
+                let Some(path) = operation.get("path").and_then(Value::as_array) else {
+                    return false;
+                };
+                (path.first().and_then(Value::as_str) == Some("_userSteerInjects"))
+                    || (path.is_empty()
+                        && operation
+                            .get("value")
+                            .and_then(Value::as_object)
+                            .is_some_and(|value| value.contains_key("_userSteerInjects")))
+            })
+        })
+}
+
+/// Returns `true` when `request.projection_patch` has `baseRevision < previous_revision`
+/// strictly because concurrent external `turn.steer.commit` updates appended to
+/// `_userSteerInjects` on this live Turn while `request`'s task events are fresh
+/// (not yet persisted in `indexed_stream`, preserving lost-ACK `TurnProjectionStale`
+/// detection).
+fn can_rebase_steer_stale_patch(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &EventRecordRequest,
+    patch: &Map<String, Value>,
+    previous_revision: u64,
+    previous_projection: &Map<String, Value>,
+) -> io::Result<bool> {
+    let Some(patch_base) = patch.get("baseRevision").and_then(Value::as_u64) else {
+        return Ok(false);
+    };
+    let Some(patch_target) = patch.get("targetRevision").and_then(Value::as_u64) else {
+        return Ok(false);
+    };
+    if patch_base >= previous_revision || patch_base.checked_add(1) != Some(patch_target) {
+        return Ok(false);
+    }
+    if patch_mutates_steer_injects(patch) {
+        return Ok(false);
+    }
+    let steer_count = previous_projection
+        .get("_userSteerInjects")
+        .and_then(Value::as_array)
+        .map_or(0_u64, |records| records.len() as u64);
+    if steer_count == 0 || previous_revision.saturating_sub(patch_base) > steer_count {
+        return Ok(false);
+    }
+    let mut has_task_event = false;
+    for item in request
+        .preceding_task_events
+        .iter()
+        .chain(request.task_event.iter())
+    {
+        has_task_event = true;
+        if crate::indexed_stream::sequence_exists(
+            database,
+            transaction,
+            &item.task_id,
+            item.application_sequence,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(has_task_event)
+}
+
 fn event_record_with_projection(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -606,6 +676,11 @@ fn event_record_with_projection(
     let next_revision = previous_revision
         .checked_add(1)
         .ok_or_else(|| invalid_data("turn projection revision overflow"))?;
+    let patch_behind_live = request
+        .projection_patch
+        .as_ref()
+        .and_then(|patch| patch.get("baseRevision").and_then(Value::as_u64))
+        .is_some_and(|base| base < previous_revision);
     // Text and frame candidates defer materialization. Carry an already
     // reconstructed projection through them so their result stays reusable.
     let reused = if text_append.is_some() || frame_candidate {
@@ -613,20 +688,24 @@ fn event_record_with_projection(
     } else {
         None
     };
-    let mut text_update = match &text_append {
-        Some(append) => text_tail::append(
-            database,
-            transaction,
-            &loaded_turn,
-            append,
-            request,
-            &loaded_attempt.conversation_id,
-            &turn_id,
-            reused.as_ref(),
-        )?,
-        None => None,
+    let mut text_update = if patch_behind_live {
+        None
+    } else {
+        match &text_append {
+            Some(append) => text_tail::append(
+                database,
+                transaction,
+                &loaded_turn,
+                append,
+                request,
+                &loaded_attempt.conversation_id,
+                &turn_id,
+                reused.as_ref(),
+            )?,
+            None => None,
+        }
     };
-    let frame_update = if frame_candidate && !starts_attempt {
+    let frame_update = if frame_candidate && !starts_attempt && !patch_behind_live {
         execution_frame::append_from_witness(
             database,
             transaction,
@@ -717,10 +796,28 @@ fn event_record_with_projection(
             crate::resource_exhaustion::domain_bound("Turn event patch exceeds its bound")
         })?;
         (next, patch)
-    } else if let Some(patch) = &request.projection_patch {
-        if patch.get("baseRevision").and_then(Value::as_u64) != Some(previous_revision) {
-            return Err(typed_conflict(TurnConflictKind::ProjectionStale));
-        }
+    } else if let Some(raw_patch) = &request.projection_patch {
+        let rebased_patch =
+            if raw_patch.get("baseRevision").and_then(Value::as_u64) != Some(previous_revision) {
+                if can_rebase_steer_stale_patch(
+                    database,
+                    transaction,
+                    request,
+                    raw_patch,
+                    previous_revision,
+                    &previous_projection,
+                )? {
+                    let mut cloned = raw_patch.clone();
+                    cloned.insert("baseRevision".to_owned(), Value::from(previous_revision));
+                    cloned.insert("targetRevision".to_owned(), Value::from(next_revision));
+                    Some(cloned)
+                } else {
+                    return Err(typed_conflict(TurnConflictKind::ProjectionStale));
+                }
+            } else {
+                None
+            };
+        let patch = rebased_patch.as_ref().unwrap_or(raw_patch);
         if patch.get("targetRevision").and_then(Value::as_u64) != Some(next_revision) {
             return Err(invalid_input(
                 "Turn projection patch must advance exactly one revision",

@@ -275,6 +275,51 @@ pub fn is_deliberate_terminal_interrupt_cause(cause: &str) -> bool {
     )
 }
 
+/// Returns `true` when a `sessionRole` / `subscriberRole` string names a
+/// Lead or Watchdog role (`GlobalRouterL0`, `ProjectCoordinatorL1`, or
+/// `Watchdog`) whose routine `Completed` watch transitions must be suppressed
+/// before CAS and whose actionable watch transitions route through the durable
+/// Lead Inbox.
+pub fn is_lead_or_watchdog_role(raw: &str) -> bool {
+    let role = raw.trim().to_ascii_lowercase();
+    matches!(
+        role.as_str(),
+        "global_router_l0"
+            | "l0"
+            | "global_router"
+            | "project_coordinator_l1"
+            | "l1"
+            | "project_coordinator"
+            | "watchdog"
+            | "watch"
+            | "router_watchdog"
+    ) || role.contains("watchdog")
+}
+
+/// Returns `true` when a conversation's persisted `settings` identify a Lead
+/// or Watchdog conversation, including legacy watch subscribers that only carry
+/// `_globalRouter`, `_routerWatchdog`, or `_coordinatorProvision`.
+pub fn is_lead_or_watchdog_settings(settings: &Map<String, Value>) -> bool {
+    if settings
+        .get("sessionRole")
+        .or_else(|| settings.get("session_role"))
+        .and_then(Value::as_str)
+        .is_some_and(is_lead_or_watchdog_role)
+    {
+        return true;
+    }
+    if settings.get("_globalRouter") == Some(&Value::Bool(true))
+        || settings.get("_routerWatchdog") == Some(&Value::Bool(true))
+        || settings.get("_watchdog") == Some(&Value::Bool(true))
+    {
+        return true;
+    }
+    settings
+        .get("_coordinatorProvision")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 /// Classify a conversation's high-SNR `RunState` with deterministic precedence:
 /// `waiting_for_user` > `stalled` (orphaned/expired/undrained without runner) >
 /// `waiting_bg` > `running` > `failed` > `idle`.
@@ -1345,6 +1390,60 @@ mod tests {
             "status": "answered"
         }))
         .is_none());
+    }
+
+    #[test]
+    fn lead_or_watchdog_role_and_settings_classifiers_cover_modern_and_legacy_records() {
+        for role in [
+            "global_router_l0",
+            "L0",
+            "global_router",
+            "project_coordinator_l1",
+            "l1",
+            "project_coordinator",
+            "watchdog",
+            "router_watchdog",
+            "watch",
+        ] {
+            assert!(
+                is_lead_or_watchdog_role(role),
+                "expected lead/watchdog: {role}"
+            );
+        }
+        for role in [
+            "unspecified",
+            "",
+            "task_worker_l2",
+            "attended_coordinator",
+            "user",
+        ] {
+            assert!(
+                !is_lead_or_watchdog_role(role),
+                "did not expect lead/watchdog: {role}"
+            );
+        }
+
+        assert!(is_lead_or_watchdog_settings(
+            json!({"_globalRouter": true}).as_object().unwrap()
+        ));
+        assert!(is_lead_or_watchdog_settings(
+            json!({"_routerWatchdog": true}).as_object().unwrap()
+        ));
+        assert!(is_lead_or_watchdog_settings(
+            json!({"_coordinatorProvision": "proj-1"})
+                .as_object()
+                .unwrap()
+        ));
+        assert!(is_lead_or_watchdog_settings(
+            json!({"sessionRole": "project_coordinator_l1"})
+                .as_object()
+                .unwrap()
+        ));
+        assert!(!is_lead_or_watchdog_settings(
+            json!({"sessionRole": "unspecified", "model": "gpt-5"})
+                .as_object()
+                .unwrap()
+        ));
     }
 
     #[test]

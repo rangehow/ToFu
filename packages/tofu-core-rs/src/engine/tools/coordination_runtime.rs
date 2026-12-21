@@ -638,10 +638,7 @@ pub(super) fn read_conversation_doc_tail_window(
 }
 
 fn bounded_final_content(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .take(FINAL_ANSWER_SUMMARY_CHARS)
-        .collect()
+    crate::engine::tool_output_budget::bound_summary_chars(raw, FINAL_ANSWER_SUMMARY_CHARS)
 }
 
 fn extract_assistant_content_from_messages(

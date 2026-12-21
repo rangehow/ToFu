@@ -1491,6 +1491,7 @@ impl LaunchPort {
                                 agent_fallbacks.push(primary_model_for_fb);
                             }
                             agent_fallbacks.extend(fallback_models);
+                            let authority = circuit_breaker.authority();
                             let native_provider =
                                 super::super::supply_broker::FailoverProviderPort::new(
                                     ResilientStreamingProvider {
@@ -1517,20 +1518,192 @@ impl LaunchPort {
                                     Some(circuit_breaker),
                                     owner_user_id,
                                 );
+                            let pick_native_fallback_model = || -> Option<String> {
+                                if native_provider
+                                    .inner
+                                    .routes
+                                    .get(&model)
+                                    .is_some_and(|t| !t.is_empty())
+                                {
+                                    return Some(model.clone());
+                                }
+                                native_provider
+                                    .fallback_models
+                                    .iter()
+                                    .find(|fb| {
+                                        native_provider
+                                            .inner
+                                            .routes
+                                            .get(fb.as_str())
+                                            .is_some_and(|t| !t.is_empty())
+                                    })
+                                    .cloned()
+                            };
+                            let mut effective_runtime = spec.runtime.clone();
+                            let mut effective_model = model.clone();
+                            let mut external_failover_receipt: Option<Value> = None;
                             let exec = if spec.runtime != "native" {
-                                run_external_subagent_session(
+                                let ext_sub = super::external_runtime::subscription_for_runtime(
                                     &spec.runtime,
-                                    owner_user_id,
-                                    &conversation_id,
-                                    &agent_task_id,
-                                    &ws_str,
-                                    &model,
-                                    &spec.role,
-                                    &objective,
-                                    writable,
-                                    spec.verification_command.as_deref(),
-                                    &agent_cancel,
-                                )
+                                );
+                                let preflight_admissible = ext_sub.is_some_and(|sub| {
+                                    super::external_runtime::is_external_runtime_admissible(
+                                        &authority,
+                                        "",
+                                        owner_user_id,
+                                        &spec.runtime,
+                                        sub,
+                                        &model,
+                                        now_unix_ms(),
+                                    )
+                                });
+                                let mut fallback_reason: Option<(String, String)> = None;
+                                let ext_outcome = if !preflight_admissible {
+                                    fallback_reason = Some((
+                                        "supply_cooling".into(),
+                                        format!(
+                                            "External runtime `{}` is cooling in SupplyHealthAuthority; skipped straight to native fallback.",
+                                            spec.runtime
+                                        ),
+                                    ));
+                                    None
+                                } else {
+                                    let out = run_external_subagent_session(
+                                        &spec.runtime,
+                                        owner_user_id,
+                                        &conversation_id,
+                                        &agent_task_id,
+                                        &ws_str,
+                                        &model,
+                                        &spec.role,
+                                        &objective,
+                                        writable,
+                                        spec.verification_command.as_deref(),
+                                        &agent_cancel,
+                                    );
+                                    if let Some(sub) = ext_sub {
+                                        let now_ms = now_unix_ms();
+                                        if out.status == "completed" {
+                                            super::external_runtime::record_external_runtime_success(
+                                                &authority,
+                                                &client,
+                                                "",
+                                                owner_user_id,
+                                                &spec.runtime,
+                                                sub,
+                                                &model,
+                                                now_ms,
+                                            );
+                                        } else if out.status == "failed" && !agent_cancel.is_cancelled()
+                                        {
+                                            let detail = out
+                                                .error_message
+                                                .as_deref()
+                                                .unwrap_or("external_runtime_subagent_failed");
+                                            let (verdict, failure_class) =
+                                                super::external_runtime::record_external_runtime_failure(
+                                                    &authority,
+                                                    &client,
+                                                    "",
+                                                    owner_user_id,
+                                                    &spec.runtime,
+                                                    sub,
+                                                    &model,
+                                                    "external_runtime_turn_failed",
+                                                    detail,
+                                                    now_ms,
+                                                );
+                                            if verdict.class.allows_cross_model_failover()
+                                                && failure_class.allows_automatic_failover()
+                                            {
+                                                fallback_reason = Some((
+                                                    verdict.class.as_str().to_owned(),
+                                                    detail.to_owned(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Some(out)
+                                };
+                                match (ext_outcome, fallback_reason) {
+                                    (Some(out), None) => out,
+                                    (maybe_failed, Some((failure_class, detail)))
+                                        if !agent_cancel.is_cancelled() =>
+                                    {
+                                        if let Some(native_model) = pick_native_fallback_model() {
+                                            effective_runtime = "native".to_owned();
+                                            effective_model = native_model.clone();
+                                            external_failover_receipt = Some(json!({
+                                                "fromRuntime": spec.runtime,
+                                                "toRuntime": "native",
+                                                "fromModel": model,
+                                                "toModel": native_model,
+                                                "failureClass": failure_class,
+                                                "detail": detail,
+                                            }));
+                                            run_subagent_session(SubagentExecArgs {
+                                                provider: &native_provider,
+                                                client: Arc::clone(&client),
+                                                registry: Arc::clone(&registry),
+                                                redactor: redactor.as_ref(),
+                                                owner_user_id,
+                                                conversation_id: &conversation_id,
+                                                workspace: &prepared_ws.workspace,
+                                                data_root: &data_root,
+                                                task_id: &agent_task_id,
+                                                model: &effective_model,
+                                                role: &spec.role,
+                                                objective: &objective,
+                                                writable,
+                                                verification_command: spec
+                                                    .verification_command
+                                                    .as_deref(),
+                                                child_frame_id,
+                                                cancel: &agent_cancel,
+                                                claim_check: None,
+                                                progress_binding: Some(SubagentProgressBinding {
+                                                    swarms: Arc::clone(&swarms),
+                                                    swarm_key: swarm_key.clone(),
+                                                    run_id: run_id.clone(),
+                                                    agent_id: spec.agent_id.clone(),
+                                                }),
+                                            })
+                                        } else {
+                                            maybe_failed.unwrap_or(SubagentRunOutcome {
+                                                status: "failed",
+                                                final_answer: None,
+                                                error_message: Some(detail),
+                                                rounds_used: 0,
+                                                usage_json: json!({}),
+                                                model_terminal: false,
+                                                verification_passed: spec
+                                                    .verification_command
+                                                    .as_deref()
+                                                    .map(|_| false),
+                                                verification_runs: 0,
+                                                verification_command: spec
+                                                    .verification_command
+                                                    .clone(),
+                                                verification_error: None,
+                                            })
+                                        }
+                                    }
+                                    (Some(out), Some(_)) => out,
+                                    (None, _) => SubagentRunOutcome {
+                                        status: "cancelled",
+                                        final_answer: None,
+                                        error_message: Some(
+                                            "Swarm sub-agent cancelled before fallback".into(),
+                                        ),
+                                        rounds_used: 0,
+                                        usage_json: json!({}),
+                                        model_terminal: false,
+                                        verification_passed: None,
+                                        verification_runs: 0,
+                                        verification_command: spec.verification_command.clone(),
+                                        verification_error: None,
+                                    },
+                                }
                             } else {
                                 run_subagent_session(SubagentExecArgs {
                                     provider: &native_provider,
@@ -1560,9 +1733,12 @@ impl LaunchPort {
                             };
 
                             // Capture git checkpoint, diff summary, and verified/self-healing auto_land for worktrees.
-                            let mut result_val = exec.to_result_json(&model);
+                            let mut result_val = exec.to_result_json(&effective_model);
                             if let Some(obj) = result_val.as_object_mut() {
-                                obj.insert("runtime".into(), json!(spec.runtime));
+                                obj.insert("runtime".into(), json!(effective_runtime));
+                                if let Some(ref receipt) = external_failover_receipt {
+                                    obj.insert("externalRuntimeFailover".into(), receipt.clone());
+                                }
                                 obj.insert("project_path".into(), json!(prepared_ws.project_path));
                                 obj.insert("workspace".into(), json!(ws_str));
                                 if let Some(ref b) = prepared_ws.branch {

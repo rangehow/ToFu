@@ -648,43 +648,18 @@ fn inspect_git_integration_status_sync(project_path: &str) -> (usize, bool) {
     if !root.is_dir() || !root.join(".git").exists() {
         return (0, false);
     }
-    let refs_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/heads/tofu/integration",
-        ])
-        .output();
-    let integration_refs: Vec<String> = match refs_out {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    };
-    let ahead = if integration_refs.is_empty() {
-        0
-    } else {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(root)
-            .args(["rev-list", "--count", "^HEAD"]);
-        for r in &integration_refs {
-            cmd.arg(r);
-        }
-        match cmd.output() {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(0),
-            _ => 0,
-        }
-    };
-    let dirty = match Command::new("git")
+    let ahead_refs =
+        tofu_project::git_landing_engine::list_ahead_integration_refs(root).unwrap_or_default();
+    let ahead: usize = ahead_refs
+        .iter()
+        .filter_map(|row| row.get("aheadCount").and_then(Value::as_u64))
+        .map(|n| n as usize)
+        .sum();
+    let dirty = ahead_refs.iter().any(|row| {
+        row.get("canonicalOverlapPaths")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    }) || match Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["status", "--porcelain"])
@@ -3097,51 +3072,13 @@ async fn handle_sync_integration_branch(
                 "Project path is not a Git repository".to_owned(),
             ));
         }
-        let refs_out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
-                "for-each-ref",
-                "--format=%(refname:short)",
-                "refs/heads/tofu/integration",
-            ])
-            .output()
-            .map_err(|e| {
-                (
-                    "git_failed",
-                    format!("Failed to inspect integration refs: {e}"),
-                )
-            })?;
-        if !refs_out.status.success() {
-            return Err((
-                "git_failed",
-                String::from_utf8_lossy(&refs_out.stderr).trim().to_owned(),
-            ));
-        }
-        let branches: Vec<String> = String::from_utf8_lossy(&refs_out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let ahead_refs = tofu_project::git_landing_engine::list_ahead_integration_refs(root)
+            .map_err(|e| ("git_failed", format!("Failed to inspect integration refs: {e}")))?;
+        let ahead_branches: Vec<String> = ahead_refs
+            .iter()
+            .filter_map(|row| row.get("integrationRef").and_then(Value::as_str))
             .map(str::to_owned)
             .collect();
-        let mut ahead_branches: Vec<String> = Vec::new();
-        for branch in branches {
-            let count_out = Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["rev-list", "--count", &format!("HEAD..{branch}")])
-                .output();
-            let ahead = match count_out {
-                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            if ahead > 0 {
-                ahead_branches.push(branch);
-            }
-        }
         if ahead_branches.is_empty() {
             return Ok(json!({
                 "ok": true,
@@ -3155,23 +3092,38 @@ async fn handle_sync_integration_branch(
         let env: HashMap<String, String> = std::env::vars().collect();
         let mut landed: Vec<Value> = Vec::new();
         for branch in &ahead_branches {
-            match tofu_project::git_landing_engine::publication::land(root, branch, &env) {
+            match tofu_project::git_landing_engine::sync_integration_ref_to_checkout_with_env(
+                root, branch, &env,
+            ) {
                 Ok(val) => {
-                    let is_refused = val.get("status").and_then(Value::as_str) == Some("refused")
-                        || val.get("ok") == Some(&Value::Bool(false));
-                    if is_refused {
+                    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+                    if status == "checkout_conflict" || status == "refused" {
                         let reason = val
                             .get("reason")
                             .and_then(Value::as_str)
                             .unwrap_or("local edits overlap the landing")
                             .to_owned();
+                        let overlapping_paths: Vec<String> = val
+                            .get("overlappingPaths")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let details = val
                             .get("paths")
                             .or_else(|| val.get("details"))
                             .and_then(Value::as_array)
                             .cloned()
                             .unwrap_or_default();
-                        let overlapping_paths = extract_overlapping_paths(&details);
+                        let overlapping_paths = if overlapping_paths.is_empty() {
+                            extract_overlapping_paths(&details)
+                        } else {
+                            overlapping_paths
+                        };
                         let recovery = val
                             .get("advice")
                             .or_else(|| val.get("recovery"))
@@ -3186,6 +3138,8 @@ async fn handle_sync_integration_branch(
                             "error": "CheckoutConflict",
                             "projectPath": proj_clone,
                             "branch": branch,
+                            "integrationRef": branch,
+                            "aheadCount": val.get("aheadCount").and_then(Value::as_u64).unwrap_or(0),
                             "reason": reason,
                             "overlappingPaths": overlapping_paths,
                             "details": details,

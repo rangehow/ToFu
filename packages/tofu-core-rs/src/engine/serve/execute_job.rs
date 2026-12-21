@@ -914,6 +914,7 @@ fn handle_non_pending_attempt(
                     eprintln!(
                         "tofu-engine serve: could not recover project file checkpoint {task_id}: {error}"
                     );
+                    ctx.registry.mark_deferred_attempt(attempt_id);
                     integration::defer_claimed_effect(ctx, job, claim);
                     return true;
                 }
@@ -1788,6 +1789,7 @@ fn execute_conversation_attempt(
                     "tofu-engine serve: external runtime settlement could not be recorded for {attempt_id}: {}",
                     error.code
                 );
+                ctx.registry.mark_deferred_attempt(attempt_id);
                 integration::defer_claimed_effect(ctx, &job, &claim);
                 return;
             }
@@ -4409,6 +4411,7 @@ fn execute_conversation_attempt(
                     std::process::id()
                 );
                 ctx.registry.set_status(task_id, "deferred");
+                ctx.registry.mark_deferred_attempt(attempt_id);
                 integration::defer_claimed_effect(ctx, &job, &claim);
                 return;
             }

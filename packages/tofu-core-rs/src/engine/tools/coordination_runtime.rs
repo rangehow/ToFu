@@ -7577,20 +7577,57 @@ fn emit_board_stalled_owner_attention(
     let notice = format!(
         "[Coordinator Board Stalled · attention_id={attn_id}]\n{diagnosis}\nInspect the stalled Coordinator board and unblock or escalate to the owner."
     );
-    let _ = enqueue_or_steer_live_turn(
-        client,
-        owner,
-        router_conv_id,
-        &notice,
-        "virtual_user",
-        cfg,
-        None,
-        None,
-        false,
-        true,
-        "peer_msg",
-        &format!("board-stalled-attention:{attn_id}"),
-    );
+    let now_ms = now_unix_ms() as i64;
+    let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+        owner_user_id: owner as i64,
+        target_conv_id: router_conv_id.to_owned(),
+        semantic_key: format!(
+            "board_stalled:{coordinator_id}:{}",
+            assessment.fact_signature
+        ),
+        kind: tofu_contracts::lead_inbox::LeadInboxKind::LeadBlocked,
+        priority: tofu_contracts::lead_inbox::LeadInboxKind::LeadBlocked.default_priority(),
+        source_conv_id: Some(coordinator_id.to_owned()),
+        subject_id: attn_id.clone(),
+        title: format!("Coordinator board stalled ({project_path})"),
+        summary: notice.clone(),
+        payload: json!({
+            "attentionId": attn_id,
+            "projectPath": project_path,
+            "coordinatorId": coordinator_id,
+            "boardRevision": board_revision,
+            "factSignature": assessment.fact_signature,
+        }),
+        coalesced_count: 1,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+        state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+        consumed_by_turn_id: None,
+        consumed_at_ms: None,
+    };
+    if super::lead_inbox::upsert_lead_inbox_item(client, inbox_item).is_ok() {
+        let _ = super::lead_inbox::ensure_coalesced_inbox_wake(
+            client,
+            owner as i64,
+            router_conv_id,
+            &format!("Coordinator board stalled ({project_path})"),
+        );
+    } else {
+        let _ = enqueue_or_steer_live_turn(
+            client,
+            owner,
+            router_conv_id,
+            &notice,
+            "virtual_user",
+            cfg,
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            &format!("board-stalled-attention:{attn_id}"),
+        );
+    }
 }
 
 fn infer_model_family(model_id: &str) -> Option<String> {
@@ -12852,27 +12889,93 @@ pub(super) fn tool_send_project_message(cc: &CoordinationContext<'_>, args: &Val
             notice.push_str(&hygiene);
         }
         let msg_id = prepared["message_id"].as_str().unwrap_or("");
-        let wake_cmd = format!(
-            "project-message-wake:{}",
-            sha256_hex(
-                format!("{}:{recipient_conv_id}:{msg_id}", cc.storage.owner_user_id).as_bytes()
-            )
-        );
-        if let Ok(res) = enqueue_or_steer_live_turn(
+        let recipient_busy_or_queued = list_active_conversation_jobs(
             cc.storage.client,
             cc.storage.owner_user_id,
-            &recipient_conv_id,
-            &notice,
-            "virtual_user",
-            wake_cfg,
-            None,
-            None,
-            false,
-            false,
-            "peer_msg",
-            &wake_cmd,
-        ) {
-            wake_delivery = res["delivery"].clone();
+            Some(&recipient_conv_id),
+        )
+        .map(|jobs| !jobs.is_empty())
+        .unwrap_or(false)
+            || has_queued_turn_or_skip(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                &recipient_conv_id,
+            )
+            .unwrap_or(false);
+        if recipient_busy_or_queued {
+            // Coalesce bursty cross-project message wakes into one durable Lead
+            // Inbox entry so N messages never fan out into N empty wake turns.
+            let now_ms = now_unix_ms() as i64;
+            let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+                owner_user_id: cc.storage.owner_user_id as i64,
+                target_conv_id: recipient_conv_id.clone(),
+                semantic_key: format!(
+                    "project_msg:{}:{recipient_conv_id}",
+                    cc.storage.conversation_id
+                ),
+                kind: tofu_contracts::lead_inbox::LeadInboxKind::ProjectMessage,
+                priority: tofu_contracts::lead_inbox::LeadInboxKind::ProjectMessage
+                    .default_priority(),
+                source_conv_id: Some(cc.storage.conversation_id.to_owned()),
+                subject_id: msg_id.to_owned(),
+                title: format!("Project message from {sender_project}"),
+                summary: notice.clone(),
+                payload: json!({
+                    "messageId": msg_id,
+                    "senderConversationId": cc.storage.conversation_id,
+                    "senderProjectPath": sender_project,
+                    "recipientProjectPath": recipient_project,
+                }),
+                coalesced_count: 1,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+                state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+                consumed_by_turn_id: None,
+                consumed_at_ms: None,
+            };
+            if super::lead_inbox::upsert_lead_inbox_item(cc.storage.client, inbox_item).is_ok() {
+                if let Ok(outcome) = super::lead_inbox::ensure_coalesced_inbox_wake(
+                    cc.storage.client,
+                    cc.storage.owner_user_id as i64,
+                    &recipient_conv_id,
+                    &format!("Project message from {sender_project}"),
+                ) {
+                    wake_delivery = json!(match outcome {
+                        super::lead_inbox::WakeOutcome::SkippedActiveJob { .. } => {
+                            "coalesced_inbox_active"
+                        }
+                        super::lead_inbox::WakeOutcome::SkippedPendingWake { .. } => {
+                            "coalesced_inbox_queued"
+                        }
+                        super::lead_inbox::WakeOutcome::Enqueued { .. } => {
+                            "coalesced_inbox_enqueued"
+                        }
+                    });
+                }
+            }
+        } else {
+            let wake_cmd = format!(
+                "project-message-wake:{}",
+                sha256_hex(
+                    format!("{}:{recipient_conv_id}:{msg_id}", cc.storage.owner_user_id).as_bytes()
+                )
+            );
+            if let Ok(res) = enqueue_or_steer_live_turn(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                &recipient_conv_id,
+                &notice,
+                "virtual_user",
+                wake_cfg,
+                None,
+                None,
+                false,
+                false,
+                "peer_msg",
+                &wake_cmd,
+            ) {
+                wake_delivery = res["delivery"].clone();
+            }
         }
     }
 
@@ -21466,11 +21569,37 @@ mod track_c_overhaul_tests {
             .unwrap()
             .as_array()
             .map_or(0, Vec::len);
-        // One pair (user + reply) = 2 turns, NOT 4 turns (no double-wake!).
+        // Track B + Track C unified invariant: Global Router WaitingForUser watch
+        // routes into `lead.inbox.v1` + a single coalesced `lead-inbox-wake:*`
+        // queue item (0 direct turn.create_pair pairs, never double-waking via
+        // both direct relay and watch).
         assert_eq!(
             router_turns_after - router_turns_before,
-            2,
-            "Global Router with WaitingForUser watch must receive exactly ONE wake, never double-wake"
+            0,
+            "Global Router with WaitingForUser watch must use Lead Inbox instead of direct turn.create_pair double-wake"
+        );
+        let router_inbox =
+            super::super::lead_inbox::list_unread_lead_inbox(&client, 7, "conv-router-c2").unwrap();
+        assert_eq!(
+            router_inbox.len(),
+            1,
+            "Global Router Lead Inbox must hold exactly ONE unread watch item: {router_inbox:?}"
+        );
+        let router_queue = client
+            .query(
+                "queue.list",
+                json!({"conv_id": "conv-router-c2", "user_id": 7}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let router_queue_rows = router_queue
+            .as_array()
+            .or_else(|| router_queue.get("items").and_then(Value::as_array))
+            .map_or(0, Vec::len);
+        assert_eq!(
+            router_queue_rows, 1,
+            "Global Router must have exactly ONE coalesced lead-inbox-wake queue item: {router_queue}"
         );
 
         // Repeat call with same topic_key dedups cleanly!

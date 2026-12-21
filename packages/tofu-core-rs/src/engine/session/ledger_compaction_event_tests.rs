@@ -218,8 +218,6 @@ fn emit_refused_event_probe() {
         ledger_last_msg_is_l0: false,
         ledger_unmarked_tail: None,
         checkpoint_cache: CheckpointMessageCache::new(),
-        ephemeral_turn_context: None,
-        turn_opening_user_content: None,
         history: Vec::new(),
         turn_retries: 0,
         stall_nudges: 0,

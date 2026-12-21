@@ -465,6 +465,7 @@ fn live_paper_studio_ccfa_e2e() {
         wire_extras: None,
         oauth_manager: None,
         owner_user_id: owner_id,
+        lazy_fallback_routes: None,
     };
 
     let port = ProductionToolPort::new(out_ws.clone(), owner_id, "live-paper-studio", None, None);

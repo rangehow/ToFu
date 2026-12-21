@@ -750,6 +750,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let mut wallet_entries = 0;
         let port: &dyn ProviderPort = &provider;
@@ -1872,6 +1873,7 @@ fn provider_retries_an_accepted_post_after_a_lost_reply_on_a_fresh_connection() 
         wire_extras: None,
         oauth_manager: None,
         owner_user_id: 0,
+        lazy_fallback_routes: None,
     };
     let (outcome, attempts) =
         provider.stream_with_stats(&request(), &mut |_| {}, &CancelToken::new());
@@ -2238,6 +2240,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
         wire_extras: None,
         oauth_manager: None,
         owner_user_id: 0,
+        lazy_fallback_routes: None,
     };
     let req = ProviderRequest::new(
         "models/antigravity-preview-latest".into(),
@@ -3272,6 +3275,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
         wire_extras: None,
         oauth_manager: None,
         owner_user_id: 0,
+        lazy_fallback_routes: None,
     };
 
     let registry = GeminiExplicitCacheRegistry::for_test();
@@ -3671,6 +3675,7 @@ fn record_quota_exhausted_and_provider_deliver_distinct_owner_user_ids() {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id,
+            lazy_fallback_routes: None,
         };
         let req = ProviderRequest::new(
             "gpt-test".into(),
@@ -3870,6 +3875,7 @@ fn resilient_provider_retries_a_lost_response_head_before_any_output() {
         wire_extras: None,
         oauth_manager: None,
         owner_user_id: 0,
+        lazy_fallback_routes: None,
     };
     let request = ProviderRequest::new(
         "lost-head-model".into(),
@@ -3960,6 +3966,7 @@ fn resilient_provider_retries_typed_route_availability_without_delivery_unknown(
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         }
     };
     let request = ProviderRequest::new(
@@ -4118,6 +4125,7 @@ fn sse_embedded_errors_with_future_resets_at_floats_or_status_zero_fail_over_cle
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 7,
+            lazy_fallback_routes: None,
         };
         let request = ProviderRequest::new(
             "sse-resilience-model".into(),

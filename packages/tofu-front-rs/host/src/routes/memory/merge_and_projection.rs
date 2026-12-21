@@ -900,14 +900,7 @@ pub(super) fn py_repr_str(value: &str) -> String {
 }
 
 pub(super) fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    tofu_bytes_util::truncate_utf8_prefix_str(value, max_bytes)
 }
 
 pub(super) fn json_is_truthy(v: Option<&Value>) -> bool {

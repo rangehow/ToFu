@@ -530,13 +530,33 @@ impl ProjectMemoryStore {
         &self,
         items: &[ProjectMemoryItem],
     ) -> BTreeMap<String, Vec<StaleAnchor>> {
+        self.check_items_staleness_inner(items, false)
+    }
+
+    /// Evaluate code-anchor staleness for hot-path Turn recall, skipping
+    /// legacy non-source runtime/build/log paths (`target/`, `logs/`, `data/`,
+    /// `node_modules/`, `.tofu/`, etc.) so stale binaries or rolling logs
+    /// never get hashed on Turn startup while still checking source anchors.
+    pub fn check_items_staleness_source_only(
+        &self,
+        items: &[ProjectMemoryItem],
+    ) -> BTreeMap<String, Vec<StaleAnchor>> {
+        self.check_items_staleness_inner(items, true)
+    }
+
+    fn check_items_staleness_inner(
+        &self,
+        items: &[ProjectMemoryItem],
+        skip_non_source: bool,
+    ) -> BTreeMap<String, Vec<StaleAnchor>> {
         let mut batch = WorkspaceStalenessBatch::new(&self.workspace_root);
         let mut out = BTreeMap::new();
         for item in items {
             if !item.is_active() {
                 continue;
             }
-            let stale = self.check_item_staleness_with_batch(item, &mut batch);
+            let stale =
+                self.check_item_staleness_with_batch_filtered(item, &mut batch, skip_non_source);
             if !stale.is_empty() {
                 out.insert(item.id.clone(), stale);
             }
@@ -549,6 +569,15 @@ impl ProjectMemoryStore {
         item: &ProjectMemoryItem,
         batch: &mut WorkspaceStalenessBatch,
     ) -> Vec<StaleAnchor> {
+        self.check_item_staleness_with_batch_filtered(item, batch, false)
+    }
+
+    fn check_item_staleness_with_batch_filtered(
+        &self,
+        item: &ProjectMemoryItem,
+        batch: &mut WorkspaceStalenessBatch,
+        skip_non_source: bool,
+    ) -> Vec<StaleAnchor> {
         let mut stale = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut push_stale = |path: String, reason: String| {
@@ -558,6 +587,9 @@ impl ProjectMemoryStore {
         };
 
         for rel in &item.related_paths {
+            if skip_non_source && super::validation::is_non_source_artifact_path(rel) {
+                continue;
+            }
             let exists_inside = batch
                 .resolve_entry(rel)
                 .is_some_and(|entry| entry.is_file || entry.is_dir);
@@ -568,6 +600,9 @@ impl ProjectMemoryStore {
         for anchor in &item.evidence {
             if matches!(anchor.kind.as_str(), "repo_file" | "git_blob") {
                 if let Some(rel) = anchor.path.as_deref() {
+                    if skip_non_source && super::validation::is_non_source_artifact_path(rel) {
+                        continue;
+                    }
                     let expected_blob = anchor.r#ref.as_deref().and_then(extract_git_blob_oid);
                     let expected_sha = anchor.sha256.as_deref().filter(|s| !s.is_empty());
                     match batch.file_digests(rel, expected_blob.is_some(), expected_sha.is_some()) {
@@ -1803,5 +1838,46 @@ mod git_blob_tests {
                 .collect();
             assert_eq!(reasons, vec!["git_blob_changed"]);
         }
+
+        // Source-only hot-path staleness skips legacy non-source binaries/logs
+        // without hashing them, while still flagging real source-file edits.
+        let target_dir = ws.0.join("target/debug");
+        let logs_dir = ws.0.join("logs");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(target_dir.join("tofu"), b"old-binary").unwrap();
+        fs::write(logs_dir.join("server-console.log"), b"log-v1").unwrap();
+        let bin_anchor = store
+            .build_repo_file_anchor("target/debug/tofu", None)
+            .unwrap();
+        let log_anchor = store
+            .build_repo_file_anchor("logs/server-console.log", None)
+            .unwrap();
+        fs::write(target_dir.join("tofu"), b"new-binary-changed").unwrap();
+        fs::write(logs_dir.join("server-console.log"), b"log-v2-changed").unwrap();
+
+        let mut legacy_card = make_test_item(
+            vec![
+                "target/debug/tofu".to_owned(),
+                "logs/server-console.log".to_owned(),
+            ],
+            vec![bin_anchor, log_anchor],
+        );
+        legacy_card.id = "les-legacy-dirty".to_owned();
+        let mut batch_src_only = WorkspaceStalenessBatch::new(&ws.0);
+        assert!(
+            store
+                .check_item_staleness_with_batch_filtered(&legacy_card, &mut batch_src_only, true)
+                .is_empty(),
+            "source-only staleness must skip non-source build/log anchors"
+        );
+        assert_eq!(
+            batch_src_only.hash_computations, 0,
+            "source-only staleness must perform zero hashes on target/ and logs/"
+        );
+        assert!(
+            !store.check_item_staleness(&legacy_card).is_empty(),
+            "full explicit staleness check still detects changed anchors"
+        );
     }
 }

@@ -947,19 +947,7 @@ pub(super) fn load_initial_messages(
 }
 
 fn sanitize_successor_config(source_config: &Map<String, Value>) -> Value {
-    let mut clean = Map::new();
-    for (key, value) in source_config {
-        if key == WORKER_EXECUTION_CONFIG_KEY
-            || key == "_resumeSource"
-            || key == super::execute_job::SUPPLY_RESUME_AFTER_MS_KEY
-            || key == super::execute_job::SUPPLY_RESUME_ROUTING_REVISION_KEY
-            || key == super::execute_job::SUPPLY_RESUME_SOURCE_ATTEMPT_KEY
-        {
-            continue;
-        }
-        clean.insert(key.clone(), value.clone());
-    }
-    Value::Object(clean)
+    super::super::execution_spec::strip_for_successor(source_config)
 }
 
 pub(super) fn build_lookup_from_config(
@@ -967,49 +955,7 @@ pub(super) fn build_lookup_from_config(
     attempt_config: &Map<String, Value>,
     model: &str,
 ) -> RouteLookup {
-    let mut lookup = RouteLookup::for_model(owner_user_id, model);
-    let model_ref = attempt_config.get("modelRef").and_then(Value::as_object);
-    if let Some(creator) = attempt_config
-        .get("creatorId")
-        .or_else(|| attempt_config.get("creator_id"))
-        .or_else(|| model_ref.and_then(|r| r.get("creator_id").or_else(|| r.get("creatorId"))))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.creator_id = Some(creator.to_owned());
-    }
-    if let Some(preferred) = attempt_config
-        .get("preferredProviderId")
-        .or_else(|| attempt_config.get("providerId"))
-        .or_else(|| {
-            attempt_config
-                .get("routing")
-                .and_then(|r| r.get("preferred_provider_id"))
-        })
-        .or_else(|| model_ref.and_then(|r| r.get("provider_id").or_else(|| r.get("providerId"))))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.preferred_provider_id = Some(preferred.to_owned());
-    }
-    if let Some(offering) = attempt_config
-        .get("offeringId")
-        .or_else(|| attempt_config.get("offering_id"))
-        .or_else(|| model_ref.and_then(|r| r.get("offering_id").or_else(|| r.get("offeringId"))))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.offering_id = Some(offering.to_owned());
-    }
-    if let Some(deployment) = attempt_config
-        .get("deploymentId")
-        .or_else(|| attempt_config.get("deployment_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        lookup.deployment_id = Some(deployment.to_owned());
-    }
-    lookup
+    super::super::execution_spec::build_route_lookup(owner_user_id, attempt_config, model)
 }
 
 pub(super) fn build_provider_from_config(
@@ -1068,6 +1014,118 @@ pub(super) fn build_provider_with_context_window(
         attempt_id,
         None,
     )
+}
+
+fn compiled_authority_cache() -> &'static Mutex<
+    HashMap<(PathBuf, u64, String), (u64, Arc<tofu_model_routing::selection::CompiledAuthority>)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<
+            HashMap<
+                (PathBuf, u64, String),
+                (u64, Arc<tofu_model_routing::selection::CompiledAuthority>),
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_compiled_authority(
+    data_root: &Path,
+    owner_user_id: u64,
+    tenant_id: &str,
+    authority_row: &Value,
+) -> Option<Arc<tofu_model_routing::selection::CompiledAuthority>> {
+    let doc = authority_row.get("document").unwrap_or(authority_row);
+    let revision = authority_row
+        .get("revision")
+        .and_then(Value::as_u64)
+        .or_else(|| doc.get("revision").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let key = (data_root.to_path_buf(), owner_user_id, tenant_id.to_owned());
+    if revision > 0 {
+        if let Some((cached_rev, cached_auth)) = compiled_authority_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            if *cached_rev == revision {
+                return Some(Arc::clone(cached_auth));
+            }
+        }
+    }
+    let compiled = Arc::new(
+        tofu_model_routing::selection::CompiledAuthority::from_normalized(doc.clone()).ok()?,
+    );
+    if revision > 0 {
+        compiled_authority_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (revision, Arc::clone(&compiled)));
+    }
+    Some(compiled)
+}
+
+fn build_zero_secret_probe_target(
+    cand: &tofu_model_routing::traversal::CompiledCandidate,
+    cand_model_id: &str,
+    dialect: super::super::provider_routing::ProviderDialect,
+    plan_subscription_ids: &std::collections::BTreeSet<String>,
+) -> (String, WireEndpointTarget) {
+    let provider_id = cand
+        .provider
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let credential_id = cand
+        .credential
+        .get("credential_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let account_id = if !cand.subscription_account_id.trim().is_empty() {
+        cand.subscription_account_id.trim().to_owned()
+    } else {
+        let (role, sub_id) = tofu_model_routing::subscriptions::classify_provider(
+            &provider_id,
+            plan_subscription_ids,
+        );
+        if matches!(
+            role,
+            tofu_model_routing::subscriptions::ProviderRole::SubscriptionPrimary
+        ) && !credential_id.is_empty()
+        {
+            sub_id
+                .map(|sub| tofu_oauth::accounts::account_id_for_credential(&sub, &credential_id))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    let probe = WireEndpointTarget {
+        protocol: dialect.to_protocol(),
+        base_url: cand
+            .connection
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        wire_model_id: cand
+            .deployment
+            .get("wire_model_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cand_model_id)
+            .to_owned(),
+        provider_id: provider_id.clone(),
+        credential_id,
+        account_id,
+        ..WireEndpointTarget::default()
+    };
+    (provider_id, probe)
 }
 
 struct LazyFallbackModelSpec {
@@ -1628,54 +1686,186 @@ pub(super) fn build_provider_with_routing_store_and_health(
             }
         }
         if !fallback_disabled {
-            // Resolve and filter explicit `fallback_model` only after hydrating
-            // `SupplyHealthLedger` into `ctx.circuit_breaker` so exhausted targets
-            // are dropped and do not shrink `context.window`.
+            let compiled_auth_opt = context.model_routing_authority.as_ref().and_then(|row| {
+                cached_compiled_authority(
+                    &ctx.data_root,
+                    ctx.owner_user_id,
+                    &primary_lookup.tenant_id,
+                    row,
+                )
+            });
+            let plan_subscription_ids =
+                tofu_model_routing::subscriptions::known_plan_subscription_ids();
+            let mut model_order: Vec<String> = Vec::new();
+            let mut grouped_specs: HashMap<String, LazyFallbackModelSpec> = HashMap::new();
+            let mut grouped_caps: HashMap<String, Vec<String>> = HashMap::new();
+            let mut grouped_providers: HashMap<String, Vec<String>> = HashMap::new();
+            let mut grouped_windows: HashMap<String, u64> = HashMap::new();
+
+            // Resolve and filter explicit `fallback_model` lazily from the
+            // revision-cached `CompiledAuthority` after hydrating
+            // `SupplyHealthLedger` into `ctx.circuit_breaker`, avoiding
+            // `model_routing.secret.get` / Fernet / OAuth refresh on Turn
+            // startup while preserving exact `context.window` & circuit-breaker
+            // admission semantics.
             if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
-                let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
-                if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
-                    let admissible: Vec<(WireEndpointTarget, Option<u64>)> = fb_list
-                        .into_iter()
-                        .filter_map(|fb_resolved| {
-                            let window = fb_resolved.context_window.filter(|w| *w > 0);
-                            let target =
-                                WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens);
-                            (ctx.circuit_breaker
-                                .state_for_target_for_owner(ctx.owner_user_id, &target)
-                                != super::super::provider_wire::CircuitState::Open)
-                                .then_some((target, window))
-                        })
-                        .collect();
-                    if !admissible.is_empty() {
-                        let fb_window = admissible
-                            .iter()
-                            .try_fold(u64::MAX, |smallest, (_, window)| {
-                                window.map(|w| smallest.min(w))
-                            });
-                        if let Some(fb_win) = fb_window {
-                            context.model_context_windows.insert(fb.to_owned(), fb_win);
+                if let Some(ref compiled_auth) = compiled_auth_opt {
+                    if let Ok(fb_sel) = compiled_auth.resolve_compatible_model(fb, "", "") {
+                        let fb_opts = tofu_model_routing::traversal::CompileOptions {
+                            now: now_s,
+                            ..Default::default()
+                        };
+                        if let Ok(trav) = tofu_model_routing::traversal::traverse_candidates(
+                            compiled_auth,
+                            &fb_sel,
+                            &fb_opts,
+                            Some(&mut routing_health),
+                        ) {
+                            let mut fb_probes: Vec<WireEndpointTarget> = Vec::new();
+                            let mut fb_providers: Vec<String> = Vec::new();
+                            let mut fb_window: Option<u64> = None;
+                            let mut fb_all_have_window = true;
+                            let mut fb_creator: Option<String> = None;
+                            let mut fb_caps: Vec<String> = Vec::new();
+                            for cand in trav.candidates {
+                                let proto = cand
+                                    .connection
+                                    .get("protocol")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let Some(dialect) =
+                                    super::super::provider_routing::ProviderDialect::parse(proto)
+                                else {
+                                    continue;
+                                };
+                                let (provider_id, probe) = build_zero_secret_probe_target(
+                                    &cand,
+                                    fb,
+                                    dialect,
+                                    &plan_subscription_ids,
+                                );
+                                if ctx
+                                    .circuit_breaker
+                                    .state_for_target_for_owner(ctx.owner_user_id, &probe)
+                                    == super::super::provider_wire::CircuitState::Open
+                                {
+                                    continue;
+                                }
+                                let cand_win = cand
+                                    .offering
+                                    .get("context_window")
+                                    .and_then(Value::as_u64)
+                                    .filter(|&w| w > 0)
+                                    .or_else(|| {
+                                        cand.model
+                                            .as_ref()
+                                            .and_then(|m| m.get("context_window"))
+                                            .and_then(Value::as_u64)
+                                            .filter(|&w| w > 0)
+                                    });
+                                match cand_win {
+                                    Some(w) => {
+                                        fb_window = Some(fb_window.map_or(w, |prev| prev.min(w)));
+                                    }
+                                    None => fb_all_have_window = false,
+                                }
+                                if fb_creator.is_none() {
+                                    fb_creator = cand
+                                        .model
+                                        .as_ref()
+                                        .and_then(|m| m.get("creator_id"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                }
+                                if fb_caps.is_empty() {
+                                    if let Some(arr) = cand
+                                        .model
+                                        .as_ref()
+                                        .and_then(|m| m.get("capabilities"))
+                                        .and_then(Value::as_array)
+                                    {
+                                        fb_caps = arr
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect();
+                                    }
+                                }
+                                fb_probes.push(probe);
+                                if !provider_id.is_empty()
+                                    && !fb_providers.iter().any(|p| p == &provider_id)
+                                {
+                                    fb_providers.push(provider_id);
+                                }
+                            }
+                            if !fb_probes.is_empty() {
+                                let effective_fb_win =
+                                    fb_all_have_window.then_some(fb_window).flatten();
+                                if let Some(w) = effective_fb_win {
+                                    grouped_windows.insert(fb.to_owned(), w);
+                                    context.window = context.window.map(|a| a.min(w));
+                                } else {
+                                    context.window = None;
+                                }
+                                model_order.push(fb.to_owned());
+                                grouped_specs.insert(
+                                    fb.to_owned(),
+                                    LazyFallbackModelSpec {
+                                        creator_id: fb_creator,
+                                        probe_targets: fb_probes,
+                                    },
+                                );
+                                if !fb_caps.is_empty() {
+                                    grouped_caps.insert(fb.to_owned(), fb_caps);
+                                }
+                                if !fb_providers.is_empty() {
+                                    grouped_providers.insert(fb.to_owned(), fb_providers);
+                                }
+                            }
                         }
-                        context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
-                        let mut fb_targets: Vec<WireEndpointTarget> =
-                            admissible.into_iter().map(|(target, _)| target).collect();
-                        if !primary_provider_id.is_empty() {
-                            fb_targets
-                                .sort_by_key(|t| usize::from(t.provider_id == primary_provider_id));
+                    }
+                } else {
+                    let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
+                    if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                        let admissible: Vec<(WireEndpointTarget, Option<u64>)> = fb_list
+                            .into_iter()
+                            .filter_map(|fb_resolved| {
+                                let window = fb_resolved.context_window.filter(|w| *w > 0);
+                                let target = WireEndpointTarget::from_resolved(
+                                    fb_resolved,
+                                    default_max_tokens,
+                                );
+                                (ctx.circuit_breaker
+                                    .state_for_target_for_owner(ctx.owner_user_id, &target)
+                                    != super::super::provider_wire::CircuitState::Open)
+                                    .then_some((target, window))
+                            })
+                            .collect();
+                        if !admissible.is_empty() {
+                            let fb_window = admissible
+                                .iter()
+                                .try_fold(u64::MAX, |smallest, (_, window)| {
+                                    window.map(|w| smallest.min(w))
+                                });
+                            if let Some(fb_win) = fb_window {
+                                context.model_context_windows.insert(fb.to_owned(), fb_win);
+                            }
+                            context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
+                            let mut fb_targets: Vec<WireEndpointTarget> =
+                                admissible.into_iter().map(|(target, _)| target).collect();
+                            if !primary_provider_id.is_empty() {
+                                fb_targets.sort_by_key(|t| {
+                                    usize::from(t.provider_id == primary_provider_id)
+                                });
+                            }
+                            routes.insert(fb.to_owned(), fb_targets);
+                            context.fallback_models.push(fb.to_owned());
                         }
-                        routes.insert(fb.to_owned(), fb_targets);
-                        context.fallback_models.push(fb.to_owned());
                     }
                 }
             }
-            if let Some(authority_doc) = context
-                .model_routing_authority
-                .as_ref()
-                .map(|row| row.get("document").unwrap_or(row))
-            {
-                if let Ok(compiled_auth) =
-                    tofu_model_routing::selection::CompiledAuthority::from_normalized(
-                        authority_doc.clone(),
-                    )
+            if let Some(ref compiled_auth) = compiled_auth_opt {
                 {
                     let primary_ref = compiled_auth
                         .models
@@ -1745,7 +1935,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
                     };
                     if let Ok(ranked) =
                         tofu_model_routing::traversal::compile_cost_optimal_fallbacks(
-                            &compiled_auth,
+                            compiled_auth,
                             &failed_sel,
                             &opts,
                             Some(&mut routing_health),
@@ -1762,8 +1952,6 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             "tts",
                             "video_gen",
                         ];
-                        let plan_subscription_ids =
-                            tofu_model_routing::subscriptions::known_plan_subscription_ids();
                         let mut excluded_models: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         excluded_models.insert(model.to_owned());
@@ -1771,17 +1959,14 @@ pub(super) fn build_provider_with_routing_store_and_health(
                         for existing in &context.fallback_models {
                             excluded_models.insert(existing.clone());
                         }
+                        for existing in &model_order {
+                            excluded_models.insert(existing.clone());
+                        }
                         // Defer `model_routing.secret.get`, Fernet decryption, and OAuth
-                        // token refreshes for auto-compiled catalog fallback models until
-                        // a primary failure actually selects one; populate model order,
-                        // providers, capabilities, context windows, and zero-secret
-                        // circuit-breaker probes directly from `ranked` in O(1) memory.
-                        let mut model_order: Vec<String> = Vec::new();
-                        let mut grouped_specs: HashMap<String, LazyFallbackModelSpec> =
-                            HashMap::new();
-                        let mut grouped_caps: HashMap<String, Vec<String>> = HashMap::new();
-                        let mut grouped_providers: HashMap<String, Vec<String>> = HashMap::new();
-                        let mut grouped_windows: HashMap<String, u64> = HashMap::new();
+                        // token refreshes for catalog fallback models until a primary
+                        // failure actually selects one; populate model order, providers,
+                        // capabilities, context windows, and zero-secret circuit-breaker
+                        // probes directly from `ranked` in O(1) memory.
                         for cand in ranked {
                             let proto = cand
                                 .connection
@@ -1830,65 +2015,12 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             {
                                 continue;
                             }
-                            let provider_id = cand
-                                .provider
-                                .get("provider_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim()
-                                .to_owned();
-                            let credential_id = cand
-                                .credential
-                                .get("credential_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim()
-                                .to_owned();
-                            let account_id = if !cand.subscription_account_id.trim().is_empty() {
-                                cand.subscription_account_id.trim().to_owned()
-                            } else {
-                                let (role, sub_id) =
-                                    tofu_model_routing::subscriptions::classify_provider(
-                                        &provider_id,
-                                        &plan_subscription_ids,
-                                    );
-                                if matches!(
-                                    role,
-                                    tofu_model_routing::subscriptions::ProviderRole::SubscriptionPrimary
-                                ) && !credential_id.is_empty()
-                                {
-                                    sub_id
-                                        .map(|sub| {
-                                            tofu_oauth::accounts::account_id_for_credential(
-                                                &sub,
-                                                &credential_id,
-                                            )
-                                        })
-                                        .unwrap_or_default()
-                                } else {
-                                    String::new()
-                                }
-                            };
-                            let probe = WireEndpointTarget {
-                                protocol: dialect.to_protocol(),
-                                base_url: cand
-                                    .connection
-                                    .get("base_url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                wire_model_id: cand
-                                    .deployment
-                                    .get("wire_model_id")
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(cand_model_id)
-                                    .to_owned(),
-                                provider_id: provider_id.clone(),
-                                credential_id,
-                                account_id,
-                                ..WireEndpointTarget::default()
-                            };
+                            let (provider_id, probe) = build_zero_secret_probe_target(
+                                &cand,
+                                cand_model_id,
+                                dialect,
+                                &plan_subscription_ids,
+                            );
                             if ctx
                                 .circuit_breaker
                                 .state_for_target_for_owner(ctx.owner_user_id, &probe)
@@ -1943,42 +2075,40 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                 }
                             }
                         }
-                        for cand_model_id in model_order {
-                            if let Some(w) = grouped_windows.remove(&cand_model_id) {
-                                context
-                                    .model_context_windows
-                                    .insert(cand_model_id.clone(), w);
-                            }
-                            if let Some(caps) = grouped_caps.remove(&cand_model_id) {
-                                context
-                                    .model_capabilities
-                                    .insert(cand_model_id.clone(), caps);
-                            }
-                            if let Some(mut plist) = grouped_providers.remove(&cand_model_id) {
-                                if !primary_provider_id.is_empty() {
-                                    plist.sort_by_key(|pid| {
-                                        usize::from(pid == &primary_provider_id)
-                                    });
-                                }
-                                context.model_providers.insert(cand_model_id.clone(), plist);
-                            }
-                            context.fallback_models.push(cand_model_id);
+                    }
+                    for cand_model_id in model_order {
+                        if let Some(w) = grouped_windows.remove(&cand_model_id) {
+                            context
+                                .model_context_windows
+                                .insert(cand_model_id.clone(), w);
                         }
-                        if !grouped_specs.is_empty() {
-                            lazy_fallback_routes = Some(Arc::new(StorageLazyFallbackResolver {
-                                routing_store: Arc::clone(&cached_store),
-                                config_dir: config_dir.clone(),
-                                oauth_manager: Arc::clone(&ctx.oauth_manager),
-                                circuit_breaker: Arc::clone(&ctx.circuit_breaker),
-                                owner_user_id: ctx.owner_user_id,
-                                tenant_id: primary_lookup.tenant_id.clone(),
-                                primary_provider_id: primary_provider_id.clone(),
-                                default_max_tokens,
-                                config_max,
-                                specs: grouped_specs,
-                                resolved_cache: Mutex::new(HashMap::new()),
-                            }));
+                        if let Some(caps) = grouped_caps.remove(&cand_model_id) {
+                            context
+                                .model_capabilities
+                                .insert(cand_model_id.clone(), caps);
                         }
+                        if let Some(mut plist) = grouped_providers.remove(&cand_model_id) {
+                            if !primary_provider_id.is_empty() {
+                                plist.sort_by_key(|pid| usize::from(pid == &primary_provider_id));
+                            }
+                            context.model_providers.insert(cand_model_id.clone(), plist);
+                        }
+                        context.fallback_models.push(cand_model_id);
+                    }
+                    if !grouped_specs.is_empty() {
+                        lazy_fallback_routes = Some(Arc::new(StorageLazyFallbackResolver {
+                            routing_store: Arc::clone(&cached_store),
+                            config_dir: config_dir.clone(),
+                            oauth_manager: Arc::clone(&ctx.oauth_manager),
+                            circuit_breaker: Arc::clone(&ctx.circuit_breaker),
+                            owner_user_id: ctx.owner_user_id,
+                            tenant_id: primary_lookup.tenant_id.clone(),
+                            primary_provider_id: primary_provider_id.clone(),
+                            default_max_tokens,
+                            config_max,
+                            specs: grouped_specs,
+                            resolved_cache: Mutex::new(HashMap::new()),
+                        }));
                     }
                     // Record capabilities for explicit `fallback_model` and primary
                     // when not already captured above.
@@ -2591,16 +2721,12 @@ fn restart_reissue_command_id(
 }
 
 fn successor_initial_command_id(prefix: &str, attempt_id: &str) -> String {
-    let candidate = format!("{prefix}:{attempt_id}");
-    if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
-        <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
-        candidate
-    } else {
-        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("{prefix}:h:{digest}")
-    }
+    tofu_bytes_util::command_id::bounded_command_id_with_suffix_budget(
+        format!("{prefix}:{attempt_id}"),
+        &format!("{prefix}:h:"),
+        RESTART_DISPATCH_SUFFIX.len(),
+        super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES,
+    )
 }
 
 fn successor_reissue_command_id(
@@ -3715,7 +3841,19 @@ mod attended_usage_tests {
             route_ctx_split.fallback_models.first().map(String::as_str),
             Some("model-fallback-split")
         );
-        let split_creds: Vec<&str> = provider_split.routes["model-fallback-split"]
+        // Explicit fallback stays lazy at startup (zero secret/OAuth work until failover)
+        // and filters out the exhausted credential when resolved on demand.
+        assert!(
+            !provider_split.routes.contains_key("model-fallback-split"),
+            "explicit fallback must stay lazy instead of eager in routes"
+        );
+        let split_targets = provider_split
+            .lazy_fallback_routes
+            .as_ref()
+            .expect("lazy fallback resolver")
+            .resolve_targets("model-fallback-split")
+            .expect("on-demand fallback targets");
+        let split_creds: Vec<&str> = split_targets
             .iter()
             .map(|t| t.credential_id.as_str())
             .collect();
@@ -3924,7 +4062,14 @@ mod attended_usage_tests {
             "owner_b/owner_0 trip leaked into owner_a fallback_models: {:?}",
             route_ctx_other.fallback_models
         );
-        assert!(provider_other.routes.contains_key("model-fb-other"));
+        assert!(
+            !provider_other.routes.contains_key("model-fb-other"),
+            "explicit fallback must stay lazy until failover"
+        );
+        assert_eq!(
+            provider_other.healthy_providers_for_model("model-fb-other"),
+            vec!["prov-other".to_owned()]
+        );
         assert!(
             !route_ctx_other
                 .fallback_models

@@ -14,6 +14,13 @@
   "capabilityGrants": {
     "external_runtime.local_cli.antigravity": "admin",
     "external_runtime.local_cli.opencode": "admin",
+    "external_runtime.local_cli.codex": "admin",
+    "external_runtime.local_cli.claude": "admin",
+    "external_runtime.local_cli.command_code": "admin",
+    "external_runtime.local_cli.qwen": "admin",
+    "external_runtime.local_cli.kiro": "admin",
+    "external_runtime.local_cli.copilot": "admin",
+    "external_runtime.local_cli.gemini": "admin",
     "schedule_manage.run.provider_probe_daily": "agents:scheduler"
   },
   "legacyPolicy": "Only absent envelopes retain the existing explicit-owner user path; present malformed or nonhuman envelopes never fall back.",

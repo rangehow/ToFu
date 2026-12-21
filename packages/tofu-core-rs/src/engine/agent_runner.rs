@@ -721,6 +721,16 @@ pub struct Layer4TailInput<'a> {
 /// and free-supply failover notes — wrapped ONCE with the concise 1-line
 /// [`PASSIVE_BACKGROUND_NOTICE`].
 pub fn assemble_layer4_turn_context(input: Layer4TailInput<'_>) -> Option<Message> {
+    assemble_layer4_turn_context_with_tail(input, None)
+}
+
+/// Same as [`assemble_layer4_turn_context`], reusing a Layer-4 tail injection
+/// (`skills` + `STATE.md` + hybrid memory recall) already computed in parallel
+/// during Group B when `precomputed_tail` is `Some(...)`.
+pub fn assemble_layer4_turn_context_with_tail(
+    input: Layer4TailInput<'_>,
+    precomputed_tail: Option<Option<String>>,
+) -> Option<Message> {
     let mut tail_notes: Vec<String> = Vec::new();
 
     if let Some(coord_note) = compose_coordination_turn_note(input.role, input.owner_request) {
@@ -763,23 +773,27 @@ pub fn assemble_layer4_turn_context(input: Layer4TailInput<'_>) -> Option<Messag
             input.initial_disclosed_tools.join(", ")
         ));
     }
-    if let Some(user_text) = input.last_user_text {
-        if let Some(tail_ctx) = build_turn_tail_injection_with_memories(
-            input.storage_client,
-            input.data_root,
-            input.workspace,
-            input.owner_user_id,
-            user_text,
-            input.memory_enabled,
-            input.preloaded_memories,
-        ) {
-            let stripped = tail_ctx
-                .strip_prefix(PASSIVE_BACKGROUND_NOTICE)
-                .map(str::trim_start)
-                .unwrap_or(&tail_ctx);
-            if !stripped.is_empty() {
-                tail_notes.push(stripped.to_owned());
-            }
+    let tail_ctx = match precomputed_tail {
+        Some(already) => already,
+        None => input.last_user_text.and_then(|user_text| {
+            build_turn_tail_injection_with_memories(
+                input.storage_client,
+                input.data_root,
+                input.workspace,
+                input.owner_user_id,
+                user_text,
+                input.memory_enabled,
+                input.preloaded_memories,
+            )
+        }),
+    };
+    if let Some(tail_ctx) = tail_ctx {
+        let stripped = tail_ctx
+            .strip_prefix(PASSIVE_BACKGROUND_NOTICE)
+            .map(str::trim_start)
+            .unwrap_or(&tail_ctx);
+        if !stripped.is_empty() {
+            tail_notes.push(stripped.to_owned());
         }
     }
     if let Some(wd_advisory) = input.watchdog_advisory {

@@ -70,7 +70,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
 | `tofu-browser` | `access`, `bridge`, `cdp_backend`, `cdp_commands`, `cdp_pipe`, `content`, `content_contract`, `dispatch`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
-| `tofu-bytes-util` | `zip` |
+| `tofu-bytes-util` | `command_id`, `redact`, `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `acp_serve`, `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `catalog_bundle`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
@@ -93,7 +93,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |
 | `tofu-overleaf-mcp` | `error`, `overleaf_mcp` |
 | `tofu-paper` | `bib_citations`, `build_ops`, `build_runner`, `document_engine`, `error`, `novelty_engine`, `overleaf_build`, `overleaf_ops`, … |
-| `tofu-process-identity` | `checkpoint_writer`, `path_reference` |
+| `tofu-process-identity` | `checkpoint_writer`, `exec`, `path_reference` |
 | `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `context_core`, `copy_plan`, `dag_pump`, … |
 | `tofu-research` | `error`, `json_util`, `research`, `zip_util` |
 | `tofu-resource-fabric` | `access`, `adapters`, `capability`, `changes`, `cloud_drive`, `colab`, `colab_execution`, `command_services`, … |

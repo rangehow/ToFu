@@ -19,7 +19,9 @@ use crate::execution_host::engine::{ActiveTurnRegistry, PendingHumanGateRegistry
 use crate::execution_host::{HostError, NativeExecutionHost};
 use http::StatusCode;
 use sha2::Digest as _;
-use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
+use tofu_core_rs::engine::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
+use tofu_core_rs::engine::provider_routing::SecretKeySource;
+use tofu_core_rs::engine::provider_wire::{ProviderCircuitBreaker, StreamingTransportPort};
 use tofu_front_host::push::hub::PushHub;
 use tofu_front_host::routes::execution::TaskExecutionFailure;
 
@@ -69,6 +71,8 @@ pub struct NativeExecution {
     pub(super) resident_control: Option<PathBuf>,
     pub(super) compaction_storage: Option<(Arc<tofu_storage_client::StorageV2Client>, PathBuf)>,
     pub(super) compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
+    pub(super) circuit_breaker: Arc<ProviderCircuitBreaker>,
+    pub(super) oauth_manager: Mutex<Option<Arc<OAuthTokenManager>>>,
 }
 
 impl NativeExecution {
@@ -81,7 +85,28 @@ impl NativeExecution {
             resident_control: None,
             compaction_storage: None,
             compaction_network: Mutex::new(None),
+            circuit_breaker: ProviderCircuitBreaker::new(3, std::time::Duration::from_secs(30)),
+            oauth_manager: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn circuit_breaker(&self) -> Arc<ProviderCircuitBreaker> {
+        Arc::clone(&self.circuit_breaker)
+    }
+
+    pub(crate) fn oauth_manager(&self) -> Option<Arc<OAuthTokenManager>> {
+        let (storage, config_dir) = self.compaction_storage.as_ref()?;
+        let mut guard = self.oauth_manager.lock().ok()?;
+        if guard.is_none() {
+            *guard = Some(OAuthTokenManager::new(
+                Arc::new(Arc::clone(storage)),
+                Arc::new(RustlsOAuthRefreshTransport {
+                    web_config: Default::default(),
+                }),
+                SecretKeySource::ConfigDir(config_dir.clone()),
+            ));
+        }
+        guard.clone()
     }
 
     pub(crate) fn with_command_registry(mut self, commands: Arc<ActiveTurnRegistry>) -> Self {

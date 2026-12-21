@@ -3133,25 +3133,31 @@ async fn run_proactive_digest_task(
         })
         .collect();
 
+    let fleet_snapshot =
+        crate::routes::channels::owner_progress::collect_owner_fleet_snapshot(routes, user_id)
+            .await;
     let date = now_iso.split('T').next().unwrap_or(now_iso);
     let digest_input = json!({
-        "language": "en",
+        "language": fleet_snapshot.lang,
         "now_ms": now_unix_ms,
         "stamp": now_iso,
         "date": date,
         "questions": questions,
         "overdue": [],
         "faults": faults,
-        "deliveries": [],
-        "silent": [],
+        "deliveries": fleet_snapshot.deliveries,
+        "silent": fleet_snapshot.silent_projects,
         "memory_graduations": memory_graduations,
         "error_titles": {},
     });
     let rendered = tofu_channels_router::router::digest::render_digest(&digest_input);
-    let empty = rendered
-        .get("empty")
-        .and_then(Value::as_bool)
-        .unwrap_or(questions.is_empty() && faults.is_empty() && memory_graduations.is_empty());
+    let empty = rendered.get("empty").and_then(Value::as_bool).unwrap_or(
+        questions.is_empty()
+            && faults.is_empty()
+            && fleet_snapshot.deliveries.is_empty()
+            && fleet_snapshot.silent_projects.is_empty()
+            && memory_graduations.is_empty(),
+    );
     let body = rendered
         .get("body")
         .or_else(|| rendered.get("text"))
@@ -3174,8 +3180,10 @@ async fn run_proactive_digest_task(
             "empty": empty,
             "questionCount": questions.len(),
             "faultCount": faults.len(),
+            "deliveryCount": fleet_snapshot.deliveries.len(),
             "opportunityCount": active_opps,
             "memoryGraduationCount": memory_graduations.len(),
+            "language": fleet_snapshot.lang,
             "body": body,
         }),
     );
@@ -3200,15 +3208,38 @@ async fn run_proactive_digest_task(
             ),
         );
     }
+    let delivered_channels = if empty {
+        0
+    } else {
+        let blocking_only: Vec<Value> = questions
+            .iter()
+            .filter(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(false))
+            .cloned()
+            .collect();
+        crate::routes::channels::owner_progress::deliver_proactive_digest_to_command_chats(
+            routes,
+            user_id,
+            date,
+            now_unix_ms,
+            &fleet_snapshot.lang,
+            &blocking_only,
+            &faults,
+            &fleet_snapshot.deliveries,
+            &fleet_snapshot.silent_projects,
+            &memory_graduations,
+        )
+        .await
+    };
     let summary = if empty {
         format!(
             "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities, 0 memory graduations"
         )
     } else {
         format!(
-            "Proactive digest assembled ({date}): {} question(s), {} fault(s), {active_opps} opportunity(s), {} memory graduation(s)",
+            "Proactive digest assembled ({date}): {} question(s), {} fault(s), {} delivery(ies), {active_opps} opportunity(s), {} memory graduation(s), delivered_channels={delivered_channels}",
             questions.len(),
             faults.len(),
+            fleet_snapshot.deliveries.len(),
             memory_graduations.len()
         )
     };
@@ -3322,6 +3353,23 @@ async fn run_proactive_quiet_release_task(
                     err.message
                 ),
             );
+        }
+        if let Some(owner_msg) = released
+            .get("owner_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ =
+                crate::routes::channels::owner_progress::deliver_quiet_release_to_command_chats(
+                    routes,
+                    user_id,
+                    now_iso,
+                    now_unix_ms,
+                    owner_msg,
+                    released.get("outbox_key").and_then(Value::as_str),
+                )
+                .await;
         }
     }
     (true, format!("Quiet-hours release: {summary}"))

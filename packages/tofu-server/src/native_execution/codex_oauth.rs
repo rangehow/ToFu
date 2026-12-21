@@ -88,10 +88,26 @@ impl NativeExecution {
         };
         let (storage, config_dir) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
         let transport = self.compaction_transport().ok_or_else(unavailable)?;
+        let circuit_breaker = Some(self.circuit_breaker());
+        let oauth_manager = self.oauth_manager();
         if request.billing.wallet.is_empty() {
-            return check_unbilled_personal_timer(storage, config_dir, request, transport);
+            return check_unbilled_personal_timer(
+                storage,
+                config_dir,
+                request,
+                transport,
+                circuit_breaker,
+                oauth_manager,
+            );
         }
-        crate::timer_model_check::check(storage, config_dir, request, transport)
+        crate::timer_model_check::check_with_resilience(
+            storage,
+            config_dir,
+            request,
+            transport,
+            circuit_breaker,
+            oauth_manager,
+        )
     }
 
     pub(super) fn refresh_codex_token_impl(

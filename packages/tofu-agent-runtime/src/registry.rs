@@ -58,6 +58,8 @@ pub struct ExternalRuntimeSpec {
     pub subscription_aliases: &'static [&'static str],
     /// Human-readable label for UI, Resource Hub, and safe error envelopes.
     pub display_name: &'static str,
+    /// Brand icon identifier shared with frontend `brandIconHtml`.
+    pub brand: &'static str,
     /// Wire protocol driver implementation.
     pub protocol: ExternalProtocol,
     /// Default CLI binary name searched on `PATH` and standard user bin dirs.
@@ -84,6 +86,11 @@ pub struct ExternalRuntimeSpec {
     /// Optional fallback model ID when a worker invokes this CLI without an
     /// explicit model or cached catalog (empty means defer to CLI default).
     pub default_worker_model: &'static str,
+    /// Copyable official install command shown in Settings when the binary is
+    /// not installed (empty when the vendor uses a dedicated installer or portal).
+    pub install_command: &'static str,
+    /// Official vendor documentation URL for CLI installation and authentication.
+    pub docs_url: &'static str,
 }
 
 pub const CUSTOM_ACP_DRIVER: &str = "acp_custom";
@@ -94,6 +101,7 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         subscription: "antigravity",
         subscription_aliases: &["agy", "google_antigravity"],
         display_name: "Antigravity (CLI)",
+        brand: "antigravity",
         protocol: ExternalProtocol::Acp,
         executable: "agy",
         acp_args: &["acp", "--sandbox"],
@@ -104,12 +112,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: true,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "",
+        docs_url: "https://antigravity.google",
     },
     ExternalRuntimeSpec {
         driver: "opencode_acp",
         subscription: "opencode",
         subscription_aliases: &["opencode_go"],
         display_name: "OpenCode (CLI)",
+        brand: "opencode",
         protocol: ExternalProtocol::Acp,
         executable: "opencode",
         acp_args: &["acp"],
@@ -120,12 +131,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "curl -fsSL https://opencode.ai/install | bash",
+        docs_url: "https://opencode.ai/docs",
     },
     ExternalRuntimeSpec {
         driver: "codex_app_server",
         subscription: "codex",
         subscription_aliases: &["openai"],
         display_name: "Codex (CLI)",
+        brand: "openai",
         protocol: ExternalProtocol::CodexAppServer,
         executable: "codex",
         acp_args: &[],
@@ -136,12 +150,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "gpt-5.3-codex",
+        install_command: "npm i -g @openai/codex",
+        docs_url: "https://developers.openai.com/codex/cli",
     },
     ExternalRuntimeSpec {
         driver: "claude_code",
         subscription: "claude",
         subscription_aliases: &["anthropic"],
         display_name: "Claude Code (CLI)",
+        brand: "claude",
         protocol: ExternalProtocol::ClaudeStreamJson,
         executable: "claude",
         acp_args: &[],
@@ -152,12 +169,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "claude-sonnet-4-6",
+        install_command: "npm i -g @anthropic-ai/claude-code",
+        docs_url: "https://docs.anthropic.com/en/docs/claude-code/overview",
     },
     ExternalRuntimeSpec {
         driver: "command_code_acp",
         subscription: "command_code",
         subscription_aliases: &["command-code", "cmd"],
         display_name: "Command Code (CLI)",
+        brand: "commandcode",
         protocol: ExternalProtocol::Acp,
         executable: "cmd",
         acp_args: &["acp"],
@@ -168,12 +188,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "npm i -g @commandcode/cli",
+        docs_url: "https://commandcode.ai/docs/reference/cli/models",
     },
     ExternalRuntimeSpec {
         driver: "qwen_acp",
         subscription: "qwen",
         subscription_aliases: &["qwen-code", "qwen_code"],
         display_name: "Qwen Code (CLI)",
+        brand: "qwen",
         protocol: ExternalProtocol::Acp,
         executable: "qwen",
         acp_args: &["--acp"],
@@ -184,12 +207,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "npm i -g @qwen-code/qwen-code",
+        docs_url: "https://github.com/QwenLM/qwen-code",
     },
     ExternalRuntimeSpec {
         driver: "kiro_acp",
         subscription: "kiro",
         subscription_aliases: &["kiro-cli", "kiro_cli"],
         display_name: "Kiro (CLI)",
+        brand: "kiro",
         protocol: ExternalProtocol::Acp,
         executable: "kiro-cli",
         acp_args: &["acp"],
@@ -200,12 +226,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "",
+        docs_url: "https://kiro.dev/docs/cli/",
     },
     ExternalRuntimeSpec {
         driver: "copilot_acp",
         subscription: "copilot",
         subscription_aliases: &["github-copilot", "github_copilot"],
         display_name: "GitHub Copilot (CLI)",
+        brand: "github",
         protocol: ExternalProtocol::Acp,
         executable: "copilot",
         acp_args: &["--acp", "--stdio"],
@@ -216,12 +245,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "npm i -g @github/copilot",
+        docs_url: "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli",
     },
     ExternalRuntimeSpec {
         driver: "gemini_acp",
         subscription: "gemini",
         subscription_aliases: &["gemini-cli", "gemini_cli"],
         display_name: "Gemini CLI",
+        brand: "google",
         protocol: ExternalProtocol::Acp,
         executable: "gemini",
         acp_args: &["--acp"],
@@ -232,12 +264,15 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "npm i -g @google/gemini-cli",
+        docs_url: "https://github.com/google-gemini/gemini-cli",
     },
     ExternalRuntimeSpec {
         driver: CUSTOM_ACP_DRIVER,
         subscription: "custom_acp",
         subscription_aliases: &["custom"],
         display_name: "Custom ACP (CLI)",
+        brand: "acp",
         protocol: ExternalProtocol::Acp,
         executable: "",
         acp_args: &["acp"],
@@ -248,6 +283,8 @@ const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
         requires_verified_account: false,
         supports_read_only_worker: true,
         default_worker_model: "",
+        install_command: "",
+        docs_url: "https://agentclientprotocol.com",
     },
 ];
 

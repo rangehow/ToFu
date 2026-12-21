@@ -21,7 +21,7 @@ impl NativeExecution {
         document: &Value,
         billing: Option<&CompactionBilling>,
     ) -> Result<Value, TaskExecutionFailure> {
-        crate::manual_compaction::compact(
+        crate::manual_compaction::compact_with_resilience(
             self.compaction_storage.as_ref(),
             owner,
             tenant,
@@ -30,6 +30,8 @@ impl NativeExecution {
             billing,
             self.compaction_transport(),
             self.push_hub.as_ref(),
+            Some(self.circuit_breaker()),
+            self.oauth_manager(),
         )
     }
 

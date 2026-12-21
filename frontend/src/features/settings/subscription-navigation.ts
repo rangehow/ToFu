@@ -5,6 +5,8 @@ import {t} from '../../i18n';
 import {createButton} from '../../ui';
 import {setCodexAccountDetailActive, setKimiAccountDetailActive} from './oauth-accounts';
 import {prepareAntigravityDetail} from './antigravity-card';
+import {mountExternalCliCard, mountLocalClisHub} from './external-cli-card';
+import type {LifecycleScope} from '../../lifecycle';
 import {
   getSubscriptionDirectoryEntry, onSubscriptionDirectoryChange, preparePlanDetail,
 } from './subscription-plans';
@@ -47,7 +49,13 @@ export function openSubscriptionDetail(provider: string): void {
       ? 'opencode_go'
       : provider === 'local_cli:antigravity'
         ? 'antigravity'
-        : provider;
+        : provider === 'local_cli:command_code'
+          ? 'command_code'
+          : provider === 'local_cli:codex'
+            ? 'codex'
+            : provider === 'local_cli:claude'
+              ? 'claude'
+              : provider;
   if (openByProvider) {
     openByProvider(canonical);
   } else {
@@ -89,12 +97,20 @@ function methodLabel(method: string | undefined): string {
   return t('settings.subscriptionAccountMethodOauth');
 }
 
+const LOCAL_CLI_PROVIDER_FOR_SUB: Record<string, string> = {
+  opencode_go: 'local_cli:opencode',
+  command_code: 'local_cli:command_code',
+  codex: 'local_cli:codex',
+  claude: 'local_cli:claude',
+};
+
 function hasActiveLocalCli(pid: string): boolean {
-  if (pid !== 'opencode_go') return false;
+  const localProviderId = LOCAL_CLI_PROVIDER_FOR_SUB[pid];
+  if (!localProviderId) return false;
   const routing = (featureRegistry as unknown as {
     _stgModelRouting?: { providers?: Array<{ provider_id?: string }> };
   })._stgModelRouting;
-  return Boolean(routing?.providers?.some(p => p.provider_id === 'local_cli:opencode'));
+  return Boolean(routing?.providers?.some(p => p.provider_id === localProviderId));
 }
 
 function isTileConnected(tileButton: HTMLButtonElement): boolean {
@@ -354,11 +370,24 @@ function mount(surface: Surface, signal: AbortSignal): void {
   };
   filterBar?.addEventListener('click', onFilterClick);
 
+  let claudeCliScope: LifecycleScope | null = null;
+  let codexCliScope: LifecycleScope | null = null;
+  let localClisHubScope: LifecycleScope | null = null;
+  const hubHost = byId('oauthLocalClisHubSection');
+  const hubSession = currentSettingsReadSession();
+  if (hubHost && hubSession?.isCurrent()) {
+    localClisHubScope = mountLocalClisHub(hubHost, hubSession);
+  }
+
   function unmountStandaloneCredits() {
     const claudeCredit = byId('oauthClaudeCredit');
     if (claudeCredit) unmountSubscriptionApiCredit('claude', claudeCredit);
     const agyCredit = byId('oauthAntigravityCredit');
     if (agyCredit) unmountSubscriptionApiCredit('antigravity', agyCredit);
+    claudeCliScope?.destroy();
+    claudeCliScope = null;
+    codexCliScope?.destroy();
+    codexCliScope = null;
   }
 
   function showOverview(focus: boolean) {
@@ -399,11 +428,35 @@ function mount(surface: Surface, signal: AbortSignal): void {
       });
     }
     subscriptionUsage.showDetail(card);
-    if (card.id === 'oauthDetailCodex') setCodexAccountDetailActive(true);
+    if (card.id === 'oauthDetailCodex') {
+      setCodexAccountDetailActive(true);
+      const codexCli = byId('oauthCodexCli');
+      const session = currentSettingsReadSession();
+      if (codexCli && session?.isCurrent()) {
+        codexCliScope?.destroy();
+        codexCliScope = mountExternalCliCard(codexCli, session, {
+          subscription: 'codex',
+          driver: 'codex_app_server',
+          title: 'Codex (CLI)',
+          brand: 'openai',
+        });
+      }
+    }
     if (card.id === 'oauthDetailKimi') setKimiAccountDetailActive(true);
     if (card.id === 'oauthDetailClaude') {
       const claudeCredit = byId('oauthClaudeCredit');
       if (claudeCredit) mountSubscriptionApiCredit(claudeCredit, {provider: 'claude'});
+      const claudeCli = byId('oauthClaudeCli');
+      const session = currentSettingsReadSession();
+      if (claudeCli && session?.isCurrent()) {
+        claudeCliScope?.destroy();
+        claudeCliScope = mountExternalCliCard(claudeCli, session, {
+          subscription: 'claude',
+          driver: 'claude_code',
+          title: 'Claude Code (CLI)',
+          brand: 'claude',
+        });
+      }
     }
     if (card.id === 'oauthDetailAntigravity') {
       prepareAntigravityDetail();
@@ -522,6 +575,8 @@ function mount(surface: Surface, signal: AbortSignal): void {
   if (pendingJumpProvider) tryOpenProvider(pendingJumpProvider);
   unmount = () => {
     showOverview(false);
+    localClisHubScope?.destroy();
+    localClisHubScope = null;
     openByProvider = undefined;
     filterBar?.removeEventListener('click', onFilterClick);
     unsubDir();

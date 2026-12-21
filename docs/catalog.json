@@ -154,6 +154,12 @@
       "guard": "packages/tofu-media-studio/src/generation/mod.rs"
     },
     {
+      "path": "contracts/execution_spec_v1.schema.json",
+      "description": "Normalized Turn/Worker execution specification: route selection, external runtime binding, autonomy role classification, continuity/supply-resume metadata, and canonical sanitization key lists.",
+      "doc": "docs/ARCHITECTURE.md",
+      "guard": "packages/tofu-xtask/src/execution_spec.rs"
+    },
+    {
       "path": "contracts/supply_resilience_v1.schema.json",
       "description": "Unified supply failure scopes, outage horizons, normalized failure taxonomy, durable/live health ledger v2, failover ladders, and waitable-supply receipts.",
       "doc": "docs/modules/llm_io.md",

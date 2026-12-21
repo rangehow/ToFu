@@ -60,6 +60,15 @@
           "supported_runtimes": [
             "tofu"
           ]
+        },
+        {
+          "availability": "available",
+          "credential_owner": "vendor_cli",
+          "method": "local_cli",
+          "multi_account": false,
+          "supported_runtimes": [
+            "claude_code"
+          ]
         }
       ],
       "api_credit_preset": {
@@ -233,6 +242,15 @@
           ],
           "multi_account": true,
           "credential_owner": "plan_credential",
+          "availability": "available"
+        },
+        {
+          "method": "local_cli",
+          "supported_runtimes": [
+            "command_code_acp"
+          ],
+          "multi_account": false,
+          "credential_owner": "vendor_cli",
           "availability": "available"
         }
       ],

@@ -158,6 +158,20 @@ pub fn build_system_context_with_authority(
         ));
     }
 
+    // 0b. Installed external coding CLI runtimes (static filesystem inventory;
+    //     omits volatile cooldown counts so Layer-1 KV prefix stays immutable).
+    let mut cli_labels: Vec<String> = tofu_agent_runtime::registry::discover_installed_clis()
+        .into_iter()
+        .map(|cli| format!("{} (`{}`)", cli.display_name, cli.driver))
+        .collect();
+    cli_labels.sort();
+    if !cli_labels.is_empty() {
+        lines.push(format!(
+            "- [supply/external_clis] Installed coding CLIs: {}. Leads and Workers can target any of these via `delegate_project_work(runtime=...)` or `spawn_agents(runtime=...)` with automatic failover to native routes.",
+            cli_labels.join(", ")
+        ));
+    }
+
     // 1. Google Colab status (only when connected and granted for this role)
     if colab_needed {
         let active_grant = colab_row

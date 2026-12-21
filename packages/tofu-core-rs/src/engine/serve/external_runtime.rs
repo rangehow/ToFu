@@ -13,15 +13,10 @@ use tofu_model_routing::resilience::{
 };
 use tofu_resource_fabric::supply::SupplyFailureClass;
 
-/// Map an external runtime driver name to its canonical subscription label.
+/// Map an external runtime driver name to its canonical subscription label
+/// using the unified `tofu_agent_runtime::registry` catalog.
 pub(super) fn subscription_for_runtime(driver: &str) -> Option<&'static str> {
-    match driver {
-        "acp" => Some("antigravity"),
-        "opencode_acp" => Some("opencode"),
-        "codex_app_server" => Some("codex"),
-        "claude_code" => Some("claude"),
-        _ => None,
-    }
+    tofu_agent_runtime::registry::find_spec_by_driver(driver).map(|spec| spec.subscription)
 }
 
 /// Construct the canonical [`RouteIdentity`] for an external CLI/ACP target.
@@ -72,11 +67,11 @@ pub(super) fn record_external_runtime_success(
 ) {
     let route = external_route_identity(driver, subscription, model_id);
     authority.record_scope_success(tenant_id, owner_user_id, &route.deployment_scope(), now_ms);
-    if subscription == "opencode" {
+    if !model_id.trim().is_empty() {
         super::super::tools::resource_brief::record_supply_success(
             client,
             owner_user_id,
-            &format!("opencode:{model_id}"),
+            &format!("{subscription}:{model_id}"),
             now_ms as i64,
         );
     }
@@ -119,11 +114,11 @@ pub(super) fn record_external_runtime_failure(
     );
     let failure_class =
         tofu_resource_fabric::supply::classify_supply_failure(error_code, detail, None);
-    if subscription == "opencode" {
+    if !model_id.trim().is_empty() {
         super::super::tools::resource_brief::record_supply_failure(
             client,
             owner_user_id,
-            &format!("opencode:{model_id}"),
+            &format!("{subscription}:{model_id}"),
             failure_class,
             detail,
             None,
@@ -191,6 +186,9 @@ mod tests {
 
     #[test]
     fn external_runtime_bridge_tracks_health_and_self_heals() {
+        assert_eq!(subscription_for_runtime("codex_app_server"), Some("codex"));
+        assert_eq!(subscription_for_runtime("claude_code"), Some("claude"));
+        assert_eq!(subscription_for_runtime("opencode_acp"), Some("opencode"));
         let authority = SupplyHealthAuthority::new();
         let now = 1_700_000_000_000u64;
         assert!(is_external_runtime_admissible(

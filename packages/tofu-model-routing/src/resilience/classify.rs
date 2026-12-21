@@ -452,17 +452,10 @@ fn clean_detail(detail: &str) -> String {
 pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
     let status = sig.http_status.filter(|&s| s > 0);
     let detail_raw = sig.body_or_detail.trim();
-    let header_pairs = sig
-        .headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()));
+    let header_pairs = sig.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let (hdr_retry_after, response_meta) = parse_upstream_response_meta(header_pairs, sig.now_ms);
-    let exact_reset_ms = resolve_exact_reset_at_ms(
-        hdr_retry_after,
-        &response_meta,
-        detail_raw,
-        sig.now_ms,
-    );
+    let exact_reset_ms =
+        resolve_exact_reset_at_ms(hdr_retry_after, &response_meta, detail_raw, sig.now_ms);
     let upstream_code = extract_upstream_code(sig.error_code, detail_raw);
     let detail = clean_detail(detail_raw);
     let quota_snapshot = response_meta.quota.clone();
@@ -547,31 +540,32 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
         } else {
             sig.route.deployment_scope()
         };
-        let (horizon, reset_at_ms) = if let Some(reset_ms) = exact_reset_ms.filter(|&m| m > sig.now_ms) {
-            (
-                OutageHorizon::KnownResetAt {
-                    reset_at_ms: reset_ms,
-                    is_quota_window: true,
-                },
-                Some(reset_ms),
-            )
-        } else if is_permanent_balance_or_billing_depletion(status, detail_raw) {
-            (
-                OutageHorizon::UntilConfigChange {
-                    routing_revision: sig.route.routing_revision,
-                },
-                None,
-            )
-        } else {
-            let midnight = next_utc_midnight_ms(sig.now_ms);
-            (
-                OutageHorizon::KnownResetAt {
-                    reset_at_ms: midnight,
-                    is_quota_window: true,
-                },
-                Some(midnight),
-            )
-        };
+        let (horizon, reset_at_ms) =
+            if let Some(reset_ms) = exact_reset_ms.filter(|&m| m > sig.now_ms) {
+                (
+                    OutageHorizon::KnownResetAt {
+                        reset_at_ms: reset_ms,
+                        is_quota_window: true,
+                    },
+                    Some(reset_ms),
+                )
+            } else if is_permanent_balance_or_billing_depletion(status, detail_raw) {
+                (
+                    OutageHorizon::UntilConfigChange {
+                        routing_revision: sig.route.routing_revision,
+                    },
+                    None,
+                )
+            } else {
+                let midnight = next_utc_midnight_ms(sig.now_ms);
+                (
+                    OutageHorizon::KnownResetAt {
+                        reset_at_ms: midnight,
+                        is_quota_window: true,
+                    },
+                    Some(midnight),
+                )
+            };
         return FailureVerdict {
             class: FailureClass::QuotaExhausted,
             scope,
@@ -668,7 +662,10 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
         || sig.error_code.is_some_and(|c| {
             matches!(
                 c.trim().to_ascii_lowercase().as_str(),
-                "permission" | "forbidden" | "policy_denied" | "external_runtime_admission_required"
+                "permission"
+                    | "forbidden"
+                    | "policy_denied"
+                    | "external_runtime_admission_required"
             )
         })
     {
@@ -732,7 +729,7 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
 
     // 11. Transport / Gateway 5xx / DNS / TLS / Stream drop / External CLI crash.
     let lower = detail_raw.to_ascii_lowercase();
-    let is_connection_fault = matches!(status, Some(502 | 503 | 504))
+    let is_connection_fault = matches!(status, Some(502..=504))
         || lower.contains("dns")
         || lower.contains("tls")
         || lower.contains("ssl")
@@ -747,7 +744,8 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
     } else {
         sig.route.deployment_scope()
     };
-    let (horizon, reset_at_ms) = if let Some(reset_ms) = exact_reset_ms.filter(|&m| m > sig.now_ms) {
+    let (horizon, reset_at_ms) = if let Some(reset_ms) = exact_reset_ms.filter(|&m| m > sig.now_ms)
+    {
         (
             OutageHorizon::KnownResetAt {
                 reset_at_ms: reset_ms,
@@ -758,8 +756,8 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
     } else {
         (OutageHorizon::TransientBackoff, None)
     };
-    let persist_durable = reset_at_ms
-        .is_some_and(|ms| ms.saturating_sub(sig.now_ms) > MAX_BACKOFF_LADDER_MS);
+    let persist_durable =
+        reset_at_ms.is_some_and(|ms| ms.saturating_sub(sig.now_ms) > MAX_BACKOFF_LADDER_MS);
     FailureVerdict {
         class: FailureClass::TransportOrUpstream,
         scope,
@@ -774,7 +772,9 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
 
 /// Extract normalized error code/message fields from a `StreamOutcome::Raised` JSON
 /// blob (`{"class":"...","status_code":...,"message":"...","retry_after_s":...}`).
-pub fn extract_raised_sse_signal_parts(raised_json: &Value) -> (Option<u16>, Option<String>, String) {
+pub fn extract_raised_sse_signal_parts(
+    raised_json: &Value,
+) -> (Option<u16>, Option<String>, String) {
     let status = raised_json
         .get("status_code")
         .and_then(Value::as_u64)

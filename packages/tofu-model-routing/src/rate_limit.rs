@@ -657,7 +657,8 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                                                 Some((f * 1000.0).ceil() as u64)
                                             } else {
                                                 Some(
-                                                    now_ms.saturating_add((f * 1000.0).ceil() as u64),
+                                                    now_ms
+                                                        .saturating_add((f * 1000.0).ceil() as u64),
                                                 )
                                             }
                                         }),

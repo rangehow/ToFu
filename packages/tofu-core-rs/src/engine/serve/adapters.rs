@@ -298,7 +298,7 @@ impl TurnTimingRecorder {
                     cur.end_offset_ms = Some(offset_ms);
                 }
             }
-            Some("retry_reset") => {
+            Some("retry_reset" | "supply_wait") => {
                 if self.retry_wait_started_ms.is_none() {
                     self.retry_wait_started_ms = Some(offset_ms);
                 }
@@ -1220,6 +1220,7 @@ impl LiveProjection {
                 );
                 if let Some(phase_value) = derive_live_phase_for_event(
                     event_type_str,
+                    Some(event),
                     false,
                     &guard.tool_rounds,
                     guard.usage.last_model.as_deref().or(guard.model.as_deref()),
@@ -2329,6 +2330,7 @@ impl LiveProjection {
             );
             if let Some(phase_value) = derive_live_phase_for_event(
                 event_type_str,
+                Some(event),
                 false,
                 &guard.tool_rounds,
                 guard.usage.last_model.as_deref().or(guard.model.as_deref()),
@@ -2642,6 +2644,7 @@ impl LiveProjection {
         );
         if let Some(phase_value) = derive_live_phase_for_event(
             event_type_str,
+            Some(event),
             terminal.is_some(),
             &guard.tool_rounds,
             effective_model.as_deref(),
@@ -2795,6 +2798,7 @@ impl StorageProjection for LiveProjection {
                     );
                     if let Some(phase_value) = derive_live_phase_for_event(
                         event_type_str,
+                        Some(event),
                         false,
                         &guard.tool_rounds,
                         guard.usage.last_model.as_deref().or(guard.model.as_deref()),
@@ -2927,6 +2931,7 @@ fn active_tool_names_for_phase(tool_rounds: &[Value]) -> Vec<String> {
 
 fn derive_live_phase_for_event(
     event_type: Option<&str>,
+    event: Option<&Value>,
     is_terminal: bool,
     tool_rounds: &[Value],
     model: Option<&str>,
@@ -2944,6 +2949,46 @@ fn derive_live_phase_for_event(
             }
         }
         Some("retry_reset") => Some(json!({"phase": "retrying"})),
+        Some("supply_wait") => {
+            let mut obj = Map::new();
+            obj.insert("phase".into(), json!("retrying"));
+            obj.insert("statusCode".into(), json!(429));
+            let resuming_model = event
+                .and_then(|e| non_empty_str(e, "resumingModel"))
+                .or_else(|| model.map(str::trim).filter(|m| !m.is_empty()));
+            if let Some(m) = resuming_model {
+                obj.insert("model".into(), json!(m));
+            }
+            if let Some(p) = event.and_then(|e| non_empty_str(e, "resumingProvider")) {
+                obj.insert("providerId".into(), json!(p));
+            }
+            if let Some(detail) = event.and_then(|e| non_empty_str(e, "reason")) {
+                obj.insert("detail".into(), json!(detail));
+            }
+            if let Some(wake_at) = event
+                .and_then(|e| e.get("wakeAtMs"))
+                .and_then(Value::as_u64)
+            {
+                obj.insert("wakeAtMs".into(), json!(wake_at));
+            }
+            if let Some(wait_ms) = event.and_then(|e| e.get("waitMs")).and_then(Value::as_u64) {
+                obj.insert("waitMs".into(), json!(wait_ms));
+            }
+            if let Some(tried) = event
+                .and_then(|e| e.get("triedRoutes"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+            {
+                obj.insert("triedCount".into(), json!(tried));
+            }
+            let mut detail_args = Map::new();
+            detail_args.insert("reasonKey".into(), json!("stream.retryReason.rateLimited"));
+            if let Some(m) = resuming_model {
+                detail_args.insert("model".into(), json!(m));
+            }
+            obj.insert("detailArgs".into(), Value::Object(detail_args));
+            Some(Value::Object(obj))
+        }
         Some("tool_start" | "tool_progress" | "tool_result" | "tool_complete") => {
             let tools = active_tool_names_for_phase(tool_rounds);
             if tools.is_empty() {
@@ -5427,6 +5472,84 @@ mod checkpoint_projection_tests {
             doc["segments"].as_array().unwrap(),
             &build_projection_segments(doc["toolRounds"].as_array().unwrap(), "", "", "running")
         );
+    }
+
+    #[test]
+    fn live_projection_projects_supply_wait_without_clearing_streamed_text() {
+        let projection = LiveProjection::new(1, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-sw".into(),
+            task_id: "task-sw".into(),
+            turn_id: "turn-sw".into(),
+            attempt_id: "att-sw".into(),
+        };
+        let mut doc = json!({});
+
+        let init = projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_start", "roundNum": 1}),
+                None,
+            )
+            .unwrap();
+        apply_prepared_to_doc(&mut doc, &init);
+
+        let d1 = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Partial reply preserved."}),
+                None,
+            )
+            .unwrap();
+        apply_prepared_to_doc(&mut doc, &d1);
+
+        let sw = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "supply_wait",
+                    "reason": "Waiting 15s for gpt-5.4 rate limit recovery",
+                    "waitMs": 15_000,
+                    "wakeAtMs": 1_900_000_015_000_u64,
+                    "resumingModel": "gpt-5.4",
+                    "resumingProvider": "openai",
+                    "triedRoutes": ["openai:gpt-5.4", "openrouter:gpt-5.4"]
+                }),
+                None,
+            )
+            .unwrap();
+        apply_prepared_to_doc(&mut doc, &sw);
+        // Must preserve streamed content and emit rich livePhase metadata.
+        assert_eq!(doc["content"], "Partial reply preserved.");
+        assert_eq!(sw.event_payload["updateKind"], "supply_wait");
+        let phase = &sw.event_payload["phase"];
+        assert_eq!(phase["phase"], "retrying");
+        assert_eq!(phase["statusCode"], 429);
+        assert_eq!(phase["model"], "gpt-5.4");
+        assert_eq!(phase["providerId"], "openai");
+        assert_eq!(phase["waitMs"], 15_000);
+        assert_eq!(phase["wakeAtMs"], 1_900_000_015_000_u64);
+        assert_eq!(phase["triedCount"], 2);
+        assert_eq!(
+            phase["detailArgs"]["reasonKey"],
+            "stream.retryReason.rateLimited"
+        );
+
+        // Next delta clears the retrying livePhase.
+        let d2 = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": " Continued cleanly."}),
+                None,
+            )
+            .unwrap();
+        apply_prepared_to_doc(&mut doc, &d2);
+        assert_eq!(
+            doc["content"],
+            "Partial reply preserved. Continued cleanly."
+        );
+        assert_eq!(d2.event_payload["phase"], Value::Null);
     }
 
     #[test]

@@ -1024,9 +1024,9 @@ impl ControlHandler for ResidentControlHandler {
                     .get("routingRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let records = cb
-                    .authority()
-                    .export_snapshot(tenant, request.owner_id, rev, cb.now_ms());
+                let records =
+                    cb.authority()
+                        .export_snapshot(tenant, request.owner_id, rev, cb.now_ms());
                 Ok(json!({ "records": records, "bound": true }))
             }
             "channel_github_account_probe" => {

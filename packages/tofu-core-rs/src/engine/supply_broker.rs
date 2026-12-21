@@ -95,10 +95,7 @@ impl<P: ProviderPort> ProviderPort for FailoverProviderPort<P> {
                 },
                 cancel,
             );
-            if cancel.is_cancelled()
-                || emitted_visible
-                || !Self::is_failover_eligible(&outcome)
-            {
+            if cancel.is_cancelled() || emitted_visible || !Self::is_failover_eligible(&outcome) {
                 return outcome;
             }
             let next_model = self
@@ -307,9 +304,9 @@ pub fn extend_routes_with_fallbacks(
 ) -> Vec<String> {
     let mut added = Vec::new();
     for fb in fallbacks {
-        if !routes.contains_key(&fb.model_id) {
-            added.push(fb.model_id.clone());
-            routes.insert(fb.model_id, fb.targets);
+        if let std::collections::hash_map::Entry::Vacant(e) = routes.entry(fb.model_id) {
+            added.push(e.key().clone());
+            e.insert(fb.targets);
         }
     }
     added
@@ -340,8 +337,9 @@ mod tests {
                 "primary-exhausted" => ProviderOutcome::HttpError {
                     status: 429,
                     partial_text: String::new(),
-                    detail: r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
-                        .into(),
+                    detail:
+                        r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
+                            .into(),
                 },
                 "fallback-502" => ProviderOutcome::HttpError {
                     status: 502,
@@ -402,6 +400,9 @@ mod tests {
             false,
         );
         let bad_out = port.stream(&bad_req, &mut |_| {}, &CancelToken::new());
-        assert!(matches!(bad_out, ProviderOutcome::HttpError { status: 400, .. }));
+        assert!(matches!(
+            bad_out,
+            ProviderOutcome::HttpError { status: 400, .. }
+        ));
     }
 }

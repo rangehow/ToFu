@@ -948,7 +948,12 @@ pub(super) fn load_initial_messages(
 fn sanitize_successor_config(source_config: &Map<String, Value>) -> Value {
     let mut clean = Map::new();
     for (key, value) in source_config {
-        if key == WORKER_EXECUTION_CONFIG_KEY || key == "_resumeSource" {
+        if key == WORKER_EXECUTION_CONFIG_KEY
+            || key == "_resumeSource"
+            || key == super::execute_job::SUPPLY_RESUME_AFTER_MS_KEY
+            || key == super::execute_job::SUPPLY_RESUME_ROUTING_REVISION_KEY
+            || key == super::execute_job::SUPPLY_RESUME_SOURCE_ATTEMPT_KEY
+        {
             continue;
         }
         clean.insert(key.clone(), value.clone());
@@ -1241,19 +1246,20 @@ pub(super) fn build_provider_with_routing_store(
                         });
                     if let Some(doc) = auth_doc {
                         context.model_routing_authority = Some(doc.clone());
-                        let fallbacks = super::super::supply_broker::resolve_healthy_fallback_models(
-                            &resolver,
-                            &doc,
-                            ctx.owner_user_id,
-                            &primary_lookup.tenant_id,
-                            model,
-                            "",
-                            fallback_model,
-                            false,
-                            vec!["text".to_owned()],
-                            default_max_tokens,
-                            &ctx.circuit_breaker,
-                        );
+                        let fallbacks =
+                            super::super::supply_broker::resolve_healthy_fallback_models(
+                                &resolver,
+                                &doc,
+                                ctx.owner_user_id,
+                                &primary_lookup.tenant_id,
+                                model,
+                                "",
+                                fallback_model,
+                                false,
+                                vec!["text".to_owned()],
+                                default_max_tokens,
+                                &ctx.circuit_breaker,
+                            );
                         if let Some(first) = fallbacks.into_iter().next() {
                             let rescue_lookup = RouteLookup {
                                 tenant_id: primary_lookup.tenant_id.clone(),
@@ -1261,11 +1267,8 @@ pub(super) fn build_provider_with_routing_store(
                             };
                             if let Ok(list) = resolver.resolve_all(&rescue_lookup) {
                                 if !list.is_empty() {
-                                    rescued = Some((
-                                        first.model_id,
-                                        list,
-                                        first.primary_provider_id,
-                                    ));
+                                    rescued =
+                                        Some((first.model_id, list, first.primary_provider_id));
                                 }
                             }
                         }
@@ -1518,9 +1521,7 @@ pub(super) fn build_provider_with_routing_store(
                                 window.map(|w| smallest.min(w))
                             });
                         if let Some(fb_win) = fb_window {
-                            context
-                                .model_context_windows
-                                .insert(fb.to_owned(), fb_win);
+                            context.model_context_windows.insert(fb.to_owned(), fb_win);
                         }
                         context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
                         let mut fb_targets: Vec<WireEndpointTarget> =
@@ -2325,8 +2326,22 @@ fn is_successor_create_conflict(code: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn restart_initial_command_id(attempt_id: &str) -> String {
-    let candidate = format!("restart-resume:{attempt_id}");
+    successor_initial_command_id("restart-resume", attempt_id)
+}
+
+#[cfg(test)]
+fn restart_reissue_command_id(
+    target: &RestartSuccessorTarget<'_>,
+    operation: &str,
+    expected_revision: u64,
+) -> String {
+    successor_reissue_command_id("restart-resume", target, operation, expected_revision)
+}
+
+fn successor_initial_command_id(prefix: &str, attempt_id: &str) -> String {
+    let candidate = format!("{prefix}:{attempt_id}");
     if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
         <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
         && !candidate.bytes().any(|b| b.is_ascii_control())
@@ -2334,11 +2349,12 @@ fn restart_initial_command_id(attempt_id: &str) -> String {
         candidate
     } else {
         let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("restart-resume:h:{digest}")
+        format!("{prefix}:h:{digest}")
     }
 }
 
-fn restart_reissue_command_id(
+fn successor_reissue_command_id(
+    prefix: &str,
     target: &RestartSuccessorTarget<'_>,
     operation: &str,
     expected_revision: u64,
@@ -2355,7 +2371,7 @@ fn restart_reissue_command_id(
     let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
     let short_digest = digest.get(..16).unwrap_or(&digest);
     let candidate = format!(
-        "restart-resume:{}:r{expected_revision}:{operation}:{short_digest}",
+        "{prefix}:{}:r{expected_revision}:{operation}:{short_digest}",
         target.attempt_id
     );
     if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
@@ -2364,7 +2380,7 @@ fn restart_reissue_command_id(
     {
         candidate
     } else {
-        format!("restart-resume:r:{digest}")
+        format!("{prefix}:r:{digest}")
     }
 }
 
@@ -2556,6 +2572,7 @@ fn reconcile_existing_successor(
 
 fn reconcile_successor_create_conflict(
     ctx: &ServeContext,
+    prefix: &str,
     target: &RestartSuccessorTarget<'_>,
     req: &AttemptCreateRequest<'_>,
     has_completed_checkpoint: &mut bool,
@@ -2657,7 +2674,8 @@ fn reconcile_successor_create_conflict(
                     .as_u64()
                     .filter(|r| *r >= req.expected_revision)
                 {
-                    let command_id = restart_reissue_command_id(target, "continue", next_revision);
+                    let command_id =
+                        successor_reissue_command_id(prefix, target, "continue", next_revision);
                     eprintln!(
                         "tofu-engine serve: info: restart successor for {} switching from {} to continue after turn_later_turns_unacknowledged (rev={next_revision})",
                         target.attempt_id, req.operation
@@ -2705,7 +2723,8 @@ fn reconcile_successor_create_conflict(
                 );
                 return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
             };
-            let command_id = restart_reissue_command_id(target, next_operation, next_revision);
+            let command_id =
+                successor_reissue_command_id(prefix, target, next_operation, next_revision);
             eprintln!(
                 "tofu-engine serve: info: restart successor for {} retrying once after {} on revision {} -> {} (op={next_operation})",
                 target.attempt_id, err.code, req.expected_revision, next_revision
@@ -2771,6 +2790,69 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
     fallback_projection_revision: Option<u64>,
     config_map: &Map<String, Value>,
 ) -> RestartSuccessorOutcome {
+    dispatch_or_reconcile_successor_inner(
+        ctx,
+        "restart-resume",
+        conversation_id,
+        turn_id,
+        attempt_id,
+        fallback_projection_revision,
+        config_map,
+        None,
+    )
+}
+
+/// Schedule a deferred background recovery successor for a non-interactive Turn
+/// whose entire supply fleet hit a known upstream quota reset (`wake_at_ms`).
+/// Reuses the exact same durable successor + `worker_job.defer` lifecycle as
+/// planned-restart continuation so zero worker threads block during long waits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_supply_recovery_successor(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    fallback_projection_revision: Option<u64>,
+    config_map: &Map<String, Value>,
+    wake_at_ms: u64,
+    routing_revision: u64,
+) -> RestartSuccessorOutcome {
+    let mut overrides = Map::new();
+    overrides.insert(
+        super::execute_job::SUPPLY_RESUME_AFTER_MS_KEY.to_owned(),
+        json!(wake_at_ms),
+    );
+    overrides.insert(
+        super::execute_job::SUPPLY_RESUME_ROUTING_REVISION_KEY.to_owned(),
+        json!(routing_revision),
+    );
+    overrides.insert(
+        super::execute_job::SUPPLY_RESUME_SOURCE_ATTEMPT_KEY.to_owned(),
+        json!(attempt_id),
+    );
+    dispatch_or_reconcile_successor_inner(
+        ctx,
+        "supply-resume",
+        conversation_id,
+        turn_id,
+        attempt_id,
+        fallback_projection_revision,
+        config_map,
+        Some(&overrides),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_or_reconcile_successor_inner(
+    ctx: &ServeContext,
+    cmd_prefix: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    fallback_projection_revision: Option<u64>,
+    config_map: &Map<String, Value>,
+    config_overrides: Option<&Map<String, Value>>,
+) -> RestartSuccessorOutcome {
     let config_value = Value::Object(config_map.clone());
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
     let external_runtime = antigravity::selected(&config_value)
@@ -2810,7 +2892,7 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
         return RestartSuccessorOutcome::NotDispatched;
     }
 
-    let initial_cmd = restart_initial_command_id(attempt_id);
+    let initial_cmd = successor_initial_command_id(cmd_prefix, attempt_id);
     if let Some(existing) =
         str_field(&retired_turn, "currentAttemptId").filter(|s| !s.is_empty() && *s != attempt_id)
     {
@@ -2851,12 +2933,18 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
         return RestartSuccessorOutcome::NotDispatched;
     };
 
+    let mut successor_cfg = sanitize_successor_config(config_map);
+    if let (Some(overrides), Some(obj)) = (config_overrides, successor_cfg.as_object_mut()) {
+        for (k, v) in overrides {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
     let target = RestartSuccessorTarget {
         conversation_id,
         turn_id,
         attempt_id,
         config_map,
-        successor_cfg: sanitize_successor_config(config_map),
+        successor_cfg,
     };
     let mut successor_cmd = initial_cmd;
     let mut allow_reissue = true;
@@ -2882,6 +2970,7 @@ pub(super) fn dispatch_or_reconcile_restart_successor(
                 };
                 match reconcile_successor_create_conflict(
                     ctx,
+                    cmd_prefix,
                     &target,
                     &req,
                     &mut has_completed_checkpoint,

@@ -576,9 +576,6 @@ impl NativeExecution {
             None,
         )
         .ok()?;
-        response
-            .get("records")
-            .and_then(Value::as_array)
-            .cloned()
+        response.get("records").and_then(Value::as_array).cloned()
     }
 }

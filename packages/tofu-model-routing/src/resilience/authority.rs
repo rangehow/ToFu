@@ -331,6 +331,45 @@ impl SupplyHealthAuthority {
             .generation
     }
 
+    /// Current routing configuration revision observed for `(tenant_id, owner_user_id)`.
+    pub fn routing_revision(&self, tenant_id: &str, owner_user_id: u64) -> u64 {
+        let tenant = normalize_tenant(tenant_id);
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owner_revisions
+            .get(&(tenant, owner_user_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Earliest authoritative upstream reset timestamp (`KnownResetAt`) still in
+    /// the future for `(tenant_id, owner_user_id)`. Returns `None` when no
+    /// active scope carries a known future reset (so callers never schedule
+    /// multi-hour deferrals from guessed backoff).
+    pub fn earliest_known_recovery_ms(
+        &self,
+        tenant_id: &str,
+        owner_user_id: u64,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let tenant = normalize_tenant(tenant_id);
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .scopes
+            .iter()
+            .filter(|(k, _)| k.tenant_id == tenant && k.owner_user_id == owner_user_id)
+            .filter_map(|(_, entry)| match entry.horizon {
+                Some(OutageHorizon::KnownResetAt { reset_at_ms, .. }) => entry
+                    .unavailable_until_ms
+                    .or(Some(reset_at_ms))
+                    .filter(|&ms| ms > now_ms),
+                _ => None,
+            })
+            .min()
+    }
+
     /// Return all applicable scopes for `route` in narrowest-to-broadest order.
     pub fn scopes_for_route(route: &RouteIdentity) -> Vec<SupplyScope> {
         if route.external_runtime.is_some() {
@@ -370,7 +409,8 @@ impl SupplyHealthAuthority {
     ) -> ScopeAvailability {
         let tenant = normalize_tenant(tenant_id);
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let effective_rev = effective_revision(&state, &tenant, owner_user_id, current_routing_revision);
+        let effective_rev =
+            effective_revision(&state, &tenant, owner_user_id, current_routing_revision);
         let key = ScopeKey {
             tenant_id: tenant,
             owner_user_id,
@@ -396,7 +436,14 @@ impl SupplyHealthAuthority {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let effective_rev =
             effective_revision(&state, &tenant, owner_user_id, current_routing_revision);
-        evaluate_scopes_locked(&state, &tenant, owner_user_id, &scopes, effective_rev, now_ms)
+        evaluate_scopes_locked(
+            &state,
+            &tenant,
+            owner_user_id,
+            &scopes,
+            effective_rev,
+            now_ms,
+        )
     }
 
     /// Atomically check admissibility for `route` and, if any scope is Half-Open
@@ -415,8 +462,14 @@ impl SupplyHealthAuthority {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let effective_rev =
             effective_revision(&state, &tenant, owner_user_id, current_routing_revision);
-        match evaluate_scopes_locked(&state, &tenant, owner_user_id, &scopes, effective_rev, now_ms)
-        {
+        match evaluate_scopes_locked(
+            &state,
+            &tenant,
+            owner_user_id,
+            &scopes,
+            effective_rev,
+            now_ms,
+        ) {
             RouteAvailability::Healthy => ProbeAcquireResult::Healthy,
             RouteAvailability::Unavailable {
                 blocking_scope,
@@ -516,7 +569,9 @@ impl SupplyHealthAuthority {
             let prev = state.scopes.get(&key);
             let prev_failures = prev.map_or(0, |e| e.consecutive_failures);
             let prev_success = prev.and_then(|e| e.last_success_at_ms);
-            let prev_until = prev.and_then(|e| e.unavailable_until_ms).filter(|&ms| ms > now_ms);
+            let prev_until = prev
+                .and_then(|e| e.unavailable_until_ms)
+                .filter(|&ms| ms > now_ms);
             let prev_quota = prev.and_then(|e| e.quota.clone());
             let had_probe = prev.is_some_and(|e| e.active_probe_token.is_some());
 
@@ -609,7 +664,8 @@ impl SupplyHealthAuthority {
                     scope: scope.clone(),
                 };
                 if let Some(prev) = state.scopes.remove(&key) {
-                    if prev.status != ScopeHealthStatus::Healthy || prev.active_probe_token.is_some()
+                    if prev.status != ScopeHealthStatus::Healthy
+                        || prev.active_probe_token.is_some()
                     {
                         recovered_any = true;
                     }
@@ -900,7 +956,8 @@ impl SupplyHealthAuthority {
                     .owner_revisions
                     .entry((tenant.clone(), owner_user_id))
                     .or_insert(0);
-                if new_revision > *prev {
+                let advanced = new_revision > *prev;
+                if advanced {
                     *prev = new_revision;
                 }
                 let before = state.scopes.len();
@@ -915,7 +972,7 @@ impl SupplyHealthAuthority {
                     )
                 });
                 let healed = before.saturating_sub(state.scopes.len());
-                if healed > 0 {
+                if healed > 0 || advanced {
                     state.generation = state.generation.saturating_add(1);
                     self.inner.changed.notify_all();
                 }
@@ -1082,7 +1139,7 @@ impl SupplyHealthAuthority {
                 Some(entry.to_record(&k.scope))
             })
             .collect();
-        out.sort_by(|a, b| a.scope.canonical_id().cmp(&b.scope.canonical_id()));
+        out.sort_by_key(|a| a.scope.canonical_id());
         out
     }
 
@@ -1115,7 +1172,7 @@ impl SupplyHealthAuthority {
                 Some(entry.to_record(&k.scope))
             })
             .collect();
-        records.sort_by(|a, b| a.scope.canonical_id().cmp(&b.scope.canonical_id()));
+        records.sort_by_key(|a| a.scope.canonical_id());
         SupplyHealthLedgerV2 {
             schema: LEDGER_V2_SCHEMA.to_owned(),
             owner_user_id,
@@ -1552,8 +1609,14 @@ fn evaluate_scopes_locked(
         }
     }
 
-    if let Some((blocking_scope, status, failure_class, earliest_wake_at_ms, detail, probing_in_flight)) =
-        worst_unavailable
+    if let Some((
+        blocking_scope,
+        status,
+        failure_class,
+        earliest_wake_at_ms,
+        detail,
+        probing_in_flight,
+    )) = worst_unavailable
     {
         RouteAvailability::Unavailable {
             blocking_scope,
@@ -1760,7 +1823,13 @@ mod tests {
             quota_snapshot: None,
             detail: "5h window reached".into(),
         };
-        auth.record_verdict("t1", 7, &verdict, ObservationSource::LiveHttp, now.load(Ordering::SeqCst));
+        auth.record_verdict(
+            "t1",
+            7,
+            &verdict,
+            ObservationSource::LiveHttp,
+            now.load(Ordering::SeqCst),
+        );
 
         assert!(!auth
             .evaluate_route("t1", 7, &acct_a, 5, now.load(Ordering::SeqCst))
@@ -2012,5 +2081,99 @@ mod tests {
             .records
             .iter()
             .any(|r| r.scope.canonical_id() == "ext:acp:opencode:opencode/qwen-free"));
+    }
+
+    #[test]
+    fn earliest_known_recovery_returns_minimum_upstream_reset_and_ignores_transient_backoff() {
+        let (now, clock) = make_clock(1_900_000_000_000);
+        let auth = SupplyHealthAuthority::with_clock(clock);
+        let t0 = now.load(Ordering::SeqCst);
+
+        // TransientBackoff alone must NOT produce an authoritative known recovery timestamp.
+        auth.ingest_observation(
+            "t1",
+            9,
+            SupplyObservation::Failure {
+                scope: SupplyScope::ProviderModel {
+                    provider_id: "p1".into(),
+                    logical_model_id: "m1".into(),
+                },
+                class: FailureClass::RateLimitBurst,
+                horizon: OutageHorizon::TransientBackoff,
+                source: ObservationSource::LiveHttp,
+                upstream_code: Some("429".into()),
+                detail: Some("burst".into()),
+                persist_durable: false,
+                observed_at_ms: t0,
+            },
+        );
+        assert_eq!(auth.earliest_known_recovery_ms("t1", 9, t0), None);
+
+        // Two KnownResetAt windows: returns the earliest one.
+        let reset_later = t0 + 7_200_000;
+        let reset_sooner = t0 + 1_800_000;
+        auth.ingest_observation(
+            "t1",
+            9,
+            SupplyObservation::Failure {
+                scope: SupplyScope::Credential {
+                    provider_id: "codex".into(),
+                    credential_id: "c1".into(),
+                    account_id: "a1".into(),
+                },
+                class: FailureClass::QuotaExhausted,
+                horizon: OutageHorizon::KnownResetAt {
+                    reset_at_ms: reset_later,
+                    is_quota_window: true,
+                },
+                source: ObservationSource::OauthPlanQuotaApi,
+                upstream_code: None,
+                detail: Some("5h window".into()),
+                persist_durable: true,
+                observed_at_ms: t0,
+            },
+        );
+        auth.ingest_observation(
+            "t1",
+            9,
+            SupplyObservation::Failure {
+                scope: SupplyScope::Credential {
+                    provider_id: "claude".into(),
+                    credential_id: "c2".into(),
+                    account_id: "a2".into(),
+                },
+                class: FailureClass::QuotaExhausted,
+                horizon: OutageHorizon::KnownResetAt {
+                    reset_at_ms: reset_sooner,
+                    is_quota_window: true,
+                },
+                source: ObservationSource::LiveHttp,
+                upstream_code: Some("429".into()),
+                detail: Some("30m reset".into()),
+                persist_durable: true,
+                observed_at_ms: t0,
+            },
+        );
+        assert_eq!(
+            auth.earliest_known_recovery_ms("t1", 9, t0),
+            Some(reset_sooner)
+        );
+        assert_eq!(
+            auth.earliest_known_recovery_ms("t1", 9, reset_sooner + 1),
+            Some(reset_later)
+        );
+
+        // Advancing routing revision updates revision and bumps generation for waiters.
+        let gen_before = auth.generation();
+        auth.ingest_observation(
+            "t1",
+            9,
+            SupplyObservation::ConfigRevisionAdvanced {
+                new_revision: 5,
+                observed_at_ms: t0 + 500,
+            },
+        );
+        assert_eq!(auth.routing_revision("t1", 9), 5);
+        assert!(auth.generation() > gen_before);
     }
 }

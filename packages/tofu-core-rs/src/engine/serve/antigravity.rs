@@ -1468,34 +1468,26 @@ pub(super) fn run(
             "detail": err.message,
         }));
 
-        let allows_failover =
-            verdict.class.allows_cross_model_failover() && failure_class.allows_automatic_failover();
+        let allows_failover = verdict.class.allows_cross_model_failover()
+            && failure_class.allows_automatic_failover();
         if auto_fallback_enabled && allows_failover {
             let worktree_cwd = resolve_workspace_for_handoff(config).unwrap_or("");
             let wt_status = worktree_porcelain_status(worktree_cwd);
-            let next_free = candidates
-                .get(idx + 1..)
-                .and_then(|slice| {
-                    slice.iter().find(|cand| {
-                        let cand_route = tofu_model_routing::resilience::RouteIdentity {
-                            provider_id: format!("local_cli:{subscription}"),
-                            logical_model_id: (*cand).clone(),
-                            wire_model_id: (*cand).clone(),
-                            external_runtime: Some((driver.to_owned(), subscription.to_owned())),
-                            ..Default::default()
-                        };
-                        ctx.circuit_breaker
-                            .authority()
-                            .evaluate_route(
-                                tenant_id,
-                                identity.owner_user_id,
-                                &cand_route,
-                                0,
-                                now_ms,
-                            )
-                            .is_admissible()
-                    })
-                });
+            let next_free = candidates.get(idx + 1..).and_then(|slice| {
+                slice.iter().find(|cand| {
+                    let cand_route = tofu_model_routing::resilience::RouteIdentity {
+                        provider_id: format!("local_cli:{subscription}"),
+                        logical_model_id: (*cand).clone(),
+                        wire_model_id: (*cand).clone(),
+                        external_runtime: Some((driver.to_owned(), subscription.to_owned())),
+                        ..Default::default()
+                    };
+                    ctx.circuit_breaker
+                        .authority()
+                        .evaluate_route(tenant_id, identity.owner_user_id, &cand_route, 0, now_ms)
+                        .is_admissible()
+                })
+            });
             if wt_status.is_empty() {
                 if let Some(next_model) = next_free {
                     if !content.is_empty() || emitted_thinking {

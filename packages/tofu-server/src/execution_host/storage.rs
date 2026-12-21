@@ -359,8 +359,7 @@ impl LazyCompactionSpec {
         Some(Arc::new(
             ProviderCompactionSummarizer::new(summary_provider, summary_model)
                 .with_fallback_models(fallback_models)
-                .with_usage_hook(
-                Arc::new(move |used_model, usage| {
+                .with_usage_hook(Arc::new(move |used_model, usage| {
                     let prompt = usage
                         .get("prompt_tokens")
                         .and_then(Value::as_u64)
@@ -393,8 +392,7 @@ impl LazyCompactionSpec {
                         Some(&cmd_id),
                         None,
                     );
-                }),
-            ),
+                })),
         ))
     }
 }

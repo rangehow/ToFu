@@ -164,4 +164,28 @@ describe('shared live phase presentation', () => {
       'localized:stream.phase.runningTools{"tools":"read_file, run_command"}',
     );
   });
+  it('renders supply_wait live countdowns and rate-limit chips without requiring attempt numbers', () => {
+    const nowMs = 1_900_000_000_000;
+    const raw = {
+      phase: 'retrying',
+      statusCode: 429,
+      model: 'gpt-5.4',
+      providerId: 'openai',
+      detail: 'Waiting for gpt-5.4 rate limit recovery',
+      wakeAtMs: nowMs + 15_000,
+      waitMs: 15_000,
+      detailArgs: { reasonKey: 'stream.retryReason.rateLimited', model: 'gpt-5.4' },
+    };
+    const presentation = liveAttemptPresentation(raw, 'running');
+    expect(presentation.wakeAtMs).toBe(nowMs + 15_000);
+    expect(presentation.waitMs).toBe(15_000);
+    expect(presentLivePhaseLabel(presentation, text, nowMs)).toBe(
+      'Waiting for gpt-5.4 rate limit recovery (15s)',
+    );
+    expect(presentConversationRateLimit(raw)).toEqual({ model: 'gpt-5.4', attempt: 0 });
+    expect(presentCompactLiveActivity(raw, nowMs)).toEqual({
+      label: 'Wait 15s · gpt-5.4',
+      title: 'Waiting for gpt-5.4 rate limit recovery · gpt-5.4 · 15s',
+    });
+  });
 });

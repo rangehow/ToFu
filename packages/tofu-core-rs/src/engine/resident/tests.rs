@@ -1530,8 +1530,7 @@ fn supply_health_control_rpcs_sync_oauth_quota_revision_heal_and_operator_reset(
         None,
     )
     .unwrap();
-    let recs7: Vec<ScopeHealthRecord> =
-        serde_json::from_value(snap7["records"].clone()).unwrap();
+    let recs7: Vec<ScopeHealthRecord> = serde_json::from_value(snap7["records"].clone()).unwrap();
     assert_eq!(recs7.len(), 1);
     assert_eq!(
         recs7[0].scope.canonical_id(),

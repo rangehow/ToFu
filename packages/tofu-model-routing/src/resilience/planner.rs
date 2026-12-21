@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use tofu_contracts::generated_supply_resilience::{
-    FailureClass, FailoverLadder, ScopeHealthStatus, SupplyWaitPayload, TriedRouteReceipt,
+    FailoverLadder, FailureClass, ScopeHealthStatus, SupplyWaitPayload, TriedRouteReceipt,
 };
 
 use super::authority::{ProbeAcquireResult, ProbeLease, SupplyHealthAuthority};
@@ -295,7 +295,10 @@ pub fn plan_next_dispatch(
                     reset_at_ms: earliest_wake_at_ms,
                 });
                 if let Some(wake_ms) = earliest_wake_at_ms.filter(|&w| w > now_ms) {
-                    if earliest_wake.as_ref().is_none_or(|(prev, _, _, _)| wake_ms < *prev) {
+                    if earliest_wake
+                        .as_ref()
+                        .is_none_or(|(prev, _, _, _)| wake_ms < *prev)
+                    {
                         earliest_wake = Some((wake_ms, cand, Some(class), summary));
                     }
                 }
@@ -335,7 +338,10 @@ pub fn plan_next_dispatch(
             } => {
                 if let Some(wake_ms) = earliest_wake_at_ms.filter(|&w| w > now_ms) {
                     let summary = detail.unwrap_or_else(|| "half_open_probing".to_owned());
-                    if earliest_wake.as_ref().is_none_or(|(prev, _, _, _)| wake_ms < *prev) {
+                    if earliest_wake
+                        .as_ref()
+                        .is_none_or(|(prev, _, _, _)| wake_ms < *prev)
+                    {
                         earliest_wake = Some((wake_ms, cand, failure_class, summary));
                     }
                 }
@@ -489,10 +495,40 @@ mod tests {
         let auth = SupplyHealthAuthority::new();
         let now = 1_800_000_000_000u64;
         let candidates = vec![
-            make_slot("gpt-5.4", "oauth_codex", "c1", "acct-a", true, true, 100, 1, 0),
-            make_slot("gpt-5.4", "oauth_codex", "c1", "acct-b", true, true, 100, 1, 1),
+            make_slot(
+                "gpt-5.4",
+                "oauth_codex",
+                "c1",
+                "acct-a",
+                true,
+                true,
+                100,
+                1,
+                0,
+            ),
+            make_slot(
+                "gpt-5.4",
+                "oauth_codex",
+                "c1",
+                "acct-b",
+                true,
+                true,
+                100,
+                1,
+                1,
+            ),
             make_slot("gpt-5.4", "openai_byo", "c2", "", true, false, 100, 3, 2),
-            make_slot("claude-opus-4-6", "anthropic_byo", "c3", "", false, false, 105, 3, 3),
+            make_slot(
+                "claude-opus-4-6",
+                "anthropic_byo",
+                "c3",
+                "",
+                false,
+                false,
+                105,
+                3,
+                3,
+            ),
         ];
 
         // Exhaust acct-a -> L1 sibling acct-b wins immediately.
@@ -658,8 +694,28 @@ mod tests {
         let auth = SupplyHealthAuthority::new();
         let now = 1_800_000_000_000u64;
         let candidates = vec![
-            make_slot("gpt-5.4", "oauth_codex", "c1", "acct-a", true, true, 100, 1, 0),
-            make_slot("claude-opus-4-6", "oauth_claude", "c2", "acct-b", false, false, 100, 1, 1),
+            make_slot(
+                "gpt-5.4",
+                "oauth_codex",
+                "c1",
+                "acct-a",
+                true,
+                true,
+                100,
+                1,
+                0,
+            ),
+            make_slot(
+                "claude-opus-4-6",
+                "oauth_claude",
+                "c2",
+                "acct-b",
+                false,
+                false,
+                100,
+                1,
+                1,
+            ),
         ];
         for (idx, delta) in [(0usize, 7_200_000u64), (1usize, 1_800_000u64)] {
             let v = FailureVerdict {

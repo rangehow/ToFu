@@ -394,12 +394,8 @@ fn merge_live_scope_records_into_ledger(
                     detail: rec.detail.clone(),
                     consecutive_failures: rec.consecutive_failures,
                     cooled_until_ms,
-                    last_failure_at_ms: rec
-                        .last_failure_at_ms
-                        .and_then(|v| i64::try_from(v).ok()),
-                    last_success_at_ms: rec
-                        .last_success_at_ms
-                        .and_then(|v| i64::try_from(v).ok()),
+                    last_failure_at_ms: rec.last_failure_at_ms.and_then(|v| i64::try_from(v).ok()),
+                    last_success_at_ms: rec.last_success_at_ms.and_then(|v| i64::try_from(v).ok()),
                     updated_at_ms,
                 },
             );

@@ -23,10 +23,14 @@ pub use planner::{
     FailoverPolicy, RequestRequirements,
 };
 pub use tofu_contracts::generated_supply_resilience::{
-    FailureClass, FailoverLadder, ObservationSource, OutageHorizon, ScopeHealthRecord,
+    FailoverLadder, FailureClass, ObservationSource, OutageHorizon, ScopeHealthRecord,
     ScopeHealthStatus, SupplyHealthLedgerV2, SupplyObservation, SupplyScope, SupplyWaitPayload,
     TriedRouteReceipt, CONTRACT_ID, CONTRACT_VERSION, LEDGER_V2_NAMESPACE, LEDGER_V2_SCHEMA,
 };
+
+/// Default single-user tenant partition identifier (TODO(enterprise): replace
+/// with explicit authenticated tenant partition at every handler seam).
+pub const DEFAULT_TENANT_ID: &str = "default";
 
 /// Shared ToFu failure cooldown ladder (`docs/modules/remote_execution.md`,
 /// `packages/tofu-resource-fabric/src/supply.rs`), reused whenever upstream

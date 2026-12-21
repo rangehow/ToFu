@@ -124,9 +124,38 @@ export type LivePhaseText = (
   key: string, fallback: string, args?: Readonly<Record<string, string | number>>,
 ) => string;
 
+function formatSupplyWaitCountdown(
+  wakeAtMs?: number,
+  waitMs?: number,
+  nowMs = Date.now(),
+): string | null {
+  let remSec = 0;
+  if (typeof wakeAtMs === 'number' && Number.isFinite(wakeAtMs) && wakeAtMs > 0) {
+    remSec = Math.max(0, Math.ceil((wakeAtMs - nowMs) / 1000));
+  } else if (typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs > 0) {
+    remSec = Math.max(1, Math.ceil(waitMs / 1000));
+  }
+  if (remSec <= 0) return null;
+  if (remSec >= 3600) {
+    const hours = Math.floor(remSec / 3600);
+    const mins = Math.floor((remSec % 3600) / 60);
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  if (remSec >= 60) {
+    const mins = Math.floor(remSec / 60);
+    const secs = remSec % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  return `${remSec}s`;
+}
+
 /** One label policy for normal attempts, virtual users and Goal root summaries.
  * Caller owns DOM and Goal role context; storage warnings always stay local. */
-export function presentLivePhaseLabel(value: TransientTurnPresentation, text: LivePhaseText): string {
+export function presentLivePhaseLabel(
+  value: TransientTurnPresentation,
+  text: LivePhaseText,
+  nowMs = Date.now(),
+): string {
   const phase = value.phase || 'working';
   if (phase === 'storage_wedged') {
     return text('stream.phase.storageWedged',
@@ -164,6 +193,12 @@ export function presentLivePhaseLabel(value: TransientTurnPresentation, text: Li
   else if (phase === 'retrying' && !localizedDetail && !value.detail) label = text('stream.phase.retrying', 'Retrying…');
   else if (phase === 'waiting' && !localizedDetail && !value.detail) label = text('stream.phase.waitingWorkerStatus', 'Working on your request…');
   else if (phase === 'responding' && !value.detail) label = text('stream.phase.generatingResponse', 'Generating response…');
+  if (phase === 'retrying' && typeof value.wakeAtMs === 'number' && value.wakeAtMs > 0) {
+    const countdown = formatSupplyWaitCountdown(value.wakeAtMs, value.waitMs, nowMs);
+    if (countdown && label && !label.includes(`(${countdown})`)) {
+      label = `${label} (${countdown})`;
+    }
+  }
   if (!label && phase === 'waiting_model') {
     label = value.model
       ? text('stream.phase.waitingForModel', 'Waiting for {model} to start replying…', { model: value.model })
@@ -194,7 +229,10 @@ function clipCompact(text: string, maxChars: number): string {
 /** Compact sidebar-friendly live activity summary from backend-authored livePhase,
  * so Leads and Workers show what tool/phase/model they are actually running
  * instead of an opaque static "Answering" badge. */
-export function presentCompactLiveActivity(phase: unknown): CompactLiveActivity | null {
+export function presentCompactLiveActivity(
+  phase: unknown,
+  nowMs = Date.now(),
+): CompactLiveActivity | null {
   if (!phase || typeof phase !== 'object' || Array.isArray(phase)) return null;
   const value = phase as UnknownRecord;
   const phaseName = typeof value.phase === 'string' ? value.phase.trim() : '';
@@ -205,6 +243,11 @@ export function presentCompactLiveActivity(phase: unknown): CompactLiveActivity 
   const rawLabel = typeof value.label === 'string' ? value.label.trim() : '';
   const model = typeof value.model === 'string' ? value.model.trim() : '';
   const attempt = Number(value.attempt || 0);
+  const wakeAtMs = typeof value.wakeAtMs === 'number' ? value.wakeAtMs : undefined;
+  const waitMs = typeof value.waitMs === 'number' ? value.waitMs : undefined;
+  const waitCountdown = phaseName === 'retrying'
+    ? formatSupplyWaitCountdown(wakeAtMs, waitMs, nowMs)
+    : null;
 
   let label = '';
   if (tools.length > 0) {
@@ -214,9 +257,13 @@ export function presentCompactLiveActivity(phase: unknown): CompactLiveActivity 
   } else if (phaseName === 'storage_wedged') {
     label = 'Storage retry';
   } else if (phaseName === 'retrying') {
-    label = Number.isFinite(attempt) && attempt > 0
-      ? `Retry #${attempt}`
-      : clipCompact(detail || rawLabel || 'Retrying', 24);
+    if (Number.isFinite(attempt) && attempt > 0) {
+      label = `Retry #${attempt}`;
+    } else if (waitCountdown) {
+      label = model ? `Wait ${waitCountdown} · ${clipCompact(model, 12)}` : `Wait ${waitCountdown}`;
+    } else {
+      label = clipCompact(detail || rawLabel || 'Retrying', 24);
+    }
   } else if (phaseName === 'waiting_model') {
     label = model ? clipCompact(model, 22) : clipCompact(detail || rawLabel, 24);
   } else if (phaseName === 'thinking_active' || phaseName === 'llm_thinking') {
@@ -231,6 +278,7 @@ export function presentCompactLiveActivity(phase: unknown): CompactLiveActivity 
   if (detail && detail !== tools.join(', ')) titleParts.push(detail);
   else if (!tools.length && rawLabel) titleParts.push(rawLabel);
   if (model) titleParts.push(model);
+  if (waitCountdown) titleParts.push(waitCountdown);
   if (phaseName === 'retrying' && Number.isFinite(attempt) && attempt > 0) {
     titleParts.push(`#${attempt}`);
   }

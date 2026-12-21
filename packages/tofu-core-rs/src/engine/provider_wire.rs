@@ -6044,7 +6044,8 @@ impl ProviderCircuitBreaker {
                             return true;
                         }
                         !(key == &canonical
-                            || (!provider.is_empty() && key.starts_with(&format!("cred:{provider}:"))))
+                            || (!provider.is_empty()
+                                && key.starts_with(&format!("cred:{provider}:"))))
                     });
                 } else if let Some(legacy) = legacy_supply_id
                     .as_deref()
@@ -6082,11 +6083,12 @@ impl ProviderCircuitBreaker {
                 detail,
                 observed_at_ms,
             } => {
-                let cred_key = tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
-                    provider_id,
-                    credential_id,
-                    account_id,
-                );
+                let cred_key =
+                    tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                        provider_id,
+                        credential_id,
+                        account_id,
+                    );
                 if !has_credits_override && *used_percent >= 100.0 {
                     if let Some(reset_ms) = resets_at_ms.filter(|&ms| ms > *observed_at_ms) {
                         self.hydrate_quota_exhausted_for_owner(

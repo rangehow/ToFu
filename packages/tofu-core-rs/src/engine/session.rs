@@ -2234,8 +2234,10 @@ impl Loop<'_> {
                                         requires_tools,
                                     )
                                     && {
-                                        let (provs, avail) =
-                                            providers_for_model_from_runtime(runtime_ref, candidate);
+                                        let (provs, avail) = providers_for_model_from_runtime(
+                                            runtime_ref,
+                                            candidate,
+                                        );
                                         avail
                                             && (provs.is_empty()
                                                 || !provs
@@ -2296,7 +2298,12 @@ impl Loop<'_> {
                             .model_context_windows
                             .get(&request.model)
                             .copied()
-                            .or_else(|| self.runtime.context_budget.as_ref().map(|b| b.context_window))
+                            .or_else(|| {
+                                self.runtime
+                                    .context_budget
+                                    .as_ref()
+                                    .map(|b| b.context_window)
+                            })
                             .unwrap_or(0);
                         if current_win > 0 && !self.fallback.is_fallback_disabled() {
                             let runtime_ref = self.runtime;
@@ -2328,8 +2335,10 @@ impl Loop<'_> {
                                         ) {
                                             continue;
                                         }
-                                        let (_, avail) =
-                                            providers_for_model_from_runtime(runtime_ref, candidate);
+                                        let (_, avail) = providers_for_model_from_runtime(
+                                            runtime_ref,
+                                            candidate,
+                                        );
                                         if !avail {
                                             continue;
                                         }
@@ -10567,8 +10576,8 @@ mod session_shape_guard_tests {
     }
 
     #[test]
-    fn mid_stream_rate_limit_preserves_emitted_prefix_and_continues_on_fallback_without_delta_reset()
-    {
+    fn mid_stream_rate_limit_preserves_emitted_prefix_and_continues_on_fallback_without_delta_reset(
+    ) {
         use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
         struct MidStreamFailProvider;
         impl ProviderPort for MidStreamFailProvider {
@@ -10583,8 +10592,9 @@ mod session_shape_guard_tests {
                     ProviderOutcome::HttpError {
                         status: 429,
                         partial_text: "Hello ".into(),
-                        detail: r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
-                            .into(),
+                        detail:
+                            r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
+                                .into(),
                     }
                 } else {
                     assert!(
